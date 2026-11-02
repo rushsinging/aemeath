@@ -1,4 +1,4 @@
-# Workflow · 单一设计真相源
+# Workflow · 模块设计
 
 > 状态：Target（MVP 已实现，开关默认关闭）｜Milestone：v0.2.0｜对应 Issue：[#555](https://github.com/rushsinging/aemeath/issues/555)
 > 层级：02-modules / workflow（模块战术设计）
