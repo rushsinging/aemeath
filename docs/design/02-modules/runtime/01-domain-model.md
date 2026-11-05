@@ -244,7 +244,7 @@ struct RunBinding {
 ```
 
 - Run、RunStep、ModelInvocation **不持有任何 Workflow 字段或绑定快照**；因此不存在绑定 Workflow 的 Run，也不存在跨 Graph 迁移问题。有无 Goal 的 Run（含 Standalone Run）在这点上完全相同。
-- Workflow 与 Run 只通过 Session 级上下文组织与 LLM 的五个 `workflow_*` Tool 调用发生关系；Runtime 每轮按 Session 最新状态组织上下文，具体读取 / 注入协议待决（见 [Workflow 设计](../workflow/01-workflow-design.md)）。
+- Workflow 与 Run 只通过 Session 级上下文组织与 LLM 的八个 `workflow_*` Tool 调用发生关系；Runtime 每轮按 Session 最新状态组织上下文，具体读取 / 注入协议待决（见 [Workflow 设计](../workflow/01-workflow-design.md)）。
 - `goal_id` 只记录 Run 创建时与 Runtime Goal 的关联；Goal 生命周期是独立跨 Run 聚合，既不改写 Workflow Graph 的 Definition / State / Failure Routing，也不被 Graph 节点结果直接改变。
 
 ## 3. 不变量（Run 聚合守护）
@@ -432,7 +432,7 @@ Provider（不感知 Graph）
 ```
 
 - 不存在 `WorkflowRuntimeView` / `WorkflowRuntimeViewQuery` 一类专用查询端口：RuntimeContext 不装配 Workflow query port，`ModelInvocation` 不读取任何 Graph 字段；
-- Runtime 如何取得 Active Workflow 状态、何时刷新与上下文预算属于待决策；已冻结的是 Provider 完全不知道 Graph，五个 `workflow_*` Tool 始终对 LLM 暴露，且普通 Tool 在每次 Model Invocation 前按当前 Active Node 的 Node Role capability Profile 收缩；并行 Active Node 的 capability 先取并集，再受 Run 基础 Scope 与父 capability ceiling 约束；
+- Runtime 如何取得 Active Workflow 状态、何时刷新与上下文预算属于待决策；已冻结的是 Provider 完全不知道 Graph，八个 `workflow_*` Tool 始终对 LLM 暴露，且普通 Tool 在每次 Model Invocation 前按当前 Active Node 的 Node Role capability Profile 收缩；并行 Active Node 的 capability 先取并集，再受 Run 基础 Scope 与父 capability ceiling 约束；
 - 已发出的 Model Invocation 不被中途改写，Workflow 更新或 Node Role 变化只在下一次 Model Invocation / continuation Step 组织上下文时生效；节点语义、迁移条件、Failure Routing 与 Replan 全部归 Workflow Kernel，业务校验经五个 Tool 的 ToolOrchestration 路由进入 Workflow。边界真相见 [Workflow 设计](../workflow/01-workflow-design.md)。
 
 ## 7. SubAgent 派生：控制权矩阵 + 安全铁律

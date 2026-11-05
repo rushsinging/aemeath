@@ -57,12 +57,12 @@ TerminateRun: 任意非终态 → Terminating → Terminated
 
 | 术语 | 定义 |
 |---|---|
-| **Workflow** | Session 级独立聚合（0..n，同一时刻至多一个 Active）：工作流 Graph 的定义、状态与节点结论的拥有者。仅经五个始终可见的 `workflow_*` Tool（`workflow_create` / `workflow_list` / `workflow_query` / `workflow_update` / `workflow_node_update`）与 Runtime 协作；不创建 Run、不驱动 Run 生命周期，不从属 Runtime Goal。用户不直接操作 Workflow，只有 LLM 经 Tool 做语义操作。 |
+| **Workflow** | Session 级独立聚合（0..n，同一时刻至多一个 Active）：工作流 Graph 的定义、状态与节点结论的拥有者。仅经八个始终可见的 `workflow_*` Tool（`workflow_create` / `workflow_list` / `workflow_query` / `workflow_update` / `workflow_update_node` / `workflow_replan` / `workflow_locate_trace` / `workflow_fetch_trace`）与 Runtime 协作；不创建 Run、不驱动 Run 生命周期，不从属 Runtime Goal。用户不直接操作 Workflow，只有 LLM 经 Tool 做语义操作。 |
 | **Graph Definition** | Workflow 拥有的图定义：`objective`、`nodes`、`edges`、`initial_nodes`、`failure_routing` 的结构化提案与已提交 revision；允许 DAG、回边、自环、Join 与并行 `active_nodes`。 |
-| **Node** | Graph 中的工作单元，带状态与节点结论（node conclusion）/证据引用；节点结论、证据与移动提议只能由 LLM 经 `workflow_node_update` 提交，Kernel 只做结构 / revision / 证据存在校验。**不是** effort 阶段节点。 |
+| **Node** | Graph 中的工作单元，带状态与节点结论（node conclusion）/证据引用；节点结论、证据与移动提议只能由 LLM 经 `workflow_update_node` 提交，Kernel 只做结构 / revision / 证据存在校验。**不是** effort 阶段节点。 |
 | **Edge** | 节点间的条件迁移；回边与自环是普通 Edge，**Loop 不是 Runtime 类型，也不是特殊 Graph 节点**。 |
 | **Failure Routing** | Graph 定义内声明的失败出口：节点执行失败时的目标路由，由 Graph Kernel 判定，不由 Runtime 计算。 |
-| **ConfirmNode** | Graph 中表达“该节点存在需要用户确认的条件”的通用语义节点：LLM 自行用普通文本或 AskUser 完成确认并经 `workflow_node_update` 保存通过与证据；节点不驱动 Runtime / UI，Kernel 不理解确认语义。 |
+| **ConfirmNode** | Graph 中表达“该节点存在需要用户确认的条件”的通用语义节点：LLM 自行用普通文本或 AskUser 完成确认并经 `workflow_update_node` 保存通过与证据；节点不驱动 Runtime / UI，Kernel 不理解确认语义。 |
 | **WorkflowStatus** | Workflow 生命周期状态四种已知行为：`Active` / `Inactive` / `Completed` / `Cancelled`（四并列还是 Open / Closed 分层尚未拍板）；`Inactive` 可被 LLM 重新激活，`Completed` / `Cancelled` 不可逆仅历史查询；`Suspended` / `AwaitingUser` / `Sleeping` 不是 Workflow 状态。离开 `Active`（deactivate / complete / cancel）后 Session `active_workflow` 指针清空。 |
 | **Runtime Goal** | Runtime 拥有的跨 Run 长任务聚合根（objective、执行模式、继续授权、run history），管理跨 Run 继续策略；与 Workflow 互不从属。 |
 | **Reasoning Level** | 统一的推理强度抽象：Off / Minimal / Low / Medium / High / Xhigh / Max；`none` 仅是 Off 的 OpenAI wire alias。**与 Workflow 解耦**：只从配置 / 用户命令静态冻结，Provider 按 driver capability 独立向下 clamp。 |

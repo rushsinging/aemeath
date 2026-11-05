@@ -8,7 +8,7 @@
 
 | 编号 | 文档 | 内容 |
 |---|---|---|
-| 01 | [01-workflow-design.md](01-workflow-design.md) | **唯一设计真相源**：Workflow / Runtime / LLM 边界，Graph 创建与 Kernel 不变量，六个 `workflow_*` Tool 协议，五状态生命周期与 ActiveMode，Node 五状态含 Stopped，Replanning continuation，持久化与 `/clear`，不变量与 POST-MVP 清单；§15 底层化定稿（D1–D6：全程激活 / Selecting / main 禁写 / agent 结论管道 / 两级上下文 / sub 落盘，跨 workflow 检索与失真框架，P0–P5 分期） |
+| 01 | [01-workflow-design.md](01-workflow-design.md) | **唯一设计真相源**：Workflow / Runtime / LLM 边界，Graph 创建与 Kernel 不变量，八个 `workflow_*` Tool 协议（含执行轨迹检索），五状态生命周期与 ActiveMode，Node 五状态含 Stopped，Replanning continuation，持久化与 `/clear`，不变量与 POST-MVP 清单；§15 底层化定稿（D1–D6：全程激活 / Selecting / main 禁写 / agent 结论管道 / 两级上下文 / sub 落盘，跨 workflow 检索与失真框架，P0–P5 分期；§15.9 节点工作索引：过程必留、索引可重建、locator 四元组、跨 dataset 只读回查） |
 | — | [01-reasoning-graph.md](01-reasoning-graph.md) | **退役历史说明**：旧 Reasoning Graph（五节点固定 effort 状态机、ReasoningPort、Reasoning Node）设计，仅供追溯，不再是 Target |
 
 ## 定位
@@ -17,7 +17,7 @@ Workflow 是**支撑域 BC**，Session 级 Graph orchestration 的拥有者：
 
 - Workflow 拥有 **Graph Definition / Node / Edge / State**；只允许 DAG，**禁止**回边、自环与 Failure Routing。
 - Graph 有且只有一个普通 root 与一个显式 CompleteNode；CompleteNode 身份在 Workflow 生命周期内稳定，不承担用户确认，也不执行可能失败的业务工作。
-- **六个 `workflow_*` Tool**：`workflow_create` / `workflow_list` / `workflow_query` / `workflow_update` / `workflow_node_update` / `workflow_replan`。它们始终出现在 Tool Schema，仍受全局开关、Policy、Hook、用户审批与执行期复验约束。
+- **八个 `workflow_*` Tool**：`workflow_create` / `workflow_list` / `workflow_query` / `workflow_update` / `workflow_update_node` / `workflow_replan` / `workflow_locate_trace` / `workflow_fetch_trace`。命名规则 `workflow_<动作>` 或 `workflow_<动作>_<对象>`（原 `workflow_node_update` 已改名，不保留 alias）。它们始终出现在 Tool Schema，仍受全局开关、Policy、Hook、用户审批与执行期复验约束。
 - **WorkflowStatus 五状态**：Active / Inactive / Completed / Cancelled / Failed；Active 内区分 Executing / Replanning 两种模式。Inactive 携带 `pending_mode`，从 Replanning 挂起后恢复仍回 Replanning。
 - **NodeStatus 五状态**：Pending / Active / Completed / Failed / Stopped。Failed 与 Stopped 是互不相同的不可逆终态；任一 Active Node 失败即让整个 Workflow 进入 Replanning，其他并行分支原子转 Stopped。
 - **Replan 使用 continuation subgraph**：`ReplanBoundary` 表达历史来源（不是 Node、不是 Edge），`entry_node_ids` 声明新入口，`rejoin_edges` 必须汇入既有 Pending 非 CompleteNode；不得直接连接或替换 CompleteNode。
@@ -30,7 +30,7 @@ Workflow 是**支撑域 BC**，Session 级 Graph orchestration 的拥有者：
 Runtime
 ├─ 构造 Context Window 与 Prompt
 ├─ 调用 LLM
-├─ 路由六个 workflow_* Tool（Policy / Hook / 审批 / 复验）
+├─ 路由八个 workflow_* Tool（Policy / Hook / 审批 / 复验）
 └─ 装配稳定规则（system prompt）与状态提示（Reminder）
 
 Workflow
