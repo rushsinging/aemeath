@@ -157,14 +157,8 @@ fn wire_runtime_tool_assembly(
         agents_dir_buf,
     ));
     // Selecting gate（#2160）：包装唯一执行端口。未装配时零开销直通。
-    let execution: Arc<dyn tools::published::execution::ToolExecutionPort> =
-        match workflow_session_context.clone() {
-            Some(context) => Arc::new(tools::published::execution::WorkflowGateExecution::new(
-                tools.execution(),
-                context,
-            )),
-            None => tools.execution(),
-        };
+    let execution =
+        wrap_execution_with_selecting_gate(tools.execution(), workflow_session_context.clone());
     Ok(RuntimeToolAssembly {
         catalog: tools.catalog(),
         execution,
@@ -672,6 +666,7 @@ async fn load_resume_session_model(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
 /// compact 模型配置的启动期校验（`context.compact_model`）。
 ///
 /// 未配置/空串 = 跟随会话模型，不提醒；仅当显式配置但无法解析时提醒。
@@ -689,6 +684,22 @@ pub(crate) fn compact_model_startup_notice(
                 "compact 模型配置无效（{error}）：auto compact 将降级为本地压缩（无 LLM 阶段、无 compact 进度条）。请修正 context.compact_model（当前值：{selection}）"
             ),
         }),
+    }
+}
+
+/// 按开关决定是否包装 Selecting gate（#2160）。
+///
+/// `workflow.enabled=false`（上下文端口为 `None`）时**返回原始端口实例**，
+/// 保证行为与底层化之前逐字节一致——这是「开关兼容」的实现落点。
+fn wrap_execution_with_selecting_gate(
+    execution: std::sync::Arc<dyn tools::published::execution::ToolExecutionPort>,
+    context: Option<std::sync::Arc<dyn workflow::WorkflowSessionContextPort>>,
+) -> std::sync::Arc<dyn tools::published::execution::ToolExecutionPort> {
+    match context {
+        Some(context) => std::sync::Arc::new(
+            tools::published::execution::WorkflowGateExecution::new(execution, context),
+        ),
+        None => execution,
     }
 }
 
@@ -715,5 +726,61 @@ mod compact_model_notice_tests {
             compact_model_startup_notice(&snapshot).is_none(),
             "未配置时跟随会话模型，不应提醒"
         );
+    }
+}
+
+#[cfg(test)]
+mod selecting_gate_wiring_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    struct CountingContextPort {
+        mode: workflow::SessionWorkflowMode,
+        candidates: Vec<String>,
+        reconcile_calls: Arc<AtomicUsize>,
+    }
+
+    impl workflow::WorkflowSessionContextPort for CountingContextPort {
+        fn session_context(&self) -> workflow::SessionWorkflowContext {
+            workflow::SessionWorkflowContext::new("ses_test")
+        }
+        fn reconcile_session_context(&self) -> workflow::SessionWorkflowMode {
+            self.reconcile_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.mode
+        }
+        fn selecting_candidates(&self) -> Vec<String> {
+            self.candidates.clone()
+        }
+    }
+
+    fn passthrough_execution() -> Arc<dyn tools::published::execution::ToolExecutionPort> {
+        tools::composition::TestCatalogExecutionFactory::empty().execution()
+    }
+
+    #[test]
+    fn disabled_switch_returns_original_execution_port() {
+        let execution = passthrough_execution();
+        let before = Arc::as_ptr(&execution);
+        let wrapped = wrap_execution_with_selecting_gate(execution, None);
+        assert_eq!(
+            Arc::as_ptr(&wrapped),
+            before,
+            "开关关闭时必须原样返回同一执行端口实例"
+        );
+    }
+
+    #[test]
+    fn enabled_switch_wraps_execution_port() {
+        let execution = passthrough_execution();
+        let before = Arc::as_ptr(&execution);
+        let port: Arc<dyn workflow::WorkflowSessionContextPort> = Arc::new(CountingContextPort {
+            mode: workflow::SessionWorkflowMode::Selecting,
+            candidates: vec!["wfl_a".to_owned()],
+            reconcile_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let wrapped = wrap_execution_with_selecting_gate(execution, Some(port));
+        assert_ne!(Arc::as_ptr(&wrapped), before, "开关开启时必须包一层 gate");
     }
 }

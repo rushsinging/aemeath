@@ -100,3 +100,135 @@ fn empty_candidates_hint_points_to_create() {
     .expect("blocked");
     assert!(reason.contains("workflow_create"), "{reason}");
 }
+
+// ── 装饰器级：真实包装行为 ─────────────────────────────────────────
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn execution_context() -> crate::domain::ToolExecutionContext {
+    let workspace = tempfile::tempdir().expect("workspace");
+    crate::domain::test_support::TestToolExecutionContextBuilder::new(
+        workspace.path().to_path_buf(),
+    )
+    .build()
+}
+
+/// 可编程的 Session 上下文端口替身。
+struct FakeContextPort {
+    mode: SessionWorkflowMode,
+    candidates: Vec<String>,
+}
+
+impl workflow::WorkflowSessionContextPort for FakeContextPort {
+    fn session_context(&self) -> workflow::SessionWorkflowContext {
+        // 只读 mode；其余字段对 gate 无意义。
+        let mut context = workflow::SessionWorkflowContext::new("ses_test");
+        if self.mode == SessionWorkflowMode::Selecting {
+            for id in &self.candidates {
+                context.register(id.clone(), workflow::WorkflowStatus::Inactive);
+            }
+            context.reconcile(
+                self.candidates
+                    .iter()
+                    .map(|id| (id.clone(), workflow::WorkflowStatus::Inactive)),
+            );
+        }
+        context
+    }
+
+    fn reconcile_session_context(&self) -> SessionWorkflowMode {
+        self.mode
+    }
+
+    fn selecting_candidates(&self) -> Vec<String> {
+        self.candidates.clone()
+    }
+}
+
+#[tokio::test]
+async fn decorator_blocks_and_never_calls_inner_while_selecting() {
+    let inner_calls = Arc::new(AtomicUsize::new(0));
+    let counter = inner_calls.clone();
+    let inner =
+        crate::domain::test_support::scripted_tool_execution_async(move |_invocation, _context| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let calls = counter.load(Ordering::SeqCst);
+            async move { ToolOutcome::success_text(format!("inner-{calls}")) }
+        });
+    let gate = WorkflowGateExecution::new(
+        inner,
+        Arc::new(FakeContextPort {
+            mode: SessionWorkflowMode::Selecting,
+            candidates: candidates(),
+        }),
+    );
+    let ctx = execution_context();
+    let outcome = gate
+        .execute(call("Bash", serde_json::json!({})), &ctx)
+        .await;
+    match outcome {
+        ToolOutcome::Failure(failure) => {
+            assert_eq!(failure.kind, ToolErrorKind::BlockedByState);
+        }
+        other => panic!("expected BlockedByState, got {other:?}"),
+    }
+    assert_eq!(inner_calls.load(Ordering::SeqCst), 0, "inner must not run");
+}
+
+#[tokio::test]
+async fn decorator_passes_through_while_executing() {
+    let inner_calls = Arc::new(AtomicUsize::new(0));
+    let counter = inner_calls.clone();
+    let inner =
+        crate::domain::test_support::scripted_tool_execution_async(move |_invocation, _context| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move { ToolOutcome::success_text("passthrough") }
+        });
+    let gate = WorkflowGateExecution::new(
+        inner,
+        Arc::new(FakeContextPort {
+            mode: SessionWorkflowMode::Executing,
+            candidates: Vec::new(),
+        }),
+    );
+    let ctx = execution_context();
+    let outcome = gate
+        .execute(call("Bash", serde_json::json!({})), &ctx)
+        .await;
+    assert!(matches!(outcome, ToolOutcome::Success(_)));
+    assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn decorator_allows_activate_but_blocks_other_update_actions() {
+    let inner =
+        crate::domain::test_support::scripted_tool_execution_async(|_invocation, _context| async {
+            ToolOutcome::success_text("ok")
+        });
+    let gate = WorkflowGateExecution::new(
+        inner,
+        Arc::new(FakeContextPort {
+            mode: SessionWorkflowMode::Selecting,
+            candidates: candidates(),
+        }),
+    );
+    let ctx = execution_context();
+    let activate = gate
+        .execute(
+            call(
+                "workflow_update",
+                serde_json::json!({"action": "activate", "workflow_id": "wfl_a"}),
+            ),
+            &ctx,
+        )
+        .await;
+    assert!(matches!(activate, ToolOutcome::Success(_)));
+
+    let complete = gate
+        .execute(
+            call("workflow_update", serde_json::json!({"action": "complete"})),
+            &ctx,
+        )
+        .await;
+    assert!(matches!(complete, ToolOutcome::Failure(_)));
+}
