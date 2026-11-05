@@ -208,6 +208,8 @@ impl RuntimeContextFactory {
                 compact_model_resolver: None,
                 workflow_probe,
                 workflow_reset,
+                workflow_session_context: None,
+                workflow_backend: None,
                 sub_run_context_factory: None,
             },
             provider_factory: None,
@@ -220,6 +222,36 @@ impl RuntimeContextFactory {
     /// [`CompactModelResolver`](crate::application::client::CompactModelResolver)
     /// 后经本方法注入，主 Run 的 manual/自动压缩经它按轮解析 LLM 绑定。
     /// 消费型 builder：须在工厂被 `Arc` 共享前调用。
+    /// 绑定 Session 级 Workflow 上下文端口（#2160 D1 / Selecting）。
+    ///
+    /// 未装配（`workflow.enabled=false` 或测试装配）时，Selecting gate 与默认
+    /// 建图全部短路，行为与底层化之前一致。
+    pub fn with_workflow_session_context(
+        mut self,
+        port: std::sync::Arc<dyn workflow::WorkflowSessionContextPort>,
+    ) -> Self {
+        self.services.workflow_session_context = Some(port);
+        self
+    }
+
+    /// 可选版本：`None` 表示不装配（开关关闭），与未调用等价。
+    pub fn with_workflow_session_context_opt(
+        mut self,
+        port: Option<std::sync::Arc<dyn workflow::WorkflowSessionContextPort>>,
+    ) -> Self {
+        self.services.workflow_session_context = port;
+        self
+    }
+
+    /// 可选版本：装配 Workflow Tool 后端（#2160 D1 默认建图）。
+    pub fn with_workflow_backend_opt(
+        mut self,
+        backend: Option<std::sync::Arc<dyn workflow::WorkflowToolBackend>>,
+    ) -> Self {
+        self.services.workflow_backend = backend;
+        self
+    }
+
     /// 装配 Sub run 存档工厂（#2163 P2）：sub run 全程 canonical 落盘。
     pub fn with_sub_run_context_factory(
         mut self,

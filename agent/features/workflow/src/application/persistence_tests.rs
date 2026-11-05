@@ -102,6 +102,7 @@ struct FakePersistence {
     session_id: Mutex<String>,
     saved: Mutex<Vec<crate::domain::snapshot::WorkflowSnapshotData>>,
     cleared: Mutex<Vec<String>>,
+    contexts: Mutex<std::collections::HashMap<String, crate::domain::SessionWorkflowContext>>,
 }
 
 impl WorkflowPersistence for FakePersistence {
@@ -128,6 +129,33 @@ impl WorkflowPersistence for FakePersistence {
 
     fn clear_index(&self, session_id: &str) -> Result<(), PersistenceError> {
         self.cleared.lock().unwrap().push(session_id.to_owned());
+        Ok(())
+    }
+
+    fn load_context(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::domain::SessionWorkflowContext, PersistenceError> {
+        if !self.cleared.lock().unwrap().is_empty() {
+            return Ok(crate::domain::SessionWorkflowContext::new(session_id));
+        }
+        Ok(self
+            .contexts
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| crate::domain::SessionWorkflowContext::new(session_id)))
+    }
+
+    fn save_context(
+        &self,
+        context: &crate::domain::SessionWorkflowContext,
+    ) -> Result<(), PersistenceError> {
+        self.contexts
+            .lock()
+            .unwrap()
+            .insert(context.session_id.clone(), context.clone());
         Ok(())
     }
 }

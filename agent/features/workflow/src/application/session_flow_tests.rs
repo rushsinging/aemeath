@@ -1,0 +1,206 @@
+//! #2160 P1 验收：D1 最小图、Selecting 候选与 D2 原子收口。
+
+use std::sync::Arc;
+
+use crate::domain::tool_data::{
+    LifecycleAction, ListWorkflowsQuery, NodeAction, UpdateNodeCommand, UpdateWorkflowCommand,
+};
+use crate::domain::{minimal_plan_spec, SessionWorkflowMode, WorkflowStatus};
+use crate::ports::{WorkflowSessionContextPort, WorkflowToolBackend};
+
+use super::{InMemoryWorkflowBackend, InMemoryWorkflowStore};
+
+fn backend() -> (InMemoryWorkflowBackend, Arc<InMemoryWorkflowStore>) {
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let counter = Arc::new(std::sync::Mutex::new(0u32));
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(move || {
+            let mut value = counter.lock().unwrap();
+            *value += 1;
+            format!("wf_{value:02}")
+        }),
+        Box::new(|| "t".to_owned()),
+    );
+    (backend, store)
+}
+
+async fn create_minimal(backend: &InMemoryWorkflowBackend) -> String {
+    backend
+        .create(minimal_plan_spec("plan", "ship it", "wnd_plan", "wnd_done"))
+        .await
+        .expect("create minimal graph")
+        .workflow_id
+}
+
+/// D2：完成 plan 节点即一次调用收口整个 Workflow。
+#[tokio::test]
+async fn d2_simple_exit_completes_workflow_in_one_call() {
+    let (backend, store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    assert_eq!(
+        store.reconcile_session_context(),
+        SessionWorkflowMode::Executing
+    );
+
+    let outcome = backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.clone(),
+            node_id: "wnd_plan".to_owned(),
+            action: NodeAction::Complete,
+            conclusion: "计划完成".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("simple exit");
+
+    assert_eq!(outcome.status, WorkflowStatus::Completed);
+    assert_eq!(outcome.active_mode, None);
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id,
+            include_facts: false,
+        })
+        .await
+        .expect("query");
+    assert_eq!(detail.status, WorkflowStatus::Completed);
+    assert!(detail
+        .nodes
+        .iter()
+        .all(|node| node.status == crate::domain::NodeStatus::Completed));
+}
+
+/// D2 不适用：非最小图完成 plan 后仍需显式 complete。
+#[tokio::test]
+async fn d2_does_not_fire_for_non_minimal_graph() {
+    let (backend, _store) = backend();
+    let workflow_id = backend
+        .create(crate::domain::tool_data::CreateWorkflowSpec {
+            name: "multi".to_owned(),
+            objective: "ship".to_owned(),
+            root_node_id: "root".to_owned(),
+            nodes: vec![
+                crate::domain::NodeDefinition {
+                    node_id: "root".to_owned(),
+                    kind: crate::domain::NodeKind::Work,
+                    role: Some(crate::domain::Role::Planner),
+                    description: "plan".to_owned(),
+                    completion_criteria: None,
+                },
+                crate::domain::NodeDefinition {
+                    node_id: "impl".to_owned(),
+                    kind: crate::domain::NodeKind::Work,
+                    role: Some(crate::domain::Role::Implementer),
+                    description: "impl".to_owned(),
+                    completion_criteria: None,
+                },
+                crate::domain::NodeDefinition {
+                    node_id: "done".to_owned(),
+                    kind: crate::domain::NodeKind::Complete,
+                    role: None,
+                    description: "done".to_owned(),
+                    completion_criteria: None,
+                },
+            ],
+            edges: vec![
+                crate::domain::EdgeDefinition {
+                    from_node_id: "root".to_owned(),
+                    to_node_id: "impl".to_owned(),
+                },
+                crate::domain::EdgeDefinition {
+                    from_node_id: "impl".to_owned(),
+                    to_node_id: "done".to_owned(),
+                },
+            ],
+        })
+        .await
+        .expect("create")
+        .workflow_id;
+
+    let outcome = backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.clone(),
+            node_id: "root".to_owned(),
+            action: NodeAction::Complete,
+            conclusion: "计划完成".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision {
+                node_id: "impl".to_owned(),
+                description: "go".to_owned(),
+            }],
+        })
+        .await
+        .expect("complete root");
+    assert_eq!(outcome.status, WorkflowStatus::Active);
+    assert_eq!(
+        outcome.activated_node_ids,
+        vec!["impl".to_string()],
+        "非最小图按正常路径激活后继"
+    );
+}
+
+/// Selecting：Active 离开后存在 Inactive 候选 → mode 进入 Selecting。
+#[tokio::test]
+async fn inactive_candidates_enter_selecting() {
+    let (backend, store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    backend
+        .update(UpdateWorkflowCommand {
+            workflow_id: workflow_id.clone(),
+            action: LifecycleAction::Deactivate,
+            summary: None,
+            evidence_refs: Vec::new(),
+        })
+        .await
+        .expect("deactivate");
+
+    assert_eq!(
+        store.reconcile_session_context(),
+        SessionWorkflowMode::Selecting
+    );
+    assert_eq!(store.selecting_candidates(), vec![workflow_id.clone()]);
+
+    backend
+        .update(UpdateWorkflowCommand {
+            workflow_id: workflow_id.clone(),
+            action: LifecycleAction::Activate,
+            summary: None,
+            evidence_refs: Vec::new(),
+        })
+        .await
+        .expect("activate");
+    assert_eq!(
+        store.reconcile_session_context(),
+        SessionWorkflowMode::Executing
+    );
+    assert!(store.selecting_candidates().is_empty());
+}
+
+/// 无候选：新 session 直接 Executing，且不需要选择。
+#[tokio::test]
+async fn no_candidates_stays_executing() {
+    let (_backend, store) = backend();
+    assert_eq!(
+        store.reconcile_session_context(),
+        SessionWorkflowMode::Executing
+    );
+    assert!(store.selecting_candidates().is_empty());
+    assert!(store.session_context().should_autostart_minimal_graph());
+}
+
+/// 分页/状态过滤在上下文接入后仍按聚合真相源工作。
+#[tokio::test]
+async fn list_after_context_wiring_is_consistent() {
+    let (backend, _store) = backend();
+    create_minimal(&backend).await;
+    let listed = backend
+        .list(ListWorkflowsQuery {
+            status: Some(WorkflowStatus::Active),
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .expect("list");
+    assert_eq!(listed.total, 1);
+}

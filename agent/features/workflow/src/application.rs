@@ -22,6 +22,9 @@ mod acceptance_tests;
 #[cfg(test)]
 mod persistence_tests;
 
+#[cfg(test)]
+mod session_flow_tests;
+
 pub use aggregate::WorkflowAggregate;
 pub use backend::InMemoryWorkflowBackend;
 pub use store::InMemoryWorkflowStore;

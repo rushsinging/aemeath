@@ -37,6 +37,8 @@ pub struct WorkflowAggregate {
     status: WorkflowStatus,
     active_mode: Option<ActiveMode>,
     pending_mode: Option<ActiveMode>,
+    /// 是否发生过 Replan（D2 简单出口要求「图未分裂过」）。
+    had_replan: bool,
     pub updated_at: String,
 }
 
@@ -85,6 +87,7 @@ impl WorkflowAggregate {
             status: WorkflowStatus::Active,
             active_mode: Some(ActiveMode::Executing),
             pending_mode: None,
+            had_replan: false,
             updated_at: updated_at.into(),
         })
     }
@@ -610,8 +613,9 @@ impl WorkflowAggregate {
                 activated.push(entry.clone());
             }
         }
-        // 5) 回 Executing。
+        // 5) 回 Executing；图已分裂，D2 简单出口不再适用。
         self.active_mode = Some(ActiveMode::Executing);
+        self.had_replan = true;
 
         let mut applied: Vec<NodeId> = command
             .new_nodes
@@ -737,6 +741,7 @@ impl WorkflowAggregate {
             status: self.status,
             active_mode: self.active_mode,
             pending_mode: self.pending_mode,
+            had_replan: self.had_replan,
             updated_at: self.updated_at.clone(),
         }
     }
@@ -784,8 +789,76 @@ impl WorkflowAggregate {
             status: snapshot.status,
             active_mode: snapshot.active_mode,
             pending_mode: snapshot.pending_mode,
+            had_replan: snapshot.had_replan,
             updated_at: snapshot.updated_at,
         })
+    }
+
+    /// 是否仍是最小图 `plan → done`（D2 前提之一）。
+    ///
+    /// 判定只看结构：恰好两个节点、恰好一条边、一个 Work root 指向一个
+    /// Complete 节点。结构等价于「未分裂」，再叠加 `had_replan` 兜底覆盖
+    /// 「replan 后节点数恰好回到 2」的理论情形。
+    pub fn is_minimal_graph(&self) -> bool {
+        if self.nodes.len() != 2 || self.edges.len() != 1 {
+            return false;
+        }
+        let edge = &self.edges[0];
+        let root = self
+            .nodes
+            .iter()
+            .find(|node| node.node_id == edge.from_node_id);
+        let done = self
+            .nodes
+            .iter()
+            .find(|node| node.node_id == edge.to_node_id);
+        matches!(
+            (root, done),
+            (Some(root), Some(done))
+                if root.kind == crate::domain::NodeKind::Work
+                    && done.kind == crate::domain::NodeKind::Complete
+                    && edge.from_node_id == self.root_node_id
+        )
+    }
+
+    /// D2 简单出口是否成立：最小图 + 未 replan + 仍 Active(Executing)。
+    pub fn simple_exit_eligible(&self) -> bool {
+        self.status == WorkflowStatus::Active
+            && self.active_mode == Some(ActiveMode::Executing)
+            && !self.had_replan
+            && self.is_minimal_graph()
+    }
+
+    /// 是否发生过 Replan（诊断/测试）。
+    pub fn had_replan(&self) -> bool {
+        self.had_replan
+    }
+
+    /// D2 简单出口：一次提交内完成 CompleteNode + 整个 Workflow。
+    ///
+    /// 前提由 [`Self::simple_exit_eligible`] 保证（最小图、未 replan、
+    /// `Active(Executing)`）。CompleteNode 在最小图里没有实际工作，其结论
+    /// 取 plan 节点提交的结论；不要求调用方再补一次显式 complete。
+    pub fn complete_via_simple_exit(&mut self, summary: &str) -> Result<(), WorkflowToolError> {
+        if !self.simple_exit_eligible() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "simple exit requires a minimal, never-replanned graph".to_owned(),
+            });
+        }
+        let complete_node_id = self
+            .nodes
+            .iter()
+            .find(|node| node.kind == crate::domain::NodeKind::Complete)
+            .map(|node| node.node_id.clone())
+            .ok_or_else(|| WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "complete node is missing".to_owned(),
+            })?;
+        self.node_states
+            .insert(complete_node_id.clone(), NodeStatus::Completed);
+        self.node_conclusions
+            .entry(complete_node_id)
+            .or_insert_with(|| summary.to_owned());
+        self.complete(summary)
     }
 
     fn ensure_not_terminal(&self) -> Result<(), WorkflowToolError> {

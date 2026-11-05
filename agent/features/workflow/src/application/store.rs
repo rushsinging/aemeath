@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use super::aggregate::WorkflowAggregate;
 use crate::domain::tool_error::WorkflowToolError;
-use crate::domain::WorkflowStatus;
+use crate::domain::{SessionWorkflowContext, SessionWorkflowMode, WorkflowStatus};
 
-/// Session 工作表：id → 聚合；`active_id` 与聚合状态保持一致。
+/// Session 工作表：id → 聚合 + Session 级协调上下文（#2160 D1 / Selecting）。
 #[derive(Default)]
 pub struct InMemoryWorkflowStore {
     workflows: Mutex<HashMap<String, Arc<Mutex<WorkflowAggregate>>>>,
+    context: Mutex<SessionWorkflowContext>,
     persistence: Option<(String, Arc<dyn crate::ports::WorkflowPersistence>)>,
 }
 
@@ -25,8 +26,20 @@ impl InMemoryWorkflowStore {
         session_id: impl Into<String>,
     ) -> Self {
         let session_id = session_id.into();
+        let context = persistence
+            .load_context(&session_id)
+            .unwrap_or_else(|error| {
+                // 索引损坏时不静默重置交付可见性：记录并按空上下文继续，
+                // 真实损坏由 load_all 的 fail-closed 路径暴露给调用方。
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "workflow_context_load_failed session_id={session_id} error={error}"
+                );
+                SessionWorkflowContext::new(session_id.clone())
+            });
         let store = Self {
             workflows: Mutex::new(HashMap::new()),
+            context: Mutex::new(context),
             persistence: Some((session_id.clone(), persistence.clone())),
         };
         if let Ok(snapshots) = persistence.load_all(&session_id) {
@@ -60,12 +73,63 @@ impl InMemoryWorkflowStore {
     }
 
     /// 当前 Active Workflow 的 id（至多一个）。
+    ///
+    /// 以聚合真实状态为真相源（不读 Session 上下文指针），避免状态变更后
+    /// 未及时 reconcile 导致指针漂移（例如 deactivate 后误判
+    /// `ActiveWorkflowAlreadyExists`）。上下文的 active 指针由
+    /// [`Self::reconcile_context`] 从同一真相源重算。
     pub fn active_workflow_id(&self) -> Option<String> {
         let workflows = self.workflows.lock().expect("store lock");
         workflows
             .iter()
             .find(|(_, agg)| agg.lock().expect("aggregate lock").status() == WorkflowStatus::Active)
             .map(|(id, _)| id.clone())
+    }
+
+    /// Session 级协调上下文的只读快照。
+    pub fn context(&self) -> SessionWorkflowContext {
+        self.context.lock().expect("context lock").clone()
+    }
+
+    /// 按各聚合真实状态重算 mode、写回索引，并返回新的 mode。
+    ///
+    /// 锁顺序固定：先 `workflows`（读状态）后 `context`（写），避免与
+    /// `insert` / `reset_session` 形成反向持锁。
+    pub fn reconcile_context(&self) -> SessionWorkflowMode {
+        let statuses: HashMap<String, WorkflowStatus> = {
+            let workflows = self.workflows.lock().expect("store lock");
+            workflows
+                .iter()
+                .map(|(id, agg)| (id.clone(), agg.lock().expect("aggregate lock").status()))
+                .collect()
+        };
+        let mut context = self.context.lock().expect("context lock");
+        let mode = context.reconcile(statuses);
+        if let Some((_, persistence)) = &self.persistence {
+            if let Err(error) = persistence.save_context(&context) {
+                log::debug!(
+                    target: crate::LOG_TARGET,
+                    "workflow_context_persist_failed session_id={} error={error}",
+                    context.session_id
+                );
+            }
+        }
+        mode
+    }
+
+    /// Selecting 退出：显式激活某张图并持久化。
+    pub fn resolve_selecting(&self, workflow_id: &str) {
+        let mut context = self.context.lock().expect("context lock");
+        context.resolve_selecting(workflow_id.to_owned());
+        if let Some((_, persistence)) = &self.persistence {
+            if let Err(error) = persistence.save_context(&context) {
+                log::debug!(
+                    target: crate::LOG_TARGET,
+                    "workflow_context_persist_failed session_id={} error={error}",
+                    context.session_id
+                );
+            }
+        }
     }
 
     /// 插入新聚合；若已存在同 id 或已有 Active 则拒绝。
@@ -89,7 +153,12 @@ impl InMemoryWorkflowStore {
             }
         }
         let id = aggregate.workflow_id.clone();
-        workflows.insert(id, Arc::new(Mutex::new(aggregate)));
+        let status = aggregate.status();
+        workflows.insert(id.clone(), Arc::new(Mutex::new(aggregate)));
+        drop(workflows);
+        if let Ok(mut context) = self.context.lock() {
+            context.register(id, status);
+        }
         Ok(())
     }
 
@@ -155,6 +224,28 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
     }
 }
 
+impl crate::ports::WorkflowSessionContextPort for InMemoryWorkflowStore {
+    fn session_context(&self) -> SessionWorkflowContext {
+        self.context()
+    }
+
+    fn reconcile_session_context(&self) -> SessionWorkflowMode {
+        self.reconcile_context()
+    }
+
+    fn selecting_candidates(&self) -> Vec<String> {
+        let statuses: HashMap<String, WorkflowStatus> = {
+            let workflows = self.workflows.lock().expect("store lock");
+            workflows
+                .iter()
+                .map(|(id, agg)| (id.clone(), agg.lock().expect("aggregate lock").status()))
+                .collect()
+        };
+        let context = self.context.lock().expect("context lock");
+        context.candidates(|id| statuses.get(id).copied())
+    }
+}
+
 impl crate::ports::WorkflowSessionReset for InMemoryWorkflowStore {
     fn reset_session(&self, session_id: &str) -> Result<(), crate::ports::PersistenceError> {
         // 先清索引（磁盘可见性），再清内存表；两步都成功才算 reset 完成。
@@ -164,6 +255,14 @@ impl crate::ports::WorkflowSessionReset for InMemoryWorkflowStore {
             }
         }
         self.workflows.lock().expect("store lock").clear();
+        if let Ok(mut context) = self.context.lock() {
+            context.reset();
+            if let Some((_, persistence)) = &self.persistence {
+                // 索引文件已在上方 clear_index 删除；此处同步内存上下文即可，
+                // 不重建文件，保持 /clear 后“无索引”的磁盘语义。
+                let _ = persistence;
+            }
+        }
         Ok(())
     }
 }

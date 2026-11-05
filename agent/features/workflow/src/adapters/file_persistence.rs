@@ -1,7 +1,8 @@
-//! 文件系统持久化（#2083）：`~/.agents/workflows/` 下的索引与实体。
+//! 文件系统持久化（#2083 / #2160）：`~/.aemeath/state/workflows/` 下的索引与实体。
 //!
-//! 布局：`index/{session_id}.json`（workflow_id 列表 + active 指针）与
-//! `entities/{workflow_id}.json`（聚合快照）。全部写入走 temp+rename
+//! 布局：`index/{session_id}.json`（[`SessionWorkflowContext`]：可见集合 + active 指针 +
+//! Session 级 mode）、`entities/{workflow_id}.json`（聚合快照）与
+//! `trace/{workflow_id}.jsonl`（执行轨迹索引，P3 落地）。全部写入走 temp+rename
 //! 原子替换；损坏数据 fail-closed（Corrupt），不静默重置。
 
 use std::collections::BTreeSet;
@@ -12,16 +13,8 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::snapshot::WorkflowSnapshotData;
+use crate::domain::SessionWorkflowContext;
 use crate::ports::{PersistenceError, WorkflowPersistence};
-
-/// Session 索引文件形态。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-struct SessionIndexFile {
-    workflow_ids: BTreeSet<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    active_workflow_id: Option<String>,
-}
 
 /// 文件系统持久化实现；同一 root 可多实例共享（进程内串行化索引写）。
 pub struct FileWorkflowPersistence {
@@ -48,21 +41,22 @@ impl FileWorkflowPersistence {
         self.root.join("index").join(format!("{session_id}.json"))
     }
 
-    fn load_index(&self, session_id: &str) -> Result<SessionIndexFile, PersistenceError> {
+    /// 读取 Session 索引为 [`SessionWorkflowContext`]；旧文件缺 mode 字段时按
+    /// `Executing` 兼容（serde default），悬空 active 指针视为损坏。
+    fn load_index(&self, session_id: &str) -> Result<SessionWorkflowContext, PersistenceError> {
         let path = self.index_path(session_id);
         if !path.exists() {
-            return Ok(SessionIndexFile::default());
+            return Ok(SessionWorkflowContext::new(session_id));
         }
         let bytes = fs::read(&path).map_err(io(&path))?;
-        serde_json::from_slice(&bytes).map_err(|_| corrupt(&path))
+        let context: SessionWorkflowContext =
+            serde_json::from_slice(&bytes).map_err(|_| corrupt(&path))?;
+        context.validate().map_err(|_| corrupt(&path))?;
+        Ok(context)
     }
 
-    fn store_index(
-        &self,
-        session_id: &str,
-        index: &SessionIndexFile,
-    ) -> Result<(), PersistenceError> {
-        let path = self.index_path(session_id);
+    fn store_index(&self, index: &SessionWorkflowContext) -> Result<(), PersistenceError> {
+        let path = self.index_path(&index.session_id);
         atomic_write(&path, serde_json::to_vec(index).expect("index serde")).map_err(io(&path))
     }
 }
@@ -105,19 +99,24 @@ impl WorkflowPersistence for FileWorkflowPersistence {
 
         let _guard = self.index_lock.lock().expect("index lock");
         let mut index = self.load_index(session_id)?;
-        index.workflow_ids.insert(snapshot.workflow_id.clone());
-        if snapshot.status == crate::domain::WorkflowStatus::Active {
-            index.active_workflow_id = Some(snapshot.workflow_id.clone());
-        } else if index.active_workflow_id.as_deref() == Some(snapshot.workflow_id.as_str()) {
-            index.active_workflow_id = None;
-        }
-        self.store_index(session_id, &index)
+        index.register(snapshot.workflow_id.clone(), snapshot.status);
+        self.store_index(&index)
+    }
+
+    fn load_context(&self, session_id: &str) -> Result<SessionWorkflowContext, PersistenceError> {
+        let _guard = self.index_lock.lock().expect("index lock");
+        self.load_index(session_id)
+    }
+
+    fn save_context(&self, context: &SessionWorkflowContext) -> Result<(), PersistenceError> {
+        let _guard = self.index_lock.lock().expect("index lock");
+        self.store_index(context)
     }
 
     fn load_all(&self, session_id: &str) -> Result<Vec<WorkflowSnapshotData>, PersistenceError> {
         let index = self.load_index(session_id)?;
         let mut snapshots = Vec::new();
-        for workflow_id in &index.workflow_ids {
+        for workflow_id in index.workflow_ids() {
             let path = self.entity_path(workflow_id);
             if !path.exists() {
                 // 实体缺失视为损坏（索引引用悬空），fail-closed。
@@ -216,11 +215,12 @@ impl FileWorkflowPersistence {
                 continue;
             }
             let bytes = fs::read(&path).map_err(io(&path))?;
-            let index: SessionIndexFile =
+            let index: SessionWorkflowContext =
                 serde_json::from_slice(&bytes).map_err(|_| corrupt(&path))?;
-            referenced.extend(index.workflow_ids);
-            if let Some(active) = index.active_workflow_id {
-                referenced.insert(active);
+            index.validate().map_err(|_| corrupt(&path))?;
+            referenced.extend(index.workflow_ids().iter().cloned());
+            if let Some(active) = index.active_workflow_id() {
+                referenced.insert(active.to_owned());
             }
         }
         Ok(referenced)

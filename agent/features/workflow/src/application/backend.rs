@@ -117,6 +117,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let snapshot = aggregate.to_snapshot();
         self.store.insert(aggregate)?;
         self.store.persist_snapshot(&snapshot);
+        self.store.reconcile_context();
         Ok(summary)
     }
 
@@ -181,6 +182,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let snapshot = aggregate.to_snapshot();
         drop(aggregate);
         self.store.persist_snapshot(&snapshot);
+        self.store.reconcile_context();
         Ok(result)
     }
 
@@ -197,13 +199,42 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             });
         }
         let node_id = command.node_id.clone();
+        let conclusion = command.conclusion.clone();
+        // D2：最小图收口时 successor 唯一且必为 CompleteNode，调用方无需显式提交
+        // 出口决定——补一条默认 decision，让既有 successors 校验规则保持单一实现点。
+        let mut successors = command.successors.clone();
+        if successors.is_empty()
+            && command.action == crate::domain::tool_data::NodeAction::Complete
+            && aggregate.simple_exit_eligible()
+        {
+            if let Some(edge) = aggregate
+                .edges
+                .iter()
+                .find(|edge| edge.from_node_id == node_id)
+            {
+                successors.push(crate::domain::tool_data::SuccessorDecision {
+                    node_id: edge.to_node_id.clone(),
+                    description: "complete workflow".to_owned(),
+                });
+            }
+        }
         let outcome = aggregate.advance_node(
             &node_id,
             command.action,
             command.conclusion,
             command.evidence_refs.clone(),
-            command.successors.clone(),
+            successors,
         )?;
+        // D2 简单出口：最小图且未分裂时，完成 plan 节点即原子完成整个 Workflow。
+        // 一次领域提交内完成，不要求第二次显式 complete。
+        if outcome.node_status == NodeStatus::Completed && aggregate.simple_exit_eligible() {
+            let summary = if conclusion.trim().is_empty() {
+                format!("{node_id} completed")
+            } else {
+                conclusion
+            };
+            aggregate.complete_via_simple_exit(&summary)?;
+        }
         let replan_boundary = if outcome.node_status == NodeStatus::Failed {
             Some(crate::domain::tool_data::ReplanBoundary {
                 trigger_node_id: node_id.clone(),
@@ -226,6 +257,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let snapshot = aggregate.to_snapshot();
         drop(aggregate);
         self.store.persist_snapshot(&snapshot);
+        self.store.reconcile_context();
         Ok(result)
     }
 
@@ -238,6 +270,9 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let result = aggregate.replan(command);
         let snapshot = result.as_ref().ok().map(|_| aggregate.to_snapshot());
         drop(aggregate);
+        if snapshot.is_some() {
+            self.store.reconcile_context();
+        }
         if let Some(snapshot) = snapshot {
             self.store.persist_snapshot(&snapshot);
         }

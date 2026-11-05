@@ -11,3 +11,11 @@ pub(crate) const TOOL_SEARCH_CRITERIA_MAX_CHARS: usize = 500;
 /// ToolSearch 语义重排 instructions（Qwen3-Reranker instruct 定向口径）。
 pub(crate) const TOOL_SEARCH_INSTRUCTIONS: &str =
     "Given a tool search query from a coding agent, select the most relevant tools.";
+
+/// Selecting 状态约束下放行的 workflow 工具（#2160）。
+pub(crate) const WORKFLOW_SELECTING_ALLOWED_TOOLS: [&str; 3] =
+    ["workflow_create", "workflow_list", "workflow_query"];
+/// Selecting 下只放行单一动作工具的 name（#2160）。
+pub(crate) const WORKFLOW_SELECTING_ACTION_GATED_TOOL: &str = "workflow_update";
+/// Selecting 下该工具唯一放行的 action（#2160）。
+pub(crate) const WORKFLOW_SELECTING_ALLOWED_ACTION: &str = "activate";

@@ -198,6 +198,9 @@ pub enum ToolErrorKind {
     InvalidInput,
     /// Profile 不允许该 Tool 的全部 capabilities。
     Unauthorized,
+    /// 当前会话状态约束禁止该调用（#2160 Selecting）。与 `Unauthorized`
+    /// 的区别：不是权限不足，而是「必须先完成某个前置动作」。
+    BlockedByState,
     /// required resources 不可用。
     ResourceUnavailable,
     /// 内部执行错误（adapter / transport 等）。

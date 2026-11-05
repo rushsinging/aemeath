@@ -33,5 +33,8 @@ pub struct WorkflowSnapshotData {
     pub active_mode: Option<ActiveMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_mode: Option<ActiveMode>,
+    /// 是否发生过 Replan（D2 简单出口判定；旧快照缺省 false）。
+    #[serde(default)]
+    pub had_replan: bool,
     pub updated_at: String,
 }

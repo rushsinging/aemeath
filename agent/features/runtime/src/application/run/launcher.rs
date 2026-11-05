@@ -32,6 +32,22 @@ pub async fn launch(
     active_run: Arc<dyn ActiveRunPort>,
     loop_context: &mut crate::application::loop_engine::RunLoop<'_>,
 ) -> RunLaunchResult {
+    // #2160 D1：main 对话 Run 启动前确保 Session 处于可执行状态；无候选时
+    // 由 Runtime 建最小图（写入口一）。全链 fail-open——建图失败不阻断对话。
+    if super::workflow_autostart::run_may_autostart(
+        instance.run().parent_id().is_none(),
+        instance.run().spec().intent(),
+    ) {
+        if let Some(Err(error)) =
+            super::workflow_autostart::ensure_session_workflow_state(instance.context()).await
+        {
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "workflow_autostart_skipped error={error}"
+            );
+        }
+    }
+
     let run_id = instance.run().id().clone();
     if instance.run().parent_id().is_none() {
         active_run.activate_main(

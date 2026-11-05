@@ -73,6 +73,10 @@ struct RuntimeToolAssembly {
     workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
     /// Workflow Session reset 端口（#2089）：开关关闭时为 None。
     workflow_reset: Option<Arc<dyn workflow::WorkflowSessionReset>>,
+    /// Session 级 Workflow 上下文端口（#2160 D1 / Selecting）：开关关闭时为 None。
+    workflow_session_context: Option<Arc<dyn workflow::WorkflowSessionContextPort>>,
+    /// Workflow Tool 后端（#2160 D1 默认建图）：开关关闭时为 None。
+    workflow_backend: Option<Arc<dyn workflow::WorkflowToolBackend>>,
 }
 
 /// 装配层聚合注入：端口依赖逐项平铺（对齐 `wire_builtin_catalog_execution`
@@ -110,18 +114,28 @@ fn wire_runtime_tool_assembly(
         ));
         let probe: std::sync::Arc<dyn workflow::WorkflowStateProbe> = store.clone();
         let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
+        let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =
+            store.clone();
         let backend = std::sync::Arc::new(workflow::InMemoryWorkflowBackend::new(
             store,
             Box::new(|| share::ids::new_typed_id("wfl")),
             Box::new(|| chrono::Utc::now().to_rfc3339()),
         )) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
-        (backend, probe, reset)
+        (backend, probe, reset, session_context)
     });
     let workflow_backend = workflow_wiring
         .as_ref()
-        .map(|(backend, _, _)| backend.clone());
-    let workflow_probe = workflow_wiring.as_ref().map(|(_, probe, _)| probe.clone());
-    let workflow_reset = workflow_wiring.as_ref().map(|(_, _, reset)| reset.clone());
+        .map(|(backend, _, _, _)| backend.clone());
+    let workflow_backend_for_runtime = workflow_backend.clone();
+    let workflow_probe = workflow_wiring
+        .as_ref()
+        .map(|(_, probe, _, _)| probe.clone());
+    let workflow_reset = workflow_wiring
+        .as_ref()
+        .map(|(_, _, reset, _)| reset.clone());
+    let workflow_session_context = workflow_wiring
+        .as_ref()
+        .map(|(_, _, _, session_context)| session_context.clone());
     let tools = tools::composition::wire_builtin_catalog_execution(
         task_access,
         memory_source,
@@ -142,11 +156,22 @@ fn wire_runtime_tool_assembly(
             .map_err(|error| sdk::SdkError::Init(error.to_string()))?,
         agents_dir_buf,
     ));
+    // Selecting gate（#2160）：包装唯一执行端口。未装配时零开销直通。
+    let execution: Arc<dyn tools::published::execution::ToolExecutionPort> =
+        match workflow_session_context.clone() {
+            Some(context) => Arc::new(tools::published::execution::WorkflowGateExecution::new(
+                tools.execution(),
+                context,
+            )),
+            None => tools.execution(),
+        };
     Ok(RuntimeToolAssembly {
         catalog: tools.catalog(),
-        execution: tools.execution(),
+        execution,
         workflow_probe,
         workflow_reset,
+        workflow_session_context,
+        workflow_backend: workflow_backend_for_runtime,
         tool_result_materializer: Arc::new(runtime::ToolResultMaterializer::new(
             blobs,
             runtime::ToolResultMaterializationPolicyData::new(
@@ -469,6 +494,9 @@ pub(crate) async fn from_args_with_gateways(
         )
         // #2163 P2：sub run 全程 canonical 落盘（与 workflow 开关无关）。
         .with_sub_run_context_factory(sub_run_context_factory)
+        // #2160 P1：Selecting gate 与 D1 默认建图端口（开关关闭时全为 None）。
+        .with_workflow_session_context_opt(tool_assembly.workflow_session_context.clone())
+        .with_workflow_backend_opt(tool_assembly.workflow_backend.clone())
         // #2142：装配 compact 模型解析器——主 Run 的 manual/自动压缩经它按轮
         // 解析 LLM 绑定（未配置跟随会话模型；解析失败回退本地压缩并 warn）。
         .with_compact_resolver(std::sync::Arc::new(runtime::CompactModelResolver::new(

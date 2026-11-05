@@ -1,10 +1,14 @@
 //! Workflow Graph 领域类型与 Kernel 校验（设计文档 §2、§3、§5.8）。
 pub mod kernel;
+pub mod minimal_graph;
+pub mod session_context;
 pub mod snapshot;
 pub mod tool_data;
 pub mod tool_error;
 
 pub use kernel::Kernel;
+pub use minimal_graph::minimal_plan_spec;
+pub use session_context::{SessionWorkflowContext, SessionWorkflowMode, SessionWorkflowModeReason};
 
 #[cfg(test)]
 mod kernel_tests;

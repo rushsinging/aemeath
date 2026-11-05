@@ -17,16 +17,17 @@ pub(crate) use constants::LOG_TARGET;
 pub use adapters::{CleanupReport, FileWorkflowPersistence};
 pub use application::{InMemoryWorkflowBackend, InMemoryWorkflowStore, WorkflowAggregate};
 pub use domain::{
-    ActiveMode, AllowedAction, CreateWorkflowSpec, EdgeDefinition, EvidenceKind, EvidenceRef,
-    FactSummaryData, GraphError, GraphInvariantReason, Kernel, LifecycleAction,
+    minimal_plan_spec, ActiveMode, AllowedAction, CreateWorkflowSpec, EdgeDefinition, EvidenceKind,
+    EvidenceRef, FactSummaryData, GraphError, GraphInvariantReason, Kernel, LifecycleAction,
     LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction, NodeDefinition, NodeId,
     NodeKind, NodeSnapshotEntry, NodeStatus, NodeSummaryCounts, NodeUpdateResultData, NodeViewData,
     PendingNodeUpdate, PendingRewrites, QueryWorkflowQuery, RejoinEdge, ReplanBoundary,
-    ReplanResultData, ReplanWorkflowCommand, Role, SuccessorDecision, UpdateNodeCommand,
-    UpdateWorkflowCommand, WorkflowDefinition, WorkflowDetailData, WorkflowSnapshotData,
-    WorkflowStatus, WorkflowSummaryData, WorkflowToolError,
+    ReplanResultData, ReplanWorkflowCommand, Role, SessionWorkflowContext, SessionWorkflowMode,
+    SessionWorkflowModeReason, SuccessorDecision, UpdateNodeCommand, UpdateWorkflowCommand,
+    WorkflowDefinition, WorkflowDetailData, WorkflowSnapshotData, WorkflowStatus,
+    WorkflowSummaryData, WorkflowToolError,
 };
 pub use ports::{
-    PersistenceError, WorkflowPersistence, WorkflowSessionReset, WorkflowStateHint,
-    WorkflowStateProbe, WorkflowToolBackend,
+    PersistenceError, WorkflowPersistence, WorkflowSessionContextPort, WorkflowSessionReset,
+    WorkflowStateHint, WorkflowStateProbe, WorkflowToolBackend,
 };

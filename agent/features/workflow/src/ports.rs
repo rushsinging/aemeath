@@ -78,8 +78,37 @@ pub trait WorkflowPersistence: Send + Sync {
         session_id: &str,
     ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError>;
 
+    /// 读取 Session 级 Workflow 上下文（#2160 D1 / Selecting）：可见集合 + active 指针 + mode。
+    ///
+    /// 无索引文件时返回空上下文；索引指向悬空 id 时返回 `Corrupt`（fail-closed）。
+    fn load_context(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::domain::SessionWorkflowContext, PersistenceError>;
+
+    /// 写回 Session 级 Workflow 上下文（write-through，整份原子替换）。
+    fn save_context(
+        &self,
+        context: &crate::domain::SessionWorkflowContext,
+    ) -> Result<(), PersistenceError>;
+
     /// 清空 Session 索引与 active 指针；实体保留（/clear 语义）。
     fn clear_index(&self, session_id: &str) -> Result<(), PersistenceError>;
+}
+
+/// Session 级 Workflow 上下文端口（#2160 D1 / Selecting）：只读快照 +
+/// 状态重算。Runtime 的 Selecting gate 只依赖本端口，不直接触碰存储。
+///
+/// 不暴露 Graph 内容——需要节点详情一律走 `workflow_query`。
+pub trait WorkflowSessionContextPort: Send + Sync {
+    /// 当前上下文快照（可见集合、active 指针、mode、候选）。
+    fn session_context(&self) -> crate::domain::SessionWorkflowContext;
+
+    /// 按各聚合真实状态重算并持久化上下文，返回新的 mode。
+    fn reconcile_session_context(&self) -> crate::domain::SessionWorkflowMode;
+
+    /// Selecting 候选：处于 Inactive 的可见 Workflow id（升序）。
+    fn selecting_candidates(&self) -> Vec<String>;
 }
 
 /// 当前 Active Workflow 的状态快照（#2088 提示注入用；只读、无 IO）。
