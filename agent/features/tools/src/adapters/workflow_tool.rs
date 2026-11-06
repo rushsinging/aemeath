@@ -16,11 +16,11 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::domain::types::workflow::{
-    WorkflowCreateInput, WorkflowCreateResult, WorkflowListInput, WorkflowListResult,
-    WorkflowLocateTraceInput, WorkflowLocateTraceResult, WorkflowNodeKindInput,
-    WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput, WorkflowQueryResult,
-    WorkflowReplanInput, WorkflowReplanResult, WorkflowTraceStepSpan, WorkflowUpdateInput,
-    WorkflowUpdateResult,
+    WorkflowCreateInput, WorkflowCreateResult, WorkflowFetchTraceInput, WorkflowFetchTraceResult,
+    WorkflowListInput, WorkflowListResult, WorkflowLocateTraceInput, WorkflowLocateTraceResult,
+    WorkflowNodeKindInput, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput,
+    WorkflowQueryResult, WorkflowReplanInput, WorkflowReplanResult, WorkflowTraceMessageResult,
+    WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
 };
 use crate::domain::types::ToolSchema;
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
@@ -488,6 +488,137 @@ impl TypedTool for WorkflowLocateTraceTool {
         }
         TypedToolResult::success(text, locate_result(trace))
     }
+}
+
+use crate::constants::{TRACE_PAGE_LIMIT, TRACE_SINGLE_MESSAGE_LIMIT};
+
+/// `workflow_fetch_trace`（#2160 §15.9）：取回轨迹里的原文消息。
+///
+/// 原文来自 canonical 会话存档（只读引用，不导出明文）；超预算 MUST 显式
+/// 标记 `truncated` 并给出 `next_page`，**NEVER** 静默截断。
+pub struct WorkflowFetchTraceTool {
+    pub content: Arc<dyn workflow::WorkflowTraceContentPort>,
+}
+
+fn fetch_trace_error<T: serde::Serialize + Send + 'static>(
+    error: &workflow::TraceContentError,
+) -> TypedToolResult<T> {
+    TypedToolResult::error(format!("workflow_fetch_trace: {error}"))
+}
+
+#[async_trait]
+impl TypedTool for WorkflowFetchTraceTool {
+    type Output = WorkflowFetchTraceResult;
+
+    fn name(&self) -> &str {
+        "workflow_fetch_trace"
+    }
+    fn description(&self) -> &str {
+        share::i18n::tools::workflow::workflow_fetch_trace("en")
+    }
+    fn description_for(&self, lang: &str) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(share::i18n::tools::workflow::workflow_fetch_trace(lang))
+    }
+    fn input_schema(&self) -> Value {
+        WorkflowFetchTraceInput::data_schema()
+    }
+    fn data_schema(&self) -> Value {
+        WorkflowFetchTraceResult::data_schema()
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
+    async fn call(
+        &self,
+        input: Value,
+        _ctx: &ToolExecutionContext,
+    ) -> TypedToolResult<Self::Output> {
+        let parsed: WorkflowFetchTraceInput = match serde_json::from_value(input) {
+            Ok(value) => value,
+            Err(error) => {
+                return TypedToolResult::error(format!(
+                    "workflow_fetch_trace: invalid input: {error}"
+                ));
+            }
+        };
+        let locator = workflow::EvidenceLocator {
+            session_id: share::ids::SessionId::new(&parsed.locator.session_id),
+            run_id: share::ids::RunId::new(&parsed.locator.run_id),
+            step_id: share::ids::RunStepId::new(&parsed.locator.step_id),
+            message_index: parsed.locator.message_index,
+        };
+        let query = workflow::TraceContentQuery {
+            locator: locator.clone(),
+            index: parsed.index,
+            page: parsed.page,
+        };
+        let page = match self.content.fetch(query).await {
+            Ok(page) => page,
+            Err(error) => return fetch_trace_error(&error),
+        };
+        // 预算判定：单条 8KB、单页 16KB；超出则标记并给出 next_page。
+        let mut truncated = page.truncated;
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for message in page.messages {
+            let single_over = message.text.len() > TRACE_SINGLE_MESSAGE_LIMIT;
+            if single_over {
+                truncated = true;
+            }
+            let cost = message.text.len().min(TRACE_SINGLE_MESSAGE_LIMIT);
+            if used + cost > TRACE_PAGE_LIMIT {
+                truncated = true;
+                break;
+            }
+            used += cost;
+            kept.push(message);
+        }
+        let mut text = format!(
+            "workflow_fetch_trace: {}/{}/{} — {} of {} message(s)",
+            page_result_session(&parsed),
+            parsed.locator.run_id,
+            parsed.locator.step_id,
+            kept.len(),
+            page.total
+        );
+        for message in &kept {
+            text.push_str(&format!("\n  [{}] {}", message.index, message.role));
+        }
+        if truncated {
+            text.push('\n');
+            text.push_str(&format!(
+                "  truncated: true (single message cap {}B, page cap {}B; use page/index to narrow)",
+                TRACE_SINGLE_MESSAGE_LIMIT, TRACE_PAGE_LIMIT
+            ));
+        }
+        TypedToolResult::success(
+            text,
+            WorkflowFetchTraceResult {
+                session_id: locator.session_id.to_string(),
+                run_id: locator.run_id.to_string(),
+                step_id: locator.step_id.to_string(),
+                messages: kept
+                    .into_iter()
+                    .map(|message| WorkflowTraceMessageResult {
+                        index: message.index,
+                        role: message.role,
+                        text: message.text,
+                    })
+                    .collect(),
+                total: page.total,
+                truncated,
+                next_page: page.next_page,
+            },
+        )
+    }
+}
+
+fn page_result_session(parsed: &WorkflowFetchTraceInput) -> String {
+    parsed.locator.session_id.clone()
 }
 
 fn status_text(status: workflow::WorkflowStatus) -> &'static str {

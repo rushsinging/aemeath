@@ -158,6 +158,26 @@ struct TraceSpanJson {
     step_id: String,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FetchTraceResultJson {
+    session_id: String,
+    run_id: String,
+    step_id: String,
+    messages: Vec<TraceMessageJson>,
+    total: u32,
+    truncated: bool,
+    next_page: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TraceMessageJson {
+    index: u32,
+    role: String,
+    text: String,
+}
+
 #[derive(Deserialize)]
 struct UpdateResultJson {
     status: String,
@@ -407,6 +427,63 @@ impl ToolDisplay for WorkflowLocateTraceDisplay {
 inventory::submit!(ToolDisplayEntry {
     name: "workflow_locate_trace",
     display: || Box::new(WorkflowLocateTraceDisplay)
+});
+
+// ── WorkflowFetchTrace ──────────────────────────────────────────────
+
+struct WorkflowFetchTraceDisplay;
+impl ToolDisplay for WorkflowFetchTraceDisplay {
+    fn name(&self) -> &str {
+        "workflow_fetch_trace"
+    }
+    fn format_header(&self, input: &serde_json::Value, _workspace_root: Option<&Path>) -> String {
+        if let Some(goal) = input_goal(input) {
+            return format!("{} · {goal}", self.display_name());
+        }
+        let step = input
+            .get("locator")
+            .and_then(|locator| locator.get("step_id"))
+            .and_then(|value| value.as_str())
+            .map(short_id)
+            .unwrap_or_default();
+        if step.is_empty() {
+            self.display_name().to_string()
+        } else {
+            format!("{} · {step}", self.display_name())
+        }
+    }
+    fn format_details(&self, _input: &serde_json::Value) -> Vec<String> {
+        vec![]
+    }
+    fn format_result_lines(&self, content: Option<&serde_json::Value>) -> Option<Vec<String>> {
+        let result: FetchTraceResultJson = typed_from_content(content)?;
+        let mut lines = Vec::new();
+        for message in result.messages.iter().take(8) {
+            lines.push(format!(
+                "[{}] {} — {}",
+                message.index,
+                message.role,
+                truncate_ellipsis(message.text.trim(), 48)
+            ));
+        }
+        // 关键结论行置于末尾。
+        let mut tail = format!("{} of {} message(s)", result.messages.len(), result.total);
+        if result.truncated {
+            tail.push_str(" · truncated");
+            if let Some(page) = result.next_page {
+                tail.push_str(&format!(" · next page {page}"));
+            }
+        }
+        lines.push(tail);
+        Some(lines)
+    }
+    fn render_policy(&self) -> ToolRenderPolicy {
+        family_policy(12)
+    }
+}
+inventory::submit!(ToolDisplayEntry {
+    name: "workflow_fetch_trace",
+    display: || Box::new(WorkflowFetchTraceDisplay)
 });
 
 // ── WorkflowUpdate ──────────────────────────────────────────────────

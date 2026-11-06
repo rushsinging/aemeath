@@ -18,6 +18,7 @@ fn workflow_displays_registered() {
         "workflow_update_node",
         "workflow_replan",
         "workflow_locate_trace",
+        "workflow_fetch_trace",
     ] {
         assert!(lookup_display(name).is_some(), "{name} 未注册");
     }
@@ -181,4 +182,25 @@ fn goal_semantic_header_takes_priority() {
     let create = display("workflow_create");
     let header = create.format_header(&json!({ "goal": "建立交付流程", "name": "x" }), None);
     assert_eq!(header, "Create Workflow · 建立交付流程");
+}
+
+#[test]
+fn fetch_trace_result_reports_truncation_in_last_line() {
+    let tool = display("workflow_fetch_trace");
+    let content = json!({
+        "session_id": "ses_1",
+        "run_id": "run_1",
+        "step_id": "stp_1",
+        "messages": [{ "index": 0, "role": "assistant", "text": "hello" }],
+        "total": 9,
+        "truncated": true,
+        "next_page": 1
+    });
+    let lines = tool
+        .format_result_lines(Some(&content))
+        .expect("typed lines");
+    let last = lines.last().cloned().unwrap_or_default();
+    assert!(last.contains("1 of 9"), "last: {last}");
+    assert!(last.contains("truncated"), "last: {last}");
+    assert!(last.contains("next page 1"), "last: {last}");
 }

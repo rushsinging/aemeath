@@ -55,3 +55,11 @@ pub fn workflow_locate_trace(lang: &str) -> &'static str {
         _ => "Locate one attempt's execution trace for a Workflow node: time range, the RunStep spans it covers (session/run/step), derived sub runs, artifact paths, and the conclusion reference. Returns metadata only, never message bodies; use workflow_fetch_trace to read the original text. Read-only.",
     }
 }
+
+/// `workflow_fetch_trace` description。
+pub fn workflow_fetch_trace(lang: &str) -> &'static str {
+    match lang {
+        "zh" => "按定位器取回执行轨迹里的原文消息：传 index 取单条（上限 8KB），传 page 分页取该 step（每页上限 16KB）。原文来自 canonical 会话存档，只读、不导出明文；超出预算时 truncated=true 并给出 next_page，绝不静默截断。只读。",
+        _ => "Fetch the original messages behind an execution trace: pass index for a single message (8KB cap) or page for a paged step view (16KB per page). Text comes straight from the canonical session archive, read-only and never exported as plaintext; when the budget is exceeded truncated=true and next_page is returned — never silently cut. Read-only.",
+    }
+}

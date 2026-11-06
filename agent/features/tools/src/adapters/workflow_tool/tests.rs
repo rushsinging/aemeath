@@ -603,3 +603,92 @@ async fn workflow_locate_trace_reads_index_and_errors_when_missing() {
         miss.text
     );
 }
+
+/// fake 原文访问端口：返回固定消息，用于验证预算与错误映射。
+struct FakeContent {
+    messages: Vec<workflow::TraceMessageData>,
+    error: Option<workflow::TraceContentError>,
+}
+
+#[async_trait::async_trait]
+impl workflow::WorkflowTraceContentPort for FakeContent {
+    async fn fetch(
+        &self,
+        _query: workflow::TraceContentQuery,
+    ) -> Result<workflow::TraceContentPage, workflow::TraceContentError> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        Ok(workflow::TraceContentPage {
+            messages: self.messages.clone(),
+            total: self.messages.len() as u32,
+            truncated: false,
+            next_page: None,
+        })
+    }
+}
+
+fn fetch_input() -> serde_json::Value {
+    json!({
+        "locator": {
+            "session_id": "ses_t",
+            "run_id": "run_t",
+            "step_id": "stp_t",
+            "message_index": 0
+        }
+    })
+}
+
+/// fetch trace：正常返回原文；超预算显式标记 truncated。
+#[tokio::test]
+async fn workflow_fetch_trace_returns_text_and_flags_truncation() {
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: vec![workflow::TraceMessageData {
+                index: 0,
+                role: "assistant".to_owned(),
+                text: "hello".to_owned(),
+            }],
+            error: None,
+        }),
+    };
+    let result = tool.call(fetch_input(), &context()).await;
+    assert!(!result.is_error, "fetch must succeed: {}", result.text);
+    let data = result.data.expect("typed data");
+    assert_eq!(data.messages.len(), 1);
+    assert!(!data.truncated);
+
+    // 超过单条 8KB 预算 MUST 标记 truncated，而非静默截断。
+    let big = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: vec![workflow::TraceMessageData {
+                index: 0,
+                role: "assistant".to_owned(),
+                text: "x".repeat(9 * 1024),
+            }],
+            error: None,
+        }),
+    };
+    let truncated = big.call(fetch_input(), &context()).await;
+    let data = truncated.data.expect("typed data");
+    assert!(data.truncated, "over-budget content must be flagged");
+    assert!(truncated.text.contains("truncated: true"));
+}
+
+/// fetch trace：内容已清理 / 不可用走错误通道，不返回空成功。
+#[tokio::test]
+async fn workflow_fetch_trace_surfaces_cleaned_content() {
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: Vec::new(),
+            error: Some(workflow::TraceContentError::Cleaned("archived".to_owned())),
+        }),
+    };
+    let result = tool.call(fetch_input(), &context()).await;
+    assert!(result.is_error, "cleaned content must be an error");
+    assert!(
+        result.text.contains("content cleaned"),
+        "text: {}",
+        result.text
+    );
+}

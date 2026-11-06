@@ -392,6 +392,42 @@ pub struct WorkflowLocateTraceResult {
     pub closed_at: Option<String>,
 }
 
+/// `workflow_fetch_trace` 输入（#2160 §15.9）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowFetchTraceInput {
+    /// 定位四元组（与 evidence locator 同形）。
+    pub locator: WorkflowEvidenceLocatorInput,
+    /// 单条消息模式：取该 index（单条上限 8KB）。
+    pub index: Option<u32>,
+    /// 分页模式：取该 step 的第 page 页（每页上限 16KB，从 0 计）。
+    pub page: Option<u32>,
+}
+
+/// 一条 canonical 消息原文。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowTraceMessageResult {
+    pub index: u32,
+    pub role: String,
+    pub text: String,
+}
+
+/// `workflow_fetch_trace` 结果。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowFetchTraceResult {
+    pub session_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub messages: Vec<WorkflowTraceMessageResult>,
+    /// 该 step 的消息总数。
+    pub total: u32,
+    /// 存在因预算未返回的内容（**不静默截断**）。
+    pub truncated: bool,
+    pub next_page: Option<u32>,
+}
+
 /// `workflow_query` 结果。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]

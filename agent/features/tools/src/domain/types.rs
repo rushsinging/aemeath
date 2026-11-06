@@ -42,14 +42,15 @@ pub mod write;
 pub use workflow::{
     WorkflowCreateInput, WorkflowCreateResult, WorkflowEdgeInput, WorkflowEdgeResult,
     WorkflowEvidenceKindInput, WorkflowEvidenceLocatorInput, WorkflowEvidenceRefInput,
-    WorkflowFactSummaryResult, WorkflowLifecycleActionInput, WorkflowListInput, WorkflowListResult,
-    WorkflowLocateTraceInput, WorkflowLocateTraceResult, WorkflowNodeActionInput,
-    WorkflowNodeInput, WorkflowNodeKindInput, WorkflowNodeSummaryResult, WorkflowNodeUpdateInput,
-    WorkflowNodeUpdateResult, WorkflowNodeViewResult, WorkflowPendingNodeUpdateInput,
-    WorkflowPendingRewritesInput, WorkflowQueryInput, WorkflowQueryResult, WorkflowRejoinEdgeInput,
-    WorkflowReplanBoundaryInput, WorkflowReplanInput, WorkflowReplanResult, WorkflowRoleInput,
-    WorkflowStatusInput, WorkflowSuccessorInput, WorkflowSummaryResult, WorkflowTraceStepSpan,
-    WorkflowUpdateInput, WorkflowUpdateResult,
+    WorkflowFactSummaryResult, WorkflowFetchTraceInput, WorkflowFetchTraceResult,
+    WorkflowLifecycleActionInput, WorkflowListInput, WorkflowListResult, WorkflowLocateTraceInput,
+    WorkflowLocateTraceResult, WorkflowNodeActionInput, WorkflowNodeInput, WorkflowNodeKindInput,
+    WorkflowNodeSummaryResult, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult,
+    WorkflowNodeViewResult, WorkflowPendingNodeUpdateInput, WorkflowPendingRewritesInput,
+    WorkflowQueryInput, WorkflowQueryResult, WorkflowRejoinEdgeInput, WorkflowReplanBoundaryInput,
+    WorkflowReplanInput, WorkflowReplanResult, WorkflowRoleInput, WorkflowStatusInput,
+    WorkflowSuccessorInput, WorkflowSummaryResult, WorkflowTraceMessageResult,
+    WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
 };
 
 // Re-exports for ergonomic `use crate::domain::types::XxxResult;`.

@@ -139,6 +139,55 @@ pub trait WorkflowTracePort: Send + Sync {
     fn nodes_for_step(&self, step_id: &str) -> Result<Vec<StepOwner>, TraceError>;
 }
 
+/// `workflow_fetch_trace` 的读取请求（#2160 §15.9）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceContentQuery {
+    /// 目标消息定位（四元组）。
+    pub locator: crate::domain::EvidenceLocator,
+    /// 单条消息模式：取该 index。
+    pub index: Option<u32>,
+    /// 分页模式：取该 step 的第 page 页（从 0 计）。
+    pub page: Option<u32>,
+}
+
+/// 一条 canonical 消息（原文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceMessageData {
+    pub index: u32,
+    /// user / assistant / tool 等角色标签。
+    pub role: String,
+    pub text: String,
+}
+
+/// 读取结果页。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceContentPage {
+    pub messages: Vec<TraceMessageData>,
+    /// 该 step 的消息总数（用于提示还有多少）。
+    pub total: u32,
+    /// 是否存在因预算而未返回的内容（**不静默截断**，调用方必须提示）。
+    pub truncated: bool,
+    pub next_page: Option<u32>,
+}
+
+/// 原文读取错误：区分为「索引未覆盖」「内容已清理」两类。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TraceContentError {
+    #[error("content unavailable: {0}")]
+    Unavailable(String),
+    #[error("content cleaned: {0}")]
+    Cleaned(String),
+}
+
+/// canonical 原文只读访问端口（#2160 §15.9 / 路线 1：跨 dataset 只读引用）。
+///
+/// 由 runtime 实现（按 locator 定位 `<project>/<session>.dataset` 的
+/// `step-{run_id}-{step_id}.json` 成员并解码）。**NEVER** 导出明文到工作区。
+#[async_trait::async_trait]
+pub trait WorkflowTraceContentPort: Send + Sync {
+    async fn fetch(&self, query: TraceContentQuery) -> Result<TraceContentPage, TraceContentError>;
+}
+
 /// Session 级 Workflow 上下文端口（#2160 D1 / Selecting）：只读快照 +
 /// 状态重算。Runtime 的 Selecting gate 只依赖本端口，不直接触碰存储。
 ///

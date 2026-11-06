@@ -156,6 +156,9 @@ fn wire_runtime_tool_assembly(
         tools::composition::WorkflowToolWiring {
             backend: workflow_backend,
             trace: workflow_trace,
+            // TODO(#2164 D4): runtime 侧实现 WorkflowTraceContentPort（按 locator
+            // 读 canonical step 成员并解码），实现前 workflow_fetch_trace 不注册。
+            content: None,
         },
         role_policies,
     )

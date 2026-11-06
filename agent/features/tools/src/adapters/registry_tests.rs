@@ -37,6 +37,7 @@ fn assembled_scope(scope: BuiltinRegistryScope) -> RegistryScope {
             background_source: test_background_source(),
             workflow_backend: None,
             workflow_trace: None,
+            workflow_trace_content: None,
         },
         scope,
     )
@@ -196,6 +197,7 @@ fn registry_exposes_five_memory_tools_and_no_legacy_memory() {
             background_source: test_background_source(),
             workflow_backend: None,
             workflow_trace: None,
+            workflow_trace_content: None,
         },
         BuiltinRegistryScope::Main,
     );
@@ -237,6 +239,7 @@ fn every_tool_description_matches_its_english_i18n_text() {
             background_source: test_background_source(),
             workflow_backend: None,
             workflow_trace: None,
+            workflow_trace_content: None,
         },
         BuiltinRegistryScope::Main,
     );
@@ -351,6 +354,7 @@ fn assembled_scope_with_backend(
             background_source: test_background_source(),
             workflow_backend,
             workflow_trace: None,
+            workflow_trace_content: None,
         },
         scope,
     )

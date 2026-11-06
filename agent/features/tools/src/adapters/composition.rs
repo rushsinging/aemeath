@@ -78,8 +78,10 @@ pub(crate) fn wire_catalog_execution(
 pub struct WorkflowToolWiring {
     /// Workflow Tool 执行后端；None 时整族不注册。
     pub backend: Option<Arc<dyn workflow::WorkflowToolBackend>>,
-    /// 执行轨迹索引；None 时不注册 trace 工具。
+    /// 执行轨迹索引；None 时不注册 locate 工具。
     pub trace: Option<Arc<dyn workflow::WorkflowTracePort>>,
+    /// canonical 原文只读访问；None 时不注册 fetch 工具。
+    pub content: Option<Arc<dyn workflow::WorkflowTraceContentPort>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -123,6 +125,7 @@ pub fn wire_builtin_catalog_execution(
                 // 开关关闭（默认）或 backend 未装配时不注册 Workflow 工具族。
                 workflow_backend: workflow_tools.backend.clone(),
                 workflow_trace: workflow_tools.trace.clone(),
+                workflow_trace_content: workflow_tools.content.clone(),
             },
             scope_kind,
         );

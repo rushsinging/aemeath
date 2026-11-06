@@ -19,3 +19,9 @@ pub(crate) const WORKFLOW_SELECTING_ALLOWED_TOOLS: [&str; 3] =
 pub(crate) const WORKFLOW_SELECTING_ACTION_GATED_TOOL: &str = "workflow_update";
 /// Selecting 下该工具唯一放行的 action（#2160）。
 pub(crate) const WORKFLOW_SELECTING_ALLOWED_ACTION: &str = "activate";
+
+/// `workflow_fetch_trace` 单条消息预算（8KB）。
+pub(crate) const TRACE_SINGLE_MESSAGE_LIMIT: usize = 8 * 1024;
+
+/// `workflow_fetch_trace` 单页预算（16KB）。
+pub(crate) const TRACE_PAGE_LIMIT: usize = 16 * 1024;
