@@ -109,7 +109,14 @@ pub fn wire_builtin_catalog_execution(
     role_policies: Vec<(String, share::config::RolePolicyConfig)>,
 ) -> Result<CatalogExecutionWiring, BuiltinWiringError> {
     let registry = Arc::new(ToolRegistry::new());
-    let main_profile = ToolProfile::baseline(ToolCapabilities::all());
+    // #2160 D3（main run 永久禁写）：workflow 开启时 main 的 profile 固定收窄为
+    // 读 / WebSearch / WebFetch / Task / workflow_* / Agent / AskUserQuestion，
+    // **没有退出通道**——需要写就意味着该进 workflow 派发 sub agent。
+    let main_profile = if workflow_tools.backend.is_some() {
+        ToolProfile::baseline(main_workflow_capabilities())
+    } else {
+        ToolProfile::baseline(ToolCapabilities::all())
+    };
     let mut scopes = HashMap::new();
     let mut profiles = HashMap::new();
     for scope_kind in [BuiltinRegistryScope::Main, BuiltinRegistryScope::SubAgent] {
@@ -378,3 +385,23 @@ fn builtin_command_descriptors(
         })
         .collect()
 }
+
+/// #2160 D3 白名单对应的 capability 集合。
+///
+/// 读（Read/Grep/Glob/Skill）= Read；WebSearch/WebFetch = NetworkAccess；
+/// Task 族 = TaskRead + TaskWrite；Agent = Dispatch；AskUserQuestion = Interact；
+/// workflow_* = Workflow。**不含** Write / Execute / WorkspaceControl / All
+/// （后者覆盖 Memory 与 ToolSearch 等 main 杂项工具）。
+fn main_workflow_capabilities() -> ToolCapabilities {
+    ToolCapabilities::Read
+        | ToolCapabilities::NetworkAccess
+        | ToolCapabilities::TaskRead
+        | ToolCapabilities::TaskWrite
+        | ToolCapabilities::Dispatch
+        | ToolCapabilities::Interact
+        | ToolCapabilities::Workflow
+}
+
+#[cfg(test)]
+#[path = "composition_tests.rs"]
+mod tests;

@@ -136,6 +136,9 @@ pub enum ToolCapability {
     TaskWrite,
     /// 控制 workspace（worktree 进入 / 退出）。
     WorkspaceControl,
+    /// Workflow 工具族（#2160 D3）：main 在 workflow 模式下仍可用，
+    /// 与 Write / Execute 解耦——节点推进不是文件写。
+    Workflow,
     /// 全量类：main 专属杂项工具。
     All,
 }
@@ -155,6 +158,7 @@ impl ToolCapability {
             "TaskWrite" => Some(Self::TaskWrite),
             "WorkspaceControl" => Some(Self::WorkspaceControl),
             "All" => Some(Self::All),
+            "Workflow" => Some(Self::Workflow),
             _ => None,
         }
     }
@@ -174,6 +178,7 @@ impl fmt::Display for ToolCapability {
             Self::TaskWrite => "TaskWrite",
             Self::WorkspaceControl => "WorkspaceControl",
             Self::All => "All",
+            Self::Workflow => "Workflow",
         })
     }
 }
@@ -199,6 +204,8 @@ bitflags::bitflags! {
         /// 全量类：main 专属。ToolSearch / Memory 等杂项工具归此位，
         /// 受限 profile 默认组装不出；config 显式声明 "All" 才放行。
         const All              = 1 << 10;
+        /// Workflow 工具族（#2160 D3）。
+        const Workflow         = 1 << 11;
     }
 }
 
@@ -238,6 +245,7 @@ impl From<ToolCapability> for ToolCapabilities {
             ToolCapability::TaskWrite => Self::TaskWrite,
             ToolCapability::WorkspaceControl => Self::WorkspaceControl,
             ToolCapability::All => Self::All,
+            ToolCapability::Workflow => Self::Workflow,
         }
     }
 }

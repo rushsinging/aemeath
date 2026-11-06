@@ -457,15 +457,16 @@ fn workflow_tools_registered_with_backend() {
             "{name} must be registered with backend"
         );
     }
-    // 六个工具归 All 位（main 专属），与 Memory 同档。
+    // #2160 D3：workflow_* 归独立 Workflow 位——main 在 workflow 模式下
+    // 仍可用（不受 Write/Execute 裁剪影响），且与文件写解耦。
     for spec in scope
         .iter()
         .filter(|spec| spec.name().normalized().starts_with("workflow_"))
     {
-        assert_eq!(
-            spec.required_capabilities(),
-            crate::domain::published_language::ToolCapabilities::All,
-            "{} must require Caps::All",
+        assert!(
+            spec.required_capabilities()
+                .contains(crate::domain::published_language::ToolCapabilities::Workflow),
+            "{} must require Caps::Workflow",
             spec.name().normalized()
         );
     }

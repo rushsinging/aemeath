@@ -283,28 +283,28 @@ pub(crate) fn register_named_scope(
     if let Some(backend) = workflow_backend {
         builtin!(
             "workflow_create",
-            Caps::All,
+            Caps::Workflow,
             workflow_tool::WorkflowCreateTool {
                 backend: backend.clone()
             }
         );
         builtin!(
             "workflow_list",
-            Caps::All,
+            Caps::Workflow,
             workflow_tool::WorkflowListTool {
                 backend: backend.clone()
             }
         );
         builtin!(
             "workflow_query",
-            Caps::All,
+            Caps::Workflow,
             workflow_tool::WorkflowQueryTool {
                 backend: backend.clone()
             }
         );
         builtin!(
             "workflow_update",
-            Caps::All,
+            Caps::Workflow,
             workflow_tool::WorkflowUpdateTool {
                 backend: backend.clone()
             }
@@ -312,27 +312,27 @@ pub(crate) fn register_named_scope(
         if let Some(trace) = workflow_trace.clone() {
             builtin!(
                 "workflow_locate_trace",
-                Caps::Read,
+                Caps::Read | Caps::Workflow,
                 workflow_tool::WorkflowLocateTraceTool { trace }
             );
         }
         if let Some(content) = workflow_trace_content.clone() {
             builtin!(
                 "workflow_fetch_trace",
-                Caps::Read,
+                Caps::Read | Caps::Workflow,
                 workflow_tool::WorkflowFetchTraceTool { content }
             );
         }
         builtin!(
             "workflow_update_node",
-            Caps::All,
+            Caps::Workflow,
             workflow_tool::WorkflowNodeUpdateTool {
                 backend: backend.clone()
             }
         );
         builtin!(
             "workflow_replan",
-            Caps::All,
+            Caps::Workflow,
             workflow_tool::WorkflowReplanTool { backend }
         );
     }
