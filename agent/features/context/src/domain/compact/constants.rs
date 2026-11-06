@@ -35,3 +35,9 @@ pub(crate) const SECTION_HEADINGS: [&str; 10] = [
 /// 可选分区：旧 summary（尚无该分区）允许缺失，缺失按空处理；
 /// 出现时仍参与顺序校验。当前仅 `Committed Decisions`。
 pub(crate) const OPTIONAL_SECTION_INDICES: [usize; 1] = [7];
+
+/// 节点 summary 消息的 wire kind（#2160 D5）。
+pub const NODE_SUMMARY_KIND: &str = "workflow-node-summary";
+
+/// 合并产物 digest 的 wire kind（#2160 D5）。
+pub const NODE_SUMMARY_DIGEST_KIND: &str = "workflow-node-summary-digest";

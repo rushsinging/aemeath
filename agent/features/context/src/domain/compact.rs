@@ -11,6 +11,7 @@ mod context_read_candidate;
 mod continuation_checkpoint;
 mod metrics;
 mod microcompact;
+pub mod node_summary;
 mod restore;
 mod snip;
 mod structured_facts;

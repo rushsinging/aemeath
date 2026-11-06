@@ -70,10 +70,9 @@ pub use domain::session::CanonicalSession;
 // 并读取其已提交消息，故把存档视图类型的只读面提到生产导出。
 #[cfg(test)]
 pub(crate) use domain::session::{
-    project_dir_segment, AcceptedInputRecord, ActiveCompactMarker, ChatSegment, CommittedRunSlice,
-    CommittedRunStep, FinalizedOutcomeRecord, RunStepCursor, SessionCodec, SessionCodecError,
-    SessionCommitPlan, SessionGenerationCodec, SessionGenerationManifest,
-    SessionGenerationWireError, SessionHistory, CURRENT_SESSION_SCHEMA_VERSION,
+    project_dir_segment, AcceptedInputRecord, ActiveCompactMarker, ChatSegment, RunStepCursor,
+    SessionCodec, SessionCodecError, SessionCommitPlan, SessionGenerationCodec,
+    SessionGenerationManifest, SessionGenerationWireError, CURRENT_SESSION_SCHEMA_VERSION,
 };
 pub use domain::session::{
     CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory,
@@ -83,6 +82,11 @@ pub(crate) use domain::ContextMessages;
 pub use domain::{
     AcceptedInputAppendData, AcceptedInputError, CompactLlmBinding, ContextAppendData,
     SessionRevision, Urgency,
+};
+// #2160 D5：节点 summary 投影与 summaries 区本地合并（窗口视图侧能力）。
+pub use domain::compact::node_summary::{
+    is_node_summary, merge_oldest_summaries, summary_region_len, NodeSummaryData,
+    NODE_SUMMARY_DIGEST_KIND, NODE_SUMMARY_KIND,
 };
 pub use domain::{
     BackgroundProcessCompletionStatus, BackgroundProcessReminderItemData, CompactOutcome,
