@@ -5,10 +5,12 @@ pub mod session_context;
 pub mod snapshot;
 pub mod tool_data;
 pub mod tool_error;
+pub mod trace;
 
 pub use kernel::Kernel;
 pub use minimal_graph::minimal_plan_spec;
 pub use session_context::{SessionWorkflowContext, SessionWorkflowMode, SessionWorkflowModeReason};
+pub use trace::{AttemptState, NodeAttemptTrace, StepSpan, TraceEvent};
 
 #[cfg(test)]
 mod kernel_tests;

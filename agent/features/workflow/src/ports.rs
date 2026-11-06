@@ -96,6 +96,49 @@ pub trait WorkflowPersistence: Send + Sync {
     fn clear_index(&self, session_id: &str) -> Result<(), PersistenceError>;
 }
 
+/// 执行轨迹索引错误。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TraceError {
+    #[error("trace io error: {0}")]
+    Io(String),
+    #[error("trace corrupt data at {0}")]
+    Corrupt(String),
+}
+
+/// Step 归属（反向索引：step → node attempt）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepOwner {
+    pub workflow_id: String,
+    pub node_id: crate::domain::NodeId,
+    pub attempt: u32,
+}
+
+/// 节点工作索引端口（#2160 §15.9）。
+///
+/// 写入 **fail-open**：调用方必须容忍失败（记 warn，不阻断 Run）；索引不是真相源。
+/// 读取只返回索引元数据，**NEVER** 返回消息正文。
+pub trait WorkflowTracePort: Send + Sync {
+    /// append 一条轨迹事件。
+    fn record(&self, event: crate::domain::TraceEvent) -> Result<(), TraceError>;
+
+    /// 某节点全部 attempt（按 attempt 升序）。
+    fn attempts(
+        &self,
+        workflow_id: &str,
+        node_id: &crate::domain::NodeId,
+    ) -> Result<Vec<crate::domain::NodeAttemptTrace>, TraceError>;
+
+    /// 某节点最新 attempt。
+    fn latest(
+        &self,
+        workflow_id: &str,
+        node_id: &crate::domain::NodeId,
+    ) -> Result<Option<crate::domain::NodeAttemptTrace>, TraceError>;
+
+    /// 反向：某 step 属于哪些节点 attempt。
+    fn nodes_for_step(&self, step_id: &str) -> Result<Vec<StepOwner>, TraceError>;
+}
+
 /// Session 级 Workflow 上下文端口（#2160 D1 / Selecting）：只读快照 +
 /// 状态重算。Runtime 的 Selecting gate 只依赖本端口，不直接触碰存储。
 ///
