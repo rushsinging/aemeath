@@ -222,6 +222,30 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
             })
         })
     }
+
+    fn serving_node(&self) -> Option<crate::ports::ServingNodeHint> {
+        let workflows = self.workflows.lock().expect("store lock");
+        workflows.iter().find_map(|(id, aggregate)| {
+            let aggregate = aggregate.lock().expect("aggregate lock");
+            if aggregate.status() != WorkflowStatus::Active {
+                return None;
+            }
+            // 只有 Executing 模式下才存在「当前服务节点」。
+            if aggregate.active_mode() != Some(crate::domain::ActiveMode::Executing) {
+                return None;
+            }
+            let node = aggregate.nodes.iter().find(|node| {
+                node.kind == crate::domain::NodeKind::Work
+                    && aggregate.node_status(node.node_id.as_str())
+                        == Some(crate::domain::NodeStatus::Active)
+            })?;
+            Some(crate::ports::ServingNodeHint {
+                workflow_id: id.clone(),
+                node_id: node.node_id.clone(),
+                attempt: aggregate.node_attempt(node.node_id.as_str()),
+            })
+        })
+    }
 }
 
 impl crate::ports::WorkflowSessionContextPort for InMemoryWorkflowStore {

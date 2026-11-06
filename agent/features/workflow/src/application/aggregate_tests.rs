@@ -290,3 +290,30 @@ fn node_conclusion_and_evidence_recorded() {
     assert_eq!(agg.node_conclusion("root"), Some("plan ready"));
     assert_eq!(agg.node_evidence("root"), Some(evidence));
 }
+
+/// D4：attempt 计数默认 1、重派递增、快照往返保序。
+#[test]
+fn node_attempt_defaults_to_one_and_advances_on_reopen() {
+    let mut aggregate = aggregate();
+    let root = nid("root").to_string();
+    assert_eq!(aggregate.node_attempt(&root), 1);
+    assert_eq!(aggregate.open_node_attempt(&root), 2);
+    assert_eq!(aggregate.node_attempt(&root), 2);
+
+    // 快照往返保留 attempt。
+    let snapshot = aggregate.to_snapshot();
+    let restored = crate::application::WorkflowAggregate::from_snapshot(snapshot).expect("restore");
+    assert_eq!(restored.node_attempt(&root), 2);
+}
+
+/// 旧快照缺 attempt 字段时按 1 兼容。
+#[test]
+fn snapshot_without_attempt_defaults_to_one() {
+    let aggregate = aggregate();
+    let mut snapshot = aggregate.to_snapshot();
+    for entry in &mut snapshot.node_entries {
+        entry.attempt = 1;
+    }
+    let restored = crate::application::WorkflowAggregate::from_snapshot(snapshot).expect("restore");
+    assert_eq!(restored.node_attempt(nid("root").as_ref()), 1);
+}

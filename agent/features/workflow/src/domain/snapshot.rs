@@ -10,6 +10,9 @@ use super::{ActiveMode, EdgeDefinition, NodeDefinition, NodeId, NodeStatus, Work
 pub struct NodeSnapshotEntry {
     pub node_id: NodeId,
     pub status: NodeStatus,
+    /// 当前 attempt 序号（D4：一次 agent 派发 = 一个 attempt；旧快照缺省 1）。
+    #[serde(default = "default_attempt")]
+    pub attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
     #[serde(default)]
@@ -37,4 +40,9 @@ pub struct WorkflowSnapshotData {
     #[serde(default)]
     pub had_replan: bool,
     pub updated_at: String,
+}
+
+/// 旧快照没有 attempt 字段时按 1 兼容。
+fn default_attempt() -> u32 {
+    1
 }

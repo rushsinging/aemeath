@@ -34,6 +34,8 @@ pub struct WorkflowAggregate {
     node_conclusions: HashMap<String, String>,
     node_evidence: HashMap<String, Vec<EvidenceRef>>,
     node_exits: HashMap<String, Vec<SuccessorDecision>>,
+    /// 每个节点的当前 attempt 序号（D4：一次 agent 派发 = 一个 attempt）。
+    node_attempts: HashMap<String, u32>,
     status: WorkflowStatus,
     active_mode: Option<ActiveMode>,
     pending_mode: Option<ActiveMode>,
@@ -73,6 +75,11 @@ impl WorkflowAggregate {
                 },
             );
         }
+        let node_attempts: HashMap<String, u32> = spec
+            .nodes
+            .iter()
+            .map(|node| (node.node_id.to_string(), 1u32))
+            .collect();
         Ok(Self {
             workflow_id: workflow_id.into(),
             name: spec.name,
@@ -80,6 +87,7 @@ impl WorkflowAggregate {
             root_node_id: spec.root_node_id,
             nodes: spec.nodes,
             edges: spec.edges,
+            node_attempts,
             node_states,
             node_conclusions: HashMap::new(),
             node_evidence: HashMap::new(),
@@ -753,6 +761,11 @@ impl WorkflowAggregate {
                     .node_evidence(node.node_id.as_str())
                     .unwrap_or_default(),
                 exits: self.node_exits(node.node_id.as_str()).unwrap_or_default(),
+                attempt: self
+                    .node_attempts
+                    .get(node.node_id.as_str())
+                    .copied()
+                    .unwrap_or(1),
             })
             .collect();
         WorkflowSnapshotData {
@@ -780,6 +793,7 @@ impl WorkflowAggregate {
         let mut node_conclusions = std::collections::HashMap::new();
         let mut node_evidence = std::collections::HashMap::new();
         let mut node_exits = std::collections::HashMap::new();
+        let mut node_attempts = std::collections::HashMap::new();
         for entry in &snapshot.node_entries {
             let known = snapshot
                 .nodes
@@ -794,6 +808,7 @@ impl WorkflowAggregate {
             }
             node_evidence.insert(entry.node_id.to_string(), entry.evidence_refs.clone());
             node_exits.insert(entry.node_id.to_string(), entry.exits.clone());
+            node_attempts.insert(entry.node_id.to_string(), entry.attempt.max(1));
         }
         for node in &snapshot.nodes {
             node_states
@@ -811,12 +826,29 @@ impl WorkflowAggregate {
             node_conclusions,
             node_evidence,
             node_exits,
+            node_attempts,
             status: snapshot.status,
             active_mode: snapshot.active_mode,
             pending_mode: snapshot.pending_mode,
             had_replan: snapshot.had_replan,
             updated_at: snapshot.updated_at,
         })
+    }
+
+    /// 节点当前 attempt 序号（D4：一次 agent 派发 = 一个 attempt）。
+    pub fn node_attempt(&self, node_id: &str) -> u32 {
+        self.node_attempts.get(node_id).copied().unwrap_or(1)
+    }
+
+    /// 开启节点的新 attempt（重派）；返回递增后的序号。
+    ///
+    /// 语义：旧 attempt 的过程在 trace 里已落 `Abandoned` 事件，这里只推进
+    /// 计数——重派**不触发 replan**（D4）。
+    pub fn open_node_attempt(&mut self, node_id: &str) -> u32 {
+        let key = node_id.to_owned();
+        let next = self.node_attempts.get(&key).copied().unwrap_or(1) + 1;
+        self.node_attempts.insert(key, next);
+        next
     }
 
     /// 是否仍是最小图 `plan → done`（D2 前提之一）。

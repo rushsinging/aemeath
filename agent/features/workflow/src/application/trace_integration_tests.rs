@@ -157,3 +157,47 @@ impl WorkflowTracePort for FailingTrace {
         Ok(Vec::new())
     }
 }
+
+/// D4：Executing 且存在 Active Work 节点时才解析出服务节点。
+#[tokio::test]
+async fn serving_node_reports_active_work_node() {
+    use crate::ports::WorkflowStateProbe;
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create");
+
+    let serving = store.serving_node().expect("serving node");
+    assert_eq!(serving.workflow_id, "wf_1");
+    assert_eq!(serving.node_id, nid("root"));
+    assert_eq!(serving.attempt, 1);
+}
+
+/// Selecting / 无 Active Work 节点时返回 None（不注入归属）。
+#[tokio::test]
+async fn serving_node_is_none_when_not_executing() {
+    use crate::ports::WorkflowStateProbe;
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create");
+    // root 完成后图中不再有 Active Work 节点。
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            conclusion: "done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("complete");
+    assert!(store.serving_node().is_none());
+}

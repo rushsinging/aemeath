@@ -210,6 +210,14 @@ pub struct WorkflowStateHint {
     pub active_mode: crate::domain::ActiveMode,
 }
 
+/// main 当前服务节点（#2160 D4）：agent 派发时注入 sub run 归属。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServingNodeHint {
+    pub workflow_id: String,
+    pub node_id: crate::domain::NodeId,
+    pub attempt: u32,
+}
+
 /// Workflow 状态查询端口：供 reminder source 同步读取当前状态。
 ///
 /// 不暴露 Graph 内容——提示只需 `workflow_id` 与模式，节点详情一律
@@ -217,6 +225,13 @@ pub struct WorkflowStateHint {
 pub trait WorkflowStateProbe: Send + Sync {
     /// 当前 Session 的 Active Workflow 状态；无 Active 返回 `None`。
     fn active_state(&self) -> Option<WorkflowStateHint>;
+
+    /// main 当前服务的节点（D4）：Executing 模式下唯一的 Active Work 节点。
+    ///
+    /// Selecting / Replanning / 无 Active 节点时返回 `None`——此时不注入归属。
+    fn serving_node(&self) -> Option<ServingNodeHint> {
+        None
+    }
 }
 
 /// Session reset 端口（#2089）：`/clear` 时清空本 Session 的 Workflow 可见性。

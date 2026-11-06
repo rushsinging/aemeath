@@ -551,15 +551,23 @@ impl RuntimeContextFactory {
         // append 契约落盘（子空间 dataset）；未装配时保持 in-memory。
         if let Some(factory) = self.services.sub_run_context_factory.as_ref() {
             let parent = bindings.parent().ok_or(RunCreationError::ContextAssembly)?;
+            // #2160 D4：workflow 模式下由 adaptor 依据 main 当前服务节点注入
+            // 归属（不改 Agent 工具 schema，LLM 不参与填写）。开关关闭或
+            // Selecting/Replanning 时 serving 为 None，保持既有行为。
+            let serving = self
+                .services
+                .workflow_probe
+                .as_ref()
+                .and_then(|probe| probe.serving_node());
             let origin = context::SubRunOriginData {
                 parent_session_id: parent.context().skill_load_session_id().to_owned(),
                 parent_run_id: request
                     .parent()
                     .map(|facts| facts.run_id().to_string())
                     .unwrap_or_default(),
-                workflow_id: None,
-                node_id: None,
-                attempt: None,
+                workflow_id: serving.as_ref().map(|node| node.workflow_id.clone()),
+                node_id: serving.as_ref().map(|node| node.node_id.to_string()),
+                attempt: serving.as_ref().map(|node| node.attempt),
             };
             return Ok(ContextSelection {
                 ports: factory.build(

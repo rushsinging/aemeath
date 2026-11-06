@@ -308,8 +308,13 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         drop(aggregate);
         self.store.persist_snapshot(&snapshot);
         self.store.reconcile_context();
-        // 轨迹索引（#2160 §15.9）：节点收口写 AttemptClosed。
-        // attempt 目前固定为 1；D4 引入真实重派计数后改由聚合提供。
+        // 轨迹索引（#2160 §15.9）：节点收口写 AttemptClosed（attempt 由聚合提供）。
+        let attempt = snapshot
+            .node_entries
+            .iter()
+            .find(|entry| entry.node_id == result.node_id)
+            .map(|entry| entry.attempt)
+            .unwrap_or(1);
         let trace_state = match result.node_status {
             NodeStatus::Completed => Some(crate::domain::AttemptState::Completed),
             NodeStatus::Failed => Some(crate::domain::AttemptState::Failed),
@@ -319,7 +324,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             self.record_trace(crate::domain::TraceEvent::AttemptClosed {
                 workflow_id,
                 node_id: result.node_id.clone(),
-                attempt: 1,
+                attempt,
                 state,
                 at: (self.clock)(),
                 conclusion: result
