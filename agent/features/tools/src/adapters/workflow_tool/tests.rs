@@ -96,7 +96,12 @@ impl WorkflowToolBackend for MockBackend {
                 completion_criteria: None,
                 conclusion: None,
                 evidence_refs: vec![EvidenceRef {
-                    fact_id: "fact_1".to_owned(),
+                    locator: workflow::EvidenceLocator {
+                        session_id: share::ids::SessionId::new("ses_test"),
+                        run_id: share::ids::RunId::new("run_test"),
+                        step_id: share::ids::RunStepId::new("stp_test"),
+                        message_index: 1,
+                    },
                     kind: EvidenceKind::ToolResult,
                 }],
                 successors: vec![SuccessorDecision {
@@ -109,7 +114,12 @@ impl WorkflowToolBackend for MockBackend {
                 to_node_id: nid("done"),
             }],
             facts: vec![FactSummaryData {
-                fact_id: "fact_1".to_owned(),
+                locator: workflow::EvidenceLocator {
+                    session_id: share::ids::SessionId::new("ses_test"),
+                    run_id: share::ids::RunId::new("run_test"),
+                    step_id: share::ids::RunStepId::new("stp_test"),
+                    message_index: 5,
+                },
                 kind: EvidenceKind::ToolResult,
                 source: "Bash".to_owned(),
                 related_node_ids: vec![nid("root")],
@@ -379,7 +389,7 @@ async fn workflow_query_maps_labels_and_actions() {
     assert_eq!(data.nodes[0].kind, "work");
     assert_eq!(data.nodes[0].role.as_deref(), Some("planner"));
     assert_eq!(data.nodes[0].status, "active");
-    assert_eq!(data.nodes[0].evidence_refs[0].fact_id, "fact_1");
+    assert_eq!(data.nodes[0].evidence_refs[0].locator.message_index, 1);
     assert_eq!(data.nodes[0].successors[0].node_id, nid("done").to_string());
     assert_eq!(data.facts[0].kind, "tool_result");
     assert_eq!(
@@ -404,7 +414,7 @@ async fn workflow_update_maps_action_and_evidence() {
             json!({
                 "workflow_id": "wf_1",
                 "action": "deactivate",
-                "evidence_refs": [{ "fact_id": "fact_9", "kind": "user_message" }]
+                "evidence_refs": [{ "locator": { "session_id": "ses_t", "run_id": "run_t", "step_id": "stp_t", "message_index": 1 }, "kind": "user_message" }]
             }),
             &context(),
         )
@@ -440,7 +450,7 @@ async fn workflow_update_node_maps_full_command() {
                 "node_id": "root",
                 "action": "complete",
                 "conclusion": "plan ready",
-                "evidence_refs": [{ "fact_id": "fact_2", "kind": "sub_agent_output" }],
+                "evidence_refs": [{ "locator": { "session_id": "ses_t", "run_id": "run_t", "step_id": "stp_t", "message_index": 2 }, "kind": "sub_agent_output" }],
                 "successors": [{ "node_id": "done", "description": "finish now" }]
             }),
             &context(),

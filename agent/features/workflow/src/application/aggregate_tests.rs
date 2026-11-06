@@ -12,6 +12,16 @@ fn nid(name: &str) -> crate::domain::NodeId {
     crate::domain::NodeId::new(name)
 }
 
+/// 测试用 evidence locator（四元组）。
+fn locator(index: u32) -> crate::domain::EvidenceLocator {
+    crate::domain::EvidenceLocator {
+        session_id: share::ids::SessionId::new("ses_test"),
+        run_id: share::ids::RunId::new("run_test"),
+        step_id: share::ids::RunStepId::new("stp_test"),
+        message_index: index,
+    }
+}
+
 fn spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
         name: "design".to_owned(),
@@ -271,7 +281,7 @@ fn create_initializes_root_active() {
 fn node_conclusion_and_evidence_recorded() {
     let mut agg = aggregate();
     let evidence = vec![EvidenceRef {
-        fact_id: "fact_1".to_owned(),
+        locator: locator(1),
         kind: EvidenceKind::ToolResult,
     }];
     agg.complete_node_with("root", "plan ready".to_owned(), evidence.clone())

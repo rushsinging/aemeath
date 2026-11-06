@@ -12,6 +12,16 @@ fn nid(name: &str) -> crate::domain::NodeId {
     crate::domain::NodeId::new(name)
 }
 
+/// 测试用 evidence locator（四元组）。
+fn locator(index: u32) -> crate::domain::EvidenceLocator {
+    crate::domain::EvidenceLocator {
+        session_id: share::ids::SessionId::new("ses_test"),
+        run_id: share::ids::RunId::new("run_test"),
+        step_id: share::ids::RunStepId::new("stp_test"),
+        message_index: index,
+    }
+}
+
 fn node(node_id: &str, kind: NodeKind, role: Option<Role>) -> crate::domain::NodeDefinition {
     crate::domain::NodeDefinition {
         node_id: nid(node_id),
@@ -353,7 +363,7 @@ fn c4_terminal_nodes_rejected() {
 fn conclusion_evidence_and_exits_recorded() {
     let mut agg = diamond();
     let evidence = vec![EvidenceRef {
-        fact_id: "fact_7".to_owned(),
+        locator: locator(1),
         kind: EvidenceKind::BackgroundTask,
     }];
     agg.advance_node(

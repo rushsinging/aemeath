@@ -74,11 +74,25 @@ pub enum WorkflowNodeActionInput {
     Fail,
 }
 
+/// 证据引用的可解析定位（#2160）：指向 canonical 存档中的某条消息。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowEvidenceLocatorInput {
+    /// `ses_` typed id。
+    pub session_id: String,
+    /// `run_` typed id（sub run 复用同一类型）。
+    pub run_id: String,
+    /// `stp_` typed id。
+    pub step_id: String,
+    /// 该 RunStep 成员内的消息序号。
+    pub message_index: u32,
+}
+
 /// 证据引用。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WorkflowEvidenceRefInput {
-    /// 被引用执行事实的 id（形状合法即可，不要求实体存在）。
-    pub fact_id: String,
+    /// 可解析定位（形状合法即可，不要求实体存在）。
+    pub locator: WorkflowEvidenceLocatorInput,
     pub kind: WorkflowEvidenceKindInput,
 }
 
@@ -332,7 +346,7 @@ pub struct WorkflowEdgeResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowFactSummaryResult {
-    pub fact_id: String,
+    pub locator: WorkflowEvidenceLocatorInput,
     pub kind: String,
     pub source: String,
     pub related_node_ids: Vec<String>,

@@ -9,10 +9,26 @@ use super::{
     ActiveMode, EdgeDefinition, NodeDefinition, NodeId, NodeKind, NodeStatus, Role, WorkflowStatus,
 };
 
+/// evidence 引用的可解析定位（#2160 D4 / §15.9）。
+///
+/// 取代原先不可解析的 `fact_id`：指向 canonical 存档中的**某条消息**。
+/// 四元组由 `workflow_fetch_trace` / 回查链路解析为具体成员与消息序号。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceLocator {
+    /// `ses_` typed id。
+    pub session_id: share::ids::SessionId,
+    /// `run_` typed id（sub run 复用同一类型）。
+    pub run_id: share::ids::RunId,
+    /// `stp_` typed id。
+    pub step_id: share::ids::RunStepId,
+    /// 该 RunStep 成员内的消息序号（canonical 无 message id）。
+    pub message_index: u32,
+}
+
 /// evidence 引用形态（设计文档 §5.7）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceRef {
-    pub fact_id: String,
+    pub locator: EvidenceLocator,
     pub kind: EvidenceKind,
 }
 
@@ -209,7 +225,7 @@ pub struct NodeViewData {
 /// 可引用执行事实的摘要（由 Runtime 提供，Workflow 只透传）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactSummaryData {
-    pub fact_id: String,
+    pub locator: EvidenceLocator,
     pub kind: EvidenceKind,
     pub source: String,
     #[serde(default)]

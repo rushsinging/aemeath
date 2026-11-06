@@ -94,9 +94,31 @@ pub(super) fn evidence_kind_label(kind: EvidenceKind) -> &'static str {
     }
 }
 
+fn evidence_locator_from_input(
+    input: &crate::domain::types::workflow::WorkflowEvidenceLocatorInput,
+) -> workflow::EvidenceLocator {
+    workflow::EvidenceLocator {
+        session_id: share::ids::SessionId::new(&input.session_id),
+        run_id: share::ids::RunId::new(&input.run_id),
+        step_id: share::ids::RunStepId::new(&input.step_id),
+        message_index: input.message_index,
+    }
+}
+
+fn evidence_locator_to_result(
+    locator: workflow::EvidenceLocator,
+) -> crate::domain::types::workflow::WorkflowEvidenceLocatorInput {
+    crate::domain::types::workflow::WorkflowEvidenceLocatorInput {
+        session_id: locator.session_id.to_string(),
+        run_id: locator.run_id.to_string(),
+        step_id: locator.step_id.to_string(),
+        message_index: locator.message_index,
+    }
+}
+
 pub(super) fn evidence_ref_from_input(input: &WorkflowEvidenceRefInput) -> EvidenceRef {
     EvidenceRef {
-        fact_id: input.fact_id.clone(),
+        locator: evidence_locator_from_input(&input.locator),
         kind: match input.kind {
             crate::domain::types::workflow::WorkflowEvidenceKindInput::ToolResult => {
                 EvidenceKind::ToolResult
@@ -318,7 +340,7 @@ fn node_view_to_result(node: NodeViewData) -> WorkflowNodeViewResult {
             .evidence_refs
             .into_iter()
             .map(|evidence| WorkflowEvidenceRefInput {
-                fact_id: evidence.fact_id,
+                locator: evidence_locator_to_result(evidence.locator),
                 kind: match evidence.kind {
                     EvidenceKind::ToolResult => {
                         crate::domain::types::workflow::WorkflowEvidenceKindInput::ToolResult
@@ -348,7 +370,7 @@ fn node_view_to_result(node: NodeViewData) -> WorkflowNodeViewResult {
 
 fn fact_to_result(fact: FactSummaryData) -> WorkflowFactSummaryResult {
     WorkflowFactSummaryResult {
-        fact_id: fact.fact_id,
+        locator: evidence_locator_to_result(fact.locator),
         kind: evidence_kind_label(fact.kind).to_owned(),
         source: fact.source,
         related_node_ids: fact
@@ -417,7 +439,7 @@ pub(super) fn node_update_result(data: NodeUpdateResultData) -> WorkflowNodeUpda
                 .frozen_fact_refs
                 .into_iter()
                 .map(|evidence| WorkflowEvidenceRefInput {
-                    fact_id: evidence.fact_id,
+                    locator: evidence_locator_to_result(evidence.locator),
                     kind: match evidence.kind {
                         EvidenceKind::ToolResult => {
                             crate::domain::types::workflow::WorkflowEvidenceKindInput::ToolResult

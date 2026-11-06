@@ -14,6 +14,16 @@ fn nid(name: &str) -> crate::domain::NodeId {
     crate::domain::NodeId::new(name)
 }
 
+/// 测试用 evidence locator（四元组）。
+fn locator(index: u32) -> crate::domain::EvidenceLocator {
+    crate::domain::EvidenceLocator {
+        session_id: share::ids::SessionId::new("ses_test"),
+        run_id: share::ids::RunId::new("run_test"),
+        step_id: share::ids::RunStepId::new("stp_test"),
+        message_index: index,
+    }
+}
+
 fn spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
         name: "p".to_owned(),
@@ -84,7 +94,7 @@ fn snapshot_carries_full_node_state() {
         NodeAction::Complete,
         "done it".to_owned(),
         vec![crate::domain::tool_data::EvidenceRef {
-            fact_id: "f1".to_owned(),
+            locator: locator(1),
             kind: crate::domain::tool_data::EvidenceKind::ToolResult,
         }],
         vec![crate::domain::tool_data::SuccessorDecision {

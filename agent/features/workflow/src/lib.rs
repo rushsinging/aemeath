@@ -18,14 +18,14 @@ pub use adapters::{CleanupReport, FileWorkflowPersistence};
 pub use application::{InMemoryWorkflowBackend, InMemoryWorkflowStore, WorkflowAggregate};
 pub use domain::{
     minimal_plan_spec, ActiveMode, AllowedAction, CreateWorkflowSpec, EdgeDefinition, EvidenceKind,
-    EvidenceRef, FactSummaryData, GraphError, GraphInvariantReason, Kernel, LifecycleAction,
-    LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction, NodeDefinition, NodeId,
-    NodeKind, NodeSnapshotEntry, NodeStatus, NodeSummaryCounts, NodeUpdateResultData, NodeViewData,
-    PendingNodeUpdate, PendingRewrites, QueryWorkflowQuery, RejoinEdge, ReplanBoundary,
-    ReplanResultData, ReplanWorkflowCommand, Role, SessionWorkflowContext, SessionWorkflowMode,
-    SessionWorkflowModeReason, SuccessorDecision, UpdateNodeCommand, UpdateWorkflowCommand,
-    WorkflowDefinition, WorkflowDetailData, WorkflowSnapshotData, WorkflowStatus,
-    WorkflowSummaryData, WorkflowToolError,
+    EvidenceLocator, EvidenceRef, FactSummaryData, GraphError, GraphInvariantReason, Kernel,
+    LifecycleAction, LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction,
+    NodeDefinition, NodeId, NodeKind, NodeSnapshotEntry, NodeStatus, NodeSummaryCounts,
+    NodeUpdateResultData, NodeViewData, PendingNodeUpdate, PendingRewrites, QueryWorkflowQuery,
+    RejoinEdge, ReplanBoundary, ReplanResultData, ReplanWorkflowCommand, Role,
+    SessionWorkflowContext, SessionWorkflowMode, SessionWorkflowModeReason, SuccessorDecision,
+    UpdateNodeCommand, UpdateWorkflowCommand, WorkflowDefinition, WorkflowDetailData,
+    WorkflowSnapshotData, WorkflowStatus, WorkflowSummaryData, WorkflowToolError,
 };
 pub use ports::{
     PersistenceError, WorkflowPersistence, WorkflowSessionContextPort, WorkflowSessionReset,

@@ -129,10 +129,11 @@ pub struct GraphError {
 
 pub use snapshot::{NodeSnapshotEntry, WorkflowSnapshotData};
 pub use tool_data::{
-    AllowedAction, CreateWorkflowSpec, EvidenceKind, EvidenceRef, FactSummaryData, LifecycleAction,
-    LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction, NodeSummaryCounts,
-    NodeUpdateResultData, NodeViewData, PendingNodeUpdate, PendingRewrites, QueryWorkflowQuery,
-    RejoinEdge, ReplanBoundary, ReplanResultData, ReplanWorkflowCommand, SuccessorDecision,
-    UpdateNodeCommand, UpdateWorkflowCommand, WorkflowDetailData, WorkflowSummaryData,
+    AllowedAction, CreateWorkflowSpec, EvidenceKind, EvidenceLocator, EvidenceRef, FactSummaryData,
+    LifecycleAction, LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction,
+    NodeSummaryCounts, NodeUpdateResultData, NodeViewData, PendingNodeUpdate, PendingRewrites,
+    QueryWorkflowQuery, RejoinEdge, ReplanBoundary, ReplanResultData, ReplanWorkflowCommand,
+    SuccessorDecision, UpdateNodeCommand, UpdateWorkflowCommand, WorkflowDetailData,
+    WorkflowSummaryData,
 };
 pub use tool_error::WorkflowToolError;

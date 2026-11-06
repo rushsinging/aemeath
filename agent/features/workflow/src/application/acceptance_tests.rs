@@ -30,6 +30,16 @@ fn nid(name: &str) -> crate::domain::NodeId {
     crate::domain::NodeId::new(name)
 }
 
+/// 测试用 evidence locator（四元组）。
+fn locator(index: u32) -> crate::domain::EvidenceLocator {
+    crate::domain::EvidenceLocator {
+        session_id: share::ids::SessionId::new("ses_test"),
+        run_id: share::ids::RunId::new("run_test"),
+        step_id: share::ids::RunStepId::new("stp_test"),
+        message_index: index,
+    }
+}
+
 fn backend() -> InMemoryWorkflowBackend {
     InMemoryWorkflowBackend::new(
         Arc::new(InMemoryWorkflowStore::new()),
@@ -162,7 +172,7 @@ async fn c1_single_node_fail_without_parallel_branches() {
             action: NodeAction::Fail,
             conclusion: "cannot proceed".to_owned(),
             evidence_refs: vec![EvidenceRef {
-                fact_id: "fact_1".to_owned(),
+                locator: locator(1),
                 kind: EvidenceKind::ToolResult,
             }],
             successors: Vec::new(),
@@ -492,7 +502,7 @@ async fn f6_evidence_returns_refs_only() {
             action: NodeAction::Complete,
             conclusion: "done".to_owned(),
             evidence_refs: vec![EvidenceRef {
-                fact_id: "fact_42".to_owned(),
+                locator: locator(2),
                 kind: EvidenceKind::BackgroundTask,
             }],
             successors: vec![decision("done")],
@@ -507,9 +517,9 @@ async fn f6_evidence_returns_refs_only() {
         .find(|n| n.node_id == nid("root"))
         .unwrap();
     assert_eq!(root.evidence_refs.len(), 1);
-    assert_eq!(root.evidence_refs[0].fact_id, "fact_42");
+    assert_eq!(root.evidence_refs[0].locator.message_index, 2);
     assert_eq!(root.evidence_refs[0].kind, EvidenceKind::BackgroundTask);
-    // 无正文：NodeViewData.evidence_refs 只有 fact_id + kind 两个字段，
+    // 无正文：NodeViewData.evidence_refs 只有 locator + kind 两个字段，
     // 编译期即保证不会携带正文；此处额外断言 facts 摘要不含正文键。
     let serialized = serde_json::to_string(&detail).expect("serialize");
     for forbidden in ["\"output\"", "\"stdout\"", "\"content\"", "\"body\""] {
@@ -534,7 +544,7 @@ async fn f7_structurally_valid_reference_accepted() {
             action: NodeAction::Complete,
             conclusion: "引用不存在的 fact 也应通过".to_owned(),
             evidence_refs: vec![EvidenceRef {
-                fact_id: "fact_never_existed".to_owned(),
+                locator: locator(3),
                 kind: EvidenceKind::SubAgentOutput,
             }],
             successors: vec![decision("done")],
