@@ -17,6 +17,9 @@ pub struct NodeSnapshotEntry {
     pub conclusion: Option<String>,
     #[serde(default)]
     pub evidence_refs: Vec<EvidenceRef>,
+    /// agent 结论草稿位（D4）：单条当前有效值；main 提交时可采纳或改写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
     #[serde(default)]
     pub exits: Vec<SuccessorDecision>,
 }

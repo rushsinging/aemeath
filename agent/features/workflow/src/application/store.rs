@@ -248,6 +248,26 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
     }
 }
 
+impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
+    fn write_draft(
+        &self,
+        workflow_id: &str,
+        node_id: &crate::domain::NodeId,
+        draft: &str,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        let aggregate = self.get(workflow_id).map_err(|_| {
+            crate::ports::PersistenceError::Corrupt(format!("unknown workflow {workflow_id}"))
+        })?;
+        let snapshot = {
+            let mut aggregate = aggregate.lock().expect("aggregate lock");
+            aggregate.set_node_draft(node_id.as_str(), draft);
+            aggregate.to_snapshot()
+        };
+        self.persist_snapshot(&snapshot);
+        Ok(())
+    }
+}
+
 impl crate::ports::WorkflowSessionContextPort for InMemoryWorkflowStore {
     fn session_context(&self) -> SessionWorkflowContext {
         self.context()

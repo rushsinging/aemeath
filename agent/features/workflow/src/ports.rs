@@ -188,6 +188,18 @@ pub trait WorkflowTraceContentPort: Send + Sync {
     async fn fetch(&self, query: TraceContentQuery) -> Result<TraceContentPage, TraceContentError>;
 }
 
+/// agent 结论草稿写入口（#2160 D4 写入口二）。
+///
+/// 只写草稿位、**不改节点状态**：Completed 仍必须由 main 显式提交。
+pub trait WorkflowDraftSink: Send + Sync {
+    fn write_draft(
+        &self,
+        workflow_id: &str,
+        node_id: &crate::domain::NodeId,
+        draft: &str,
+    ) -> Result<(), PersistenceError>;
+}
+
 /// Session 级 Workflow 上下文端口（#2160 D1 / Selecting）：只读快照 +
 /// 状态重算。Runtime 的 Selecting gate 只依赖本端口，不直接触碰存储。
 ///

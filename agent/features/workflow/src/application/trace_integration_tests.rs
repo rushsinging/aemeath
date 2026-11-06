@@ -201,3 +201,76 @@ async fn serving_node_is_none_when_not_executing() {
         .expect("complete");
     assert!(store.serving_node().is_none());
 }
+
+/// D4：agent 草稿写入后，main 用空 conclusion 提交时采纳草稿。
+#[tokio::test]
+async fn draft_is_adopted_when_main_submits_without_conclusion() {
+    use crate::ports::WorkflowDraftSink;
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create");
+    store
+        .write_draft("wf_1", &nid("root"), "agent 草稿结论")
+        .expect("write draft");
+
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            // main 未写 conclusion → 采纳草稿。
+            conclusion: String::new(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("complete");
+
+    let detail = backend
+        .query(QueryWorkflowQuery {
+            workflow_id: "wf_1".to_owned(),
+            include_facts: false,
+        })
+        .await
+        .expect("query");
+    let root = detail
+        .nodes
+        .iter()
+        .find(|node| node.node_id == nid("root"))
+        .expect("root node");
+    assert_eq!(root.conclusion.as_deref(), Some("agent 草稿结论"));
+}
+
+/// D4：草稿不改节点状态（写草稿不推进任何生命周期）。
+#[tokio::test]
+async fn writing_draft_does_not_change_node_status() {
+    use crate::ports::WorkflowDraftSink;
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create");
+    store
+        .write_draft("wf_1", &nid("root"), "draft")
+        .expect("write draft");
+    let detail = backend
+        .query(QueryWorkflowQuery {
+            workflow_id: "wf_1".to_owned(),
+            include_facts: false,
+        })
+        .await
+        .expect("query");
+    let root = detail
+        .nodes
+        .iter()
+        .find(|node| node.node_id == nid("root"))
+        .expect("root node");
+    assert_eq!(root.status, crate::domain::NodeStatus::Active);
+    assert!(root.conclusion.is_none());
+}

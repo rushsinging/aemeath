@@ -36,6 +36,8 @@ pub struct WorkflowAggregate {
     node_exits: HashMap<String, Vec<SuccessorDecision>>,
     /// 每个节点的当前 attempt 序号（D4：一次 agent 派发 = 一个 attempt）。
     node_attempts: HashMap<String, u32>,
+    /// 每个节点的 agent 结论草稿（D4：单条当前有效值，重派即替换）。
+    node_drafts: HashMap<String, String>,
     status: WorkflowStatus,
     active_mode: Option<ActiveMode>,
     pending_mode: Option<ActiveMode>,
@@ -88,6 +90,7 @@ impl WorkflowAggregate {
             nodes: spec.nodes,
             edges: spec.edges,
             node_attempts,
+            node_drafts: HashMap::new(),
             node_states,
             node_conclusions: HashMap::new(),
             node_evidence: HashMap::new(),
@@ -277,6 +280,10 @@ impl WorkflowAggregate {
             }
             seen.push(decision.node_id.as_str());
         }
+        // D4 采纳：main 提交时显式 conclusion 优先，空则回退 agent 草稿。
+        let conclusion = self
+            .adopt_conclusion(node_id, Some(conclusion))
+            .unwrap_or_default();
         match action {
             crate::domain::tool_data::NodeAction::Fail => {
                 if !successors.is_empty() {
@@ -766,6 +773,7 @@ impl WorkflowAggregate {
                     .get(node.node_id.as_str())
                     .copied()
                     .unwrap_or(1),
+                draft: self.node_drafts.get(node.node_id.as_str()).cloned(),
             })
             .collect();
         WorkflowSnapshotData {
@@ -794,6 +802,7 @@ impl WorkflowAggregate {
         let mut node_evidence = std::collections::HashMap::new();
         let mut node_exits = std::collections::HashMap::new();
         let mut node_attempts = std::collections::HashMap::new();
+        let mut node_drafts = std::collections::HashMap::new();
         for entry in &snapshot.node_entries {
             let known = snapshot
                 .nodes
@@ -809,6 +818,9 @@ impl WorkflowAggregate {
             node_evidence.insert(entry.node_id.to_string(), entry.evidence_refs.clone());
             node_exits.insert(entry.node_id.to_string(), entry.exits.clone());
             node_attempts.insert(entry.node_id.to_string(), entry.attempt.max(1));
+            if let Some(draft) = &entry.draft {
+                node_drafts.insert(entry.node_id.to_string(), draft.clone());
+            }
         }
         for node in &snapshot.nodes {
             node_states
@@ -827,12 +839,34 @@ impl WorkflowAggregate {
             node_evidence,
             node_exits,
             node_attempts,
+            node_drafts,
             status: snapshot.status,
             active_mode: snapshot.active_mode,
             pending_mode: snapshot.pending_mode,
             had_replan: snapshot.had_replan,
             updated_at: snapshot.updated_at,
         })
+    }
+
+    /// agent 结论草稿（D4）：单条当前有效值。
+    pub fn node_draft(&self, node_id: &str) -> Option<&str> {
+        self.node_drafts.get(node_id).map(String::as_str)
+    }
+
+    /// 写入 / 替换节点草稿（重派即替换，**不改节点状态**）。
+    ///
+    /// 权限：草稿由 Runtime 在 agent 完成时写入；Completed 仍必须由 main
+    /// 显式提交（§6.3）。
+    pub fn set_node_draft(&mut self, node_id: &str, draft: impl Into<String>) {
+        self.node_drafts.insert(node_id.to_owned(), draft.into());
+    }
+
+    /// main 提交时的草稿采纳：显式 conclusion 优先，空则回退到草稿。
+    fn adopt_conclusion(&self, node_id: &str, conclusion: Option<String>) -> Option<String> {
+        match conclusion.map(|text| text.trim().to_owned()) {
+            Some(text) if !text.is_empty() => Some(text),
+            _ => self.node_draft(node_id).map(str::to_owned),
+        }
     }
 
     /// 节点当前 attempt 序号（D4：一次 agent 派发 = 一个 attempt）。
