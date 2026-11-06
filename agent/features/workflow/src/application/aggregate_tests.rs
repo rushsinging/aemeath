@@ -5,28 +5,35 @@ use crate::domain::tool_data::{AllowedAction, CreateWorkflowSpec, EvidenceKind, 
 use crate::domain::tool_error::WorkflowToolError;
 use crate::domain::{ActiveMode, NodeKind, NodeStatus, Role, WorkflowStatus};
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
         name: "design".to_owned(),
         objective: "ship".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             crate::domain::NodeDefinition {
-                node_id: "root".to_owned(),
+                node_id: nid("root"),
                 kind: NodeKind::Work,
                 role: Some(Role::Planner),
                 description: "plan".to_owned(),
                 completion_criteria: None,
             },
             crate::domain::NodeDefinition {
-                node_id: "done".to_owned(),
+                node_id: nid("done"),
                 kind: NodeKind::Complete,
                 role: None,
                 description: "finish".to_owned(),
                 completion_criteria: None,
             },
             crate::domain::NodeDefinition {
-                node_id: "extra".to_owned(),
+                node_id: nid("extra"),
                 kind: NodeKind::Work,
                 role: Some(Role::Implementer),
                 description: "optional branch".to_owned(),
@@ -35,16 +42,16 @@ fn spec() -> CreateWorkflowSpec {
         ],
         edges: vec![
             crate::domain::EdgeDefinition {
-                from_node_id: "root".to_owned(),
-                to_node_id: "done".to_owned(),
+                from_node_id: nid("root"),
+                to_node_id: nid("done"),
             },
             crate::domain::EdgeDefinition {
-                from_node_id: "root".to_owned(),
-                to_node_id: "extra".to_owned(),
+                from_node_id: nid("root"),
+                to_node_id: nid("extra"),
             },
             crate::domain::EdgeDefinition {
-                from_node_id: "extra".to_owned(),
-                to_node_id: "done".to_owned(),
+                from_node_id: nid("extra"),
+                to_node_id: nid("done"),
             },
         ],
     }
@@ -159,9 +166,9 @@ fn e6_complete_allows_pending_residue() {
     // 查询视图如实显示 Pending 残留。
     let pending: Vec<String> = agg
         .node_ids_with_status(NodeStatus::Pending)
-        .cloned()
+        .map(str::to_owned)
         .collect();
-    assert_eq!(pending, vec!["extra".to_owned()]);
+    assert_eq!(pending, vec![nid("extra").to_string()]);
 }
 
 /// E8：fail 仅 Replanning 可达；Completed / Cancelled / Failed 均不可逆。

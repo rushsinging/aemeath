@@ -8,9 +8,16 @@ use crate::domain::tool_data::{
 use crate::domain::tool_error::WorkflowToolError;
 use crate::domain::{ActiveMode, NodeKind, NodeStatus, Role, WorkflowStatus};
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn node(node_id: &str, kind: NodeKind) -> crate::domain::NodeDefinition {
     crate::domain::NodeDefinition {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         kind,
         role: if kind == NodeKind::Work {
             Some(Role::Implementer)
@@ -24,8 +31,8 @@ fn node(node_id: &str, kind: NodeKind) -> crate::domain::NodeDefinition {
 
 fn edge(from: &str, to: &str) -> crate::domain::EdgeDefinition {
     crate::domain::EdgeDefinition {
-        from_node_id: from.to_owned(),
-        to_node_id: to.to_owned(),
+        from_node_id: nid(from),
+        to_node_id: nid(to),
     }
 }
 
@@ -34,7 +41,7 @@ fn spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
         name: "d".to_owned(),
         objective: "o".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             node("root", NodeKind::Work),
             node("left", NodeKind::Work),
@@ -78,14 +85,14 @@ fn replanning_aggregate() -> WorkflowAggregate {
 
 fn decision(node_id: &str) -> crate::domain::tool_data::SuccessorDecision {
     crate::domain::tool_data::SuccessorDecision {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         description: "go".to_owned(),
     }
 }
 
 fn fix_node(node_id: &str) -> crate::domain::NodeDefinition {
     crate::domain::NodeDefinition {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         kind: NodeKind::Work,
         role: Some(Role::Planner),
         description: "continuation".to_owned(),
@@ -101,18 +108,18 @@ fn replan_command(
     ReplanWorkflowCommand {
         workflow_id: "wf_1".to_owned(),
         boundary: ReplanBoundary {
-            trigger_node_id: "left".to_owned(),
-            stopped_node_ids: vec!["right".to_owned()],
+            trigger_node_id: nid("left"),
+            stopped_node_ids: vec![nid("right")],
             frozen_fact_refs: vec![],
         },
         new_nodes,
         new_edges: vec![],
-        entry_node_ids: entries.into_iter().map(str::to_owned).collect(),
+        entry_node_ids: entries.into_iter().map(nid).collect(),
         rejoin_edges: rejoin
             .into_iter()
             .map(|(from, target)| RejoinEdge {
-                from_node_id: from.to_owned(),
-                target_node_id: target.to_owned(),
+                from_node_id: nid(from),
+                target_node_id: nid(target),
             })
             .collect(),
         pending_rewrites: None,
@@ -131,7 +138,7 @@ fn d3_valid_continuation_resumes_executing() {
         ))
         .expect("replan");
     assert_eq!(agg.active_mode(), Some(ActiveMode::Executing));
-    assert_eq!(outcome.activated_node_ids, vec!["fix".to_owned()]);
+    assert_eq!(outcome.activated_node_ids, vec![nid("fix")]);
     assert_eq!(agg.node_status("fix"), Some(NodeStatus::Active));
     assert_eq!(
         agg.node_status("join"),
@@ -230,7 +237,7 @@ fn d8_frozen_history_immutable() {
     let mut command = replan_command(vec![fix_node("fix")], vec![("fix", "join")], vec!["fix"]);
     command.pending_rewrites = Some(PendingRewrites {
         update: vec![PendingNodeUpdate {
-            node_id: "left".to_owned(),
+            node_id: nid("left"),
             description: Some("rewrite frozen".to_owned()),
             role: None,
             completion_criteria: None,
@@ -245,7 +252,7 @@ fn d8_frozen_history_immutable() {
     let mut command = replan_command(vec![fix_node("fix")], vec![("fix", "join")], vec!["fix"]);
     command.pending_rewrites = Some(PendingRewrites {
         update: vec![],
-        remove: vec!["done".to_owned()],
+        remove: vec![nid("done")],
     });
     let error = agg2.replan(command).expect_err("must reject");
     assert!(matches!(error, WorkflowToolError::NodeHistoryFrozen { .. }));
@@ -334,7 +341,7 @@ fn rewrites_update_and_retire_pending() {
     let mut command = replan_command(vec![fix_node("fix")], vec![("fix", "join")], vec!["fix"]);
     command.pending_rewrites = Some(PendingRewrites {
         update: vec![PendingNodeUpdate {
-            node_id: "join".to_owned(),
+            node_id: nid("join"),
             description: Some("re-scoped".to_owned()),
             role: None,
             completion_criteria: None,
@@ -342,8 +349,8 @@ fn rewrites_update_and_retire_pending() {
         remove: vec![],
     });
     let outcome = agg.replan(command).expect("replan");
-    assert!(outcome.applied_node_ids.contains(&"join".to_owned()));
+    assert!(outcome.applied_node_ids.contains(&nid("join")));
     assert!(agg.node_exits("join").is_none(), "join 仍 Pending 无出口");
     // 描述更新可在节点定义中查到（join 仍存在）。
-    assert!(agg.nodes.iter().any(|n| n.node_id == "join"));
+    assert!(agg.nodes.iter().any(|n| n.node_id == nid("join")));
 }

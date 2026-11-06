@@ -10,6 +10,13 @@ use crate::ports::{WorkflowSessionContextPort, WorkflowToolBackend};
 
 use super::{InMemoryWorkflowBackend, InMemoryWorkflowStore};
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn backend() -> (InMemoryWorkflowBackend, Arc<InMemoryWorkflowStore>) {
     let store = Arc::new(InMemoryWorkflowStore::new());
     let counter = Arc::new(std::sync::Mutex::new(0u32));
@@ -27,7 +34,12 @@ fn backend() -> (InMemoryWorkflowBackend, Arc<InMemoryWorkflowStore>) {
 
 async fn create_minimal(backend: &InMemoryWorkflowBackend) -> String {
     backend
-        .create(minimal_plan_spec("plan", "ship it", "wnd_plan", "wnd_done"))
+        .create(minimal_plan_spec(
+            "plan",
+            "ship it",
+            nid("plan"),
+            nid("done"),
+        ))
         .await
         .expect("create minimal graph")
         .workflow_id
@@ -46,7 +58,7 @@ async fn d2_simple_exit_completes_workflow_in_one_call() {
     let outcome = backend
         .node_update(UpdateNodeCommand {
             workflow_id: workflow_id.clone(),
-            node_id: "wnd_plan".to_owned(),
+            node_id: nid("plan"),
             action: NodeAction::Complete,
             conclusion: "计划完成".to_owned(),
             evidence_refs: Vec::new(),
@@ -79,24 +91,24 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
         .create(crate::domain::tool_data::CreateWorkflowSpec {
             name: "multi".to_owned(),
             objective: "ship".to_owned(),
-            root_node_id: "root".to_owned(),
+            root_node_id: nid("root"),
             nodes: vec![
                 crate::domain::NodeDefinition {
-                    node_id: "root".to_owned(),
+                    node_id: nid("root"),
                     kind: crate::domain::NodeKind::Work,
                     role: Some(crate::domain::Role::Planner),
                     description: "plan".to_owned(),
                     completion_criteria: None,
                 },
                 crate::domain::NodeDefinition {
-                    node_id: "impl".to_owned(),
+                    node_id: nid("impl"),
                     kind: crate::domain::NodeKind::Work,
                     role: Some(crate::domain::Role::Implementer),
                     description: "impl".to_owned(),
                     completion_criteria: None,
                 },
                 crate::domain::NodeDefinition {
-                    node_id: "done".to_owned(),
+                    node_id: nid("done"),
                     kind: crate::domain::NodeKind::Complete,
                     role: None,
                     description: "done".to_owned(),
@@ -105,12 +117,12 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
             ],
             edges: vec![
                 crate::domain::EdgeDefinition {
-                    from_node_id: "root".to_owned(),
-                    to_node_id: "impl".to_owned(),
+                    from_node_id: nid("root"),
+                    to_node_id: nid("impl"),
                 },
                 crate::domain::EdgeDefinition {
-                    from_node_id: "impl".to_owned(),
-                    to_node_id: "done".to_owned(),
+                    from_node_id: nid("impl"),
+                    to_node_id: nid("done"),
                 },
             ],
         })
@@ -121,12 +133,12 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
     let outcome = backend
         .node_update(UpdateNodeCommand {
             workflow_id: workflow_id.clone(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             action: NodeAction::Complete,
             conclusion: "计划完成".to_owned(),
             evidence_refs: Vec::new(),
             successors: vec![crate::domain::tool_data::SuccessorDecision {
-                node_id: "impl".to_owned(),
+                node_id: nid("impl"),
                 description: "go".to_owned(),
             }],
         })
@@ -135,7 +147,7 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
     assert_eq!(outcome.status, WorkflowStatus::Active);
     assert_eq!(
         outcome.activated_node_ids,
-        vec!["impl".to_string()],
+        vec![nid("impl")],
         "非最小图按正常路径激活后继"
     );
 }

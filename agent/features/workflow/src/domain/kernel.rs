@@ -65,20 +65,20 @@ impl Kernel {
         if !known.contains(definition.root_node_id.as_str()) {
             return Err(GraphError {
                 reason: GraphInvariantReason::MissingNode,
-                subject: Some(definition.root_node_id.clone()),
+                subject: Some(definition.root_node_id.to_string()),
             });
         }
         for edge in &definition.edges {
             if !known.contains(edge.from_node_id.as_str()) {
                 return Err(GraphError {
                     reason: GraphInvariantReason::MissingNode,
-                    subject: Some(edge.from_node_id.clone()),
+                    subject: Some(edge.from_node_id.to_string()),
                 });
             }
             if !known.contains(edge.to_node_id.as_str()) {
                 return Err(GraphError {
                     reason: GraphInvariantReason::MissingNode,
-                    subject: Some(edge.to_node_id.clone()),
+                    subject: Some(edge.to_node_id.to_string()),
                 });
             }
         }
@@ -91,7 +91,7 @@ impl Kernel {
             if edge.from_node_id == edge.to_node_id {
                 return Err(GraphError {
                     reason: GraphInvariantReason::SelfLoop,
-                    subject: Some(edge.from_node_id.clone()),
+                    subject: Some(edge.from_node_id.to_string()),
                 });
             }
         }
@@ -168,7 +168,7 @@ impl Kernel {
                 if definition
                     .edges
                     .iter()
-                    .any(|edge| edge.from_node_id == complete_ids[0])
+                    .any(|edge| edge.from_node_id.as_str() == complete_ids[0])
                 {
                     return Err(GraphError {
                         reason: GraphInvariantReason::CompleteNodeHasSuccessor,
@@ -197,7 +197,7 @@ impl Kernel {
             .map(|node| node.node_id.as_str())
             .filter(|node_id| !has_predecessor.contains(node_id))
             .collect();
-        if root_candidates.len() != 1 || root_candidates[0] != definition.root_node_id {
+        if root_candidates.len() != 1 || root_candidates[0] != definition.root_node_id.as_str() {
             return Err(GraphError {
                 reason: GraphInvariantReason::MultipleRoots,
                 subject: None,
@@ -216,7 +216,7 @@ impl Kernel {
             if root.kind != NodeKind::Work {
                 return Err(GraphError {
                     reason: GraphInvariantReason::RootIsSpecialKind,
-                    subject: Some(root.node_id.clone()),
+                    subject: Some(root.node_id.to_string()),
                 });
             }
         }
@@ -231,7 +231,7 @@ impl Kernel {
                     if node.role.is_none() {
                         return Err(GraphError {
                             reason: GraphInvariantReason::WorkNodeMissingRole,
-                            subject: Some(node.node_id.clone()),
+                            subject: Some(node.node_id.to_string()),
                         });
                     }
                 }
@@ -239,7 +239,7 @@ impl Kernel {
                     if node.role.is_some() {
                         return Err(GraphError {
                             reason: GraphInvariantReason::RoleOnSpecialKind,
-                            subject: Some(node.node_id.clone()),
+                            subject: Some(node.node_id.to_string()),
                         });
                     }
                 }
@@ -274,7 +274,7 @@ impl Kernel {
             if !visited.contains(node.node_id.as_str()) {
                 return Err(GraphError {
                     reason: GraphInvariantReason::UnreachableNode,
-                    subject: Some(node.node_id.clone()),
+                    subject: Some(node.node_id.to_string()),
                 });
             }
         }
@@ -292,7 +292,7 @@ impl Kernel {
             if node.kind != NodeKind::Complete && !has_successor.contains(node.node_id.as_str()) {
                 return Err(GraphError {
                     reason: GraphInvariantReason::NodeWithoutSuccessor,
-                    subject: Some(node.node_id.clone()),
+                    subject: Some(node.node_id.to_string()),
                 });
             }
         }
@@ -341,7 +341,7 @@ impl Kernel {
             {
                 return Err(GraphError {
                     reason: GraphInvariantReason::NoPathToCompleteNode,
-                    subject: Some(node.node_id.clone()),
+                    subject: Some(node.node_id.to_string()),
                 });
             }
         }

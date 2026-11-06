@@ -179,6 +179,11 @@ define_typed_id!(
     "Workflow-owned graph identity（typed `wfl_`；兼容 legacy UUIDv7）。"
 );
 define_typed_id!(
+    NodeId,
+    "wnd",
+    "Workflow-owned node identity（typed `wnd_`；兼容 legacy UUIDv7）。"
+);
+define_typed_id!(
     ToolCallId,
     "tcl",
     "Internal tool call identity（typed `tcl_`；兼容 legacy UUIDv7）。"

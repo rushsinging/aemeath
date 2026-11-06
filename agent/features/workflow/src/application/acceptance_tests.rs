@@ -23,6 +23,13 @@ use crate::domain::tool_error::WorkflowToolError;
 use crate::domain::{ActiveMode, NodeKind, NodeStatus, Role, WorkflowStatus};
 use crate::ports::WorkflowToolBackend;
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn backend() -> InMemoryWorkflowBackend {
     InMemoryWorkflowBackend::new(
         Arc::new(InMemoryWorkflowStore::new()),
@@ -33,7 +40,7 @@ fn backend() -> InMemoryWorkflowBackend {
 
 fn node(node_id: &str, kind: NodeKind) -> crate::domain::NodeDefinition {
     crate::domain::NodeDefinition {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         kind,
         role: if kind == NodeKind::Work {
             Some(Role::Implementer)
@@ -47,8 +54,8 @@ fn node(node_id: &str, kind: NodeKind) -> crate::domain::NodeDefinition {
 
 fn edge(from: &str, to: &str) -> crate::domain::EdgeDefinition {
     crate::domain::EdgeDefinition {
-        from_node_id: from.to_owned(),
-        to_node_id: to.to_owned(),
+        from_node_id: nid(from),
+        to_node_id: nid(to),
     }
 }
 
@@ -57,7 +64,7 @@ fn minimal_spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
         name: "min".to_owned(),
         objective: "ship".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             node("root", NodeKind::Work),
             node("done", NodeKind::Complete),
@@ -68,7 +75,7 @@ fn minimal_spec() -> CreateWorkflowSpec {
 
 fn decision(node_id: &str) -> SuccessorDecision {
     SuccessorDecision {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         description: "go".to_owned(),
     }
 }
@@ -151,7 +158,7 @@ async fn c1_single_node_fail_without_parallel_branches() {
     let outcome = backend
         .node_update(UpdateNodeCommand {
             workflow_id: "wf_1".to_owned(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             action: NodeAction::Fail,
             conclusion: "cannot proceed".to_owned(),
             evidence_refs: vec![EvidenceRef {
@@ -178,14 +185,14 @@ async fn c1_single_node_fail_without_parallel_branches() {
         detail
             .nodes
             .iter()
-            .find(|n| n.node_id == "root")
+            .find(|n| n.node_id == nid("root"))
             .map(|n| n.status),
         Some(NodeStatus::Failed)
     );
     let boundary = outcome
         .replan_boundary
         .expect("fail 必须返回 ReplanBoundary");
-    assert_eq!(boundary.trigger_node_id, "root");
+    assert_eq!(boundary.trigger_node_id, nid("root"));
     assert!(boundary.stopped_node_ids.is_empty());
     assert_eq!(boundary.frozen_fact_refs.len(), 1);
 }
@@ -199,7 +206,7 @@ async fn d1_node_update_rejected_in_replanning() {
     backend
         .node_update(UpdateNodeCommand {
             workflow_id: "wf_1".to_owned(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             action: NodeAction::Fail,
             conclusion: "boom".to_owned(),
             evidence_refs: Vec::new(),
@@ -212,7 +219,7 @@ async fn d1_node_update_rejected_in_replanning() {
     let error = backend
         .node_update(UpdateNodeCommand {
             workflow_id: "wf_1".to_owned(),
-            node_id: "done".to_owned(),
+            node_id: nid("done"),
             action: NodeAction::Complete,
             conclusion: "should not apply".to_owned(),
             evidence_refs: Vec::new(),
@@ -228,7 +235,11 @@ async fn d1_node_update_rejected_in_replanning() {
     let after = query(&backend, "wf_1", false).await;
     assert_eq!(after.active_mode, Some(ActiveMode::Replanning));
     assert_eq!(after.status, before.status);
-    let done = after.nodes.iter().find(|n| n.node_id == "done").unwrap();
+    let done = after
+        .nodes
+        .iter()
+        .find(|n| n.node_id == nid("done"))
+        .unwrap();
     assert_eq!(done.status, NodeStatus::Pending, "被拒后状态不变");
     assert_eq!(done.conclusion, None);
 }
@@ -286,7 +297,7 @@ async fn e7_missing_summary_rejected() {
     backend
         .node_update(UpdateNodeCommand {
             workflow_id: "wf_1".to_owned(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             action: NodeAction::Fail,
             conclusion: "broken".to_owned(),
             evidence_refs: Vec::new(),
@@ -477,7 +488,7 @@ async fn f6_evidence_returns_refs_only() {
     backend
         .node_update(UpdateNodeCommand {
             workflow_id: "wf_1".to_owned(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             action: NodeAction::Complete,
             conclusion: "done".to_owned(),
             evidence_refs: vec![EvidenceRef {
@@ -490,7 +501,11 @@ async fn f6_evidence_returns_refs_only() {
         .expect("complete");
 
     let detail = query(&backend, "wf_1", true).await;
-    let root = detail.nodes.iter().find(|n| n.node_id == "root").unwrap();
+    let root = detail
+        .nodes
+        .iter()
+        .find(|n| n.node_id == nid("root"))
+        .unwrap();
     assert_eq!(root.evidence_refs.len(), 1);
     assert_eq!(root.evidence_refs[0].fact_id, "fact_42");
     assert_eq!(root.evidence_refs[0].kind, EvidenceKind::BackgroundTask);
@@ -515,7 +530,7 @@ async fn f7_structurally_valid_reference_accepted() {
     let outcome = backend
         .node_update(UpdateNodeCommand {
             workflow_id: "wf_1".to_owned(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             action: NodeAction::Complete,
             conclusion: "引用不存在的 fact 也应通过".to_owned(),
             evidence_refs: vec![EvidenceRef {

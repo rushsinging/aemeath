@@ -69,13 +69,19 @@ impl InMemoryWorkflowBackend {
                 kind: node.kind,
                 role: node.role,
                 status: aggregate
-                    .node_status(&node.node_id)
+                    .node_status(node.node_id.as_str())
                     .unwrap_or(NodeStatus::Pending),
                 description: node.description.clone(),
                 completion_criteria: node.completion_criteria.clone(),
-                conclusion: aggregate.node_conclusion(&node.node_id).map(str::to_owned),
-                evidence_refs: aggregate.node_evidence(&node.node_id).unwrap_or_default(),
-                successors: aggregate.node_exits(&node.node_id).unwrap_or_default(),
+                conclusion: aggregate
+                    .node_conclusion(node.node_id.as_str())
+                    .map(str::to_owned),
+                evidence_refs: aggregate
+                    .node_evidence(node.node_id.as_str())
+                    .unwrap_or_default(),
+                successors: aggregate
+                    .node_exits(node.node_id.as_str())
+                    .unwrap_or_default(),
             })
             .collect();
         WorkflowDetailData {
@@ -90,8 +96,9 @@ impl InMemoryWorkflowBackend {
                 .nodes
                 .iter()
                 .find(|node| node.kind == NodeKind::Complete)
+                // Kernel 保证存在且唯一；缺失即违反不变量。
                 .map(|node| node.node_id.clone())
-                .unwrap_or_default(),
+                .expect("kernel guarantees exactly one complete node"),
             nodes,
             edges: aggregate.edges.clone(),
             // facts 摘要由 Runtime 提供并透传（#2084 契约）；内存实现
@@ -219,7 +226,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             }
         }
         let outcome = aggregate.advance_node(
-            &node_id,
+            node_id.as_str(),
             command.action,
             command.conclusion,
             command.evidence_refs.clone(),

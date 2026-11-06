@@ -8,17 +8,15 @@
 //! 结构与语义：root 是 Planner 角色的 Work 节点，唯一后继是 Complete 节点。
 
 use super::tool_data::CreateWorkflowSpec;
-use super::{EdgeDefinition, NodeDefinition, NodeKind, Role};
+use super::{EdgeDefinition, NodeDefinition, NodeId, NodeKind, Role};
 
 /// 构造最小图提案。
 pub fn minimal_plan_spec(
     name: impl Into<String>,
     objective: impl Into<String>,
-    plan_node_id: impl Into<String>,
-    complete_node_id: impl Into<String>,
+    plan_node_id: NodeId,
+    complete_node_id: NodeId,
 ) -> CreateWorkflowSpec {
-    let plan_node_id = plan_node_id.into();
-    let complete_node_id = complete_node_id.into();
     CreateWorkflowSpec {
         name: name.into(),
         objective: objective.into(),
@@ -49,11 +47,16 @@ pub fn minimal_plan_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Kernel, WorkflowDefinition};
+    use crate::domain::{Kernel, NodeId, WorkflowDefinition};
+
+    fn nid(name: &str) -> NodeId {
+        // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+        NodeId::new(name)
+    }
 
     #[test]
     fn minimal_plan_spec_passes_kernel() {
-        let spec = minimal_plan_spec("plan", "ship it", "wnd_plan", "wnd_done");
+        let spec = minimal_plan_spec("plan", "ship it", nid("plan"), nid("done"));
         let definition = WorkflowDefinition {
             name: spec.name.clone(),
             objective: spec.objective.clone(),
@@ -62,7 +65,7 @@ mod tests {
             edges: spec.edges.clone(),
         };
         Kernel::validate(&definition).expect("minimal graph must satisfy kernel invariants");
-        assert_eq!(spec.root_node_id, "wnd_plan");
+        assert_eq!(spec.root_node_id, nid("plan"));
         assert_eq!(spec.nodes[0].role, Some(Role::Planner));
         assert_eq!(spec.nodes[1].kind, NodeKind::Complete);
         assert_eq!(spec.edges.len(), 1);

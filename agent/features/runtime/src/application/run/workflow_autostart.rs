@@ -47,8 +47,8 @@ pub(crate) async fn ensure_session_workflow_state(
     let spec = minimal_plan_spec(
         "Session 计划",
         "当前会话默认计划（Runtime 自建最小图）",
-        share::ids::new_typed_id("wnd"),
-        share::ids::new_typed_id("wnd"),
+        workflow::NodeId::new_v7(),
+        workflow::NodeId::new_v7(),
     );
     let created = backend.create(spec).await;
     match created {

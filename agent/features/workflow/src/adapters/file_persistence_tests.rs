@@ -14,17 +14,17 @@ fn snapshot(workflow_id: &str) -> WorkflowSnapshotData {
     let spec = CreateWorkflowSpec {
         name: "n".to_owned(),
         objective: "o".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             crate::domain::NodeDefinition {
-                node_id: "root".to_owned(),
+                node_id: nid("root"),
                 kind: NodeKind::Work,
                 role: Some(Role::Planner),
                 description: "r".to_owned(),
                 completion_criteria: None,
             },
             crate::domain::NodeDefinition {
-                node_id: "done".to_owned(),
+                node_id: nid("done"),
                 kind: NodeKind::Complete,
                 role: None,
                 description: "d".to_owned(),
@@ -32,8 +32,8 @@ fn snapshot(workflow_id: &str) -> WorkflowSnapshotData {
             },
         ],
         edges: vec![crate::domain::EdgeDefinition {
-            from_node_id: "root".to_owned(),
-            to_node_id: "done".to_owned(),
+            from_node_id: nid("root"),
+            to_node_id: nid("done"),
         }],
     };
     crate::application::WorkflowAggregate::new(spec, workflow_id, "t")
@@ -136,17 +136,17 @@ async fn end_to_end_resume_via_files() {
     let spec = CreateWorkflowSpec {
         name: "e2e".to_owned(),
         objective: "o".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             crate::domain::NodeDefinition {
-                node_id: "root".to_owned(),
+                node_id: nid("root"),
                 kind: NodeKind::Work,
                 role: Some(Role::Planner),
                 description: "r".to_owned(),
                 completion_criteria: None,
             },
             crate::domain::NodeDefinition {
-                node_id: "done".to_owned(),
+                node_id: nid("done"),
                 kind: NodeKind::Complete,
                 role: None,
                 description: "d".to_owned(),
@@ -154,8 +154,8 @@ async fn end_to_end_resume_via_files() {
             },
         ],
         edges: vec![crate::domain::EdgeDefinition {
-            from_node_id: "root".to_owned(),
-            to_node_id: "done".to_owned(),
+            from_node_id: nid("root"),
+            to_node_id: nid("done"),
         }],
     };
 
@@ -173,7 +173,7 @@ async fn end_to_end_resume_via_files() {
         backend
             .node_update(crate::domain::tool_data::UpdateNodeCommand {
                 workflow_id: "wf_e2e".to_owned(),
-                node_id: "root".to_owned(),
+                node_id: nid("root"),
                 action: crate::domain::tool_data::NodeAction::Fail,
                 conclusion: "boom".to_owned(),
                 evidence_refs: vec![],
@@ -220,6 +220,13 @@ async fn end_to_end_resume_via_files() {
 
 use crate::ports::WorkflowSessionReset;
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 /// `/clear` 语义（F3/F4）：重置后不可见，实体仍在磁盘。
 #[test]
 fn session_reset_hides_workflows_but_keeps_entities() {
@@ -230,17 +237,17 @@ fn session_reset_hides_workflows_but_keeps_entities() {
         CreateWorkflowSpec {
             name: "r".to_owned(),
             objective: "o".to_owned(),
-            root_node_id: "root".to_owned(),
+            root_node_id: nid("root"),
             nodes: vec![
                 crate::domain::NodeDefinition {
-                    node_id: "root".to_owned(),
+                    node_id: nid("root"),
                     kind: NodeKind::Work,
                     role: Some(Role::Planner),
                     description: "r".to_owned(),
                     completion_criteria: None,
                 },
                 crate::domain::NodeDefinition {
-                    node_id: "done".to_owned(),
+                    node_id: nid("done"),
                     kind: NodeKind::Complete,
                     role: None,
                     description: "d".to_owned(),
@@ -248,8 +255,8 @@ fn session_reset_hides_workflows_but_keeps_entities() {
                 },
             ],
             edges: vec![crate::domain::EdgeDefinition {
-                from_node_id: "root".to_owned(),
-                to_node_id: "done".to_owned(),
+                from_node_id: nid("root"),
+                to_node_id: nid("done"),
             }],
         },
         "wf_reset",

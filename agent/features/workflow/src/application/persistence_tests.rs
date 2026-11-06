@@ -7,21 +7,28 @@ use crate::domain::tool_data::{CreateWorkflowSpec, NodeAction};
 use crate::domain::{ActiveMode, NodeKind, NodeStatus, Role, WorkflowStatus};
 use crate::ports::{PersistenceError, WorkflowPersistence, WorkflowToolBackend};
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
         name: "p".to_owned(),
         objective: "o".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             crate::domain::NodeDefinition {
-                node_id: "root".to_owned(),
+                node_id: nid("root"),
                 kind: NodeKind::Work,
                 role: Some(Role::Planner),
                 description: "r".to_owned(),
                 completion_criteria: None,
             },
             crate::domain::NodeDefinition {
-                node_id: "done".to_owned(),
+                node_id: nid("done"),
                 kind: NodeKind::Complete,
                 role: None,
                 description: "d".to_owned(),
@@ -29,8 +36,8 @@ fn spec() -> CreateWorkflowSpec {
             },
         ],
         edges: vec![crate::domain::EdgeDefinition {
-            from_node_id: "root".to_owned(),
-            to_node_id: "done".to_owned(),
+            from_node_id: nid("root"),
+            to_node_id: nid("done"),
         }],
     }
 }
@@ -81,7 +88,7 @@ fn snapshot_carries_full_node_state() {
             kind: crate::domain::tool_data::EvidenceKind::ToolResult,
         }],
         vec![crate::domain::tool_data::SuccessorDecision {
-            node_id: "done".to_owned(),
+            node_id: nid("done"),
             description: "finish".to_owned(),
         }],
     )

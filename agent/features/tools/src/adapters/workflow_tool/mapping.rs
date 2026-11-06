@@ -9,7 +9,7 @@ use crate::domain::types::workflow::{
 };
 use workflow::{
     ActiveMode, AllowedAction, EdgeDefinition, EvidenceKind, EvidenceRef, FactSummaryData,
-    LifecycleResultData, ListWorkflowsData, NodeDefinition, NodeKind, NodeStatus,
+    LifecycleResultData, ListWorkflowsData, NodeDefinition, NodeId, NodeKind, NodeStatus,
     NodeSummaryCounts, NodeUpdateResultData, NodeViewData, PendingNodeUpdate, PendingRewrites,
     RejoinEdge, ReplanBoundary, ReplanResultData, Role, SuccessorDecision, WorkflowDetailData,
     WorkflowStatus, WorkflowSummaryData, WorkflowToolError,
@@ -126,7 +126,7 @@ pub(super) fn evidence_refs_from_input(
 
 pub(super) fn successor_from_input(input: &WorkflowSuccessorInput) -> SuccessorDecision {
     SuccessorDecision {
-        node_id: input.node_id.clone(),
+        node_id: NodeId::new(&input.node_id),
         description: input.description.clone(),
     }
 }
@@ -144,14 +144,14 @@ pub(super) fn successors_from_input(
 
 /// 为节点生成 shared typed id（`wnd_` 前缀雪花，`wfl_` 同款逻辑：
 /// 字典序 = 时间序、全局唯一，replan 新节点与旧图 NEVER 相撞）。
-pub(super) fn new_node_id() -> String {
-    share::ids::new_typed_id("wnd")
+pub(super) fn new_node_id() -> NodeId {
+    NodeId::new_v7()
 }
 
 /// 按下标从生成 id 数组取两端（越界 None）。
 pub(super) fn edge_from_indexes(
     input: &WorkflowEdgeInput,
-    ids: &[String],
+    ids: &[NodeId],
 ) -> Option<EdgeDefinition> {
     Some(EdgeDefinition {
         from_node_id: ids.get(input.from_index)?.clone(),
@@ -163,7 +163,7 @@ pub(super) fn edge_from_indexes(
 /// `rejoin_edges` 表达，此处仅处理 new_nodes 内部下标）；越界直接丢弃该边由 Kernel 兜底。
 pub(super) fn edges_from_indexes(
     input: &Option<Vec<WorkflowEdgeInput>>,
-    ids: &[String],
+    ids: &[NodeId],
 ) -> Vec<EdgeDefinition> {
     input
         .as_deref()
@@ -195,7 +195,7 @@ pub(super) fn node_from_input(input: &WorkflowNodeInput) -> NodeDefinition {
 }
 
 /// create/replan 通用：逐节点生成雪花 id；返回 (定义, 生成 id 顺序表)。
-pub(super) fn nodes_from_input(input: &[WorkflowNodeInput]) -> (Vec<NodeDefinition>, Vec<String>) {
+pub(super) fn nodes_from_input(input: &[WorkflowNodeInput]) -> (Vec<NodeDefinition>, Vec<NodeId>) {
     let mut ids = Vec::with_capacity(input.len());
     let definitions = input
         .iter()
@@ -210,8 +210,8 @@ pub(super) fn nodes_from_input(input: &[WorkflowNodeInput]) -> (Vec<NodeDefiniti
 
 pub(super) fn boundary_from_input(input: &WorkflowReplanBoundaryInput) -> ReplanBoundary {
     ReplanBoundary {
-        trigger_node_id: input.trigger_node_id.clone(),
-        stopped_node_ids: input.stopped_node_ids.clone(),
+        trigger_node_id: NodeId::new(&input.trigger_node_id),
+        stopped_node_ids: input.stopped_node_ids.iter().map(NodeId::new).collect(),
         frozen_fact_refs: input
             .frozen_fact_refs
             .iter()
@@ -222,14 +222,14 @@ pub(super) fn boundary_from_input(input: &WorkflowReplanBoundaryInput) -> Replan
 
 pub(super) fn rejoin_edges_from_input(
     input: &[WorkflowRejoinEdgeInput],
-    new_node_ids: &[String],
+    new_node_ids: &[NodeId],
 ) -> Vec<RejoinEdge> {
     input
         .iter()
         .filter_map(|edge| {
             Some(RejoinEdge {
                 from_node_id: new_node_ids.get(edge.from_index)?.clone(),
-                target_node_id: edge.target_node_id.clone(),
+                target_node_id: NodeId::new(&edge.target_node_id),
             })
         })
         .collect()
@@ -243,13 +243,13 @@ pub(super) fn pending_rewrites_from_input(
             .update
             .iter()
             .map(|update| PendingNodeUpdate {
-                node_id: update.node_id.clone(),
+                node_id: NodeId::new(&update.node_id),
                 description: update.description.clone(),
                 role: update.role.map(role_from_input),
                 completion_criteria: update.completion_criteria.clone(),
             })
             .collect(),
-        remove: rewrites.remove.clone(),
+        remove: rewrites.remove.iter().map(NodeId::new).collect(),
     })
 }
 
@@ -279,19 +279,19 @@ fn summary_to_result(summary: WorkflowSummaryData) -> WorkflowSummaryResult {
 
 pub(super) fn create_result(
     summary: WorkflowSummaryData,
-    node_ids: Vec<String>,
-    root_node_id: String,
-    complete_node_id: String,
+    node_ids: Vec<NodeId>,
+    root_node_id: NodeId,
+    complete_node_id: NodeId,
     node_count: usize,
 ) -> WorkflowCreateResult {
     let create_summary = summary_to_result(summary);
     WorkflowCreateResult {
         workflow_id: create_summary.workflow_id,
-        node_ids,
+        node_ids: node_ids.iter().map(|id| id.to_string()).collect(),
         status: create_summary.status,
         active_mode: create_summary.active_mode,
-        root_node_id,
-        complete_node_id,
+        root_node_id: root_node_id.to_string(),
+        complete_node_id: complete_node_id.to_string(),
         node_count,
     }
 }
@@ -307,7 +307,7 @@ pub(super) fn list_result(data: ListWorkflowsData) -> WorkflowListResult {
 
 fn node_view_to_result(node: NodeViewData) -> WorkflowNodeViewResult {
     WorkflowNodeViewResult {
-        node_id: node.node_id,
+        node_id: node.node_id.to_string(),
         kind: kind_label(node.kind).to_owned(),
         role: node.role.map(|role| role_label(role).to_owned()),
         status: node_status_label(node.status).to_owned(),
@@ -339,7 +339,7 @@ fn node_view_to_result(node: NodeViewData) -> WorkflowNodeViewResult {
             .successors
             .into_iter()
             .map(|decision| WorkflowSuccessorInput {
-                node_id: decision.node_id,
+                node_id: decision.node_id.to_string(),
                 description: decision.description,
             })
             .collect(),
@@ -351,7 +351,11 @@ fn fact_to_result(fact: FactSummaryData) -> WorkflowFactSummaryResult {
         fact_id: fact.fact_id,
         kind: evidence_kind_label(fact.kind).to_owned(),
         source: fact.source,
-        related_node_ids: fact.related_node_ids,
+        related_node_ids: fact
+            .related_node_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
         at: fact.at,
     }
 }
@@ -364,15 +368,15 @@ pub(super) fn query_result(data: WorkflowDetailData) -> WorkflowQueryResult {
         status: status_label(data.status).to_owned(),
         active_mode: data.active_mode.map(|mode| mode_label(mode).to_owned()),
         pending_mode: data.pending_mode.map(|mode| mode_label(mode).to_owned()),
-        root_node_id: data.root_node_id,
-        complete_node_id: data.complete_node_id,
+        root_node_id: data.root_node_id.to_string(),
+        complete_node_id: data.complete_node_id.to_string(),
         nodes: data.nodes.into_iter().map(node_view_to_result).collect(),
         edges: data
             .edges
             .into_iter()
             .map(|edge| WorkflowEdgeResult {
-                from_node_id: edge.from_node_id,
-                to_node_id: edge.to_node_id,
+                from_node_id: edge.from_node_id.to_string(),
+                to_node_id: edge.to_node_id.to_string(),
             })
             .collect(),
         facts: data.facts.into_iter().map(fact_to_result).collect(),
@@ -396,15 +400,19 @@ pub(super) fn update_result(data: LifecycleResultData) -> WorkflowUpdateResult {
 pub(super) fn node_update_result(data: NodeUpdateResultData) -> WorkflowNodeUpdateResult {
     WorkflowNodeUpdateResult {
         workflow_id: data.workflow_id,
-        node_id: data.node_id,
+        node_id: data.node_id.to_string(),
         node_status: node_status_label(data.node_status).to_owned(),
         status: status_label(data.status).to_owned(),
         active_mode: data.active_mode.map(|mode| mode_label(mode).to_owned()),
-        activated_node_ids: data.activated_node_ids,
-        stopped_node_ids: data.stopped_node_ids,
+        activated_node_ids: data.activated_node_ids.iter().map(|id| id.to_string()).collect(),
+        stopped_node_ids: data.stopped_node_ids.iter().map(|id| id.to_string()).collect(),
         replan_boundary: data.replan_boundary.map(|boundary| WorkflowReplanBoundaryInput {
-            trigger_node_id: boundary.trigger_node_id,
-            stopped_node_ids: boundary.stopped_node_ids,
+            trigger_node_id: boundary.trigger_node_id.to_string(),
+            stopped_node_ids: boundary
+                .stopped_node_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
             frozen_fact_refs: boundary
                 .frozen_fact_refs
                 .into_iter()
@@ -429,9 +437,21 @@ pub(super) fn replan_result(data: ReplanResultData) -> WorkflowReplanResult {
         workflow_id: data.workflow_id,
         status: status_label(data.status).to_owned(),
         active_mode: data.active_mode.map(|mode| mode_label(mode).to_owned()),
-        activated_node_ids: data.activated_node_ids,
-        applied_node_ids: data.applied_node_ids,
-        retired_pending_node_ids: data.retired_pending_node_ids,
+        activated_node_ids: data
+            .activated_node_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
+        applied_node_ids: data
+            .applied_node_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
+        retired_pending_node_ids: data
+            .retired_pending_node_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
     }
 }
 

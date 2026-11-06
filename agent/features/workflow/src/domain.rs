@@ -66,8 +66,8 @@ pub enum Role {
     Reviewer,
 }
 
-/// Node 身份标识；MVP 用字符串 id，创建后不可变。
-pub type NodeId = String;
+/// Node 身份标识：shared typed id（`wnd_`，兼容 legacy UUIDv7）。
+pub use share::ids::NodeId;
 
 /// 节点定义（静态结构；运行状态由聚合持有，此处只描述定义）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

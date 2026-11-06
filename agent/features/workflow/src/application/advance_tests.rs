@@ -5,9 +5,16 @@ use crate::domain::tool_data::{EvidenceKind, EvidenceRef, NodeAction, SuccessorD
 use crate::domain::tool_error::WorkflowToolError;
 use crate::domain::{ActiveMode, NodeKind, NodeStatus, Role, WorkflowStatus};
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn node(node_id: &str, kind: NodeKind, role: Option<Role>) -> crate::domain::NodeDefinition {
     crate::domain::NodeDefinition {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         kind,
         role,
         description: format!("{node_id} work"),
@@ -21,14 +28,14 @@ fn work(node_id: &str) -> crate::domain::NodeDefinition {
 
 fn edge(from: &str, to: &str) -> crate::domain::EdgeDefinition {
     crate::domain::EdgeDefinition {
-        from_node_id: from.to_owned(),
-        to_node_id: to.to_owned(),
+        from_node_id: nid(from),
+        to_node_id: nid(to),
     }
 }
 
 fn successor(node_id: &str) -> SuccessorDecision {
     SuccessorDecision {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         description: "next step".to_owned(),
     }
 }
@@ -38,7 +45,7 @@ fn diamond() -> WorkflowAggregate {
     let spec = crate::domain::tool_data::CreateWorkflowSpec {
         name: "diamond".to_owned(),
         objective: "join".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             work("root"),
             work("left"),
@@ -71,7 +78,7 @@ fn b1_single_successor_activates_next() {
         )
         .expect("root complete");
     assert_eq!(outcome.node_status, NodeStatus::Completed);
-    assert_eq!(outcome.activated_node_ids, vec!["left".to_owned()]);
+    assert_eq!(outcome.activated_node_ids, vec![nid("left")]);
     assert_eq!(agg.node_status("left"), Some(NodeStatus::Active));
     assert_eq!(
         agg.node_status("right"),
@@ -155,7 +162,7 @@ fn b4_and_join_activates_once() {
             vec![successor("join")],
         )
         .expect("right complete");
-    assert_eq!(outcome.activated_node_ids, vec!["join".to_owned()]);
+    assert_eq!(outcome.activated_node_ids, vec![nid("join")]);
     assert_eq!(agg.node_status("join"), Some(NodeStatus::Active));
 }
 

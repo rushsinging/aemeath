@@ -15,6 +15,11 @@ use workflow::{
     WorkflowSummaryData, WorkflowToolError,
 };
 
+/// 测试用 typed node id。
+fn nid(name: &str) -> workflow::NodeId {
+    workflow::NodeId::new(name)
+}
+
 /// 记录调用并返回可配置结果的测试 backend。
 #[derive(Default)]
 struct MockBackend {
@@ -80,10 +85,10 @@ impl WorkflowToolBackend for MockBackend {
             status: WorkflowStatus::Active,
             active_mode: Some(ActiveMode::Executing),
             pending_mode: None,
-            root_node_id: "root".to_owned(),
-            complete_node_id: "done".to_owned(),
+            root_node_id: nid("root"),
+            complete_node_id: nid("done"),
             nodes: vec![NodeViewData {
-                node_id: "root".to_owned(),
+                node_id: nid("root"),
                 kind: NodeKind::Work,
                 role: Some(workflow::Role::Planner),
                 status: NodeStatus::Active,
@@ -95,19 +100,19 @@ impl WorkflowToolBackend for MockBackend {
                     kind: EvidenceKind::ToolResult,
                 }],
                 successors: vec![SuccessorDecision {
-                    node_id: "done".to_owned(),
+                    node_id: nid("done"),
                     description: "finish".to_owned(),
                 }],
             }],
             edges: vec![workflow::EdgeDefinition {
-                from_node_id: "root".to_owned(),
-                to_node_id: "done".to_owned(),
+                from_node_id: nid("root"),
+                to_node_id: nid("done"),
             }],
             facts: vec![FactSummaryData {
                 fact_id: "fact_1".to_owned(),
                 kind: EvidenceKind::ToolResult,
                 source: "Bash".to_owned(),
-                related_node_ids: vec!["root".to_owned()],
+                related_node_ids: vec![nid("root")],
                 at: "2026-10-28T00:00:00Z".to_owned(),
             }],
             allowed_actions: vec![
@@ -138,11 +143,11 @@ impl WorkflowToolBackend for MockBackend {
         *self.node_command.lock().unwrap() = Some(command);
         Ok(NodeUpdateResultData {
             workflow_id: "wf_1".to_owned(),
-            node_id: "root".to_owned(),
+            node_id: nid("root"),
             node_status: NodeStatus::Completed,
             status: WorkflowStatus::Active,
             active_mode: Some(ActiveMode::Executing),
-            activated_node_ids: vec!["done".to_owned()],
+            activated_node_ids: vec![nid("done")],
             stopped_node_ids: Vec::new(),
             replan_boundary: None,
         })
@@ -156,8 +161,8 @@ impl WorkflowToolBackend for MockBackend {
             workflow_id: "wf_1".to_owned(),
             status: WorkflowStatus::Active,
             active_mode: Some(ActiveMode::Executing),
-            activated_node_ids: vec!["fix".to_owned()],
-            applied_node_ids: vec!["fix".to_owned()],
+            activated_node_ids: vec![nid("fix")],
+            applied_node_ids: vec![nid("fix")],
             retired_pending_node_ids: Vec::new(),
         })
     }
@@ -296,7 +301,7 @@ async fn workflow_create_maps_input_and_result() {
         .clone()
         .expect("spec recorded");
     assert!(
-        spec.root_node_id.starts_with("wnd_"),
+        spec.root_node_id.as_str().starts_with("wnd_"),
         "{}",
         spec.root_node_id
     );
@@ -375,7 +380,7 @@ async fn workflow_query_maps_labels_and_actions() {
     assert_eq!(data.nodes[0].role.as_deref(), Some("planner"));
     assert_eq!(data.nodes[0].status, "active");
     assert_eq!(data.nodes[0].evidence_refs[0].fact_id, "fact_1");
-    assert_eq!(data.nodes[0].successors[0].node_id, "done");
+    assert_eq!(data.nodes[0].successors[0].node_id, nid("done").to_string());
     assert_eq!(data.facts[0].kind, "tool_result");
     assert_eq!(
         data.allowed_actions,
@@ -459,7 +464,7 @@ async fn workflow_update_node_maps_full_command() {
 
     let data = result.data.expect("data");
     assert_eq!(data.node_status, "completed");
-    assert_eq!(data.activated_node_ids, vec!["done".to_owned()]);
+    assert_eq!(data.activated_node_ids, vec![nid("done").to_string()]);
     assert!(data.stopped_node_ids.is_empty());
 }
 

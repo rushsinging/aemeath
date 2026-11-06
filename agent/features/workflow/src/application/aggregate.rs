@@ -30,10 +30,10 @@ pub struct WorkflowAggregate {
     pub root_node_id: NodeId,
     pub nodes: Vec<NodeDefinition>,
     pub edges: Vec<EdgeDefinition>,
-    node_states: HashMap<NodeId, NodeStatus>,
-    node_conclusions: HashMap<NodeId, String>,
-    node_evidence: HashMap<NodeId, Vec<EvidenceRef>>,
-    node_exits: HashMap<NodeId, Vec<SuccessorDecision>>,
+    node_states: HashMap<String, NodeStatus>,
+    node_conclusions: HashMap<String, String>,
+    node_evidence: HashMap<String, Vec<EvidenceRef>>,
+    node_exits: HashMap<String, Vec<SuccessorDecision>>,
     status: WorkflowStatus,
     active_mode: Option<ActiveMode>,
     pending_mode: Option<ActiveMode>,
@@ -65,7 +65,7 @@ impl WorkflowAggregate {
         let mut node_states = HashMap::new();
         for node in &spec.nodes {
             node_states.insert(
-                node.node_id.clone(),
+                node.node_id.to_string(),
                 if node.node_id == spec.root_node_id {
                     NodeStatus::Active
                 } else {
@@ -92,6 +92,14 @@ impl WorkflowAggregate {
         })
     }
 
+    /// 输入归一：任意节点输入串 → 确定性 typed id 字符串（`wnd_` 原样保留）。
+    ///
+    /// 生产路径传入的已是 `wnd_` id（parse 保留）；测试与历史语义名（如
+    /// `root`）映射为确定性 UUIDv7，保证同一输入恒等。
+    fn key(node_id: &str) -> String {
+        crate::domain::NodeId::new(node_id).to_string()
+    }
+
     pub fn status(&self) -> WorkflowStatus {
         self.status
     }
@@ -106,23 +114,25 @@ impl WorkflowAggregate {
     }
 
     pub fn node_status(&self, node_id: &str) -> Option<NodeStatus> {
-        self.node_states.get(node_id).copied()
+        self.node_states.get(&Self::key(node_id)).copied()
     }
 
     pub fn node_conclusion(&self, node_id: &str) -> Option<&str> {
-        self.node_conclusions.get(node_id).map(String::as_str)
+        self.node_conclusions
+            .get(&Self::key(node_id))
+            .map(String::as_str)
     }
 
     pub fn node_evidence(&self, node_id: &str) -> Option<Vec<EvidenceRef>> {
-        self.node_evidence.get(node_id).cloned()
+        self.node_evidence.get(&Self::key(node_id)).cloned()
     }
 
     /// 指定状态的节点 id（供查询视图与测试断言）。
-    pub fn node_ids_with_status(&self, status: NodeStatus) -> impl Iterator<Item = &NodeId> {
+    pub fn node_ids_with_status(&self, status: NodeStatus) -> impl Iterator<Item = &str> {
         self.node_states
             .iter()
             .filter(move |(_, node_status)| **node_status == status)
-            .map(|(node_id, _)| node_id)
+            .map(|(node_id, _)| node_id.as_str())
     }
 
     /// 受控入口：进入 Replanning。真实触发路径（node_update fail）由 #2086
@@ -136,7 +146,8 @@ impl WorkflowAggregate {
     pub(crate) fn mark_node_completed(&mut self, node_id: &str) -> Result<(), WorkflowToolError> {
         // 测试构造器：直接设置终态以构造 complete 条件场景（E5/E6），
         // 不走 Pending → Active → Completed 状态机；#2086 提供真实推进。
-        match self.node_states.get_mut(node_id) {
+        let key = Self::key(node_id);
+        match self.node_states.get_mut(&key) {
             Some(state) => {
                 *state = NodeStatus::Completed;
                 Ok(())
@@ -157,8 +168,9 @@ impl WorkflowAggregate {
         evidence: Vec<EvidenceRef>,
     ) -> Result<(), WorkflowToolError> {
         self.mark_node_completed(node_id)?;
-        self.node_conclusions.insert(node_id.to_owned(), conclusion);
-        self.node_evidence.insert(node_id.to_owned(), evidence);
+        let key = Self::key(node_id);
+        self.node_conclusions.insert(key.clone(), conclusion);
+        self.node_evidence.insert(key, evidence);
         Ok(())
     }
 
@@ -187,7 +199,7 @@ impl WorkflowAggregate {
         for (candidate, state) in self.node_states.iter_mut() {
             if *state == NodeStatus::Active && candidate.as_str() != node_id {
                 *state = NodeStatus::Stopped;
-                stopped.push(candidate.clone());
+                stopped.push(NodeId::new(candidate.clone()));
             }
         }
         self.node_states
@@ -215,6 +227,8 @@ impl WorkflowAggregate {
                 workflow_id: self.workflow_id.clone(),
             });
         }
+        let node_key = Self::key(node_id);
+        let node_id = node_key.as_str();
         match self.node_states.get(node_id) {
             Some(NodeStatus::Active) => {}
             // Stopped / Pending：无推进资格（非冻结历史语义）。
@@ -230,14 +244,13 @@ impl WorkflowAggregate {
                 })
             }
         }
-        let is_complete_node = self
-            .nodes
-            .iter()
-            .any(|node| node.node_id == node_id && node.kind == crate::domain::NodeKind::Complete);
+        let is_complete_node = self.nodes.iter().any(|node| {
+            node.node_id.as_str() == node_id && node.kind == crate::domain::NodeKind::Complete
+        });
         let direct_successors: Vec<&str> = self
             .edges
             .iter()
-            .filter(|edge| edge.from_node_id == node_id)
+            .filter(|edge| edge.from_node_id.as_str() == node_id)
             .map(|edge| edge.to_node_id.as_str())
             .collect();
 
@@ -246,12 +259,12 @@ impl WorkflowAggregate {
         for decision in &successors {
             if !direct_successors.contains(&decision.node_id.as_str()) {
                 return Err(WorkflowToolError::InvalidSuccessor {
-                    subject: decision.node_id.clone(),
+                    subject: decision.node_id.to_string(),
                 });
             }
             if seen.contains(&decision.node_id.as_str()) {
                 return Err(WorkflowToolError::InvalidSuccessor {
-                    subject: decision.node_id.clone(),
+                    subject: decision.node_id.to_string(),
                 });
             }
             seen.push(decision.node_id.as_str());
@@ -260,7 +273,7 @@ impl WorkflowAggregate {
             crate::domain::tool_data::NodeAction::Fail => {
                 if !successors.is_empty() {
                     return Err(WorkflowToolError::InvalidSuccessor {
-                        subject: successors[0].node_id.clone(),
+                        subject: successors[0].node_id.to_string(),
                     });
                 }
                 let stopped = self.fail_node(node_id, conclusion)?;
@@ -275,7 +288,7 @@ impl WorkflowAggregate {
                 if is_complete_node {
                     if !successors.is_empty() {
                         return Err(WorkflowToolError::InvalidSuccessor {
-                            subject: successors[0].node_id.clone(),
+                            subject: successors[0].node_id.to_string(),
                         });
                     }
                 } else if successors.is_empty() {
@@ -295,9 +308,9 @@ impl WorkflowAggregate {
                 let mut activated = Vec::new();
                 if !is_complete_node {
                     for decision in &successors {
-                        if self.and_join_satisfied(&decision.node_id) {
+                        if self.and_join_satisfied(decision.node_id.as_str()) {
                             self.node_states
-                                .insert(decision.node_id.clone(), NodeStatus::Active);
+                                .insert(decision.node_id.to_string(), NodeStatus::Active);
                             activated.push(decision.node_id.clone());
                         }
                     }
@@ -319,10 +332,10 @@ impl WorkflowAggregate {
         let effective_predecessors: Vec<&str> = self
             .edges
             .iter()
-            .filter(|edge| edge.to_node_id == target_node_id)
+            .filter(|edge| edge.to_node_id.as_str() == target_node_id)
             .filter(|edge| {
                 !matches!(
-                    self.node_status(&edge.from_node_id),
+                    self.node_status(edge.from_node_id.as_str()),
                     Some(NodeStatus::Failed | NodeStatus::Stopped)
                 )
             })
@@ -336,14 +349,14 @@ impl WorkflowAggregate {
                 && self.node_exits.get(*predecessor).is_some_and(|exits| {
                     exits
                         .iter()
-                        .any(|decision| decision.node_id == target_node_id)
+                        .any(|decision| decision.node_id.as_str() == target_node_id)
                 })
         })
     }
 
     /// 节点已提交的出口决定（查询视图消费）。
     pub fn node_exits(&self, node_id: &str) -> Option<Vec<SuccessorDecision>> {
-        self.node_exits.get(node_id).cloned()
+        self.node_exits.get(&Self::key(node_id)).cloned()
     }
 
     /// Replanning continuation 提交（#2087）：校验 + 合并图验证 + 入口激活。
@@ -403,7 +416,7 @@ impl WorkflowAggregate {
                     .nodes
                     .iter()
                     .any(|node| node.node_id == rejoin.target_node_id)
-                && self.node_status(&rejoin.target_node_id) == Some(NodeStatus::Pending)
+                && self.node_status(rejoin.target_node_id.as_str()) == Some(NodeStatus::Pending)
                 && !self.nodes.iter().any(|node| {
                     node.node_id == rejoin.target_node_id
                         && node.kind == crate::domain::NodeKind::Complete
@@ -419,28 +432,29 @@ impl WorkflowAggregate {
         // rewrites：update / remove 只能作用于当前 Pending 节点。
         if let Some(rewrites) = &command.pending_rewrites {
             for update in &rewrites.update {
-                match self.node_status(&update.node_id) {
+                match self.node_status(update.node_id.as_str()) {
                     Some(NodeStatus::Pending) => {}
                     Some(_) => {
                         return Err(WorkflowToolError::NodeHistoryFrozen {
-                            node_id: update.node_id.clone(),
+                            node_id: update.node_id.to_string(),
                         })
                     }
                     None => {
                         return Err(WorkflowToolError::NodeHistoryFrozen {
-                            node_id: update.node_id.clone(),
+                            node_id: update.node_id.to_string(),
                         })
                     }
                 }
             }
             for removed in &rewrites.remove {
                 let is_complete = self.nodes.iter().any(|node| {
-                    node.node_id == *removed && node.kind == crate::domain::NodeKind::Complete
+                    node.node_id.as_str() == removed.as_str()
+                        && node.kind == crate::domain::NodeKind::Complete
                 });
-                let is_pending = self.node_status(removed) == Some(NodeStatus::Pending);
+                let is_pending = self.node_status(removed.as_str()) == Some(NodeStatus::Pending);
                 if is_complete || !is_pending {
                     return Err(WorkflowToolError::NodeHistoryFrozen {
-                        node_id: removed.clone(),
+                        node_id: removed.to_string(),
                     });
                 }
             }
@@ -452,13 +466,13 @@ impl WorkflowAggregate {
         let removed_ids: Vec<&str> = command
             .pending_rewrites
             .as_ref()
-            .map(|rewrites| rewrites.remove.iter().map(String::as_str).collect())
+            .map(|rewrites| rewrites.remove.iter().map(|id| id.as_str()).collect())
             .unwrap_or_default();
 
         let mut effective_nodes: Vec<crate::domain::NodeDefinition> = Vec::new();
         for node in &self.nodes {
             let status = self
-                .node_status(&node.node_id)
+                .node_status(node.node_id.as_str())
                 .unwrap_or(NodeStatus::Pending);
             let is_effective = (status == NodeStatus::Pending
                 && !removed_ids.contains(&node.node_id.as_str()))
@@ -486,7 +500,7 @@ impl WorkflowAggregate {
         }
         let effective_ids: Vec<String> = effective_nodes
             .iter()
-            .map(|node| node.node_id.clone())
+            .map(|node| node.node_id.to_string())
             .collect();
         effective_nodes.extend(command.new_nodes.iter().cloned());
 
@@ -494,8 +508,12 @@ impl WorkflowAggregate {
             .edges
             .iter()
             .filter(|edge| {
-                effective_ids.contains(&edge.from_node_id)
-                    && effective_ids.contains(&edge.to_node_id)
+                effective_ids
+                    .iter()
+                    .any(|id| id == edge.from_node_id.as_str())
+                    && effective_ids
+                        .iter()
+                        .any(|id| id == edge.to_node_id.as_str())
             })
             .cloned()
             .collect();
@@ -532,7 +550,7 @@ impl WorkflowAggregate {
         for entry in &command.entry_node_ids {
             if !Self::merged_graph_reaches(
                 &effective_edges,
-                entry,
+                entry.as_str(),
                 &complete_ids
                     .iter()
                     .map(|id| id.to_string())
@@ -547,10 +565,12 @@ impl WorkflowAggregate {
         let has_successor = |node_id: &str| {
             effective_edges
                 .iter()
-                .any(|edge| edge.from_node_id == node_id)
+                .any(|edge| edge.from_node_id.as_str() == node_id)
         };
         for node in &effective_nodes {
-            if node.kind != crate::domain::NodeKind::Complete && !has_successor(&node.node_id) {
+            if node.kind != crate::domain::NodeKind::Complete
+                && !has_successor(node.node_id.as_str())
+            {
                 return Err(cannot(&format!(
                     "node {} has no successor in merged graph",
                     node.node_id
@@ -595,7 +615,7 @@ impl WorkflowAggregate {
         // 3) 新节点与边并入；rejoin 边并入静态 Edge。
         for node in &command.new_nodes {
             self.node_states
-                .insert(node.node_id.clone(), NodeStatus::Pending);
+                .insert(node.node_id.to_string(), NodeStatus::Pending);
         }
         self.nodes.extend(command.new_nodes.iter().cloned());
         self.edges.extend(command.new_edges.iter().cloned());
@@ -608,8 +628,9 @@ impl WorkflowAggregate {
         // 4) 激活入口（入口即合并图无前缀依赖的新节点）。
         let mut activated = Vec::new();
         for entry in &command.entry_node_ids {
-            if self.node_status(entry) == Some(NodeStatus::Pending) {
-                self.node_states.insert(entry.clone(), NodeStatus::Active);
+            if self.node_status(entry.as_str()) == Some(NodeStatus::Pending) {
+                self.node_states
+                    .insert(entry.to_string(), NodeStatus::Active);
                 activated.push(entry.clone());
             }
         }
@@ -631,7 +652,7 @@ impl WorkflowAggregate {
             active_mode: self.active_mode,
             activated_node_ids: activated,
             applied_node_ids: applied,
-            retired_pending_node_ids: removed_ids.iter().map(|id| id.to_string()).collect(),
+            retired_pending_node_ids: removed_ids.iter().map(|id| NodeId::new(*id)).collect(),
         })
     }
 
@@ -723,11 +744,15 @@ impl WorkflowAggregate {
             .map(|node| NodeSnapshotEntry {
                 node_id: node.node_id.clone(),
                 status: self
-                    .node_status(&node.node_id)
+                    .node_status(node.node_id.as_str())
                     .unwrap_or(NodeStatus::Pending),
-                conclusion: self.node_conclusion(&node.node_id).map(str::to_owned),
-                evidence_refs: self.node_evidence(&node.node_id).unwrap_or_default(),
-                exits: self.node_exits(&node.node_id).unwrap_or_default(),
+                conclusion: self
+                    .node_conclusion(node.node_id.as_str())
+                    .map(str::to_owned),
+                evidence_refs: self
+                    .node_evidence(node.node_id.as_str())
+                    .unwrap_or_default(),
+                exits: self.node_exits(node.node_id.as_str()).unwrap_or_default(),
             })
             .collect();
         WorkflowSnapshotData {
@@ -763,16 +788,16 @@ impl WorkflowAggregate {
             if !known {
                 return Err(corrupt(&format!("unknown node {}", entry.node_id)));
             }
-            node_states.insert(entry.node_id.clone(), entry.status);
+            node_states.insert(entry.node_id.to_string(), entry.status);
             if let Some(conclusion) = &entry.conclusion {
-                node_conclusions.insert(entry.node_id.clone(), conclusion.clone());
+                node_conclusions.insert(entry.node_id.to_string(), conclusion.clone());
             }
-            node_evidence.insert(entry.node_id.clone(), entry.evidence_refs.clone());
-            node_exits.insert(entry.node_id.clone(), entry.exits.clone());
+            node_evidence.insert(entry.node_id.to_string(), entry.evidence_refs.clone());
+            node_exits.insert(entry.node_id.to_string(), entry.exits.clone());
         }
         for node in &snapshot.nodes {
             node_states
-                .entry(node.node_id.clone())
+                .entry(node.node_id.to_string())
                 .or_insert(NodeStatus::Pending);
         }
         Ok(Self {
@@ -854,9 +879,9 @@ impl WorkflowAggregate {
                 subject: "complete node is missing".to_owned(),
             })?;
         self.node_states
-            .insert(complete_node_id.clone(), NodeStatus::Completed);
+            .insert(complete_node_id.to_string(), NodeStatus::Completed);
         self.node_conclusions
-            .entry(complete_node_id)
+            .entry(complete_node_id.to_string())
             .or_insert_with(|| summary.to_owned());
         self.complete(summary)
     }
@@ -923,7 +948,7 @@ impl WorkflowAggregate {
         }
         let complete_done = self.nodes.iter().any(|node| {
             node.kind == crate::domain::NodeKind::Complete
-                && self.node_status(&node.node_id) == Some(NodeStatus::Completed)
+                && self.node_status(node.node_id.as_str()) == Some(NodeStatus::Completed)
         });
         let no_active = self
             .node_ids_with_status(NodeStatus::Active)

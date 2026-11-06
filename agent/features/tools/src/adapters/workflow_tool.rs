@@ -85,7 +85,7 @@ impl TypedTool for WorkflowCreateTool {
             .find(|node| node.kind == WorkflowNodeKindInput::Complete)
             .and_then(|node| node_ids.get(node.index))
             .cloned()
-            .unwrap_or_default();
+            .expect("complete node present in a validated graph");
         let root_node_id = node_ids[parsed.root_index].clone();
         let mut edges = Vec::with_capacity(parsed.edges.len());
         for edge in &parsed.edges {
@@ -421,7 +421,7 @@ impl TypedTool for WorkflowNodeUpdateTool {
         };
         let command = UpdateNodeCommand {
             workflow_id: parsed.workflow_id,
-            node_id: parsed.node_id,
+            node_id: workflow::NodeId::new(&parsed.node_id),
             action,
             conclusion: parsed.conclusion,
             evidence_refs: mapping::evidence_refs_from_input(&parsed.evidence_refs),

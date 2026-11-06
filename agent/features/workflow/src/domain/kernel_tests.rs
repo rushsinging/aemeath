@@ -5,9 +5,16 @@
 
 use super::*;
 
+/// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
+fn nid(name: &str) -> crate::domain::NodeId {
+    // 测试语义名 → 确定性 id（NodeId::new 对非法串做确定性 UUIDv7 映射），
+    // 与聚合入口的输入归一使用同一函数，保证 fixture 与调用方一致。
+    crate::domain::NodeId::new(name)
+}
+
 fn work_node(node_id: &str) -> NodeDefinition {
     NodeDefinition {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         kind: NodeKind::Work,
         role: Some(Role::Implementer),
         description: format!("{node_id} 工作"),
@@ -17,7 +24,7 @@ fn work_node(node_id: &str) -> NodeDefinition {
 
 fn special_node(node_id: &str, kind: NodeKind) -> NodeDefinition {
     NodeDefinition {
-        node_id: node_id.to_owned(),
+        node_id: nid(node_id),
         kind,
         role: None,
         description: if kind == NodeKind::Complete {
@@ -31,8 +38,8 @@ fn special_node(node_id: &str, kind: NodeKind) -> NodeDefinition {
 
 fn edge(from: &str, to: &str) -> EdgeDefinition {
     EdgeDefinition {
-        from_node_id: from.to_owned(),
-        to_node_id: to.to_owned(),
+        from_node_id: nid(from),
+        to_node_id: nid(to),
     }
 }
 
@@ -41,7 +48,7 @@ fn minimal_definition() -> WorkflowDefinition {
     WorkflowDefinition {
         name: "mvp".to_owned(),
         objective: "交付".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![work_node("root"), special_node("done", NodeKind::Complete)],
         edges: vec![edge("root", "done")],
     }
@@ -59,7 +66,7 @@ fn a1_diamond_with_confirm_passes() {
     let definition = WorkflowDefinition {
         name: "diamond".to_owned(),
         objective: "并行与确认".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             work_node("root"),
             work_node("left"),
@@ -116,7 +123,7 @@ fn a4_cycle_rejected() {
     let cyclic = WorkflowDefinition {
         name: "cycle".to_owned(),
         objective: "环".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             work_node("root"),
             work_node("a"),
@@ -151,7 +158,7 @@ fn a4_self_loop_rejected() {
         Kernel::validate(&definition),
         Err(GraphError {
             reason: GraphInvariantReason::SelfLoop,
-            subject: Some("loop".to_owned())
+            subject: Some(nid("loop").to_string())
         })
     );
 }
@@ -166,7 +173,7 @@ fn a5_node_without_successor_rejected() {
         Kernel::validate(&definition),
         Err(GraphError {
             reason: GraphInvariantReason::NodeWithoutSuccessor,
-            subject: Some("dead".to_owned())
+            subject: Some(nid("dead").to_string())
         })
     );
 }
@@ -181,7 +188,7 @@ fn a7_complete_node_with_successor_rejected() {
         Kernel::validate(&definition),
         Err(GraphError {
             reason: GraphInvariantReason::CompleteNodeHasSuccessor,
-            subject: Some("done".to_owned())
+            subject: Some(nid("done").to_string())
         })
     );
 }
@@ -192,7 +199,7 @@ fn root_must_be_work_kind() {
     let definition = WorkflowDefinition {
         name: "bad-root".to_owned(),
         objective: "root 是 ConfirmNode".to_owned(),
-        root_node_id: "gate".to_owned(),
+        root_node_id: nid("gate"),
         nodes: vec![
             special_node("gate", NodeKind::Confirm),
             special_node("done", NodeKind::Complete),
@@ -203,7 +210,7 @@ fn root_must_be_work_kind() {
         Kernel::validate(&definition),
         Err(GraphError {
             reason: GraphInvariantReason::RootIsSpecialKind,
-            subject: Some("gate".to_owned())
+            subject: Some(nid("gate").to_string())
         })
     );
 }
@@ -214,7 +221,7 @@ fn unreachable_to_complete_rejected() {
     let dead_end = WorkflowDefinition {
         name: "dead-branch".to_owned(),
         objective: "断头".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             work_node("root"),
             work_node("mid"),
@@ -249,7 +256,7 @@ fn dangling_edge_rejected() {
         Kernel::validate(&definition),
         Err(GraphError {
             reason: GraphInvariantReason::MissingNode,
-            subject: Some("ghost".to_owned())
+            subject: Some(nid("ghost").to_string())
         })
     );
 }
@@ -263,7 +270,7 @@ fn role_constraints_enforced() {
         Kernel::validate(&no_role),
         Err(GraphError {
             reason: GraphInvariantReason::WorkNodeMissingRole,
-            subject: Some("root".to_owned())
+            subject: Some(nid("root").to_string())
         })
     );
 
@@ -273,7 +280,7 @@ fn role_constraints_enforced() {
         Kernel::validate(&role_on_complete),
         Err(GraphError {
             reason: GraphInvariantReason::RoleOnSpecialKind,
-            subject: Some("done".to_owned())
+            subject: Some(nid("done").to_string())
         })
     );
 }
@@ -284,7 +291,7 @@ fn unreachable_from_root_rejected() {
     let definition = WorkflowDefinition {
         name: "unreachable".to_owned(),
         objective: "孤岛".to_owned(),
-        root_node_id: "root".to_owned(),
+        root_node_id: nid("root"),
         nodes: vec![
             work_node("root"),
             work_node("island"),
