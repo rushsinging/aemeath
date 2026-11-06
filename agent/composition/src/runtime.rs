@@ -77,6 +77,8 @@ struct RuntimeToolAssembly {
     workflow_session_context: Option<Arc<dyn workflow::WorkflowSessionContextPort>>,
     /// Workflow Tool 后端（#2160 D1 默认建图）：开关关闭时为 None。
     workflow_backend: Option<Arc<dyn workflow::WorkflowToolBackend>>,
+    /// agent 结论草稿写入口（#2160 D4）：开关关闭时为 None。
+    workflow_draft_sink: Option<Arc<dyn workflow::WorkflowDraftSink>>,
 }
 
 /// 装配层聚合注入：端口依赖逐项平铺（对齐 `wire_builtin_catalog_execution`
@@ -117,6 +119,7 @@ fn wire_runtime_tool_assembly(
         let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
         let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =
             store.clone();
+        let draft_sink: std::sync::Arc<dyn workflow::WorkflowDraftSink> = store.clone();
         // 执行轨迹索引（#2160 §15.9）：与实体快照同根，trace/{workflow_id}.jsonl。
         let trace: std::sync::Arc<dyn workflow::WorkflowTracePort> = std::sync::Arc::new(
             workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir()),
@@ -129,24 +132,27 @@ fn wire_runtime_tool_assembly(
             )
             .with_trace(trace.clone()),
         ) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
-        (backend, probe, reset, session_context, trace)
+        (backend, probe, reset, session_context, trace, draft_sink)
     });
     let workflow_backend = workflow_wiring
         .as_ref()
-        .map(|(backend, _, _, _, _)| backend.clone());
+        .map(|(backend, _, _, _, _, _)| backend.clone());
     let workflow_trace = workflow_wiring
         .as_ref()
-        .map(|(_, _, _, _, trace)| trace.clone());
+        .map(|(_, _, _, _, trace, _)| trace.clone());
+    let workflow_draft_sink = workflow_wiring
+        .as_ref()
+        .map(|(_, _, _, _, _, draft_sink)| draft_sink.clone());
     let workflow_backend_for_runtime = workflow_backend.clone();
     let workflow_probe = workflow_wiring
         .as_ref()
-        .map(|(_, probe, _, _, _)| probe.clone());
+        .map(|(_, probe, _, _, _, _)| probe.clone());
     let workflow_reset = workflow_wiring
         .as_ref()
-        .map(|(_, _, reset, _, _)| reset.clone());
+        .map(|(_, _, reset, _, _, _)| reset.clone());
     let workflow_session_context = workflow_wiring
         .as_ref()
-        .map(|(_, _, _, session_context, _)| session_context.clone());
+        .map(|(_, _, _, session_context, _, _)| session_context.clone());
     let tools = tools::composition::wire_builtin_catalog_execution(
         task_access,
         memory_source,
@@ -181,6 +187,7 @@ fn wire_runtime_tool_assembly(
         workflow_reset,
         workflow_session_context,
         workflow_backend: workflow_backend_for_runtime,
+        workflow_draft_sink,
         tool_result_materializer: Arc::new(runtime::ToolResultMaterializer::new(
             blobs,
             runtime::ToolResultMaterializationPolicyData::new(
@@ -618,6 +625,8 @@ pub(crate) async fn from_args_with_gateways(
         skill_catalog.clone(),
         runtime::ParentRunContextSource::new(),
         runtime_context_factory.clone(),
+        tool_assembly.workflow_probe.clone(),
+        tool_assembly.workflow_draft_sink.clone(),
     );
 
     let dependencies = runtime::RuntimeBootstrapDependenciesData::new(

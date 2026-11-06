@@ -224,6 +224,8 @@ async fn concurrent_sub_runs_reach_provider_with_isolated_scopes_and_restore_par
         skill_catalog: tools::composition::wire_skills().catalog(),
         parent_context: parent_source,
         runtime_context_factory: test_rt_factory(),
+        workflow_probe: None,
+        workflow_draft_sink: None,
     };
     let ctx_a = test_ctx();
     let ctx_b = test_ctx();
@@ -1663,6 +1665,8 @@ fn test_runner_with_provider(
             skill_catalog: tools::composition::wire_skills().catalog(),
             parent_context: src,
             runtime_context_factory: test_rt_factory(),
+            workflow_probe: None,
+            workflow_draft_sink: None,
         },
         guard,
     )

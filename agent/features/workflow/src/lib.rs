@@ -30,7 +30,7 @@ pub use domain::{
 };
 pub use ports::{
     PersistenceError, ServingNodeHint, StepOwner, TraceContentError, TraceContentPage,
-    TraceContentQuery, TraceError, TraceMessageData, WorkflowPersistence,
+    TraceContentQuery, TraceError, TraceMessageData, WorkflowDraftSink, WorkflowPersistence,
     WorkflowSessionContextPort, WorkflowSessionReset, WorkflowStateHint, WorkflowStateProbe,
     WorkflowToolBackend, WorkflowTraceContentPort, WorkflowTracePort,
 };

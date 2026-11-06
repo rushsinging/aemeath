@@ -699,8 +699,44 @@ impl AgentRunner for CliAgentRunner {
             // store，跨 Run 存活（#2146 方案 A）。derived 白名单不含 OneShot
             // kind（后台完成只走主 Run），因此无需收口回滚。
             runtime_context.context().reminders.drop_reminder_pipeline(&run_id);
+            // #2160 D4：agent 完成时把结论写入 main 当前服务节点的草稿位。
+            // 只写草稿、**不改节点状态**；Completed 仍由 main 显式提交。
+            // 全链 fail-open：workflow 关闭或写入失败都不影响 sub run 结果。
+            write_workflow_draft(
+                self.workflow_probe.as_ref(),
+                self.workflow_draft_sink.as_ref(),
+                &sub_run_terminal,
+            );
             sub_run_terminal
         })
         .await
+    }
+}
+
+/// #2160 D4：把 sub run 终态结论写入 main 当前服务节点的草稿位。
+///
+/// Failed / Cancelled 也记录（文档 §15.4），但不自动 fail 节点。
+fn write_workflow_draft(
+    probe: Option<&Arc<dyn workflow::WorkflowStateProbe>>,
+    sink: Option<&Arc<dyn workflow::WorkflowDraftSink>>,
+    terminal: &tools::published::agent::AgentRunTerminal,
+) {
+    let (Some(probe), Some(sink)) = (probe, sink) else {
+        return;
+    };
+    let Some(serving) = probe.serving_node() else {
+        return;
+    };
+    let draft = terminal.output();
+    if draft.trim().is_empty() {
+        return;
+    }
+    if let Err(error) = sink.write_draft(&serving.workflow_id, &serving.node_id, &draft) {
+        log::warn!(
+            target: crate::LOG_TARGET,
+            "workflow_draft_write_failed workflow_id={} node_id={} error={error}",
+            serving.workflow_id,
+            serving.node_id
+        );
     }
 }

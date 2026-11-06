@@ -419,6 +419,8 @@ async fn run_agent_executes_tool_and_propagates_progress_policy_and_binding() {
         skill_catalog: tools::composition::wire_skills().catalog(),
         parent_context: source,
         runtime_context_factory: shared_factory,
+        workflow_probe: None,
+        workflow_draft_sink: None,
     };
     let ctx = test_ctx();
 
@@ -608,6 +610,8 @@ async fn parent_token_cancellation_propagates_to_tool_and_terminates_run() {
         skill_catalog: tools::composition::wire_skills().catalog(),
         parent_context: source,
         runtime_context_factory: shared_factory,
+        workflow_probe: None,
+        workflow_draft_sink: None,
     };
     let ctx = test_ctx();
     let (tx, _rx) = mpsc::channel::<tools::published::agent::AgentProgressEvent>(8);
