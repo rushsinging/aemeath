@@ -896,3 +896,47 @@ async fn build_window_without_summary_source_is_unchanged() {
         "default window must not start with a reminder"
     );
 }
+
+/// #2160 D5：summaries 区超阈值时本地合并最旧几条（不走 LLM），且尾部当前段不动。
+#[tokio::test]
+async fn build_window_merges_oldest_summaries_without_llm() {
+    use crate::domain::compact::node_summary::NodeSummaryData;
+
+    let make = |index: usize| NodeSummaryData {
+        workflow_id: "wfl_1".to_owned(),
+        node_id: format!("wnd_{index}"),
+        attempt: 1,
+        conclusion: format!("c{index}"),
+        evidence_ptrs: Vec::new(),
+    };
+    let service =
+        service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(move || {
+            (0..12).map(make).collect()
+        })));
+    let window = service.build_window(&request()).await.expect("window");
+
+    let reminder_kinds: Vec<String> = window
+        .messages
+        .iter()
+        .take(6)
+        .filter_map(|message| {
+            message.content.iter().find_map(|block| match block {
+                ContentBlock::Reminder { kind, .. } => Some(kind.clone()),
+                _ => None,
+            })
+        })
+        .collect();
+    // 1 条 digest + 4 条保留的 summary。
+    assert_eq!(
+        reminder_kinds.first().map(String::as_str),
+        Some(crate::NODE_SUMMARY_DIGEST_KIND)
+    );
+    assert_eq!(
+        reminder_kinds
+            .iter()
+            .filter(|kind| *kind == crate::NODE_SUMMARY_KIND)
+            .count(),
+        4,
+        "kinds: {reminder_kinds:?}"
+    );
+}

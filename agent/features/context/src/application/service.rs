@@ -82,18 +82,40 @@ impl ContextApplicationService {
     }
 
     /// 组装 summaries 区（已 append 的顺序，最旧在前）。
+    ///
+    /// 区段感知 compact（#2160 D5）的第一半：summaries 区**不走 LLM**，超阈值时
+    /// 只在窗口视图里本地合并最旧几条（canonical 不含 summary，故不受影响）。
+    /// 合并会改写前缀 → 这里显式记为**前缀缓存重建点**（日志可观测），append 期
+    /// 与重建后的缓存命中率不得混算。
     fn workflow_summary_prefix(&self) -> Vec<crate::domain::ContextMessage> {
         let Some(source) = self.workflow_summaries.as_ref() else {
             return Vec::new();
         };
         let at = share::time::now_iso();
-        source
+        let summaries: Vec<_> = source
             .head_summaries()
             .iter()
             .enumerate()
             .filter(|(_, summary)| summary.has_locator())
             .map(|(index, summary)| summary.to_message(&at, index as u64))
-            .collect()
+            .collect();
+        if summaries.len() <= crate::domain::compact::SUMMARIES_MERGE_THRESHOLD {
+            return summaries;
+        }
+        let Some(merged) = crate::merge_oldest_summaries(
+            &summaries,
+            crate::domain::compact::SUMMARIES_KEEP_RECENT,
+        ) else {
+            return summaries;
+        };
+        log::info!(
+            target: crate::LOG_TARGET,
+            "workflow_summaries_prefix_rebuilt before={} after={} merged={}",
+            summaries.len(),
+            merged.len(),
+            summaries.len() - merged.len() + 1
+        );
+        merged
     }
 
     /// 取本轮的注入内容：命中冻结则复用，否则检索并冻结。

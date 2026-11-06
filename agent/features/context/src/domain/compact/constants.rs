@@ -41,3 +41,9 @@ pub const NODE_SUMMARY_KIND: &str = "workflow-node-summary";
 
 /// 合并产物 digest 的 wire kind（#2160 D5）。
 pub const NODE_SUMMARY_DIGEST_KIND: &str = "workflow-node-summary-digest";
+
+/// summaries 区触发本地合并的条数阈值（#2160 D5）。
+pub const SUMMARIES_MERGE_THRESHOLD: usize = 8;
+
+/// 合并后保留的最近 summary 条数。
+pub const SUMMARIES_KEEP_RECENT: usize = 4;

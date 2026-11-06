@@ -7,6 +7,7 @@ mod budget_sources;
 mod constants;
 pub(crate) mod llm_error;
 pub(crate) use constants::TASK_STATE_HEADING;
+pub use constants::{SUMMARIES_KEEP_RECENT, SUMMARIES_MERGE_THRESHOLD};
 mod context_read_candidate;
 mod continuation_checkpoint;
 mod metrics;
