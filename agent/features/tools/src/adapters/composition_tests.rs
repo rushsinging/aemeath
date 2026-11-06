@@ -15,6 +15,8 @@ fn workflow_main_capabilities_match_d3_whitelist() {
         ToolCapabilities::Dispatch,
         ToolCapabilities::Interact,
         ToolCapabilities::Workflow,
+        ToolCapabilities::Memory,
+        ToolCapabilities::ToolDiscovery,
     ] {
         assert!(caps.contains(required), "D3 白名单缺 {required:?}");
     }

@@ -214,35 +214,35 @@ pub(crate) fn register_named_scope(
     );
     builtin!(
         "MemoryAdd",
-        Caps::All,
+        Caps::Memory,
         memory_tool::MemoryAddTool {
             source: memory_source.clone()
         }
     );
     builtin!(
         "MemorySearch",
-        Caps::All,
+        Caps::Memory,
         memory_tool::MemorySearchTool {
             source: memory_source.clone()
         }
     );
     builtin!(
         "MemoryList",
-        Caps::All,
+        Caps::Memory,
         memory_tool::MemoryListTool {
             source: memory_source.clone()
         }
     );
     builtin!(
         "MemoryUpdate",
-        Caps::All,
+        Caps::Memory,
         memory_tool::MemoryUpdateTool {
             source: memory_source.clone()
         }
     );
     builtin!(
         "MemoryDelete",
-        Caps::All,
+        Caps::Memory,
         memory_tool::MemoryDeleteTool {
             source: memory_source.clone()
         }
@@ -259,7 +259,7 @@ pub(crate) fn register_named_scope(
     );
     builtin!(
         "ToolSearch",
-        Caps::All,
+        Caps::ToolDiscovery,
         tool_search::ToolSearchTool::new(skill_catalog.clone())
     );
     builtin!(

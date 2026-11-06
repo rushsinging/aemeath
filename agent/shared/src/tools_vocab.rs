@@ -139,6 +139,10 @@ pub enum ToolCapability {
     /// Workflow 工具族（#2160 D3）：main 在 workflow 模式下仍可用，
     /// 与 Write / Execute 解耦——节点推进不是文件写。
     Workflow,
+    /// Memory 工具族（#2160 D3 修订）：与文件写解耦，workflow 模式下保留。
+    Memory,
+    /// 工具发现（ToolSearch）：与文件写解耦，workflow 模式下保留。
+    ToolDiscovery,
     /// 全量类：main 专属杂项工具。
     All,
 }
@@ -159,6 +163,8 @@ impl ToolCapability {
             "WorkspaceControl" => Some(Self::WorkspaceControl),
             "All" => Some(Self::All),
             "Workflow" => Some(Self::Workflow),
+            "Memory" => Some(Self::Memory),
+            "ToolDiscovery" => Some(Self::ToolDiscovery),
             _ => None,
         }
     }
@@ -179,6 +185,8 @@ impl fmt::Display for ToolCapability {
             Self::WorkspaceControl => "WorkspaceControl",
             Self::All => "All",
             Self::Workflow => "Workflow",
+            Self::Memory => "Memory",
+            Self::ToolDiscovery => "ToolDiscovery",
         })
     }
 }
@@ -206,6 +214,10 @@ bitflags::bitflags! {
         const All              = 1 << 10;
         /// Workflow 工具族（#2160 D3）。
         const Workflow         = 1 << 11;
+        /// Memory 工具族（#2160 D3 修订）。
+        const Memory           = 1 << 12;
+        /// 工具发现（#2160 D3 修订）。
+        const ToolDiscovery    = 1 << 13;
     }
 }
 
@@ -246,6 +258,8 @@ impl From<ToolCapability> for ToolCapabilities {
             ToolCapability::WorkspaceControl => Self::WorkspaceControl,
             ToolCapability::All => Self::All,
             ToolCapability::Workflow => Self::Workflow,
+            ToolCapability::Memory => Self::Memory,
+            ToolCapability::ToolDiscovery => Self::ToolDiscovery,
         }
     }
 }

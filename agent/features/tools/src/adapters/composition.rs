@@ -390,8 +390,8 @@ fn builtin_command_descriptors(
 ///
 /// 读（Read/Grep/Glob/Skill）= Read；WebSearch/WebFetch = NetworkAccess；
 /// Task 族 = TaskRead + TaskWrite；Agent = Dispatch；AskUserQuestion = Interact；
-/// workflow_* = Workflow。**不含** Write / Execute / WorkspaceControl / All
-/// （后者覆盖 Memory 与 ToolSearch 等 main 杂项工具）。
+/// workflow_* = Workflow；Memory* = Memory；ToolSearch = ToolDiscovery。
+/// **不含** Write / Execute / WorkspaceControl / All。
 fn main_workflow_capabilities() -> ToolCapabilities {
     ToolCapabilities::Read
         | ToolCapabilities::NetworkAccess
@@ -400,6 +400,8 @@ fn main_workflow_capabilities() -> ToolCapabilities {
         | ToolCapabilities::Dispatch
         | ToolCapabilities::Interact
         | ToolCapabilities::Workflow
+        | ToolCapabilities::Memory
+        | ToolCapabilities::ToolDiscovery
 }
 
 #[cfg(test)]
