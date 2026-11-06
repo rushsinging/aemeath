@@ -266,6 +266,34 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         self.persist_snapshot(&snapshot);
         Ok(())
     }
+
+    fn advance_attempt(
+        &self,
+        workflow_id: &str,
+        node_id: &crate::domain::NodeId,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        self.advance_node_attempt(workflow_id, node_id.as_str())
+    }
+}
+
+impl InMemoryWorkflowStore {
+    /// 推进节点 attempt 并持久化（D4 重派语义）。
+    fn advance_node_attempt(
+        &self,
+        workflow_id: &str,
+        node_id: &str,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        let aggregate = self.get(workflow_id).map_err(|_| {
+            crate::ports::PersistenceError::Corrupt(format!("unknown workflow {workflow_id}"))
+        })?;
+        let snapshot = {
+            let mut aggregate = aggregate.lock().expect("aggregate lock");
+            aggregate.open_node_attempt(node_id);
+            aggregate.to_snapshot()
+        };
+        self.persist_snapshot(&snapshot);
+        Ok(())
+    }
 }
 
 impl crate::ports::WorkflowSessionContextPort for InMemoryWorkflowStore {

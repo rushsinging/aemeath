@@ -738,5 +738,15 @@ fn write_workflow_draft(
             serving.workflow_id,
             serving.node_id
         );
+        return;
+    }
+    // 本次派发收口 → 下次派发是新 attempt（D4；不触发 replan）。
+    if let Err(error) = sink.advance_attempt(&serving.workflow_id, &serving.node_id) {
+        log::warn!(
+            target: crate::LOG_TARGET,
+            "workflow_attempt_advance_failed workflow_id={} node_id={} error={error}",
+            serving.workflow_id,
+            serving.node_id
+        );
     }
 }

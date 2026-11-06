@@ -198,6 +198,17 @@ pub trait WorkflowDraftSink: Send + Sync {
         node_id: &crate::domain::NodeId,
         draft: &str,
     ) -> Result<(), PersistenceError>;
+
+    /// 本次派发收口后推进 attempt（重派即新 attempt，不触发 replan）。
+    ///
+    /// 默认 no-op：不支持 attempt 追踪的实现保持旧行为。
+    fn advance_attempt(
+        &self,
+        _workflow_id: &str,
+        _node_id: &crate::domain::NodeId,
+    ) -> Result<(), PersistenceError> {
+        Ok(())
+    }
 }
 
 /// Session 级 Workflow 上下文端口（#2160 D1 / Selecting）：只读快照 +

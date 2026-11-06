@@ -274,3 +274,24 @@ async fn writing_draft_does_not_change_node_status() {
     assert_eq!(root.status, crate::domain::NodeStatus::Active);
     assert!(root.conclusion.is_none());
 }
+
+/// D4：收口推进 attempt 后，serving_node 反映新的 attempt。
+#[tokio::test]
+async fn advancing_attempt_updates_serving_node() {
+    use crate::ports::{WorkflowDraftSink, WorkflowStateProbe};
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create");
+    assert_eq!(store.serving_node().expect("serving").attempt, 1);
+    store
+        .advance_attempt("wf_1", &nid("root"))
+        .expect("advance");
+    let serving = store.serving_node().expect("serving");
+    assert_eq!(serving.attempt, 2);
+    // 重派不改节点状态（仍 Active），不触发 replan。
+    assert_eq!(store.serving_node().expect("serving").node_id, nid("root"));
+}
