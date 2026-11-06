@@ -32,8 +32,8 @@ pub fn workflow_update(lang: &str) -> &'static str {
     }
 }
 
-/// `workflow_node_update` description。
-pub fn workflow_node_update(lang: &str) -> &'static str {
+/// `workflow_update_node` description。
+pub fn workflow_update_node(lang: &str) -> &'static str {
     match lang {
         "zh" => "更新单个 Active 节点：complete（提交结论、证据引用与一个或多个后继决定；后继必须是静态 Edge 的直接指向且 description 必填）或 fail（提交失败结论；随后整个 Workflow 进入 Replanning，其他并行 Active 节点转为 Stopped）。",
         _ => "Update one Active node: complete (submit conclusion, evidence references and one or more successors; successors must be direct edge targets and their description is required) or fail (submit failure conclusion; the whole workflow then switches to Replanning and other parallel Active nodes become Stopped).",

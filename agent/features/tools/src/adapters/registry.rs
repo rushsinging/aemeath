@@ -304,7 +304,7 @@ pub(crate) fn register_named_scope(
             }
         );
         builtin!(
-            "workflow_node_update",
+            "workflow_update_node",
             Caps::All,
             workflow_tool::WorkflowNodeUpdateTool {
                 backend: backend.clone()

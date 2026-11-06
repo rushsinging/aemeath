@@ -423,7 +423,7 @@ async fn workflow_update_maps_action_and_evidence() {
 
 /// node_update：conclusion / successors / evidence 全量映射。
 #[tokio::test]
-async fn workflow_node_update_maps_full_command() {
+async fn workflow_update_node_maps_full_command() {
     let backend = Arc::new(MockBackend::default());
     let tool = WorkflowNodeUpdateTool {
         backend: backend.clone(),

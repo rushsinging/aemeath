@@ -217,7 +217,7 @@ pub struct WorkflowUpdateInput {
     pub evidence_refs: Option<Vec<WorkflowEvidenceRefInput>>,
 }
 
-/// `workflow_node_update` 输入。
+/// `workflow_update_node` 输入。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WorkflowNodeUpdateInput {
     /// 本次调用意图（仅用于 TUI 卡片标题语义化展示，不参与校验）。
@@ -368,7 +368,7 @@ pub struct WorkflowUpdateResult {
     pub pending_mode: Option<String>,
 }
 
-/// `workflow_node_update` 结果。
+/// `workflow_update_node` 结果。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowNodeUpdateResult {

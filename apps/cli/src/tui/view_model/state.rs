@@ -42,7 +42,7 @@ pub(crate) static TOOL_DISPLAY_NAMES: LazyLock<HashMap<&'static str, &'static st
             ("workflow_list", "Workflows"),
             ("workflow_query", "Workflow"),
             ("workflow_update", "Workflow State"),
-            ("workflow_node_update", "Workflow Node"),
+            ("workflow_update_node", "Workflow Node"),
             ("workflow_replan", "Replan Workflow"),
         ])
     });

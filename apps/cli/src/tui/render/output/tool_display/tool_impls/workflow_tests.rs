@@ -15,7 +15,7 @@ fn six_workflow_displays_registered() {
         "workflow_list",
         "workflow_query",
         "workflow_update",
-        "workflow_node_update",
+        "workflow_update_node",
         "workflow_replan",
     ] {
         assert!(lookup_display(name).is_some(), "{name} 未注册");
@@ -67,7 +67,7 @@ fn list_renders_per_workflow_summary_and_total_tail() {
 
 #[test]
 fn node_update_fail_keeps_replanning_last() {
-    let tool = display("workflow_node_update");
+    let tool = display("workflow_update_node");
     let header = tool.format_header(
         &json!({ "workflow_id": "wf", "node_id": "root2", "action": "fail" }),
         None,
@@ -132,7 +132,7 @@ fn update_header_includes_action_and_short_id() {
 /// goal 语义化：有 goal 时 header 取 `{名} · {goal}`，无 goal 回退参数 header。
 #[test]
 fn goal_semantic_header_takes_priority() {
-    let tool = display("workflow_node_update");
+    let tool = display("workflow_update_node");
     let with_goal = tool.format_header(
         &json!({ "goal": "规划节点失败，准备重规划", "node_id": "wnd_0882gKCfnRw", "action": "fail" }),
         None,

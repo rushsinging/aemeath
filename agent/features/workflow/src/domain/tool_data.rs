@@ -102,7 +102,7 @@ pub struct UpdateWorkflowCommand {
     pub evidence_refs: Vec<EvidenceRef>,
 }
 
-/// `workflow_node_update` 的节点动作。
+/// `workflow_update_node` 的节点动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeAction {
@@ -110,7 +110,7 @@ pub enum NodeAction {
     Fail,
 }
 
-/// `workflow_node_update` 的领域命令。
+/// `workflow_update_node` 的领域命令。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateNodeCommand {
     pub workflow_id: String,

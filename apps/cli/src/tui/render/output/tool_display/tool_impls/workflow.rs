@@ -374,7 +374,7 @@ inventory::submit!(ToolDisplayEntry {
 struct WorkflowNodeUpdateDisplay;
 impl ToolDisplay for WorkflowNodeUpdateDisplay {
     fn name(&self) -> &str {
-        "workflow_node_update"
+        "workflow_update_node"
     }
     fn format_header(&self, input: &serde_json::Value, _workspace_root: Option<&Path>) -> String {
         if let Some(goal) = input_goal(input) {
@@ -413,7 +413,7 @@ impl ToolDisplay for WorkflowNodeUpdateDisplay {
     }
 }
 inventory::submit!(ToolDisplayEntry {
-    name: "workflow_node_update",
+    name: "workflow_update_node",
     display: || Box::new(WorkflowNodeUpdateDisplay)
 });
 

@@ -364,7 +364,7 @@ fn workflow_tools_absent_without_backend() {
         "workflow_list",
         "workflow_query",
         "workflow_update",
-        "workflow_node_update",
+        "workflow_update_node",
         "workflow_replan",
     ] {
         assert!(
@@ -441,7 +441,7 @@ fn workflow_tools_registered_with_backend() {
         "workflow_list",
         "workflow_query",
         "workflow_update",
-        "workflow_node_update",
+        "workflow_update_node",
         "workflow_replan",
     ] {
         assert!(

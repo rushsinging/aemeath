@@ -370,7 +370,7 @@ fn mode_label_for(status: workflow::WorkflowStatus, mode: Option<workflow::Activ
     }
 }
 
-/// `workflow_node_update`
+/// `workflow_update_node`
 pub struct WorkflowNodeUpdateTool {
     pub backend: Arc<dyn WorkflowToolBackend>,
 }
@@ -380,13 +380,13 @@ impl TypedTool for WorkflowNodeUpdateTool {
     type Output = WorkflowNodeUpdateResult;
 
     fn name(&self) -> &str {
-        "workflow_node_update"
+        "workflow_update_node"
     }
     fn description(&self) -> &str {
-        share::i18n::tools::workflow::workflow_node_update("en")
+        share::i18n::tools::workflow::workflow_update_node("en")
     }
     fn description_for(&self, lang: &str) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Borrowed(share::i18n::tools::workflow::workflow_node_update(lang))
+        std::borrow::Cow::Borrowed(share::i18n::tools::workflow::workflow_update_node(lang))
     }
     fn input_schema(&self) -> Value {
         WorkflowNodeUpdateInput::data_schema()
@@ -407,7 +407,7 @@ impl TypedTool for WorkflowNodeUpdateTool {
             Ok(value) => value,
             Err(error) => {
                 return TypedToolResult::error(format!(
-                    "workflow_node_update: invalid input: {error}"
+                    "workflow_update_node: invalid input: {error}"
                 ));
             }
         };
@@ -430,7 +430,7 @@ impl TypedTool for WorkflowNodeUpdateTool {
         match self.backend.node_update(command).await {
             Ok(data) => {
                 let text = format!(
-                    "workflow_node_update: {} is {}",
+                    "workflow_update_node: {} is {}",
                     data.node_id,
                     mapping::node_status_label(data.node_status)
                 );
