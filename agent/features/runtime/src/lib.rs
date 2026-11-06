@@ -31,6 +31,7 @@ pub use application::tool::tool_result_materializer::{
     ToolResultMaterializationPolicyData, ToolResultMaterializer,
 };
 pub use application::tool::triage::{PolicyTriage, TriageEscalation};
+pub use application::tool::workflow_trace_content::CanonicalTraceContent;
 
 #[cfg(any(test, feature = "dev"))]
 pub use application::client::wire_test_session_switch;

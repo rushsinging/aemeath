@@ -66,12 +66,17 @@ pub(crate) use application::ContextApplicationService;
 #[cfg(test)]
 pub(crate) use application::{SessionLoadError, SessionPersistenceService};
 pub use domain::session::CanonicalSession;
+// #2160 §15.9：`workflow_fetch_trace` 需要按 (run, step) 定位 canonical 成员
+// 并读取其已提交消息，故把存档视图类型的只读面提到生产导出。
 #[cfg(test)]
 pub(crate) use domain::session::{
     project_dir_segment, AcceptedInputRecord, ActiveCompactMarker, ChatSegment, CommittedRunSlice,
     CommittedRunStep, FinalizedOutcomeRecord, RunStepCursor, SessionCodec, SessionCodecError,
     SessionCommitPlan, SessionGenerationCodec, SessionGenerationManifest,
     SessionGenerationWireError, SessionHistory, CURRENT_SESSION_SCHEMA_VERSION,
+};
+pub use domain::session::{
+    CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory,
 };
 #[cfg(test)]
 pub(crate) use domain::ContextMessages;

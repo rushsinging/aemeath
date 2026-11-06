@@ -93,6 +93,7 @@ fn wire_runtime_tool_assembly(
     agents_dir: &std::path::Path,
     session_id: &str,
     context_size: usize,
+    trace_content: Option<Arc<dyn workflow::WorkflowTraceContentPort>>,
 ) -> Result<RuntimeToolAssembly, sdk::SdkError> {
     // 合并内置与 config 定义的角色（config 同名整条覆盖），编译为
     // role:<name> 工具 profile；无 policy 的角色沿用 sub-agent-restricted。
@@ -156,9 +157,7 @@ fn wire_runtime_tool_assembly(
         tools::composition::WorkflowToolWiring {
             backend: workflow_backend,
             trace: workflow_trace,
-            // TODO(#2164 D4): runtime 侧实现 WorkflowTraceContentPort（按 locator
-            // 读 canonical step 成员并解码），实现前 workflow_fetch_trace 不注册。
-            content: None,
+            content: trace_content.clone(),
         },
         role_policies,
     )
@@ -267,6 +266,20 @@ pub(crate) async fn from_args_with_gateways(
     );
     // #2160 P2：main 与 sub 存档共用同一 canonical writer（同一 append 契约），
     // sub 由元数据 origin=SubRun 决定落 subruns/ 子空间。
+    // #2160 §15.9：canonical 原文只读访问（`workflow_fetch_trace` 生产实现）。
+    // 路线 1：跨 dataset 只读引用，不导入也不导出明文。
+    let trace_content: Option<Arc<dyn workflow::WorkflowTraceContentPort>> = config
+        .reader()
+        .committed_snapshot()
+        .to_config()
+        .workflow
+        .enabled
+        .then(|| {
+            Arc::new(runtime::CanonicalTraceContent::new(
+                session_management.clone(),
+                identity.clone(),
+            )) as Arc<dyn workflow::WorkflowTraceContentPort>
+        });
     let canonical_writer: Arc<context::DatasetCanonicalSessionWriter> =
         Arc::new(context::DatasetCanonicalSessionWriter::new(session_dataset));
     let sub_run_context_factory: Arc<dyn context::SubRunContextFactoryPort> = Arc::new(
@@ -463,6 +476,7 @@ pub(crate) async fn from_args_with_gateways(
         agents_dir,
         wiring.committed_session().id.as_str(),
         context_size,
+        trace_content,
     )?;
 
     let (usage_sink, session_audit): (

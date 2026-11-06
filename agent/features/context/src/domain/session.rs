@@ -24,13 +24,14 @@ mod types;
 pub(crate) use chat_chain::ChatSegment;
 pub use chat_chain::SegmentKind;
 pub(crate) use envelope::{
-    AcceptedInputRecord, ActiveCompactMarker, CommittedRunSlice, CommittedRunStep,
-    FinalizedOutcomeRecord, RunStepCursor, SessionCodec, SessionCodecError, SessionHistory,
+    AcceptedInputRecord, ActiveCompactMarker, RunStepCursor, SessionCodec, SessionCodecError,
 };
+// #2160 §15.9：canonical 存档只读视图（`workflow_fetch_trace` 消费）。
 pub use envelope::{
     CanonicalSession, CommittedStep, CommittedStepLedger, CommittedStepMessages, DecodedSession,
     SkillLoadRecord,
 };
+pub use envelope::{CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory};
 pub use generation::{
     DisplayHistoryStepIndexData, DisplayHistoryStepWindowData, SessionStepMember,
     SessionStepReference,
