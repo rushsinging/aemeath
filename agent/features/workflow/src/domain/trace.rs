@@ -82,7 +82,9 @@ pub enum TraceEvent {
         workflow_id: String,
         node_id: NodeId,
         attempt: u32,
-        run_id: String,
+        /// main 侧写入时可能尚无 run 上下文（由 runtime 后续补充 SpanAdded）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         at: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_dir: Option<String>,
@@ -297,7 +299,7 @@ mod tests {
                 workflow_id: "wfl_1".to_owned(),
                 node_id: node.clone(),
                 attempt: 1,
-                run_id: "run_1".to_owned(),
+                run_id: Some("run_1".to_owned()),
                 at: "t0".to_owned(),
                 project_dir: Some("proj".to_owned()),
             },
@@ -342,7 +344,7 @@ mod tests {
                 workflow_id: "wfl_1".to_owned(),
                 node_id: node.clone(),
                 attempt: 1,
-                run_id: "run_1".to_owned(),
+                run_id: Some("run_1".to_owned()),
                 at: "t0".to_owned(),
                 project_dir: None,
             },
@@ -356,7 +358,7 @@ mod tests {
                 workflow_id: "wfl_1".to_owned(),
                 node_id: node.clone(),
                 attempt: 2,
-                run_id: "run_2".to_owned(),
+                run_id: Some("run_2".to_owned()),
                 at: "t2".to_owned(),
                 project_dir: None,
             },

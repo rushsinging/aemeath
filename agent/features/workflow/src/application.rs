@@ -18,6 +18,8 @@ mod replan_tests;
 
 #[cfg(test)]
 mod acceptance_tests;
+#[cfg(test)]
+mod trace_integration_tests;
 
 #[cfg(test)]
 mod persistence_tests;

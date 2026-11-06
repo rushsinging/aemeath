@@ -1,0 +1,159 @@
+//! 轨迹索引写入挂点测试（#2160 §15.9 / #2164）。
+//!
+//! 断言 backend 在 create / 节点收口时写入事件，且索引失败不影响业务结果
+//! （fail-open）。
+
+use std::sync::Arc;
+
+use super::*;
+use crate::adapters::FileWorkflowTraceStore;
+use crate::domain::tool_data::{
+    CreateWorkflowSpec, NodeAction, QueryWorkflowQuery, UpdateNodeCommand,
+};
+use crate::domain::{AttemptState, NodeKind, Role, TraceEvent};
+use crate::ports::{WorkflowToolBackend, WorkflowTracePort};
+
+fn nid(name: &str) -> crate::domain::NodeId {
+    crate::domain::NodeId::new(name)
+}
+
+fn node(node_id: &str, kind: NodeKind) -> crate::domain::NodeDefinition {
+    crate::domain::NodeDefinition {
+        node_id: nid(node_id),
+        kind,
+        role: if kind == NodeKind::Work {
+            Some(Role::Implementer)
+        } else {
+            None
+        },
+        description: node_id.to_owned(),
+        completion_criteria: None,
+    }
+}
+
+fn minimal_spec() -> CreateWorkflowSpec {
+    CreateWorkflowSpec {
+        name: "min".to_owned(),
+        objective: "ship".to_owned(),
+        root_node_id: nid("root"),
+        nodes: vec![
+            node("root", NodeKind::Work),
+            node("done", NodeKind::Complete),
+        ],
+        edges: vec![crate::domain::EdgeDefinition {
+            from_node_id: nid("root"),
+            to_node_id: nid("done"),
+        }],
+    }
+}
+
+fn backend_with_trace() -> (
+    tempfile::TempDir,
+    InMemoryWorkflowBackend,
+    Arc<FileWorkflowTraceStore>,
+) {
+    let dir = tempfile::tempdir().expect("temp root");
+    let trace = Arc::new(FileWorkflowTraceStore::new(dir.path()));
+    let backend = InMemoryWorkflowBackend::new(
+        Arc::new(InMemoryWorkflowStore::new()),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_trace(trace.clone());
+    (dir, backend, trace)
+}
+
+#[tokio::test]
+async fn create_writes_segment_opened() {
+    let (_dir, backend, trace) = backend_with_trace();
+    backend.create(minimal_spec()).await.expect("create");
+    let events = trace.read_events("wf_1").expect("read");
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        TraceEvent::SegmentOpened {
+            node_id, attempt, ..
+        } => {
+            assert_eq!(node_id, &nid("root"));
+            assert_eq!(*attempt, 1);
+        }
+        other => panic!("expected SegmentOpened, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn completing_node_writes_attempt_closed_with_conclusion() {
+    let (_dir, backend, trace) = backend_with_trace();
+    backend.create(minimal_spec()).await.expect("create");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            conclusion: "shipped".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("complete");
+
+    let latest = trace
+        .latest("wf_1", &nid("root"))
+        .expect("latest")
+        .expect("some");
+    assert_eq!(latest.state, AttemptState::Completed);
+    assert_eq!(latest.conclusion.as_deref(), Some("shipped"));
+    assert!(latest.closed_at.is_some());
+}
+
+#[tokio::test]
+async fn trace_failure_does_not_block_business() {
+    let backend = InMemoryWorkflowBackend::new(
+        Arc::new(InMemoryWorkflowStore::new()),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_trace(Arc::new(FailingTrace));
+    // 索引写入失败仍然成功创建。
+    let summary = backend.create(minimal_spec()).await.expect("create");
+    assert_eq!(summary.workflow_id, "wf_1");
+    let detail = backend
+        .query(QueryWorkflowQuery {
+            workflow_id: "wf_1".to_owned(),
+            include_facts: false,
+        })
+        .await
+        .expect("query");
+    assert_eq!(detail.nodes.len(), 2);
+}
+
+/// 恒失败的轨迹索引（验证 fail-open）。
+struct FailingTrace;
+
+impl WorkflowTracePort for FailingTrace {
+    fn record(&self, _event: TraceEvent) -> Result<(), crate::ports::TraceError> {
+        Err(crate::ports::TraceError::Io("boom".to_owned()))
+    }
+
+    fn attempts(
+        &self,
+        _workflow_id: &str,
+        _node_id: &crate::domain::NodeId,
+    ) -> Result<Vec<crate::domain::NodeAttemptTrace>, crate::ports::TraceError> {
+        Ok(Vec::new())
+    }
+
+    fn latest(
+        &self,
+        _workflow_id: &str,
+        _node_id: &crate::domain::NodeId,
+    ) -> Result<Option<crate::domain::NodeAttemptTrace>, crate::ports::TraceError> {
+        Ok(None)
+    }
+
+    fn nodes_for_step(
+        &self,
+        _step_id: &str,
+    ) -> Result<Vec<crate::ports::StepOwner>, crate::ports::TraceError> {
+        Ok(Vec::new())
+    }
+}

@@ -13,7 +13,7 @@ fn opened(node: &NodeId, attempt: u32) -> TraceEvent {
         workflow_id: "wfl_1".to_owned(),
         node_id: node.clone(),
         attempt,
-        run_id: format!("run_{attempt}"),
+        run_id: Some(format!("run_{attempt}")),
         at: "t0".to_owned(),
         project_dir: Some("proj".to_owned()),
     }

@@ -24,6 +24,8 @@ pub struct InMemoryWorkflowBackend {
     store: Arc<InMemoryWorkflowStore>,
     id_generator: Box<dyn Fn() -> String + Send + Sync>,
     clock: Box<dyn Fn() -> String + Send + Sync>,
+    /// 执行轨迹索引（#2160 §15.9）；写入 fail-open，缺失时零开销。
+    trace: Option<Arc<dyn crate::ports::WorkflowTracePort>>,
 }
 
 impl InMemoryWorkflowBackend {
@@ -36,6 +38,26 @@ impl InMemoryWorkflowBackend {
             store,
             id_generator,
             clock,
+            trace: None,
+        }
+    }
+
+    /// 注入执行轨迹索引（#2160 §15.9）。
+    pub fn with_trace(mut self, trace: Arc<dyn crate::ports::WorkflowTracePort>) -> Self {
+        self.trace = Some(trace);
+        self
+    }
+
+    /// 写一条轨迹事件；索引失败只 warn，NEVER 阻断业务流程。
+    fn record_trace(&self, event: crate::domain::TraceEvent) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        if let Err(error) = trace.record(event) {
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "workflow_trace_write_failed error={error}"
+            );
         }
     }
 
@@ -109,6 +131,18 @@ impl InMemoryWorkflowBackend {
     }
 }
 
+/// 从快照取节点结论（轨迹事件只存引用与结论，不存过程正文）。
+fn snapshot_node_conclusion(
+    snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+    node_id: &crate::domain::NodeId,
+) -> Option<String> {
+    snapshot
+        .node_entries
+        .iter()
+        .find(|entry| &entry.node_id == node_id)
+        .and_then(|entry| entry.conclusion.clone())
+}
+
 #[async_trait]
 impl WorkflowToolBackend for InMemoryWorkflowBackend {
     async fn create(
@@ -121,6 +155,14 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         }
         let aggregate = WorkflowAggregate::new(spec, (self.id_generator)(), (self.clock)())?;
         let summary = Self::summary_data(&aggregate);
+        self.record_trace(crate::domain::TraceEvent::SegmentOpened {
+            workflow_id: summary.workflow_id.clone(),
+            node_id: aggregate.root_node_id.clone(),
+            attempt: 1,
+            run_id: None,
+            at: (self.clock)(),
+            project_dir: None,
+        });
         let snapshot = aggregate.to_snapshot();
         self.store.insert(aggregate)?;
         self.store.persist_snapshot(&snapshot);
@@ -262,9 +304,32 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             replan_boundary,
         };
         let snapshot = aggregate.to_snapshot();
+        let workflow_id = aggregate.workflow_id.clone();
         drop(aggregate);
         self.store.persist_snapshot(&snapshot);
         self.store.reconcile_context();
+        // 轨迹索引（#2160 §15.9）：节点收口写 AttemptClosed。
+        // attempt 目前固定为 1；D4 引入真实重派计数后改由聚合提供。
+        let trace_state = match result.node_status {
+            NodeStatus::Completed => Some(crate::domain::AttemptState::Completed),
+            NodeStatus::Failed => Some(crate::domain::AttemptState::Failed),
+            _ => None,
+        };
+        if let Some(state) = trace_state {
+            self.record_trace(crate::domain::TraceEvent::AttemptClosed {
+                workflow_id,
+                node_id: result.node_id.clone(),
+                attempt: 1,
+                state,
+                at: (self.clock)(),
+                conclusion: result
+                    .node_status
+                    .eq(&NodeStatus::Completed)
+                    .then(|| snapshot_node_conclusion(&snapshot, &result.node_id))
+                    .flatten(),
+                artifact_paths: Vec::new(),
+            });
+        }
         Ok(result)
     }
 

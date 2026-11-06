@@ -116,26 +116,33 @@ fn wire_runtime_tool_assembly(
         let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
         let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =
             store.clone();
-        let backend = std::sync::Arc::new(workflow::InMemoryWorkflowBackend::new(
-            store,
-            Box::new(|| share::ids::new_typed_id("wfl")),
-            Box::new(|| chrono::Utc::now().to_rfc3339()),
-        )) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
-        (backend, probe, reset, session_context)
+        // 执行轨迹索引（#2160 §15.9）：与实体快照同根，trace/{workflow_id}.jsonl。
+        let trace: std::sync::Arc<dyn workflow::WorkflowTracePort> = std::sync::Arc::new(
+            workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir()),
+        );
+        let backend = std::sync::Arc::new(
+            workflow::InMemoryWorkflowBackend::new(
+                store,
+                Box::new(|| share::ids::new_typed_id("wfl")),
+                Box::new(|| chrono::Utc::now().to_rfc3339()),
+            )
+            .with_trace(trace.clone()),
+        ) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
+        (backend, probe, reset, session_context, trace)
     });
     let workflow_backend = workflow_wiring
         .as_ref()
-        .map(|(backend, _, _, _)| backend.clone());
+        .map(|(backend, _, _, _, _)| backend.clone());
     let workflow_backend_for_runtime = workflow_backend.clone();
     let workflow_probe = workflow_wiring
         .as_ref()
-        .map(|(_, probe, _, _)| probe.clone());
+        .map(|(_, probe, _, _, _)| probe.clone());
     let workflow_reset = workflow_wiring
         .as_ref()
-        .map(|(_, _, reset, _)| reset.clone());
+        .map(|(_, _, reset, _, _)| reset.clone());
     let workflow_session_context = workflow_wiring
         .as_ref()
-        .map(|(_, _, _, session_context)| session_context.clone());
+        .map(|(_, _, _, session_context, _)| session_context.clone());
     let tools = tools::composition::wire_builtin_catalog_execution(
         task_access,
         memory_source,
