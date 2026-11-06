@@ -58,8 +58,10 @@ pub(crate) struct BuiltinRegistryWiring {
     pub skill_catalog: Arc<dyn crate::domain::SkillCatalogPort>,
     pub background_source:
         Arc<dyn crate::domain::background_process_port::BackgroundProcessAccessSource>,
-    /// 六个 Workflow Tool 的执行后端（#2084）；None 时不注册六工具。
+    /// Workflow Tool 的执行后端（#2084）；None 时不注册 Workflow 工具族。
     pub workflow_backend: Option<Arc<dyn workflow::WorkflowToolBackend>>,
+    /// 执行轨迹索引（#2160 §15.9）；None 时不注册 trace 工具。
+    pub workflow_trace: Option<Arc<dyn workflow::WorkflowTracePort>>,
 }
 
 pub(crate) fn register_named_scope(
@@ -75,6 +77,7 @@ pub(crate) fn register_named_scope(
         skill_catalog,
         background_source,
         workflow_backend,
+        workflow_trace,
     } = wiring;
     let mut scope = RegistryScopeBuilder::new(selected_scope.name());
 
@@ -303,6 +306,13 @@ pub(crate) fn register_named_scope(
                 backend: backend.clone()
             }
         );
+        if let Some(trace) = workflow_trace.clone() {
+            builtin!(
+                "workflow_locate_trace",
+                Caps::Read,
+                workflow_tool::WorkflowLocateTraceTool { trace }
+            );
+        }
         builtin!(
             "workflow_update_node",
             Caps::All,

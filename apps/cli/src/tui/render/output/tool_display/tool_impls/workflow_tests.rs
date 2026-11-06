@@ -9,7 +9,7 @@ fn display(name: &str) -> &'static dyn crate::tui::render::output::tool_display:
 }
 
 #[test]
-fn six_workflow_displays_registered() {
+fn workflow_displays_registered() {
     for name in [
         "workflow_create",
         "workflow_list",
@@ -17,9 +17,42 @@ fn six_workflow_displays_registered() {
         "workflow_update",
         "workflow_update_node",
         "workflow_replan",
+        "workflow_locate_trace",
     ] {
         assert!(lookup_display(name).is_some(), "{name} 未注册");
     }
+}
+
+#[test]
+fn locate_trace_result_ends_with_attempt_state() {
+    let tool = display("workflow_locate_trace");
+    let content = json!({
+        "workflow_id": "wfl_1",
+        "node_id": "wnd_aaaa",
+        "attempt": 2,
+        "state": "completed",
+        "spans": [{ "session_id": "ses_1", "run_id": "run_1", "step_id": "stp_1" }],
+        "sub_run_ids": ["run_sub"],
+        "artifact_paths": ["src/lib.rs"],
+        "conclusion": "shipped",
+        "opened_at": "t0",
+        "closed_at": "t1"
+    });
+    let lines = tool
+        .format_result_lines(Some(&content))
+        .expect("typed lines");
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("attempt 2 completed")
+    );
+    assert!(lines.iter().any(|line| line.contains("sub runs: 1")));
+}
+
+#[test]
+fn locate_trace_header_uses_friendly_name() {
+    let tool = display("workflow_locate_trace");
+    let header = tool.format_header(&json!({ "node_id": "wnd_abcdefghijkl" }), None);
+    assert!(header.starts_with("Locate Trace"), "header: {header}");
 }
 
 #[test]

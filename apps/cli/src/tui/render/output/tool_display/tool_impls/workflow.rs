@@ -135,6 +135,29 @@ struct QueryResultJson {
     allowed_actions: Vec<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LocateTraceResultJson {
+    workflow_id: String,
+    node_id: String,
+    attempt: u32,
+    state: String,
+    spans: Vec<TraceSpanJson>,
+    sub_run_ids: Vec<String>,
+    artifact_paths: Vec<String>,
+    conclusion: Option<String>,
+    opened_at: String,
+    closed_at: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TraceSpanJson {
+    session_id: String,
+    run_id: String,
+    step_id: String,
+}
+
 #[derive(Deserialize)]
 struct UpdateResultJson {
     status: String,
@@ -326,6 +349,64 @@ impl ToolDisplay for WorkflowQueryDisplay {
 inventory::submit!(ToolDisplayEntry {
     name: "workflow_query",
     display: || Box::new(WorkflowQueryDisplay)
+});
+
+// ── WorkflowLocateTrace ─────────────────────────────────────────────
+
+struct WorkflowLocateTraceDisplay;
+impl ToolDisplay for WorkflowLocateTraceDisplay {
+    fn name(&self) -> &str {
+        "workflow_locate_trace"
+    }
+    fn format_header(&self, input: &serde_json::Value, _workspace_root: Option<&Path>) -> String {
+        if let Some(goal) = input_goal(input) {
+            return format!("{} · {goal}", self.display_name());
+        }
+        let node = input
+            .get("node_id")
+            .and_then(|value| value.as_str())
+            .map(short_id)
+            .unwrap_or_default();
+        if node.is_empty() {
+            self.display_name().to_string()
+        } else {
+            format!("{} · {node}", self.display_name())
+        }
+    }
+    fn format_details(&self, _input: &serde_json::Value) -> Vec<String> {
+        vec![]
+    }
+    fn format_result_lines(&self, content: Option<&serde_json::Value>) -> Option<Vec<String>> {
+        let result: LocateTraceResultJson = typed_from_content(content)?;
+        let mut lines = Vec::new();
+        for span in result.spans.iter().take(8) {
+            lines.push(format!(
+                "{}/{}/{}",
+                short_id(&span.session_id),
+                short_id(&span.run_id),
+                short_id(&span.step_id)
+            ));
+        }
+        if !result.sub_run_ids.is_empty() {
+            lines.push(format!("sub runs: {}", result.sub_run_ids.len()));
+        }
+        if !result.artifact_paths.is_empty() {
+            lines.push(format!("artifacts: {}", result.artifact_paths.len()));
+        }
+        if let Some(conclusion) = &result.conclusion {
+            lines.push(format!("— {}", truncate_ellipsis(conclusion, 32)));
+        }
+        // 关键结论行置于末尾。
+        lines.push(format!("attempt {} {}", result.attempt, result.state));
+        Some(lines)
+    }
+    fn render_policy(&self) -> ToolRenderPolicy {
+        family_policy(12)
+    }
+}
+inventory::submit!(ToolDisplayEntry {
+    name: "workflow_locate_trace",
+    display: || Box::new(WorkflowLocateTraceDisplay)
 });
 
 // ── WorkflowUpdate ──────────────────────────────────────────────────

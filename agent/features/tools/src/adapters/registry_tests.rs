@@ -36,6 +36,7 @@ fn assembled_scope(scope: BuiltinRegistryScope) -> RegistryScope {
             skill_catalog: crate::composition::wire_skills().catalog(),
             background_source: test_background_source(),
             workflow_backend: None,
+            workflow_trace: None,
         },
         scope,
     )
@@ -194,6 +195,7 @@ fn registry_exposes_five_memory_tools_and_no_legacy_memory() {
             skill_catalog: crate::composition::wire_skills().catalog(),
             background_source: test_background_source(),
             workflow_backend: None,
+            workflow_trace: None,
         },
         BuiltinRegistryScope::Main,
     );
@@ -234,6 +236,7 @@ fn every_tool_description_matches_its_english_i18n_text() {
             skill_catalog: crate::composition::wire_skills().catalog(),
             background_source: test_background_source(),
             workflow_backend: None,
+            workflow_trace: None,
         },
         BuiltinRegistryScope::Main,
     );
@@ -347,6 +350,7 @@ fn assembled_scope_with_backend(
             skill_catalog: crate::composition::wire_skills().catalog(),
             background_source: test_background_source(),
             workflow_backend,
+            workflow_trace: None,
         },
         scope,
     )

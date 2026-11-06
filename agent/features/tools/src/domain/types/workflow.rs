@@ -353,6 +353,45 @@ pub struct WorkflowFactSummaryResult {
     pub at: String,
 }
 
+/// `workflow_locate_trace` 输入（#2160 §15.9）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowLocateTraceInput {
+    pub workflow_id: String,
+    /// 节点 id（`wnd_` 形态；不填则抛错，逼调用方精确定位）。
+    pub node_id: String,
+    /// attempt 序号；缺省取最新。
+    pub attempt: Option<u32>,
+}
+
+/// 轨迹里的一个 Step 区间。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowTraceStepSpan {
+    pub session_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub message_count: Option<u32>,
+}
+
+/// `workflow_locate_trace` 结果：只返回元数据，**不含任何正文**。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowLocateTraceResult {
+    pub workflow_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    /// opened / completed / failed / abandoned
+    pub state: String,
+    pub spans: Vec<WorkflowTraceStepSpan>,
+    pub sub_run_ids: Vec<String>,
+    pub artifact_paths: Vec<String>,
+    /// main 提交的结论终稿（过程正文仍需 `workflow_fetch_trace`）。
+    pub conclusion: Option<String>,
+    pub opened_at: String,
+    pub closed_at: Option<String>,
+}
+
 /// `workflow_query` 结果。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]

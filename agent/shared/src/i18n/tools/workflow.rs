@@ -47,3 +47,11 @@ pub fn workflow_replan(lang: &str) -> &'static str {
         _ => "Only inside Active(Replanning): submit a continuation subgraph. Provide the boundary (trigger node, stopped nodes, frozen facts), optional new nodes and edges, at least one entry node, and at least one rejoin edge whose target is an existing Pending non-Complete node. The workflow returns to Executing when the new Plan Graph is valid and immediately advanceable.",
     }
 }
+
+/// `workflow_locate_trace` description。
+pub fn workflow_locate_trace(lang: &str) -> &'static str {
+    match lang {
+        "zh" => "按 Workflow 与节点定位该节点某次 attempt 的执行轨迹：起止时间、归属的 RunStep 区间（session/run/step）、派生的 sub run、产物路径与结论引用。只返回元数据，不返回任何正文；取原文请用 workflow_fetch_trace。只读。",
+        _ => "Locate one attempt's execution trace for a Workflow node: time range, the RunStep spans it covers (session/run/step), derived sub runs, artifact paths, and the conclusion reference. Returns metadata only, never message bodies; use workflow_fetch_trace to read the original text. Read-only.",
+    }
+}

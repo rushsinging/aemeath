@@ -547,3 +547,59 @@ fn all_business_errors_round_trip() {
     let text = serde_json::to_string(&WorkflowToolError::InvalidEvidenceReference).unwrap();
     assert!(!text.contains("evidence_not_found"));
 }
+
+/// locate trace：命中索引返回元数据，缺失返回错误（不假装成功）。
+#[tokio::test]
+async fn workflow_locate_trace_reads_index_and_errors_when_missing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    use workflow::WorkflowTracePort as _;
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    let node = nid("root");
+    store
+        .record(workflow::TraceEvent::SegmentOpened {
+            workflow_id: "wf_1".to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            run_id: Some("run_1".to_owned()),
+            at: "t0".to_owned(),
+            project_dir: Some("proj".to_owned()),
+        })
+        .expect("open");
+    store
+        .record(workflow::TraceEvent::AttemptClosed {
+            workflow_id: "wf_1".to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            state: workflow::AttemptState::Completed,
+            at: "t1".to_owned(),
+            conclusion: Some("shipped".to_owned()),
+            artifact_paths: vec![],
+        })
+        .expect("close");
+    let tool = WorkflowLocateTraceTool { trace: store };
+
+    let hit = tool
+        .call(
+            json!({ "workflow_id": "wf_1", "node_id": node.to_string() }),
+            &context(),
+        )
+        .await;
+    assert!(!hit.is_error, "locate must succeed: {}", hit.text);
+    assert_eq!(
+        hit.data.map(|data| data.state),
+        Some("completed".to_owned())
+    );
+
+    let miss = tool
+        .call(
+            json!({ "workflow_id": "wf_1", "node_id": nid("done").to_string() }),
+            &context(),
+        )
+        .await;
+    assert!(miss.is_error, "missing index must be an error");
+    assert!(
+        miss.text.contains("trace unavailable"),
+        "text: {}",
+        miss.text
+    );
+}

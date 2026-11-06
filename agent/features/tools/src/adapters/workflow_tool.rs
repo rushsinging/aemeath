@@ -17,8 +17,9 @@ use serde_json::Value;
 
 use crate::domain::types::workflow::{
     WorkflowCreateInput, WorkflowCreateResult, WorkflowListInput, WorkflowListResult,
-    WorkflowNodeKindInput, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput,
-    WorkflowQueryResult, WorkflowReplanInput, WorkflowReplanResult, WorkflowUpdateInput,
+    WorkflowLocateTraceInput, WorkflowLocateTraceResult, WorkflowNodeKindInput,
+    WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput, WorkflowQueryResult,
+    WorkflowReplanInput, WorkflowReplanResult, WorkflowTraceStepSpan, WorkflowUpdateInput,
     WorkflowUpdateResult,
 };
 use crate::domain::types::ToolSchema;
@@ -354,6 +355,138 @@ impl TypedTool for WorkflowUpdateTool {
             }
             Err(error) => business_error(&error),
         }
+    }
+}
+
+/// `workflow_locate_trace`（#2160 §15.9）：定位节点某次 attempt 的执行轨迹。
+///
+/// 只返回索引元数据；索引缺失返回 `TraceUnavailable`，**NEVER** 用空结果冒充成功。
+pub struct WorkflowLocateTraceTool {
+    pub trace: Arc<dyn workflow::WorkflowTracePort>,
+}
+
+/// 索引缺失 / 读取失败的统一报错。
+fn trace_unavailable<T: serde::Serialize + Send + 'static>(detail: &str) -> TypedToolResult<T> {
+    TypedToolResult::error(format!(
+        "workflow_locate_trace: trace unavailable ({detail}); the index can be rebuilt, and the canonical session archive remains the source of truth"
+    ))
+}
+
+fn attempt_state_label(state: workflow::AttemptState) -> &'static str {
+    match state {
+        workflow::AttemptState::Opened => "opened",
+        workflow::AttemptState::Completed => "completed",
+        workflow::AttemptState::Failed => "failed",
+        workflow::AttemptState::Abandoned => "abandoned",
+    }
+}
+
+fn locate_result(trace: workflow::NodeAttemptTrace) -> WorkflowLocateTraceResult {
+    WorkflowLocateTraceResult {
+        workflow_id: trace.workflow_id,
+        node_id: trace.node_id.to_string(),
+        attempt: trace.attempt,
+        state: attempt_state_label(trace.state).to_owned(),
+        spans: trace
+            .spans
+            .into_iter()
+            .map(|span| WorkflowTraceStepSpan {
+                session_id: span.session_id,
+                run_id: span.run_id,
+                step_id: span.step_id,
+                message_count: span.message_count,
+            })
+            .collect(),
+        sub_run_ids: trace.sub_run_ids,
+        artifact_paths: trace.artifact_paths,
+        conclusion: trace.conclusion,
+        opened_at: trace.opened_at,
+        closed_at: trace.closed_at,
+    }
+}
+
+#[async_trait]
+impl TypedTool for WorkflowLocateTraceTool {
+    type Output = WorkflowLocateTraceResult;
+
+    fn name(&self) -> &str {
+        "workflow_locate_trace"
+    }
+    fn description(&self) -> &str {
+        share::i18n::tools::workflow::workflow_locate_trace("en")
+    }
+    fn description_for(&self, lang: &str) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(share::i18n::tools::workflow::workflow_locate_trace(lang))
+    }
+    fn input_schema(&self) -> Value {
+        WorkflowLocateTraceInput::data_schema()
+    }
+    fn data_schema(&self) -> Value {
+        WorkflowLocateTraceResult::data_schema()
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    fn is_concurrency_safe(&self) -> bool {
+        true
+    }
+
+    async fn call(
+        &self,
+        input: Value,
+        _ctx: &ToolExecutionContext,
+    ) -> TypedToolResult<Self::Output> {
+        let parsed: WorkflowLocateTraceInput = match serde_json::from_value(input) {
+            Ok(value) => value,
+            Err(error) => {
+                return TypedToolResult::error(format!(
+                    "workflow_locate_trace: invalid input: {error}"
+                ));
+            }
+        };
+        if parsed.node_id.trim().is_empty() {
+            return TypedToolResult::error("workflow_locate_trace: node_id is required");
+        }
+        let node_id = workflow::NodeId::new(&parsed.node_id);
+        let trace = match parsed.attempt {
+            Some(attempt) => match self.trace.attempts(&parsed.workflow_id, &node_id) {
+                Ok(attempts) => attempts.into_iter().find(|item| item.attempt == attempt),
+                Err(error) => return trace_unavailable(&error.to_string()),
+            },
+            None => match self.trace.latest(&parsed.workflow_id, &node_id) {
+                Ok(latest) => latest,
+                Err(error) => return trace_unavailable(&error.to_string()),
+            },
+        };
+        let Some(trace) = trace else {
+            return trace_unavailable(&format!(
+                "no attempt recorded for {} in {}",
+                parsed.node_id, parsed.workflow_id
+            ));
+        };
+        let mut text = format!(
+            "workflow_locate_trace: {} {} attempt {} [{}]",
+            trace.workflow_id,
+            trace.node_id,
+            trace.attempt,
+            attempt_state_label(trace.state)
+        );
+        text.push_str(&format!(
+            "\n  spans={} sub_runs={} artifacts={}",
+            trace.spans.len(),
+            trace.sub_run_ids.len(),
+            trace.artifact_paths.len()
+        ));
+        for span in &trace.spans {
+            text.push_str(&format!(
+                "\n  {}/{}/{}",
+                span.session_id, span.run_id, span.step_id
+            ));
+        }
+        if let Some(conclusion) = &trace.conclusion {
+            text.push_str(&format!("\n  conclusion: {conclusion}"));
+        }
+        TypedToolResult::success(text, locate_result(trace))
     }
 }
 

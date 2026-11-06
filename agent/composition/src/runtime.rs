@@ -133,6 +133,9 @@ fn wire_runtime_tool_assembly(
     let workflow_backend = workflow_wiring
         .as_ref()
         .map(|(backend, _, _, _, _)| backend.clone());
+    let workflow_trace = workflow_wiring
+        .as_ref()
+        .map(|(_, _, _, _, trace)| trace.clone());
     let workflow_backend_for_runtime = workflow_backend.clone();
     let workflow_probe = workflow_wiring
         .as_ref()
@@ -150,7 +153,10 @@ fn wire_runtime_tool_assembly(
         skill_loader,
         skill_catalog.clone(),
         background_source,
-        workflow_backend,
+        tools::composition::WorkflowToolWiring {
+            backend: workflow_backend,
+            trace: workflow_trace,
+        },
         role_policies,
     )
     .map_err(|error| sdk::SdkError::Init(error.to_string()))?;
