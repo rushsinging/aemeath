@@ -29,8 +29,8 @@ pub use domain::{
     WorkflowToolError,
 };
 pub use ports::{
-    PersistenceError, ServingNodeHint, StepOwner, TraceContentError, TraceContentPage,
-    TraceContentQuery, TraceError, TraceMessageData, WorkflowDraftSink, WorkflowPersistence,
-    WorkflowSessionContextPort, WorkflowSessionReset, WorkflowStateHint, WorkflowStateProbe,
-    WorkflowToolBackend, WorkflowTraceContentPort, WorkflowTracePort,
+    CompletedNodeSummary, PersistenceError, ServingNodeHint, StepOwner, TraceContentError,
+    TraceContentPage, TraceContentQuery, TraceError, TraceMessageData, WorkflowDraftSink,
+    WorkflowPersistence, WorkflowSessionContextPort, WorkflowSessionReset, WorkflowStateHint,
+    WorkflowStateProbe, WorkflowToolBackend, WorkflowTraceContentPort, WorkflowTracePort,
 };

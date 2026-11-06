@@ -223,6 +223,46 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
         })
     }
 
+    fn completed_node_summaries(&self) -> Vec<crate::ports::CompletedNodeSummary> {
+        let workflows = self.workflows.lock().expect("store lock");
+        let mut out = Vec::new();
+        for (id, aggregate) in workflows.iter() {
+            let aggregate = aggregate.lock().expect("aggregate lock");
+            for node in &aggregate.nodes {
+                let Some(conclusion) = aggregate.node_conclusion(node.node_id.as_str()) else {
+                    continue;
+                };
+                if aggregate.node_status(node.node_id.as_str())
+                    != Some(crate::domain::NodeStatus::Completed)
+                {
+                    continue;
+                }
+                let evidence_ptrs = aggregate
+                    .node_evidence(node.node_id.as_str())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|evidence| {
+                        format!(
+                            "{}/{}/{}#{}",
+                            evidence.locator.session_id,
+                            evidence.locator.run_id,
+                            evidence.locator.step_id,
+                            evidence.locator.message_index
+                        )
+                    })
+                    .collect();
+                out.push(crate::ports::CompletedNodeSummary {
+                    workflow_id: id.clone(),
+                    node_id: node.node_id.clone(),
+                    attempt: aggregate.node_attempt(node.node_id.as_str()),
+                    conclusion: conclusion.to_owned(),
+                    evidence_ptrs,
+                });
+            }
+        }
+        out
+    }
+
     fn serving_node(&self) -> Option<crate::ports::ServingNodeHint> {
         let workflows = self.workflows.lock().expect("store lock");
         workflows.iter().find_map(|(id, aggregate)| {

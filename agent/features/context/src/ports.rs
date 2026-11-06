@@ -15,6 +15,7 @@ pub mod session_snapshot_store;
 pub(crate) use crate::domain::PromptMaterializationError;
 pub use context_port::{
     ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,
+    WorkflowSummaryFn, WorkflowSummarySourcePort,
 };
 pub use session_management::{SessionManagementPort, SubRunContextFactoryPort};
 pub(crate) use session_snapshot_store::{

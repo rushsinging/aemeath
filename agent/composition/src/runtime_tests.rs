@@ -158,7 +158,10 @@ async fn wire_runtime_tool_assembly_produces_working_catalog_and_execution() {
         "session_test",
         // 大窗口下比例收紧不生效，保持该测试原有的默认策略语义
         1_000_000,
-        None,
+        super::WorkflowRuntimeWiring {
+            store_slot: std::sync::Arc::new(std::sync::OnceLock::new()),
+            trace_content: None,
+        },
     )
     .expect("wire_runtime_tool_assembly must succeed");
 

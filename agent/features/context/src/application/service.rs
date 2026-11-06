@@ -32,6 +32,8 @@ pub(crate) struct ContextApplicationService {
     /// Reminder 会话状态（#2146 方案 A）：session 级事实 store（数据）+ Run 级
     /// 调度管线（关联同一把锁，避免双锁顺序问题）。
     reminder_state: std::sync::Arc<std::sync::Mutex<ReminderSessionState>>,
+    /// #2160 D5：节点 summary 来源（workflow 开启且装配时才有值）。
+    workflow_summaries: Option<Arc<dyn crate::ports::WorkflowSummarySourcePort>>,
 }
 
 /// Reminder 会话状态：事实数据跨 Run 驻留，调度管线随 Run 创建/销毁。
@@ -66,7 +68,32 @@ impl ContextApplicationService {
             reminder_state: std::sync::Arc::new(std::sync::Mutex::new(
                 ReminderSessionState::default(),
             )),
+            workflow_summaries: None,
         }
+    }
+
+    /// #2160 D5：注入节点 summary 来源（未注入时窗口结构完全不变）。
+    pub fn with_workflow_summaries(
+        mut self,
+        source: Arc<dyn crate::ports::WorkflowSummarySourcePort>,
+    ) -> Self {
+        self.workflow_summaries = Some(source);
+        self
+    }
+
+    /// 组装 summaries 区（已 append 的顺序，最旧在前）。
+    fn workflow_summary_prefix(&self) -> Vec<crate::domain::ContextMessage> {
+        let Some(source) = self.workflow_summaries.as_ref() else {
+            return Vec::new();
+        };
+        let at = share::time::now_iso();
+        source
+            .head_summaries()
+            .iter()
+            .enumerate()
+            .filter(|(_, summary)| summary.has_locator())
+            .map(|(index, summary)| summary.to_message(&at, index as u64))
+            .collect()
     }
 
     /// 取本轮的注入内容：命中冻结则复用，否则检索并冻结。
@@ -202,6 +229,12 @@ impl ContextApplicationService {
             snapshot.messages.clone()
         };
         let mut messages = committed_messages.with_pending(request.pending_messages.clone());
+        // #2160 D5：summaries 区置于窗口最前（system prompt 之后、当前节点段之前）。
+        // 前缀缓存约束只有「稳定在前、变化在尾」：节点完成才 append。
+        let summary_prefix = self.workflow_summary_prefix();
+        if !summary_prefix.is_empty() {
+            messages = messages.with_prefix(summary_prefix);
+        }
         // Reminder 统一管线注入（07-reminder-pipeline.md）：Run-scoped
         // 管线按 policy 注入（placement / dedup / 预算 / 拼装）。
         let reminder_injection = self.reminder_injection_for(request);

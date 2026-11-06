@@ -848,3 +848,51 @@ async fn removed_fact_is_not_reinjected() {
         "remove 后不得注入陈旧事实"
     );
 }
+
+/// #2160 D5：装配 summary 来源后，summaries 区出现在窗口最前。
+#[tokio::test]
+async fn build_window_places_workflow_summaries_before_history() {
+    use crate::domain::compact::node_summary::NodeSummaryData;
+
+    let service =
+        service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(|| {
+            vec![NodeSummaryData {
+                workflow_id: "wfl_1".to_owned(),
+                node_id: "wnd_a".to_owned(),
+                attempt: 1,
+                conclusion: "shipped".to_owned(),
+                evidence_ptrs: vec!["ses_1/run_1/stp_1#0".to_owned()],
+            }]
+        })));
+    let window = service.build_window(&request()).await.expect("window");
+    let first = window.messages.first().expect("non-empty window");
+    let body = first
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Reminder { kind, body, .. } if kind == crate::NODE_SUMMARY_KIND => {
+                Some(body.clone())
+            }
+            _ => None,
+        })
+        .expect("first message must be a node summary");
+    assert!(body.contains("node: wnd_a#1"), "body: {body}");
+    assert!(body.contains("conclusion: shipped"), "body: {body}");
+}
+
+/// #2160 D5：未装配 summary 来源时窗口结构完全不变。
+#[tokio::test]
+async fn build_window_without_summary_source_is_unchanged() {
+    let with_source = service().build_window(&request()).await.expect("window");
+    assert!(
+        !with_source
+            .messages
+            .first()
+            .map(|message| message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Reminder { .. })))
+            .unwrap_or(false),
+        "default window must not start with a reminder"
+    );
+}

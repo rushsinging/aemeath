@@ -100,6 +100,7 @@ pub use domain::{
 };
 pub use ports::{
     ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,
+    WorkflowSummaryFn, WorkflowSummarySourcePort,
 };
 #[cfg(test)]
 pub(crate) use ports::{
@@ -124,7 +125,8 @@ pub mod context_port {
         TokenBudget, ToolOutcomeKindData, Urgency,
     };
     pub use crate::ports::{
-        ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,
+        ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort,
+        ReminderControlPort, WorkflowSummaryFn, WorkflowSummarySourcePort,
     };
 }
 

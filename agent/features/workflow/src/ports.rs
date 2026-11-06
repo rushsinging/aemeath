@@ -113,6 +113,17 @@ pub struct StepOwner {
     pub attempt: u32,
 }
 
+/// 已完成节点的结论投影（#2160 D5）：供窗口 summaries 区使用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedNodeSummary {
+    pub workflow_id: String,
+    pub node_id: crate::domain::NodeId,
+    pub attempt: u32,
+    pub conclusion: String,
+    /// evidence 指针（`session/run/step#index`）。
+    pub evidence_ptrs: Vec<String>,
+}
+
 /// 节点工作索引端口（#2160 §15.9）。
 ///
 /// 写入 **fail-open**：调用方必须容忍失败（记 warn，不阻断 Run）；索引不是真相源。
@@ -248,6 +259,11 @@ pub struct ServingNodeHint {
 pub trait WorkflowStateProbe: Send + Sync {
     /// 当前 Session 的 Active Workflow 状态；无 Active 返回 `None`。
     fn active_state(&self) -> Option<WorkflowStateHint>;
+
+    /// 已完成节点（D5）：按完成顺序返回，最旧在前；只含带结论的节点。
+    fn completed_node_summaries(&self) -> Vec<CompletedNodeSummary> {
+        Vec::new()
+    }
 
     /// main 当前服务的节点（D4）：Executing 模式下唯一的 Active Work 节点。
     ///

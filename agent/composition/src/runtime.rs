@@ -64,6 +64,16 @@ impl tools::MemoryPortSource for WiringMemoryPortSource {
     }
 }
 
+/// #2160：workflow 相关运行时装配依赖（打包避免参数膨胀）。
+#[derive(Clone)]
+struct WorkflowRuntimeWiring {
+    /// D5：窗口 summaries 区的数据源槽位（tools 装配完成后填充）。
+    store_slot:
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<workflow::InMemoryWorkflowStore>>>,
+    /// P3：canonical 原文只读访问。
+    trace_content: Option<Arc<dyn workflow::WorkflowTraceContentPort>>,
+}
+
 struct RuntimeToolAssembly {
     catalog: Arc<dyn tools::ToolCatalogPort>,
     execution: Arc<dyn tools::published::execution::ToolExecutionPort>,
@@ -95,7 +105,7 @@ fn wire_runtime_tool_assembly(
     agents_dir: &std::path::Path,
     session_id: &str,
     context_size: usize,
-    trace_content: Option<Arc<dyn workflow::WorkflowTraceContentPort>>,
+    workflow_runtime: WorkflowRuntimeWiring,
 ) -> Result<RuntimeToolAssembly, sdk::SdkError> {
     // 合并内置与 config 定义的角色（config 同名整条覆盖），编译为
     // role:<name> 工具 profile；无 policy 的角色沿用 sub-agent-restricted。
@@ -120,6 +130,8 @@ fn wire_runtime_tool_assembly(
         let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =
             store.clone();
         let draft_sink: std::sync::Arc<dyn workflow::WorkflowDraftSink> = store.clone();
+        // #2160 D5：把 store 交给 summaries 区（OnceLock 仅首次成功设置）。
+        let _ = workflow_runtime.store_slot.set(store.clone());
         // 执行轨迹索引（#2160 §15.9）：与实体快照同根，trace/{workflow_id}.jsonl。
         let trace: std::sync::Arc<dyn workflow::WorkflowTracePort> = std::sync::Arc::new(
             workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir()),
@@ -163,7 +175,7 @@ fn wire_runtime_tool_assembly(
         tools::composition::WorkflowToolWiring {
             backend: workflow_backend,
             trace: workflow_trace,
-            content: trace_content.clone(),
+            content: workflow_runtime.trace_content.clone(),
         },
         role_policies,
     )
@@ -271,6 +283,10 @@ pub(crate) async fn from_args_with_gateways(
     let session_management: Arc<dyn context::SessionManagementPort> = Arc::new(
         context::DatasetSessionManagement::new(session_dataset.clone(), session_blob.clone()),
     );
+    // #2160 D5：store 在 tools 装配内部创建，用 OnceLock 解耦顺序。
+    let workflow_summary_slot: std::sync::Arc<
+        std::sync::OnceLock<std::sync::Arc<workflow::InMemoryWorkflowStore>>,
+    > = std::sync::Arc::new(std::sync::OnceLock::new());
     // #2160 P2：main 与 sub 存档共用同一 canonical writer（同一 append 契约），
     // sub 由元数据 origin=SubRun 决定落 subruns/ 子空间。
     // #2160 §15.9：canonical 原文只读访问（`workflow_fetch_trace` 生产实现）。
@@ -441,6 +457,28 @@ pub(crate) async fn from_args_with_gateways(
         session_management: session_management.clone(),
         context_factory: Arc::new(
             context::MainContextFactory::new(canonical_writer.clone())
+                // #2160 D5：窗口 summaries 区（workflow 开启时才有内容）。
+                .with_workflow_summaries(Arc::new(context::WorkflowSummaryFn::new({
+                    let slot = workflow_summary_slot.clone();
+                    move || {
+                        slot.get()
+                            .map(|store| {
+                                use workflow::WorkflowStateProbe as _;
+                                store
+                                    .completed_node_summaries()
+                                    .into_iter()
+                                    .map(|summary| context::NodeSummaryData {
+                                        workflow_id: summary.workflow_id,
+                                        node_id: summary.node_id.to_string(),
+                                        attempt: summary.attempt,
+                                        conclusion: summary.conclusion,
+                                        evidence_ptrs: summary.evidence_ptrs,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    }
+                })))
                 .with_skill_catalog(
                     skill_catalog.clone(),
                     Arc::new(context::WorkspaceSkillQueryFactory::new(workspace.read())),
@@ -483,7 +521,10 @@ pub(crate) async fn from_args_with_gateways(
         agents_dir,
         wiring.committed_session().id.as_str(),
         context_size,
-        trace_content,
+        WorkflowRuntimeWiring {
+            store_slot: workflow_summary_slot.clone(),
+            trace_content,
+        },
     )?;
 
     let (usage_sink, session_audit): (

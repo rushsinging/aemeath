@@ -335,6 +335,9 @@ pub struct TokenBudget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ContextMessages {
+    /// #2160 D5：窗口前缀段（summaries 区）。只由窗口组装阶段注入，
+    /// 不属于任何 committed step，不写 canonical。
+    prefix: Arc<[ContextMessage]>,
     committed_steps: Arc<[Arc<[ContextMessage]>]>,
     pending: Arc<[ContextMessage]>,
     len: usize,
@@ -344,10 +347,29 @@ impl ContextMessages {
     pub fn from_pending(messages: Vec<ContextMessage>) -> Self {
         let len = messages.len();
         Self {
+            prefix: Arc::from([]),
             committed_steps: Arc::from([]),
             pending: messages.into(),
             len,
         }
+    }
+
+    /// #2160 D5：把 summaries 区放到窗口最前（system prompt 之后、所有
+    /// committed / pending 内容之前）。幂等：重复调用替换而非叠加。
+    pub fn with_prefix(&self, prefix: Vec<ContextMessage>) -> Self {
+        let prefix_len = prefix.len();
+        let len = self.len - self.prefix.len() + prefix_len;
+        Self {
+            prefix: prefix.into(),
+            committed_steps: Arc::clone(&self.committed_steps),
+            pending: Arc::clone(&self.pending),
+            len,
+        }
+    }
+
+    /// 窗口前缀段长度（= summaries 区消息数）。
+    pub fn prefix_len(&self) -> usize {
+        self.prefix.len()
     }
 
     pub fn from_committed_steps(
@@ -360,6 +382,7 @@ impl ContextMessages {
             .sum::<usize>()
             .saturating_add(pending.len());
         Self {
+            prefix: Arc::from([]),
             committed_steps: committed_steps.into(),
             pending: pending.into(),
             len,
@@ -422,20 +445,32 @@ impl ContextMessages {
             mapped.map(Vec::into)
         }
 
-        let committed_steps = self
+        let committed_steps: Vec<Arc<[ContextMessage]>> = self
             .committed_steps
             .iter()
             .map(|step| map_step(step, &mut mutate).unwrap_or_else(|| Arc::clone(step)))
             .collect();
         let pending =
             map_step(&self.pending, &mut mutate).unwrap_or_else(|| Arc::clone(&self.pending));
-        Self::from_committed_steps(committed_steps, pending.to_vec())
+        // #2160 D5：前缀段（summaries 区）同样逐条变换，且必须保留在结果里。
+        let prefix =
+            map_step(&self.prefix, &mut mutate).unwrap_or_else(|| Arc::clone(&self.prefix));
+        Self {
+            prefix,
+            committed_steps: committed_steps.into(),
+            pending,
+            len: self.len,
+        }
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ContextMessage> {
-        self.committed_steps
+        self.prefix
             .iter()
-            .flat_map(|messages| messages.iter())
+            .chain(
+                self.committed_steps
+                    .iter()
+                    .flat_map(|messages| messages.iter()),
+            )
             .chain(self.pending.iter())
     }
 

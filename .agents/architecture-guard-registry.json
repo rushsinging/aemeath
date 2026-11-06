@@ -1731,6 +1731,8 @@
         "ToolTerminalReceiptData",
         "Urgency",
         "WorkflowStateModeData",
+        "WorkflowSummaryFn",
+        "WorkflowSummarySourcePort",
         "WorkspaceSkillQueryFactory",
         "assess_guidance",
         "compact_messages_with_llm",

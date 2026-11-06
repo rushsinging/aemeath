@@ -135,3 +135,46 @@ fn merge_does_not_touch_current_node_segment() {
     assert_eq!(summary_region_len(&messages), 1);
     assert!(merge_oldest_summaries(&messages, 1).is_none());
 }
+
+// ── 窗口前缀（summaries 区）─────────────────────────────────────────
+
+#[test]
+fn window_prefix_is_placed_before_committed_and_pending() {
+    use crate::domain::{ContextMessage, ContextMessages};
+
+    let committed = vec![
+        ContextMessage::user("old-1".to_owned()),
+        ContextMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "old-2".to_owned(),
+            }],
+            metadata: None,
+        },
+    ];
+    let base = ContextMessages::from_committed_steps(
+        vec![committed.into()],
+        vec![ContextMessage::user("pending".to_owned())],
+    );
+    let prefix = vec![summary("wnd_a", 1, "done", &[]).to_message("t", 0)];
+    let with_prefix = base.with_prefix(prefix.clone());
+
+    assert_eq!(with_prefix.prefix_len(), 1);
+    assert_eq!(with_prefix.len(), 4);
+    let texts: Vec<String> = with_prefix
+        .iter()
+        .filter_map(|message| match message.content.first() {
+            Some(ContentBlock::Text { text }) => Some(text.clone()),
+            Some(ContentBlock::Reminder { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    // summaries 区在最前，其余顺序不变。
+    assert!(texts[0].contains("node: wnd_a#1"), "texts: {texts:?}");
+    assert_eq!(&texts[1..], &["old-1", "old-2", "pending"]);
+
+    // 幂等：重复设置替换而非叠加。
+    let replaced = with_prefix.with_prefix(Vec::new());
+    assert_eq!(replaced.prefix_len(), 0);
+    assert_eq!(replaced.len(), 3);
+}

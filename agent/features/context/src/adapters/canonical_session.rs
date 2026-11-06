@@ -80,6 +80,8 @@ pub struct MainContextFactory {
     tool_guidance_body: String,
     /// #2208：会话级冻结的用户 guardrails 段（composition 读取渲染后注入）。
     guardrails_body: String,
+    /// #2160 D5：节点 summary 来源（workflow 开启时注入）。
+    workflow_summaries: Option<Arc<dyn crate::ports::WorkflowSummarySourcePort>>,
 }
 
 impl MainContextFactory {
@@ -93,6 +95,7 @@ impl MainContextFactory {
             instructions_loaded: None,
             tool_guidance_body: String::new(),
             guardrails_body: String::new(),
+            workflow_summaries: None,
         }
     }
 
@@ -115,6 +118,15 @@ impl MainContextFactory {
     ) -> Self {
         self.tool_guidance_body = tool_guidance_body;
         self.guardrails_body = guardrails_body;
+        self
+    }
+
+    /// #2160 D5：注入节点 summary 来源（窗口 summaries 区）。
+    pub fn with_workflow_summaries(
+        mut self,
+        source: Arc<dyn crate::ports::WorkflowSummarySourcePort>,
+    ) -> Self {
+        self.workflow_summaries = Some(source);
         self
     }
 
@@ -179,13 +191,16 @@ impl MainContextFactory {
             Arc::clone(&self.writer),
             mutation_gate,
         );
-        ContextPorts::from_service(Arc::new(
-            crate::application::ContextApplicationService::new(
-                Arc::new(repository),
-                prompt,
-                Arc::new(crate::adapters::CommittedMemoryRetrieveAdapter::new(memory)),
-            ),
-        ))
+        let service = crate::application::ContextApplicationService::new(
+            Arc::new(repository),
+            prompt,
+            Arc::new(crate::adapters::CommittedMemoryRetrieveAdapter::new(memory)),
+        );
+        let service = match self.workflow_summaries.clone() {
+            Some(source) => service.with_workflow_summaries(source),
+            None => service,
+        };
+        ContextPorts::from_service(Arc::new(service))
     }
 }
 
@@ -1204,6 +1219,8 @@ impl SubRunContextFactory {
             // #2208：子 agent 不注入主会话的用户组件段（见 `specs/3.5-tools.md`）。
             tool_guidance_body: String::new(),
             guardrails_body: String::new(),
+            // sub run 不注入 summaries：其上下文与 main 的 summaries 区无关。
+            workflow_summaries: None,
         };
         factory.build(
             Arc::new(RwLock::new(Arc::new(session))),

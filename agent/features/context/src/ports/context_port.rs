@@ -99,6 +99,41 @@ pub trait ContextAppendPort: Send + Sync {
     ) -> Result<SessionAppendReceiptData, ContextAppendError>;
 }
 
+/// 节点 summary 来源（#2160 D5）。
+///
+/// 由 composition 实现并注入（context 不依赖 workflow crate）：返回**已完成节点**
+/// 的 summary 投影，窗口组装时置于 summaries 区（system prompt 之后、当前节点段之前）。
+/// 实现 MUST 只返回携带 `(workflow_id, node_id, attempt)` 的条目。
+pub trait WorkflowSummarySourcePort: crate::sealed::Sealed + Send + Sync {
+    fn head_summaries(&self) -> Vec<crate::domain::compact::node_summary::NodeSummaryData>;
+}
+
+/// 闭包实现：composition 读 workflow 状态后按需投影，不必让 context 依赖 workflow crate。
+pub struct WorkflowSummaryFn(
+    std::sync::Arc<
+        dyn Fn() -> Vec<crate::domain::compact::node_summary::NodeSummaryData> + Send + Sync,
+    >,
+);
+
+impl WorkflowSummaryFn {
+    pub fn new(
+        source: impl Fn() -> Vec<crate::domain::compact::node_summary::NodeSummaryData>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self(std::sync::Arc::new(source))
+    }
+}
+
+impl crate::sealed::Sealed for WorkflowSummaryFn {}
+
+impl WorkflowSummarySourcePort for WorkflowSummaryFn {
+    fn head_summaries(&self) -> Vec<crate::domain::compact::node_summary::NodeSummaryData> {
+        (self.0)()
+    }
+}
+
 /// Reminder 管线控制面（07-reminder-pipeline.md）：Run 生命周期句柄与
 /// typed 事件推送。注入决策在 build_window 内部按 policy 自动完成，
 /// Runtime 不感知 placement / dedup / 预算。
