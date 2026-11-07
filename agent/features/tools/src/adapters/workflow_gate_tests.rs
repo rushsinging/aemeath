@@ -232,3 +232,34 @@ async fn decorator_allows_activate_but_blocks_other_update_actions() {
         .await;
     assert!(matches!(complete, ToolOutcome::Failure(_)));
 }
+
+/// 回归（端到端验收发现）：Selecting 下只读轨迹检索 MUST 放行——
+/// 已完成 workflow 的结论与过程仍要能回查。
+#[test]
+fn selecting_allows_read_only_trace_tools() {
+    for tool in [
+        "workflow_query",
+        "workflow_locate_trace",
+        "workflow_fetch_trace",
+        "workflow_list",
+        "workflow_create",
+    ] {
+        let call = call(tool, serde_json::json!({}));
+        assert!(
+            evaluate(&call, workflow::SessionWorkflowMode::Selecting, &[]).is_none(),
+            "{tool} must be allowed in Selecting"
+        );
+    }
+}
+
+/// 写类步骤工具仍然被拦。
+#[test]
+fn selecting_still_blocks_step_tools() {
+    for tool in ["workflow_update_node", "workflow_replan"] {
+        let call = call(tool, serde_json::json!({}));
+        assert!(
+            evaluate(&call, workflow::SessionWorkflowMode::Selecting, &[]).is_some(),
+            "{tool} must be blocked in Selecting"
+        );
+    }
+}

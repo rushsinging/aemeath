@@ -13,8 +13,17 @@ pub(crate) const TOOL_SEARCH_INSTRUCTIONS: &str =
     "Given a tool search query from a coding agent, select the most relevant tools.";
 
 /// Selecting 状态约束下放行的 workflow 工具（#2160）。
-pub(crate) const WORKFLOW_SELECTING_ALLOWED_TOOLS: [&str; 3] =
-    ["workflow_create", "workflow_list", "workflow_query"];
+///
+/// 只读工具一律放行：`workflow_query` 读图，`workflow_locate_trace` /
+/// `workflow_fetch_trace` 读历史执行轨迹——已完成 workflow 的结论与过程仍须
+/// 可回查，Selecting 不该把只读检索挡在门外（端到端验收发现）。
+pub(crate) const WORKFLOW_SELECTING_ALLOWED_TOOLS: [&str; 5] = [
+    "workflow_create",
+    "workflow_list",
+    "workflow_query",
+    "workflow_locate_trace",
+    "workflow_fetch_trace",
+];
 /// Selecting 下只放行单一动作工具的 name（#2160）。
 pub(crate) const WORKFLOW_SELECTING_ACTION_GATED_TOOL: &str = "workflow_update";
 /// Selecting 下该工具唯一放行的 action（#2160）。
