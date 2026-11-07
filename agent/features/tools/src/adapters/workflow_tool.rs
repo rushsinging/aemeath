@@ -20,7 +20,7 @@ use crate::domain::types::workflow::{
     WorkflowListInput, WorkflowListResult, WorkflowLocateTraceInput, WorkflowLocateTraceResult,
     WorkflowNodeKindInput, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput,
     WorkflowQueryResult, WorkflowReplanInput, WorkflowReplanResult, WorkflowTraceMessageResult,
-    WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
+    WorkflowTraceSearchHitResult, WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
 };
 use crate::domain::types::ToolSchema;
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
@@ -383,6 +383,8 @@ fn attempt_state_label(state: workflow::AttemptState) -> &'static str {
 
 fn locate_result(trace: workflow::NodeAttemptTrace) -> WorkflowLocateTraceResult {
     WorkflowLocateTraceResult {
+        mode: "locate".to_owned(),
+        hits: Vec::new(),
         workflow_id: trace.workflow_id,
         node_id: trace.node_id.to_string(),
         attempt: trace.attempt,
@@ -444,8 +446,61 @@ impl TypedTool for WorkflowLocateTraceTool {
                 ));
             }
         };
+        // #2160 D5：关键词检索分支（跨 workflow，workflow_id / node_id 可留空）。
+        if let Some(keyword) = parsed
+            .keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|keyword| !keyword.is_empty())
+        {
+            let limit = parsed.limit.unwrap_or(10).clamp(1, 50) as usize;
+            let hits = match self.trace.search(workflow::TraceSearchQuery {
+                keyword: keyword.to_owned(),
+                limit,
+            }) {
+                Ok(hits) => hits,
+                Err(error) => return trace_unavailable(&error.to_string()),
+            };
+            if hits.is_empty() {
+                return trace_unavailable(&format!("no trace matched keyword '{keyword}'"));
+            }
+            let mut text = format!(
+                "workflow_locate_trace: search '{keyword}' — {} hit(s)",
+                hits.len()
+            );
+            for hit in &hits {
+                text.push_str(&format!(
+                    "\n  {}/{}#{}{}",
+                    hit.workflow_id,
+                    hit.node_id,
+                    hit.attempt,
+                    hit.conclusion
+                        .as_deref()
+                        .map(|conclusion| format!(" — {conclusion}"))
+                        .unwrap_or_default()
+                ));
+            }
+            return TypedToolResult::success(
+                text,
+                WorkflowLocateTraceResult {
+                    mode: "search".to_owned(),
+                    hits: hits
+                        .into_iter()
+                        .map(|hit| WorkflowTraceSearchHitResult {
+                            workflow_id: hit.workflow_id,
+                            node_id: hit.node_id.to_string(),
+                            attempt: hit.attempt,
+                            conclusion: hit.conclusion,
+                            spans: hit.spans as u32,
+                            score: hit.score,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+        }
         if parsed.node_id.trim().is_empty() {
-            return TypedToolResult::error("workflow_locate_trace: node_id is required");
+            return TypedToolResult::error("workflow_locate_trace: node_id or keyword is required");
         }
         let node_id = workflow::NodeId::new(&parsed.node_id);
         let trace = match parsed.attempt {

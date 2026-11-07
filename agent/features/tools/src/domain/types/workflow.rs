@@ -357,11 +357,29 @@ pub struct WorkflowFactSummaryResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowLocateTraceInput {
+    /// 精确定位模式必填；关键词检索模式可留空（跨 workflow 检索）。
     pub workflow_id: String,
-    /// 节点 id（`wnd_` 形态；不填则抛错，逼调用方精确定位）。
+    /// 节点 id（`wnd_` 形态）；关键词检索模式下可留空。
     pub node_id: String,
     /// attempt 序号；缺省取最新。
     pub attempt: Option<u32>,
+    /// 关键词检索（#2160 D5）：在结论与产物路径上跨 workflow 匹配。
+    /// 提供时走检索分支，`workflow_id` / `node_id` 可留空。
+    pub keyword: Option<String>,
+    /// 检索返回上限，缺省 10。
+    pub limit: Option<u32>,
+}
+
+/// 跨 workflow 检索的命中项（只含元数据与分数）。
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowTraceSearchHitResult {
+    pub workflow_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub conclusion: Option<String>,
+    pub spans: u32,
+    pub score: f32,
 }
 
 /// 轨迹里的一个 Step 区间。
@@ -375,9 +393,13 @@ pub struct WorkflowTraceStepSpan {
 }
 
 /// `workflow_locate_trace` 结果：只返回元数据，**不含任何正文**。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowLocateTraceResult {
+    /// locate / search
+    pub mode: String,
+    /// 检索命中的节点段（locate 模式为空）。
+    pub hits: Vec<WorkflowTraceSearchHitResult>,
     pub workflow_id: String,
     pub node_id: String,
     pub attempt: u32,

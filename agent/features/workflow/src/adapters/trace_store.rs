@@ -127,6 +127,46 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
         Ok(self.attempts(workflow_id, node_id)?.pop())
     }
 
+    fn search(
+        &self,
+        query: crate::ports::TraceSearchQuery,
+    ) -> Result<Vec<crate::ports::TraceSearchHit>, TraceError> {
+        let keyword = query.keyword.trim().to_lowercase();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let grams = keyword_grams(&keyword);
+        let mut hits: Vec<crate::ports::TraceSearchHit> = Vec::new();
+        for trace in self.all_attempts()? {
+            let haystack = format!(
+                "{}\n{}",
+                trace.conclusion.clone().unwrap_or_default(),
+                trace.artifact_paths.join("\n")
+            )
+            .to_lowercase();
+            let score = coverage(&grams, &haystack);
+            if score <= 0.0 {
+                continue;
+            }
+            hits.push(crate::ports::TraceSearchHit {
+                workflow_id: trace.workflow_id,
+                node_id: trace.node_id,
+                attempt: trace.attempt,
+                conclusion: trace.conclusion,
+                spans: trace.spans.len(),
+                score,
+            });
+        }
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .partial_cmp(&left.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(query.limit);
+        Ok(hits)
+    }
+
     fn nodes_for_step(&self, step_id: &str) -> Result<Vec<StepOwner>, TraceError> {
         let dir = self.trace_dir();
         if !dir.exists() {
@@ -192,3 +232,59 @@ pub fn span_added(
 #[cfg(test)]
 #[path = "trace_store_tests.rs"]
 mod tests;
+
+/// 关键词切分：ASCII 词 + CJK **字符 bigram**。
+///
+/// 纯中文句子在词法切分下只是单个 token，跨语言检索会全量漏检（见
+/// reflect 相似度的同款教训），因此 CJK 段一律用字符 bigram。
+fn keyword_grams(keyword: &str) -> Vec<String> {
+    let mut grams = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    let flush_ascii = |ascii: &mut String, grams: &mut Vec<String>| {
+        if !ascii.is_empty() {
+            grams.push(ascii.clone());
+            ascii.clear();
+        }
+    };
+    let flush_cjk = |cjk: &mut Vec<char>, grams: &mut Vec<String>| {
+        if cjk.len() == 1 {
+            grams.push(cjk[0].to_string());
+        } else {
+            for pair in cjk.windows(2) {
+                grams.push(pair.iter().collect());
+            }
+        }
+        cjk.clear();
+    };
+    for ch in keyword.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut grams);
+            ascii.push(ch);
+        } else if ch.is_ascii() || ch.is_whitespace() {
+            // 标点 / 空白都是分隔符：两侧词与 CJK 段各自收口。
+            flush_ascii(&mut ascii, &mut grams);
+            flush_cjk(&mut cjk, &mut grams);
+        } else {
+            flush_ascii(&mut ascii, &mut grams);
+            cjk.push(ch);
+        }
+    }
+    flush_ascii(&mut ascii, &mut grams);
+    flush_cjk(&mut cjk, &mut grams);
+    grams.sort();
+    grams.dedup();
+    grams
+}
+
+/// 命中率：关键词 gram 覆盖比例（0.0–1.0）。
+fn coverage(grams: &[String], haystack: &str) -> f32 {
+    if grams.is_empty() || haystack.is_empty() {
+        return 0.0;
+    }
+    let hit = grams
+        .iter()
+        .filter(|gram| haystack.contains(gram.as_str()))
+        .count();
+    hit as f32 / grams.len() as f32
+}

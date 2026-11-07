@@ -124,6 +124,26 @@ pub struct CompletedNodeSummary {
     pub evidence_ptrs: Vec<String>,
 }
 
+/// 跨 workflow 检索请求（#2160 D5 最后一条）：在轨迹索引上按关键词找节点段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceSearchQuery {
+    pub keyword: String,
+    /// 最多返回条数（实现按分数降序截断）。
+    pub limit: usize,
+}
+
+/// 检索命中：节点段元数据（**不含正文**）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceSearchHit {
+    pub workflow_id: String,
+    pub node_id: crate::domain::NodeId,
+    pub attempt: u32,
+    pub conclusion: Option<String>,
+    pub spans: usize,
+    /// 0.0–1.0 的相关度（关键词覆盖率）。
+    pub score: f32,
+}
+
 /// 节点工作索引端口（#2160 §15.9）。
 ///
 /// 写入 **fail-open**：调用方必须容忍失败（记 warn，不阻断 Run）；索引不是真相源。
@@ -148,6 +168,13 @@ pub trait WorkflowTracePort: Send + Sync {
 
     /// 反向：某 step 属于哪些节点 attempt。
     fn nodes_for_step(&self, step_id: &str) -> Result<Vec<StepOwner>, TraceError>;
+
+    /// 跨 workflow 检索（#2160 D5）：按关键词在结论 / 产物路径上匹配。
+    ///
+    /// 只返回元数据与分数，正文仍走 `workflow_fetch_trace`。
+    fn search(&self, _query: TraceSearchQuery) -> Result<Vec<TraceSearchHit>, TraceError> {
+        Ok(Vec::new())
+    }
 }
 
 /// `workflow_fetch_trace` 的读取请求（#2160 §15.9）。

@@ -692,3 +692,60 @@ async fn workflow_fetch_trace_surfaces_cleaned_content() {
         result.text
     );
 }
+
+/// locate trace：keyword 走跨 workflow 检索分支（返回 hits，非单节点）。
+#[tokio::test]
+async fn workflow_locate_trace_searches_by_keyword() {
+    use workflow::WorkflowTracePort as _;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    for (workflow_id, node, conclusion) in [
+        ("wf_1", nid("a"), "修复登录超时"),
+        ("wf_2", nid("b"), "重构存储层"),
+    ] {
+        store
+            .record(workflow::TraceEvent::SegmentOpened {
+                workflow_id: workflow_id.to_owned(),
+                node_id: node.clone(),
+                attempt: 1,
+                run_id: None,
+                at: "t0".to_owned(),
+                project_dir: None,
+            })
+            .expect("open");
+        store
+            .record(workflow::TraceEvent::AttemptClosed {
+                workflow_id: workflow_id.to_owned(),
+                node_id: node,
+                attempt: 1,
+                state: workflow::AttemptState::Completed,
+                at: "t1".to_owned(),
+                conclusion: Some(conclusion.to_owned()),
+                artifact_paths: Vec::new(),
+            })
+            .expect("close");
+    }
+    let tool = WorkflowLocateTraceTool { trace: store };
+    let result = tool.call(json!({ "keyword": "登录" }), &context()).await;
+    assert!(!result.is_error, "search must succeed: {}", result.text);
+    let data = result.data.expect("typed data");
+    assert_eq!(data.mode, "search");
+    assert_eq!(data.hits.len(), 1);
+    assert_eq!(data.hits[0].workflow_id, "wf_1");
+    assert_eq!(data.hits[0].conclusion.as_deref(), Some("修复登录超时"));
+}
+
+/// locate trace：keyword 无命中时明确报错，不返回空成功。
+#[tokio::test]
+async fn workflow_locate_trace_reports_empty_search() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    let tool = WorkflowLocateTraceTool { trace: store };
+    let result = tool.call(json!({ "keyword": "nope" }), &context()).await;
+    assert!(result.is_error, "empty search must be an error");
+    assert!(
+        result.text.contains("no trace matched"),
+        "text: {}",
+        result.text
+    );
+}

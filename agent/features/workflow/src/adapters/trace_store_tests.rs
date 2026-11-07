@@ -111,3 +111,116 @@ fn corrupt_line_is_skipped() {
     let latest = store.latest("wfl_1", &node).expect("latest").expect("some");
     assert_eq!(latest.state, crate::domain::AttemptState::Failed);
 }
+
+// ── 跨 workflow 检索（#2160 D5）──────────────────────────────────────
+
+fn closed_trace(
+    store: &FileWorkflowTraceStore,
+    workflow_id: &str,
+    node: &NodeId,
+    conclusion: &str,
+    artifacts: Vec<String>,
+) {
+    store
+        .record(TraceEvent::SegmentOpened {
+            workflow_id: workflow_id.to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            run_id: None,
+            at: "t0".to_owned(),
+            project_dir: None,
+        })
+        .expect("open");
+    store
+        .record(TraceEvent::AttemptClosed {
+            workflow_id: workflow_id.to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            state: crate::domain::AttemptState::Completed,
+            at: "t1".to_owned(),
+            conclusion: Some(conclusion.to_owned()),
+            artifact_paths: artifacts,
+        })
+        .expect("close");
+}
+
+#[test]
+fn search_matches_conclusion_across_workflows() {
+    let (_dir, store) = store();
+    closed_trace(
+        &store,
+        "wfl_1",
+        &NodeId::new("n1"),
+        "修复登录超时",
+        Vec::new(),
+    );
+    closed_trace(
+        &store,
+        "wfl_2",
+        &NodeId::new("n2"),
+        "重构存储层",
+        Vec::new(),
+    );
+
+    let hits = store
+        .search(crate::ports::TraceSearchQuery {
+            keyword: "登录".to_owned(),
+            limit: 10,
+        })
+        .expect("search");
+    assert_eq!(hits.len(), 1, "hits: {hits:?}");
+    assert_eq!(hits[0].workflow_id, "wfl_1");
+    assert_eq!(hits[0].conclusion.as_deref(), Some("修复登录超时"));
+    assert!((hits[0].score - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn search_matches_artifact_paths_and_respects_limit() {
+    let (_dir, store) = store();
+    closed_trace(
+        &store,
+        "wfl_1",
+        &NodeId::new("n1"),
+        "done",
+        vec!["src/auth/login.rs".to_owned()],
+    );
+    closed_trace(
+        &store,
+        "wfl_2",
+        &NodeId::new("n2"),
+        "done",
+        vec!["src/auth/session.rs".to_owned()],
+    );
+
+    let hits = store
+        .search(crate::ports::TraceSearchQuery {
+            keyword: "auth".to_owned(),
+            limit: 1,
+        })
+        .expect("search");
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn empty_keyword_returns_nothing() {
+    let (_dir, store) = store();
+    closed_trace(&store, "wfl_1", &NodeId::new("n1"), "anything", Vec::new());
+    assert!(store
+        .search(crate::ports::TraceSearchQuery {
+            keyword: "   ".to_owned(),
+            limit: 10,
+        })
+        .expect("search")
+        .is_empty());
+}
+
+#[test]
+fn cjk_keywords_use_character_bigrams() {
+    // 纯中文句子在词法 tokenize 下只是单 token，必须靠字符 bigram 才不漏检。
+    let grams = keyword_grams("登录超时");
+    assert!(grams.contains(&"登录".to_owned()), "grams: {grams:?}");
+    assert!(grams.contains(&"录超".to_owned()), "grams: {grams:?}");
+    assert!(grams.contains(&"超时".to_owned()), "grams: {grams:?}");
+    assert_eq!(coverage(&grams, "修复登录超时问题"), 1.0);
+    assert!(coverage(&grams, "无关内容") < 1.0);
+}

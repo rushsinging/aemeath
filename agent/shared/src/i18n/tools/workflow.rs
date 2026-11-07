@@ -51,8 +51,8 @@ pub fn workflow_replan(lang: &str) -> &'static str {
 /// `workflow_locate_trace` description。
 pub fn workflow_locate_trace(lang: &str) -> &'static str {
     match lang {
-        "zh" => "按 Workflow 与节点定位该节点某次 attempt 的执行轨迹：起止时间、归属的 RunStep 区间（session/run/step）、派生的 sub run、产物路径与结论引用。只返回元数据，不返回任何正文；取原文请用 workflow_fetch_trace。只读。",
-        _ => "Locate one attempt's execution trace for a Workflow node: time range, the RunStep spans it covers (session/run/step), derived sub runs, artifact paths, and the conclusion reference. Returns metadata only, never message bodies; use workflow_fetch_trace to read the original text. Read-only.",
+        "zh" => "定位执行轨迹，两种模式：①按 workflow_id + node_id（可选 attempt）取单节点某次 attempt 的轨迹——起止时间、归属 RunStep 区间（session/run/step）、派生 sub run、产物路径与结论引用；②只给 keyword 时跨 workflow 检索（在结论与产物路径上匹配，返回命中列表）。只返回元数据，不返回正文；取原文请用 workflow_fetch_trace。只读。",
+        _ => "Locate an execution trace in two modes: (1) by workflow_id + node_id (optional attempt) for one node attempt — time range, RunStep spans (session/run/step), derived sub runs, artifact paths and the conclusion reference; (2) with keyword only, search across workflows on conclusions and artifact paths and return the hit list. Returns metadata only, never message bodies; use workflow_fetch_trace to read the original text. Read-only.",
     }
 }
 
