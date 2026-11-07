@@ -42,3 +42,22 @@ fn workflow_main_profile_has_no_exit_channel() {
         "workflow main profile must not expand back to All"
     );
 }
+
+/// #2165 D3 回归：main 被收窄为 workflow 白名单后，sub profile 仍 MUST 保留
+/// 写与执行能力（sub 是执行层），不得因 main 禁写而 panic 或失去 Write|Execute。
+#[test]
+fn sub_profile_keeps_write_and_execute_under_workflow_main_profile() {
+    use crate::adapters::registry::{profile_for, BuiltinRegistryScope};
+
+    let main_profile = ToolProfile::baseline(main_workflow_capabilities());
+    let sub = profile_for(BuiltinRegistryScope::SubAgent, &main_profile);
+    let caps = sub.allowed_capabilities();
+    assert!(caps.contains(ToolCapabilities::Write), "sub 必须能写");
+    assert!(caps.contains(ToolCapabilities::Execute), "sub 必须能执行");
+    assert!(caps.contains(ToolCapabilities::Read));
+    assert!(caps.contains(ToolCapabilities::NetworkAccess));
+    // main 侧仍然是禁写的。
+    assert!(!main_profile
+        .allowed_capabilities()
+        .contains(ToolCapabilities::Write));
+}

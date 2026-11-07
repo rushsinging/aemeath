@@ -44,8 +44,14 @@ pub(crate) fn profile_for(scope: BuiltinRegistryScope, main_parent: &ToolProfile
 
     match scope {
         BuiltinRegistryScope::Main => *main_parent,
-        BuiltinRegistryScope::SubAgent => ToolProfile::derive_restricted(main_parent, requested)
-            .expect("built-in child profiles must only restrict the main profile"),
+        // #2165 D3：sub run 是执行层，MUST 保留写与执行能力——main 在 workflow
+        // 模式下被收窄（禁写）不代表 sub 也禁写。因此 sub profile 从**全量能力**
+        // 派生（仍只能拿到 requested 声明的位），不从被收窄的 main 派生；否则
+        // derive_restricted 会把 sub 的 Write|Execute 判成扩权并 panic。
+        BuiltinRegistryScope::SubAgent => {
+            ToolProfile::derive_restricted(&ToolProfile::baseline(Caps::all()), requested)
+                .expect("sub profile is derived from full capabilities, so it never expands")
+        }
     }
 }
 
