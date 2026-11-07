@@ -358,9 +358,9 @@ pub struct WorkflowFactSummaryResult {
 #[serde(default)]
 pub struct WorkflowLocateTraceInput {
     /// 精确定位模式必填；关键词检索模式可留空（跨 workflow 检索）。
-    pub workflow_id: String,
+    pub workflow_id: Option<String>,
     /// 节点 id（`wnd_` 形态）；关键词检索模式下可留空。
-    pub node_id: String,
+    pub node_id: Option<String>,
     /// attempt 序号；缺省取最新。
     pub attempt: Option<u32>,
     /// 关键词检索（#2160 D5）：在结论与产物路径上跨 workflow 匹配。

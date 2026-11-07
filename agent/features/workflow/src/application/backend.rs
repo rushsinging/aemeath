@@ -315,14 +315,31 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             .find(|entry| entry.node_id == result.node_id)
             .map(|entry| entry.attempt)
             .unwrap_or(1);
+        let workflow_id_for_trace = workflow_id.clone();
         let trace_state = match result.node_status {
             NodeStatus::Completed => Some(crate::domain::AttemptState::Completed),
             NodeStatus::Failed => Some(crate::domain::AttemptState::Failed),
             _ => None,
         };
+        for activated in &result.activated_node_ids {
+            let attempt = snapshot
+                .node_entries
+                .iter()
+                .find(|entry| &entry.node_id == activated)
+                .map(|entry| entry.attempt)
+                .unwrap_or(1);
+            self.record_trace(crate::domain::TraceEvent::SegmentOpened {
+                workflow_id: workflow_id_for_trace.clone(),
+                node_id: activated.clone(),
+                attempt,
+                run_id: None,
+                at: (self.clock)(),
+                project_dir: None,
+            });
+        }
         if let Some(state) = trace_state {
             self.record_trace(crate::domain::TraceEvent::AttemptClosed {
-                workflow_id,
+                workflow_id: workflow_id_for_trace.clone(),
                 node_id: result.node_id.clone(),
                 attempt,
                 state,

@@ -295,3 +295,67 @@ async fn advancing_attempt_updates_serving_node() {
     // 重派不改节点状态（仍 Active），不触发 replan。
     assert_eq!(store.serving_node().expect("serving").node_id, nid("root"));
 }
+
+/// 回归（端到端验收发现）：草稿写入后 MUST NOT 立刻递增 attempt——
+/// 否则 AttemptClosed 会落到一个从未 SegmentOpened 的孤儿 attempt。
+#[tokio::test]
+async fn draft_write_does_not_advance_attempt() {
+    use crate::ports::{WorkflowDraftSink, WorkflowStateProbe};
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create");
+    store
+        .write_draft("wf_1", &nid("root"), "draft")
+        .expect("write draft");
+    assert_eq!(store.serving_node().expect("serving").attempt, 1);
+}
+
+/// 激活新节点时才开新 attempt，并写入配套的 SegmentOpened。
+#[tokio::test]
+async fn activating_node_opens_new_attempt_with_segment() {
+    use crate::adapters::FileWorkflowTraceStore;
+    use crate::domain::tool_data::NodeAction;
+    use crate::ports::WorkflowTracePort;
+
+    let dir = tempfile::tempdir().expect("temp root");
+    let trace = Arc::new(FileWorkflowTraceStore::new(dir.path()));
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_trace(trace.clone());
+    backend.create(minimal_spec()).await.expect("create");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            conclusion: "done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("complete");
+
+    // root 收口段：attempt 1 有 opened + closed。
+    let root = trace
+        .latest("wf_1", &nid("root"))
+        .expect("latest")
+        .expect("some");
+    assert_eq!(root.attempt, 1);
+    assert_eq!(root.state, crate::domain::AttemptState::Completed);
+    // 每个 attempt 都必须有对应 SegmentOpened（不出现孤儿 closed）。
+    for attempt in trace.attempts("wf_1", &nid("root")).expect("attempts") {
+        assert!(
+            !attempt.opened_at.is_empty(),
+            "attempt {} missing segment_opened",
+            attempt.attempt
+        );
+    }
+}

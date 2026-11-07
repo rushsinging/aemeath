@@ -738,15 +738,8 @@ fn write_workflow_draft(
             serving.workflow_id,
             serving.node_id
         );
-        return;
     }
-    // 本次派发收口 → 下次派发是新 attempt（D4；不触发 replan）。
-    if let Err(error) = sink.advance_attempt(&serving.workflow_id, &serving.node_id) {
-        log::warn!(
-            target: crate::LOG_TARGET,
-            "workflow_attempt_advance_failed workflow_id={} node_id={} error={error}",
-            serving.workflow_id,
-            serving.node_id
-        );
-    }
+    // attempt 递增**不在这里**做：收口属于当前 attempt，递增必须发生在新派发
+    // 开始（并由 backend 同时补 SegmentOpened），否则会出现
+    // 「attempt_closed(N+1) 但无 segment_opened(N+1)」的孤儿段。
 }

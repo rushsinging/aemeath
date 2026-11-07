@@ -499,24 +499,35 @@ impl TypedTool for WorkflowLocateTraceTool {
                 },
             );
         }
-        if parsed.node_id.trim().is_empty() {
+        let node_id_raw = parsed.node_id.as_deref().unwrap_or("").trim().to_owned();
+        if node_id_raw.is_empty() {
             return TypedToolResult::error("workflow_locate_trace: node_id or keyword is required");
         }
-        let node_id = workflow::NodeId::new(&parsed.node_id);
+        let workflow_id_raw = parsed
+            .workflow_id
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if workflow_id_raw.is_empty() {
+            return TypedToolResult::error(
+                "workflow_locate_trace: workflow_id is required when node_id is given",
+            );
+        }
+        let node_id = workflow::NodeId::new(&node_id_raw);
         let trace = match parsed.attempt {
-            Some(attempt) => match self.trace.attempts(&parsed.workflow_id, &node_id) {
+            Some(attempt) => match self.trace.attempts(&workflow_id_raw, &node_id) {
                 Ok(attempts) => attempts.into_iter().find(|item| item.attempt == attempt),
                 Err(error) => return trace_unavailable(&error.to_string()),
             },
-            None => match self.trace.latest(&parsed.workflow_id, &node_id) {
+            None => match self.trace.latest(&workflow_id_raw, &node_id) {
                 Ok(latest) => latest,
                 Err(error) => return trace_unavailable(&error.to_string()),
             },
         };
         let Some(trace) = trace else {
             return trace_unavailable(&format!(
-                "no attempt recorded for {} in {}",
-                parsed.node_id, parsed.workflow_id
+                "no attempt recorded for {node_id_raw} in {workflow_id_raw}"
             ));
         };
         let mut text = format!(
