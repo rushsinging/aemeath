@@ -39,8 +39,8 @@ fn describe_when_cwd_gone_and_not_found_returns_attribution() {
         "文案必须给出可能原因，实际: {message}"
     );
     assert!(
-        message.contains("建议"),
-        "文案必须给出建议动作，实际: {message}"
+        message.contains("恢复方式") && message.contains("mkdir -p") && message.contains("cd "),
+        "文案必须给出可执行恢复指引（Bash 可用、mkdir/cd 自愈），实际: {message}"
     );
 }
 

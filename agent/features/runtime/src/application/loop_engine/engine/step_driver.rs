@@ -348,6 +348,22 @@ pub(super) async fn execute_step_with_scope(
                 }
                 StopHookDecision::Block(ref block) => {
                     let block_result = run.record_stop_hook_block();
+                    // cwd-gone（工作目录被删）是环境失效而非任务失败：reason 已含
+                    // 可执行恢复指引（Bash 解绑 cwd 仍可用，mkdir/cd 可自愈）。
+                    // 给一次修复机会让 LLM 用 Bash 恢复；第二次仍失败立即终止，
+                    // NEVER 走通用 max_stop_hook_blocks 重试放大故障。
+                    if cwd_gone_repair_window_exhausted(&block.reason, run.stop_hook_block_count())
+                    {
+                        fail_run(
+                            run,
+                            execution,
+                            port,
+                            "工作目录缺失：已提供恢复指引并给予一次修复机会，但仍未恢复。请重建该工作目录，或在有效目录重启会话"
+                                .to_string(),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                     log::info!(
                         target: crate::LOG_TARGET,
                         "[stop_hook] blocked: reason={:?} count={}",
@@ -743,4 +759,51 @@ pub(super) async fn execute_step_with_scope(
         }
     }
     Ok(())
+}
+
+/// cwd-gone（工作目录被删）的 Stop Hook 阻断策略：第一次给修复机会（Bash
+/// 解绑 cwd 仍可用，reason 已含 mkdir/cd 恢复指引），第二次直接终止。
+/// 其它阻断一律走通用 max_stop_hook_blocks 重试。
+pub(super) fn cwd_gone_repair_window_exhausted(
+    reason: &crate::application::hook::outcome_mapper::RuntimeHookReason,
+    block_count: usize,
+) -> bool {
+    let cwd_gone = matches!(
+        reason,
+        crate::application::hook::outcome_mapper::RuntimeHookReason::StopHookExecutionFailed { error }
+            if utils::is_cwd_gone_message(error)
+    );
+    cwd_gone && block_count >= 2
+}
+
+#[cfg(test)]
+mod cwd_gone_repair_window_tests {
+    use super::cwd_gone_repair_window_exhausted;
+    use crate::application::hook::outcome_mapper::RuntimeHookReason;
+
+    fn cwd_gone_reason() -> RuntimeHookReason {
+        RuntimeHookReason::StopHookExecutionFailed {
+            error: "工作目录已不存在：/tmp/removed——hook 命令不可用。".to_string(),
+        }
+    }
+
+    #[test]
+    fn first_cwd_gone_block_grants_repair_chance() {
+        assert!(!cwd_gone_repair_window_exhausted(&cwd_gone_reason(), 1));
+    }
+
+    #[test]
+    fn second_cwd_gone_block_terminates_without_generic_retry() {
+        assert!(cwd_gone_repair_window_exhausted(&cwd_gone_reason(), 2));
+        assert!(cwd_gone_repair_window_exhausted(&cwd_gone_reason(), 3));
+    }
+
+    #[test]
+    fn non_environment_block_keeps_generic_retry_policy() {
+        let reason = RuntimeHookReason::StopHookExecutionFailed {
+            error: "hook 脚本自身失败：exit 1".to_string(),
+        };
+        assert!(!cwd_gone_repair_window_exhausted(&reason, 2));
+        assert!(!cwd_gone_repair_window_exhausted(&reason, 15));
+    }
 }

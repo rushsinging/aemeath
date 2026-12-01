@@ -816,7 +816,7 @@ fn bash_tool_timeout_max_lives_in_schema_and_both_description_channels_agree() {
 }
 
 #[tokio::test]
-async fn bash_when_workspace_deleted_returns_cwd_attribution() {
+async fn bash_when_workspace_deleted_still_executes_with_recovery_guidance() {
     let workspace = tempdir().unwrap();
     let root = workspace.path().to_path_buf();
     let ctx = crate::domain::fakes::TestToolExecutionContextBuilder::new(root.clone())
@@ -829,20 +829,53 @@ async fn bash_when_workspace_deleted_returns_cwd_attribution() {
 
     let result = tool.call(json!({ "command": "true" }), &ctx).await;
 
+    // 目录失效不再是 Bash 的执行前提：解绑 cwd 启动 shell，让 cd/mkdir 可自愈。
     assert!(
-        result.is_error,
-        "工作目录缺失时 Bash 必须失败：{}",
+        !result.is_error,
+        "工作目录缺失不得阻断 Bash 执行：{}",
         result.text
     );
     assert!(
-        result.text.contains("工作目录已不存在"),
-        "错误必须包含 cwd 归因，实际：{}",
+        result.text.contains("已失效"),
+        "结果必须标注原工作目录失效：{}",
         result.text
     );
     assert!(
         result.text.contains(&root.display().to_string()),
-        "错误必须包含缺失路径，实际：{}",
+        "结果必须包含失效路径：{}",
         result.text
+    );
+    assert!(
+        result.text.contains("mkdir -p") && result.text.contains("cd "),
+        "结果必须给出可执行恢复指引：{}",
+        result.text
+    );
+}
+
+#[tokio::test]
+async fn bash_after_workspace_deleted_cd_recovers_path_base() {
+    let workspace = tempdir().unwrap();
+    let elsewhere = tempdir().unwrap();
+    let ctx =
+        crate::domain::fakes::TestToolExecutionContextBuilder::new(workspace.path().to_path_buf())
+            .allow_all(true)
+            .build();
+    let tool = bash_tool(&ctx);
+
+    drop(workspace);
+
+    let result = tool
+        .call(
+            json!({ "command": format!("cd {}", elsewhere.path().display()) }),
+            &ctx,
+        )
+        .await;
+
+    assert!(!result.is_error, "cd 自救必须可用：{}", result.text);
+    assert_eq!(
+        ctx.workspace_read().current_path_base(),
+        elsewhere.path().canonicalize().unwrap(),
+        "cd 后 path_base 必须恢复到有效目录"
     );
 }
 
