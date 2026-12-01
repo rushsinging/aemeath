@@ -46,7 +46,7 @@ fn placeholder_tool_results(messages: &mut [Message]) {
 /// Compact 进度回调 trait 的域定义见 `crate::domain::compact::CompactProgressFn`
 /// （#1500 上移，adapter 层不再重复定义）。
 /// 发出进度回调的辅助函数（`progress` 为 `None` 时 no-op）。
-fn emit_progress(progress: Option<&dyn CompactProgressFn>, stage: CompactStageData) {
+pub(crate) fn emit_progress(progress: Option<&dyn CompactProgressFn>, stage: CompactStageData) {
     if let Some(progress) = progress {
         progress.emit(stage, CompactWorkData::Indeterminate);
     }
