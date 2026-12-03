@@ -71,6 +71,25 @@ fn adjudication_prompt_and_parser_use_structured_contract() {
 }
 
 #[test]
+fn removes_empty_parent_rule_after_nested_duplicate_cleanup() {
+    let body =
+        "# Title\n\n1. 指令等级\n   - NEVER：禁止\n   - MUST：必须\n2. 下一条\n   - 保留内容\n";
+    let output = remove_rule_lines(body, vec![2, 3]);
+    assert!(!output.contains("1. 指令等级"));
+    assert!(output.contains("2. 下一条"));
+    assert!(output.contains("保留内容"));
+}
+
+#[test]
+fn keeps_independent_numbered_rules_when_parent_nested_items_are_removed() {
+    let body = "1. 父规则\n   - 删除子项\n2. 独立规则一\n3. 独立规则二\n";
+    let output = remove_rule_lines(body, vec![1]);
+    assert!(!output.contains("父规则"));
+    assert!(output.contains("2. 独立规则一"));
+    assert!(output.contains("3. 独立规则二"));
+}
+
+#[test]
 fn removes_only_requested_rule_lines_and_preserves_other_lines() {
     let body = "# Title\n- keep\n- remove\n- other\n";
     let output = remove_rule_lines(body, vec![2]);
