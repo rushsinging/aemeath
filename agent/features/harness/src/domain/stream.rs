@@ -5,7 +5,7 @@
 //! run_id 集合（NEVER 依赖 mtime 可比性——session 更新只新增 run，
 //! 条目不漂移、不漏读、不冗余）。
 
-use crate::constants::{CHECKPOINT_FILE_NAME, COMPLETE_SESSION_RETENTION, ERROR_DOMAIN};
+use crate::constants::{CHECKPOINT_FILE_NAME, ERROR_DOMAIN};
 use crate::domain::errors::HarnessError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -77,38 +77,19 @@ pub fn save_stream_state(
     Ok(())
 }
 
-/// 清理：盘上消失即时删；完整条目保最近 N 条（按 key 降序保留新者）。
+/// 清理：只删除盘上已消失的 session。活跃 session 的 processed_run_ids
+/// 必须完整保留，否则下一轮会把旧 run 当新证据重复处理。
 pub fn prune_stream_state(
     state: &EvidenceStreamState,
     live_session_keys: &std::collections::BTreeSet<String>,
 ) -> EvidenceStreamState {
-    let mut pruned = BTreeMap::new();
-    let mut complete_keys: Vec<(&String, &SessionProgress)> = state
+    let sessions = state
         .sessions
         .iter()
-        .filter(|(_, progress)| progress.session_complete)
+        .filter(|(key, _)| live_session_keys.contains(*key))
+        .map(|(key, progress)| (key.clone(), progress.clone()))
         .collect();
-    // 按源 session 更新时间升序，时间相同再用 key 稳定排序；保留最新 N 条。
-    complete_keys.sort_by_key(|(key, progress)| (progress.source_updated_at_secs, *key));
-    let complete_keep: std::collections::BTreeSet<&String> =
-        if complete_keys.len() > COMPLETE_SESSION_RETENTION {
-            complete_keys[complete_keys.len() - COMPLETE_SESSION_RETENTION..]
-                .iter()
-                .map(|(key, _)| *key)
-                .collect()
-        } else {
-            complete_keys.iter().map(|(key, _)| *key).collect()
-        };
-    for (key, progress) in &state.sessions {
-        if !live_session_keys.contains(key) {
-            continue; // 盘上已消失
-        }
-        if progress.session_complete && !complete_keep.contains(&key) {
-            continue; // 完整但超保留上限
-        }
-        pruned.insert(key.clone(), progress.clone());
-    }
-    EvidenceStreamState { sessions: pruned }
+    EvidenceStreamState { sessions }
 }
 
 /// session 流条目（调度序原料；mtime 只定顺序 NEVER 承担游标语义）。

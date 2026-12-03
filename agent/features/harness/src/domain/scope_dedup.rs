@@ -257,19 +257,49 @@ pub(crate) fn parse_global_rule_moves(
 }
 
 /// 删除指定行号并保留原有换行形态；NEVER 按字符硬截断。
+/// 嵌套规则删除后，如果父编号规则已经没有任何正文，也一并删除该空规则，
+/// 避免留下 `1. 标题` 后紧跟 `3. 下一条` 的残缺结构。
 pub(crate) fn remove_rule_lines(body: &str, mut lines: Vec<usize>) -> String {
     lines.sort_unstable();
     lines.dedup();
-    let mut line_set = lines.into_iter().peekable();
-    let mut output = String::with_capacity(body.len());
-    for (index, line) in body.split_inclusive('\n').enumerate() {
-        if line_set.peek().is_some_and(|remove| *remove == index) {
-            line_set.next();
+    let removed = lines.into_iter().collect::<std::collections::BTreeSet<_>>();
+    let original = body.split_inclusive('\n').collect::<Vec<_>>();
+    let mut empty_parents = std::collections::BTreeSet::new();
+    for (index, line) in original.iter().enumerate() {
+        if removed.contains(&index) || !is_numbered_rule(line) {
             continue;
         }
-        output.push_str(line);
+        let mut next = index + 1;
+        while next < original.len()
+            && !is_numbered_rule(original[next])
+            && !original[next].trim_start().starts_with('#')
+        {
+            next += 1;
+        }
+        let removed_nested = (index + 1..next)
+            .any(|child| removed.contains(&child) && !original[child].trim().is_empty());
+        let remaining_nested = (index + 1..next)
+            .any(|child| !removed.contains(&child) && !original[child].trim().is_empty());
+        if removed_nested && !remaining_nested {
+            empty_parents.insert(index);
+        }
+    }
+    let mut output = String::with_capacity(body.len());
+    for (index, line) in original.into_iter().enumerate() {
+        if !removed.contains(&index) && !empty_parents.contains(&index) {
+            output.push_str(line);
+        }
     }
     output
+}
+
+fn is_numbered_rule(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    digits > 0
+        && trimmed
+            .get(digits..)
+            .is_some_and(|rest| rest.starts_with(". "))
 }
 
 /// 按 scope 分组后的组件正文快照。
