@@ -641,7 +641,35 @@ fn candidate_selection_skips_secret_trace_instead_of_blocking_creation() {
     let selected = crate::domain::skill_synthesis::select_skill_candidates(&traces, 3);
     assert_eq!(selected.len(), 1);
     assert_eq!(
-        selected[0].actions[0].command.as_deref(),
+        selected[0].trace.actions[0].command.as_deref(),
         Some("修改 src/lib.rs")
     );
+}
+
+#[tokio::test]
+async fn one_off_trace_cannot_create_skill() {
+    let task = trace("cargo test");
+    let traces = [task.clone()];
+    let candidates = crate::domain::skill_synthesis::select_skill_candidates(&traces, 3);
+    assert_eq!(candidates.len(), 1);
+    assert!(!candidates[0].allow_create);
+    let mut registry = crate::domain::test_support::FakeRegistry::with_entries(Vec::new());
+    let llm = ScriptedLlm::new([]);
+    let adoption = crate::domain::skill_synthesis::synthesize_skill_from_trace_with_options(
+        &mut registry,
+        &llm,
+        candidates[0].trace,
+        &mut Vec::new(),
+        crate::domain::skill_synthesis::SkillSynthesisOptions {
+            dry_run: false,
+            recorder: None,
+            version_store: None,
+            cycle_id: "cycle-one-off",
+            allow_create: candidates[0].allow_create,
+        },
+    )
+    .await
+    .expect("one-off");
+    assert!(adoption.is_none());
+    assert!(registry.writes.is_empty());
 }

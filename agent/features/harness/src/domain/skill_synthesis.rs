@@ -339,6 +339,27 @@ fn resolve_evidence_refs(
     Ok(resolved)
 }
 
+pub(crate) struct SkillSynthesisOptions<'a> {
+    pub(crate) dry_run: bool,
+    pub(crate) recorder: Option<&'a crate::domain::events::RsiEventRecorder>,
+    pub(crate) version_store: Option<&'a ComponentVersionStore>,
+    pub(crate) cycle_id: &'a str,
+    pub(crate) allow_create: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SkillCandidate<'a> {
+    pub trace: &'a TaskTrace,
+    pub allow_create: bool,
+}
+
+fn has_repeated_task(trace: &TaskTrace, traces: &[TaskTrace]) -> bool {
+    traces.iter().any(|other| {
+        other.run_id != trace.run_id
+            && share::memory::dedup::jaccard_similarity(&trace.user_goal, &other.user_goal) >= 0.30
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SkillDisposition {
     ReuseExisting,
@@ -687,6 +708,7 @@ async fn revise_skill_from_trace(
     }))
 }
 
+/// 旧调用面默认允许创建；生产周期通过 SkillCandidate.allow_create 限制。
 pub async fn synthesize_skill_from_trace(
     registry: &mut dyn ComponentRegistry,
     llm: &dyn RsiLlmPort,
@@ -697,6 +719,36 @@ pub async fn synthesize_skill_from_trace(
     version_store: Option<&ComponentVersionStore>,
     cycle_id: &str,
 ) -> Result<Option<crate::domain::task::AdoptionRecord>, HarnessError> {
+    synthesize_skill_from_trace_with_options(
+        registry,
+        llm,
+        trace,
+        preview_lines,
+        SkillSynthesisOptions {
+            dry_run,
+            recorder,
+            version_store,
+            cycle_id,
+            allow_create: true,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn synthesize_skill_from_trace_with_options(
+    registry: &mut dyn ComponentRegistry,
+    llm: &dyn RsiLlmPort,
+    trace: &TaskTrace,
+    preview_lines: &mut Vec<String>,
+    options: SkillSynthesisOptions<'_>,
+) -> Result<Option<crate::domain::task::AdoptionRecord>, HarnessError> {
+    let SkillSynthesisOptions {
+        dry_run,
+        recorder,
+        version_store,
+        cycle_id,
+        allow_create,
+    } = options;
     if trace.user_goal.trim().is_empty() {
         reject_synthesis(
             preview_lines,
@@ -728,6 +780,11 @@ pub async fn synthesize_skill_from_trace(
                 return Ok(None);
             }
         };
+    if disposition == SkillDisposition::CreateNew && !allow_create {
+        preview_lines
+            .push("  [skill-disposition] no_action：没有跨 run 的相似任务证据，不新建".to_string());
+        return Ok(None);
+    }
     if disposition == SkillDisposition::CreateNew && !candidate(trace) {
         reject_synthesis(
             preview_lines,
@@ -954,27 +1011,39 @@ pub async fn synthesize_skill_from_trace(
     }))
 }
 
-/// 优先返回创建级候选；只有没有创建级候选时，才让一个低分任务进入
-/// 复用/no_action 判定。最多尝试 3 个，避免单个坏候选阻断自动创建。
-pub fn select_skill_candidates(traces: &[TaskTrace], limit: usize) -> Vec<&TaskTrace> {
+/// 优先返回有跨 run 重复证据的创建级候选；否则只允许复用/no_action。
+pub fn select_skill_candidates(traces: &[TaskTrace], limit: usize) -> Vec<SkillCandidate<'_>> {
     let mut create_grade = traces
         .iter()
-        .filter(|trace| candidate(trace))
+        .filter(|trace| candidate(trace) && has_repeated_task(trace, traces))
         .collect::<Vec<_>>();
     create_grade.sort_by_key(|trace| std::cmp::Reverse(trace.candidate_score()));
     if !create_grade.is_empty() {
-        return create_grade.into_iter().take(limit).collect();
+        return create_grade
+            .into_iter()
+            .take(limit)
+            .map(|trace| SkillCandidate {
+                trace,
+                allow_create: true,
+            })
+            .collect();
     }
     traces
         .iter()
         .filter(|trace| !trace.user_goal.trim().is_empty())
         .max_by_key(|trace| trace.candidate_score())
+        .map(|trace| SkillCandidate {
+            trace,
+            allow_create: false,
+        })
         .into_iter()
-        .take(1)
         .collect()
 }
 
 /// 兼容单候选调用方；实际周期使用 `select_skill_candidates`。
 pub fn select_skill_candidate(traces: &[TaskTrace]) -> Option<&TaskTrace> {
-    select_skill_candidates(traces, 1).into_iter().next()
+    select_skill_candidates(traces, 1)
+        .into_iter()
+        .map(|candidate| candidate.trace)
+        .next()
 }

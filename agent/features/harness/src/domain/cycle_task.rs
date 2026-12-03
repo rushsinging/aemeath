@@ -377,18 +377,22 @@ impl RsiTask for HarnessRsiCycleTask {
             let candidates =
                 crate::domain::skill_synthesis::select_skill_candidates(&task_traces, 3);
             let mut generated_skill = None;
-            for trace in candidates.iter().copied() {
-                generated_skill = crate::domain::skill_synthesis::synthesize_skill_from_trace(
-                    registry,
-                    self.llm.as_ref(),
-                    trace,
-                    self.dry_run,
-                    &mut preview_lines,
-                    self.recorder.as_deref(),
-                    self.version_store.as_deref(),
-                    &cycle_id,
-                )
-                .await?;
+            for candidate in candidates.iter() {
+                generated_skill =
+                    crate::domain::skill_synthesis::synthesize_skill_from_trace_with_options(
+                        registry,
+                        self.llm.as_ref(),
+                        candidate.trace,
+                        &mut preview_lines,
+                        crate::domain::skill_synthesis::SkillSynthesisOptions {
+                            dry_run: self.dry_run,
+                            recorder: self.recorder.as_deref(),
+                            version_store: self.version_store.as_deref(),
+                            cycle_id: &cycle_id,
+                            allow_create: candidate.allow_create,
+                        },
+                    )
+                    .await?;
                 if generated_skill.is_some() {
                     break;
                 }

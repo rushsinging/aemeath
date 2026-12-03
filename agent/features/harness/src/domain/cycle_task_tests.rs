@@ -795,6 +795,10 @@ async fn two_phase_consumes_task_trace_and_previews_new_skill() {
                 step_id: "step-1".into(),
             }],
         });
+    let mut repeated_trace = stream.traces.lock().unwrap()[0].clone();
+    repeated_trace.run_id = "run-2".into();
+    repeated_trace.sources[0].run_id = "run-2".into();
+    stream.traces.lock().unwrap().push(repeated_trace);
     let llm = PromptRecordingLlm::new(vec![serde_json::json!({
         "decision": "create",
         "name": "trace-delivery",
