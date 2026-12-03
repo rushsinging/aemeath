@@ -176,7 +176,7 @@ fn oversized_session_split_across_blocks() {
     assert_eq!(blocks[2].runs.len(), 1);
 }
 
-/// checkpoint 往返 + 清理：盘上消失删除、完整超限裁剪、未完成保留。
+/// checkpoint 往返 + 清理：只清理盘上消失的 session；活跃进度全部保留。
 #[test]
 fn state_roundtrip_and_auto_prune() {
     let dir = tempfile::tempdir().unwrap();
@@ -210,18 +210,19 @@ fn state_roundtrip_and_auto_prune() {
     save_stream_state(dir.path(), &state, &live).unwrap();
 
     let loaded = load_stream_state(dir.path()).unwrap();
-    assert_eq!(loaded.sessions.len(), 51, "50 完整 + 1 未完成");
+    assert_eq!(
+        loaded.sessions.len(),
+        61,
+        "全部活跃 session 的处理进度都保留"
+    );
     assert!(
         loaded.sessions.contains_key("active.dataset"),
         "未完成 NEVER 清"
     );
     assert!(
-        loaded.sessions.contains_key("done-0.dataset"),
-        "按处理时间最新完整保留，即使 key 字典序最小"
-    );
-    assert!(
-        !loaded.sessions.contains_key("done-59.dataset"),
-        "按处理时间最旧完整被裁，即使 key 字典序最大"
+        loaded.sessions.contains_key("done-0.dataset")
+            && loaded.sessions.contains_key("done-59.dataset"),
+        "完整 session 也 NEVER 因数量上限被清理而重复处理"
     );
 
     // 纯 prune：盘上消失即时删

@@ -84,9 +84,6 @@ pub(crate) const COMPONENT_MAINTENANCE_CHUNK_RULES: usize = 30;
 /// checkpoint 落盘文件名（`~/.agents/harness/checkpoint.json`，#2049）。
 pub const CHECKPOINT_FILE_NAME: &str = "checkpoint.json";
 
-/// 已完成 session 条目的 checkpoint 保留上限（自动清理，#2057）。
-pub const COMPLETE_SESSION_RETENTION: usize = 50;
-
 /// RSI 过程事件流 GC 保留天数（#2070）。
 pub const EVENT_RETENTION_DAYS: u64 = 30;
 
