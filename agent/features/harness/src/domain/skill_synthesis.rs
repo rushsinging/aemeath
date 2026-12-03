@@ -954,11 +954,27 @@ pub async fn synthesize_skill_from_trace(
     }))
 }
 
-/// 只选择一个候选，避免每周期批量创建 skill。
-/// 低分任务也可进入承接判定：它们可能只需复用/no_action，不能直接当新建证据。
-pub fn select_skill_candidate(traces: &[TaskTrace]) -> Option<&TaskTrace> {
+/// 优先返回创建级候选；只有没有创建级候选时，才让一个低分任务进入
+/// 复用/no_action 判定。最多尝试 3 个，避免单个坏候选阻断自动创建。
+pub fn select_skill_candidates(traces: &[TaskTrace], limit: usize) -> Vec<&TaskTrace> {
+    let mut create_grade = traces
+        .iter()
+        .filter(|trace| candidate(trace))
+        .collect::<Vec<_>>();
+    create_grade.sort_by_key(|trace| std::cmp::Reverse(trace.candidate_score()));
+    if !create_grade.is_empty() {
+        return create_grade.into_iter().take(limit).collect();
+    }
     traces
         .iter()
         .filter(|trace| !trace.user_goal.trim().is_empty())
         .max_by_key(|trace| trace.candidate_score())
+        .into_iter()
+        .take(1)
+        .collect()
+}
+
+/// 兼容单候选调用方；实际周期使用 `select_skill_candidates`。
+pub fn select_skill_candidate(traces: &[TaskTrace]) -> Option<&TaskTrace> {
+    select_skill_candidates(traces, 1).into_iter().next()
 }

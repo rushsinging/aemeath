@@ -374,10 +374,11 @@ impl RsiTask for HarnessRsiCycleTask {
                 .extend(crate::domain::task_trace::skill_effect_signals(
                     &task_traces,
                 ));
-            let generated_skill = if let Some(trace) =
-                crate::domain::skill_synthesis::select_skill_candidate(&task_traces)
-            {
-                crate::domain::skill_synthesis::synthesize_skill_from_trace(
+            let candidates =
+                crate::domain::skill_synthesis::select_skill_candidates(&task_traces, 3);
+            let mut generated_skill = None;
+            for trace in candidates.iter().copied() {
+                generated_skill = crate::domain::skill_synthesis::synthesize_skill_from_trace(
                     registry,
                     self.llm.as_ref(),
                     trace,
@@ -387,9 +388,13 @@ impl RsiTask for HarnessRsiCycleTask {
                     self.version_store.as_deref(),
                     &cycle_id,
                 )
-                .await?
-            } else {
-                crate::domain::improvement::generate_skill_from_common_actions(
+                .await?;
+                if generated_skill.is_some() {
+                    break;
+                }
+            }
+            if generated_skill.is_none() && candidates.is_empty() {
+                generated_skill = crate::domain::improvement::generate_skill_from_common_actions(
                     registry,
                     self.llm.as_ref(),
                     &merged_evidence,

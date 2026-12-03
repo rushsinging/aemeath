@@ -631,3 +631,17 @@ async fn disposition_redacts_secret_commands_before_llm() {
     assert!(!prompt.contains("sk-very-secret-value"));
     assert!(prompt.contains("sk-***"));
 }
+
+#[test]
+fn candidate_selection_skips_secret_trace_instead_of_blocking_creation() {
+    let mut secret = trace("cargo test");
+    secret.actions[0].command = Some("sk-secret-command".into());
+    let good = trace("cargo test -p harness --lib");
+    let traces = vec![secret, good];
+    let selected = crate::domain::skill_synthesis::select_skill_candidates(&traces, 3);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(
+        selected[0].actions[0].command.as_deref(),
+        Some("修改 src/lib.rs")
+    );
+}
