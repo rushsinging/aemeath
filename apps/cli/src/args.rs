@@ -66,14 +66,6 @@ pub struct RunArgs {
     /// Maximum number of concurrent sub-agent executions (default: 4)
     #[arg(long)]
     pub max_agent_concurrency: Option<usize>,
-
-    /// Disable reasoning/thinking mode (default: enabled)
-    #[arg(long)]
-    pub no_think: bool,
-
-    /// Maximum reasoning level for compatible models (off/low/medium/high/xhigh/max)
-    #[arg(long, value_name = "LEVEL")]
-    pub max_reasoning: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -440,8 +432,6 @@ pub struct Args {
     pub allow_all: bool,
     pub max_tool_concurrency: Option<usize>,
     pub max_agent_concurrency: Option<usize>,
-    pub no_think: bool,
-    pub max_reasoning: Option<String>,
     /// 启动即打开 Connect 向导（`aemeath connect`）。
     pub startup_connect: bool,
 }
@@ -461,8 +451,6 @@ impl From<RunArgs> for Args {
             allow_all: r.allow_all,
             max_tool_concurrency: r.max_tool_concurrency,
             max_agent_concurrency: r.max_agent_concurrency,
-            no_think: r.no_think,
-            max_reasoning: r.max_reasoning,
             startup_connect: false,
         }
     }
@@ -483,8 +471,6 @@ impl From<Args> for sdk::ChatBootstrapArgs {
             allow_all: args.allow_all,
             max_tool_concurrency: args.max_tool_concurrency,
             max_agent_concurrency: args.max_agent_concurrency,
-            no_think: args.no_think,
-            max_reasoning: args.max_reasoning,
             logging_output: if args.quiet && args.verbose {
                 // 仅 no-tui（--quiet）+ --verbose 时走 stderr；TUI 模式 stderr 会糊屏（#1215）。
                 sdk::LoggingOutputMode::Stderr

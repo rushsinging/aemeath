@@ -37,8 +37,6 @@ pub struct ChatBootstrapArgs {
     pub allow_all: bool,
     pub max_tool_concurrency: Option<usize>,
     pub max_agent_concurrency: Option<usize>,
-    pub no_think: bool,
-    pub max_reasoning: Option<String>,
     pub logging_output: LoggingOutputMode,
     pub native_stderr: NativeStderrMode,
 }
