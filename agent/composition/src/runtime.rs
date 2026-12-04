@@ -282,11 +282,8 @@ pub(crate) async fn from_args_with_gateways(
         }
     };
     let resolved_model = runtime_model.resolved_model().clone();
-    let runtime_settings = runtime::resolve_model_runtime_settings(
-        runtime_model.max_tokens(),
-        &resolved_model.model,
-        !args.no_think,
-    );
+    let runtime_settings =
+        runtime::resolve_model_runtime_settings(runtime_model.max_tokens(), &resolved_model.model);
     let api_key = (!resolved_model.source_config.api_key.is_empty())
         .then(|| resolved_model.source_config.api_key.clone())
         .ok_or_else(|| {
@@ -349,7 +346,13 @@ pub(crate) async fn from_args_with_gateways(
         ),
     }
     let scoring_ports = scoring_assembly.assignment;
-    let startup_notices = crate::systemone::scoring_startup_notices(&scoring_assembly.outcome);
+    let mut startup_notices = crate::systemone::scoring_startup_notices(&scoring_assembly.outcome);
+    // compact 模型配置启动期校验：非法配置在运行期只会 warn 并静默降级为本地
+    // 压缩（无 LLM 阶段、TUI 无 compact 进度条），用户完全无感知；启动期给出
+    // 可见提醒，与 scoring 配置失败共用同一通知通道。
+    if let Some(notice) = compact_model_startup_notice(&config.reader().committed_snapshot()) {
+        startup_notices.push(notice);
+    }
     // #2208：会话级冻结的用户组件段（用户 tool_guidance + guardrails）由 composition
     // 读取并渲染后注入 Context assembly；Context **NEVER** 读组件文件。
     let components_workspace_root = workspace.read().current_workspace_root();
@@ -641,3 +644,48 @@ async fn load_resume_session_model(
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+/// compact 模型配置的启动期校验（`context.compact_model`）。
+///
+/// 未配置/空串 = 跟随会话模型，不提醒；仅当显式配置但无法解析时提醒。
+pub(crate) fn compact_model_startup_notice(
+    snapshot: &share::config::domain::snapshot::ConfigSnapshot,
+) -> Option<crate::systemone::StartupNotice> {
+    let selection = snapshot.context_compact_model()?;
+    if selection.trim().is_empty() {
+        return None;
+    }
+    match snapshot.resolve_runtime_model(Some(selection), None) {
+        Ok(_) => None,
+        Err(error) => Some(crate::systemone::StartupNotice {
+            message: format!(
+                "compact 模型配置无效（{error}）：auto compact 将降级为本地压缩（无 LLM 阶段、无 compact 进度条）。请修正 context.compact_model（当前值：{selection}）"
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod compact_model_notice_tests {
+    use super::compact_model_startup_notice;
+    use share::config::domain::snapshot::ConfigSnapshot;
+
+    #[test]
+    fn invalid_compact_model_selection_produces_startup_notice() {
+        let config: share::config::Config =
+            serde_json::from_str(r#"{"context":{"compact_model":"/deepseek-v4.1-flash-1017"}}"#)
+                .expect("配置解析");
+        let notice = compact_model_startup_notice(&ConfigSnapshot::new(config))
+            .expect("非法 selection 必须产生启动提醒");
+        assert!(notice.message.contains("compact 模型配置无效"));
+        assert!(notice.message.contains("context.compact_model"));
+    }
+
+    #[test]
+    fn missing_compact_model_selection_is_silent() {
+        let snapshot = ConfigSnapshot::new(share::config::Config::default());
+        assert!(
+            compact_model_startup_notice(&snapshot).is_none(),
+            "未配置时跟随会话模型，不应提醒"
+        );
+    }
+}

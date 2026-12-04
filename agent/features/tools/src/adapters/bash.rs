@@ -239,14 +239,21 @@ impl TypedTool for BashTool {
                 false,
             ),
         };
+        // cwd-gone：不以「工作目录必须存在」为执行前提。绑定不存在的
+        // current_dir 会让 spawn 直接 ENOENT，shell 无法启动、脚本内的 cd /
+        // mkdir 也无法自救；此时不绑定工作目录（继承进程 cwd），让 shell 起
+        // 来，由脚本自己决定 cd 到有效目录或恢复原目录。NEVER 自动创建目录。
+        let cwd_missing = !path_base.is_dir();
         command_process
             .arg("-c")
             .arg(&script)
-            .current_dir(&path_base)
             .stdin(std::process::Stdio::null())
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
             .kill_on_drop(true);
+        if !cwd_missing {
+            command_process.current_dir(&path_base);
+        }
         if let Err(error) = utils::configure_tokio_noninteractive(&mut command_process) {
             return TypedToolResult::error(format!("failed to isolate command process: {error}"));
         }
@@ -463,8 +470,18 @@ impl TypedTool for BashTool {
                 };
                 // 构造 TUI 显示文本：stdout + stderr（如有），让 TUI 显示实际命令输出
                 // 而非 "Command executed successfully" 这类元信息（display > message 优先级）
+                let cwd_notice = cwd_missing.then(|| {
+                    format!(
+                        "[aemeath] 工作目录 {} 已失效；本次未绑定工作目录（继承进程 cwd），命令仍已执行。\
+                         请先 cd 到有效目录，或 mkdir -p 恢复原目录后再继续。",
+                        path_base.display()
+                    )
+                });
                 let display = {
                     let mut parts: Vec<&str> = Vec::new();
+                    if let Some(notice) = cwd_notice.as_deref() {
+                        parts.push(notice);
+                    }
                     if !stdout.is_empty() {
                         parts.push(stdout.as_str());
                     }

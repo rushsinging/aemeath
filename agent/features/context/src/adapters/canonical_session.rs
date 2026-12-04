@@ -324,6 +324,12 @@ impl CanonicalSessionRepository {
                 })
             }
             None => {
+                // 本地路径同样上报进度（#1500 的可见性语义不应因降级而丢失）：
+                // 否则「模型解析失败 → 本地降级」在 TUI 上表现为无进度条、像卡死。
+                crate::adapters::compact_summary::emit_progress(
+                    progress.as_deref(),
+                    crate::domain::compact::CompactStageData::Preparing,
+                );
                 let mut compacted =
                     crate::adapters::compact_summary::compact_messages(messages, tail)?;
                 let window = crate::adapters::compact_summary::compact_window_with_budget(
@@ -339,6 +345,10 @@ impl CanonicalSessionRepository {
                     "[compact] 本地路径生成完成：summary={} chars recent={}",
                     compacted.summary.len(),
                     compacted.recent_messages.len(),
+                );
+                crate::adapters::compact_summary::emit_progress(
+                    progress.as_deref(),
+                    crate::domain::compact::CompactStageData::Finalizing,
                 );
                 Some(compacted)
             }

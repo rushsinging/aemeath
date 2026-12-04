@@ -1,10 +1,11 @@
 use sha2::{Digest, Sha256};
 
+mod constants;
 mod process;
 pub use process::{configure_std_noninteractive, configure_tokio_noninteractive};
 
 mod spawn_failure;
-pub use spawn_failure::{describe_cwd_gone, describe_cwd_gone_failure};
+pub use spawn_failure::{describe_cwd_gone, describe_cwd_gone_failure, is_cwd_gone_message};
 
 #[cfg(test)]
 #[path = "process_tests.rs"]

@@ -148,9 +148,19 @@ impl OpenAICompatibleProvider {
         let scoped_config = self
             .reasoning_config
             .as_ref()
-            .map(|config| config.for_scope(resolved.effective_reasoning, self.driver.as_ref()))
+            .map(|config| {
+                config.for_scope(
+                    resolved.effective_reasoning,
+                    self.driver.as_ref(),
+                    &resolved.model,
+                )
+            })
             .unwrap_or_else(|| {
-                ReasoningConfig::from_scope(resolved.effective_reasoning, self.driver.as_ref())
+                ReasoningConfig::from_scope(
+                    resolved.effective_reasoning,
+                    self.driver.as_ref(),
+                    &resolved.model,
+                )
             });
         self.driver
             .apply_reasoning_fields(request_body, Some(&scoped_config), reasoning_enabled);
@@ -244,7 +254,8 @@ impl LlmProvider for OpenAICompatibleProvider {
     }
 
     fn max_reasoning_level(&self) -> crate::domain::capability::ReasoningLevel {
-        self.driver.max_reasoning_level()
+        // #2206：阶梯按模型解析（同一 driver 下模型能力可分裂）。
+        self.driver.max_reasoning_level_for(&self.model)
     }
 
     fn server_effective_effort(

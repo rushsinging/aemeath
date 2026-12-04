@@ -38,6 +38,35 @@ pub(crate) struct AtomicDatasetMemoryStore {
 }
 
 impl AtomicDatasetMemoryStore {
+    /// 提交失败分类：失败路径重读当前 manifest。revision 已变化即视为并发
+    /// 冲突（`ConcurrentWrite`），使 `service::mutate_layer` 的 reload + 重试
+    /// 生效；否则保留真实 I/O 失败，并记录底层 detail——`Storage` 语义档会把
+    /// `ConcurrentWrite`/`Io`/`PermissionDenied`/`CorruptTransaction` 一并折叠，
+    /// 不读 manifest 无法区分，也无法解释用户看到的「I/O 失败」。
+    async fn classify_commit_failure(
+        &self,
+        layer: MemoryLayer,
+        dataset_key: &storage_api::DatasetKeyData,
+        expected: &storage_api::DatasetRevisionData,
+        error: share::error::DomainError,
+    ) -> MemoryError {
+        let detail = error.to_string();
+        match self.storage.read_manifest(dataset_key).await {
+            Ok(manifest) if manifest.revision() != expected => MemoryError::Storage {
+                kind: MemoryStorageErrorKind::ConcurrentWrite,
+            },
+            _ => {
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "memory_commit_failed layer={layer:?} detail={detail}"
+                );
+                MemoryError::Storage {
+                    kind: MemoryStorageErrorKind::Io,
+                }
+            }
+        }
+    }
+
     /// 无 OS 文件锁根的便捷构造（进程内门闩）；仅测试使用，生产走 `with_lock_root`。
     #[cfg(test)]
     pub fn new(
@@ -317,16 +346,24 @@ impl MemoryDatasetStore for AtomicDatasetMemoryStore {
         dataset: &MemoryDataset,
     ) -> Result<MemoryCommitReceipt<Self::Revision>, MemoryError> {
         let members = encode_members(layer, dataset)?;
-        let receipt = self
+        let dataset_key = self.dataset_key_for(layer);
+        let receipt = match self
             .storage
             .commit_atomic(
-                self.dataset_key_for(layer),
+                dataset_key,
                 expected,
                 &members,
                 storage_api::WriteOptionsData::new(storage_api::DurabilityData::ProcessCrashSafe),
             )
             .await
-            .map_err(storage_error)?;
+        {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                return Err(self
+                    .classify_commit_failure(layer, dataset_key, expected, error)
+                    .await)
+            }
+        };
         let visibility = match receipt.visibility() {
             storage_api::DatasetCommitVisibilityData::Visible => MemoryCommitVisibility::Visible,
             storage_api::DatasetCommitVisibilityData::RecoveryPending => {

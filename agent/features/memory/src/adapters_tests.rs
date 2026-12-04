@@ -228,11 +228,13 @@ async fn stale_revision_rejects_layer_generation() {
         .commit(MemoryLayer::Project, &stale, &rejected_project)
         .await
         .unwrap_err();
-    // #1865 C：storage 只发布语义三档——并发写冲突归 Storage 类别 → Memory Io。
+    // 设计 04-ports-and-adapters §CAS：`commit_atomic` 的 CAS 冲突 MUST 映射为
+    // ConcurrentWrite（失败路径重读 manifest 判定 revision 已变化），否则上层
+    // reload + 重试永远不触发、用户看到误导性的「I/O 失败」。
     assert_eq!(
         error,
         MemoryError::Storage {
-            kind: MemoryStorageErrorKind::Io
+            kind: MemoryStorageErrorKind::ConcurrentWrite
         }
     );
     assert_eq!(
@@ -503,4 +505,53 @@ async fn os_write_lock_blocks_second_service_until_released() {
         .expect("join")
         .expect("acquire");
     drop(second);
+}
+
+#[tokio::test]
+async fn stale_cas_commit_is_classified_as_concurrent_write() {
+    // 真实 storage adapter：两个 store 持有同一 revision，第二个提交必须被判
+    // 为并发冲突（而不是被折叠成 I/O 失败），否则上层 reload+重试永远不触发。
+    let root = unique_root("cas-conflict");
+    let store_a = store(&root);
+    let store_b = store(&root);
+    let layer = MemoryLayer::Project;
+
+    let base_a = store_a.load_committed(layer).await.expect("load a");
+    let base_b = store_b.load_committed(layer).await.expect("load b");
+    assert_eq!(
+        base_a.revision, base_b.revision,
+        "两 store 起始 revision 相同"
+    );
+
+    let mut dataset_a = base_a.dataset.clone();
+    dataset_a.active_mut().push(entry(layer, "第一个写者"));
+    store_a
+        .commit(layer, &base_a.revision, &dataset_a)
+        .await
+        .expect("首个提交成功");
+
+    let mut dataset_b = base_b.dataset.clone();
+    dataset_b.active_mut().push(entry(layer, "过期写者"));
+    let error = store_b
+        .commit(layer, &base_b.revision, &dataset_b)
+        .await
+        .expect_err("过期 revision 必须被拒绝");
+    assert_eq!(
+        error,
+        MemoryError::Storage {
+            kind: MemoryStorageErrorKind::ConcurrentWrite
+        },
+        "CAS 冲突必须映射为 ConcurrentWrite（可重试），而非 Io"
+    );
+
+    // 重新加载后同修订提交应成功（service 层重试路径的等价行为）。
+    let refreshed = store_b.load_committed(layer).await.expect("reload");
+    let mut dataset_b = refreshed.dataset.clone();
+    dataset_b.active_mut().push(entry(layer, "重试写者"));
+    store_b
+        .commit(layer, &refreshed.revision, &dataset_b)
+        .await
+        .expect("刷新 revision 后提交应成功");
+    let final_dataset = store_b.load_committed(layer).await.expect("final").dataset;
+    assert_eq!(final_dataset.active().len(), 2, "两次提交都不得丢失");
 }

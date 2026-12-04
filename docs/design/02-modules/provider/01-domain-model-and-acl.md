@@ -164,7 +164,7 @@ trait ProviderDriver {
 
 OpenAI-compatible 仍允许各部署策略覆盖：max token 字段、reasoning 字段、tool-call 细节、usage 位置和 stop reason；这些差异应通过小型策略对象组合，而不是复制完整 Provider 实现。
 
-**每个 driver 必须显式声明其 `supported` reasoning 档位集合**，不得从 protocol family、模型名称或 provider 前缀隐式推导：
+**每个 driver 必须显式声明其 `supported` reasoning 档位集合**，不得从 protocol family 或 provider 前缀隐式推导。同一 driver 下模型能力分裂时，必须以显式模型 id 前缀白名单声明（锚定官方文档证据），并经 `reasoning_capability_for(model)` 暴露；NEVER 依赖模糊的模型名猜测：
 
 | Driver | `ReasoningMappingKind` | `supported` 集合（canonical） | 备注 |
 |---|---|---|---|
@@ -172,7 +172,7 @@ OpenAI-compatible 仍允许各部署策略覆盖：max token 字段、reasoning 
 | Zhipu | `Effort` | `Off / Low / Medium / High / Xhigh / Max` | 保持既有 capability 与 `thinking.type` / `reasoning_effort` 行为，不包含 `Minimal` |
 | LiteLLM | `Effort` | `Off / Low / Medium / High / Xhigh / Max` | 顶层 `reasoning_effort`，不包含 `Minimal` |
 | Volcengine | `Effort` | `Off / Low / Medium` | `ThinkingBudget` 仅表示启用 toggle，不推导 effort |
-| Minimax | `ThinkingToggle` | `Off / Medium` | adaptive / disabled 开关语义 |
+| Minimax | `ThinkingToggle`（默认）/ `Effort`（`MiniMax-M4*`、`MiniMax-M3.1-Flash*`） | 默认 `Off / Medium`；`MiniMax-M4*` 与 `MiniMax-M3.1-Flash*` 为 `Off / Low / Medium / High / Xhigh / Max` | 官方文档锚定（platform.minimaxi.com「OpenAI SDK」）：`M4` / `M3.1-Flash` 强制思考（`thinking.type=disabled` 返回 400）、支持五档 `reasoning_effort`（不支持 `none`，省略默认 `max`，`off`/`minimal` 归并 `low`）；`M3` 等传入 `reasoning_effort` 会被忽略，保持 adaptive / disabled 开关语义 |
 | Mimo | `ThinkingToggle` | `Off / Medium` | enabled / disabled 开关语义 |
 | DeepSeek | `Effort` | `Off / Low / Medium / High / Xhigh / Max` | 保持既有 `thinking.type` / `reasoning_effort` 行为，不包含 `Minimal` |
 | Agnes | `ThinkingToggle` | `Off / Medium` | `chat_template_kwargs.enable_thinking` 开关语义 |

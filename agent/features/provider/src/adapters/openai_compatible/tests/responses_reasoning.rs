@@ -155,7 +155,7 @@ fn responses_effort_matches_driver_wire_effort_for_all_levels() {
         ReasoningLevel::Max,
     ] {
         let resp = responses_reasoning_effort(&provider, *level);
-        let expected = driver.resolve_effort(*level);
+        let expected = driver.resolve_effort("test-model", *level);
         assert_eq!(
             resp.as_deref(),
             Some(expected),
