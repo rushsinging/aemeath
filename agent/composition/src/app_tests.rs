@@ -835,7 +835,8 @@ async fn l4_real_assembly_direct_log_end_to_end_chain() {
     let log_path = std::path::PathBuf::from(log_path);
 
     // 文件是全量真相：占位返回时子进程仍在跑，轮询至完整输出落盘。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    // deadline 覆盖 CI 冷机 + ping 网络抖动（本地约 2-3s；CI 慢机曾 15s 超时 flake）。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let content = std::fs::read_to_string(&log_path).unwrap_or_default();
         if content.matches("ping statistics").count() >= 1
