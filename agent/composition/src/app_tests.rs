@@ -238,11 +238,11 @@ fn reported_usage_test_factory() -> Arc<dyn runtime::ProviderFactory> {
 }
 
 /// 直绑后台脚本 factory。
-fn direct_log_test_factory() -> Arc<dyn runtime::ProviderFactory> {
+fn direct_log_test_factory(script_path: std::path::PathBuf) -> Arc<dyn runtime::ProviderFactory> {
     let invocation_count = Arc::new(AtomicUsize::new(0));
     testkit::runtime::scripted_provider_factory(move |spec| {
         Ok(runtime::ProviderBindingData {
-            provider: direct_log_script_port(Arc::clone(&invocation_count)),
+            provider: direct_log_script_port(Arc::clone(&invocation_count), script_path.clone()),
             model: provider::ModelInfo {
                 provider: spec.source_key.clone(),
                 model: spec.model.clone(),
@@ -682,7 +682,10 @@ async fn bootstrap_assembly_has_no_scoring_notice_when_scenarios_disabled() {
 /// 脚本：invocation 0 返回 Bash tool call（长命令触发转后台直绑），
 /// 之后 EndTurn 收口（占位即 tool result）。
 /// 直绑后台脚本流。
-fn direct_log_script_port(invocation_count: Arc<AtomicUsize>) -> Arc<dyn provider::LlmInvokePort> {
+fn direct_log_script_port(
+    invocation_count: Arc<AtomicUsize>,
+    script_path: std::path::PathBuf,
+) -> Arc<dyn provider::LlmInvokePort> {
     testkit::provider::scripted_llm(move |_request| {
         let invocation_index = invocation_count.fetch_add(1, Ordering::SeqCst);
         let (output, usage, stop_reason) = match invocation_index {
@@ -691,7 +694,10 @@ fn direct_log_script_port(invocation_count: Arc<AtomicUsize>) -> Arc<dyn provide
                     id: "call-bash-direct".to_string(),
                     name: "Bash".to_string(),
                     arguments: serde_json::json!({
-                        "command": "ping -c 3 127.0.0.1",
+                        // 不依赖 ping 二进制/ICMP 权限，也避开链式命令安全白名单
+                        // （sleep 不在 CHAIN_START/READONLY 清单）：执行单段 `sh <script>`，
+                        // 脚本内部产生同形多行输出（总耗时 2s 跨过 1s 后台阈值）。
+                        "command": format!("sh {}", script_path.display()),
                         "goal": "L4 直绑全链验证",
                         "timeout": 30000
                     }),
@@ -788,7 +794,22 @@ async fn l4_real_assembly_direct_log_end_to_end_chain() {
     .expect("config wiring");
     let workspace =
         wire_workspace_with_config(args.cwd.as_deref().expect("cwd"), &config).expect("workspace");
-    let gateways = FeatureGateways::new(direct_log_test_factory(), configured_policy(&config));
+    // 后台任务脚本：用 sleep 跨过 1s 阈值，输出形态匹配下方断言。
+    let script = temp.path().join("log_e2e.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         echo '64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.01 ms'\n\
+         sleep 1\n\
+         echo '64 bytes from 127.0.0.1: icmp_seq=2 ttl=64 time=0.02 ms'\n\
+         sleep 1\n\
+         echo '64 bytes from 127.0.0.1: icmp_seq=3 ttl=64 time=0.03 ms'\n\
+         echo '--- 127.0.0.1 ping statistics ---'\n\
+         echo '3 packets transmitted, 3 received, 0% packet loss'\n",
+    )
+    .expect("write background script");
+    let gateways =
+        FeatureGateways::new(direct_log_test_factory(script), configured_policy(&config));
     let _assembly =
         crate::runtime::from_args_with_gateways(args, gateways, workspace, config, &agents_dir)
             .await
