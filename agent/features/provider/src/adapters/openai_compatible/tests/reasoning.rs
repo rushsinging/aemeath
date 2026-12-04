@@ -286,14 +286,14 @@ fn minimax_thinking_budget_uses_adaptive_thinking_without_budget_field() {
 fn thinking_budget_for_scope_preserves_budget_for_openai() {
     // for_scope 在 budget 路径上必须保持 ThinkingBudget，不再改写为 Object(effort)
     let config = ReasoningConfig::ThinkingBudget(4096);
-    let scoped = config.for_scope(ReasoningLevel::High, &OpenAiDriver);
+    let scoped = config.for_scope(ReasoningLevel::High, &OpenAiDriver, "test-model");
     assert_eq!(scoped, ReasoningConfig::ThinkingBudget(4096));
 }
 
 #[test]
 fn thinking_budget_for_scope_preserves_budget_for_litellm() {
     let config = ReasoningConfig::ThinkingBudget(40_000);
-    let scoped = config.for_scope(ReasoningLevel::High, &LiteLlmDriver);
+    let scoped = config.for_scope(ReasoningLevel::High, &LiteLlmDriver, "test-model");
     assert_eq!(scoped, ReasoningConfig::ThinkingBudget(40_000));
 }
 
@@ -302,7 +302,7 @@ fn thinking_budget_for_scope_preserves_budget_for_volcengine() {
     // 即使对 Volcengine 这种 Object 改写 thinking 的 driver，
     // for_scope 也必须保留 ThinkingBudget，由 driver 自行决定是否启动 toggle。
     let config = ReasoningConfig::ThinkingBudget(8192);
-    let scoped = config.for_scope(ReasoningLevel::Medium, &VolcengineDriver);
+    let scoped = config.for_scope(ReasoningLevel::Medium, &VolcengineDriver, "test-model");
     assert_eq!(scoped, ReasoningConfig::ThinkingBudget(8192));
 }
 
@@ -310,7 +310,7 @@ fn thinking_budget_for_scope_preserves_budget_for_volcengine() {
 fn thinking_budget_for_scope_off_returns_bool_false() {
     // 0 token / Off 语义保持不变
     let config = ReasoningConfig::ThinkingBudget(0);
-    let scoped = config.for_scope(ReasoningLevel::Off, &OpenAiDriver);
+    let scoped = config.for_scope(ReasoningLevel::Off, &OpenAiDriver, "test-model");
     assert_eq!(scoped, ReasoningConfig::Bool(false));
 }
 
@@ -473,6 +473,7 @@ fn zhipu_glm_53_scope_medium_sends_effort_high_and_never_disabled() {
     let scoped = ReasoningConfig::from_scope(
         ReasoningLevel::High,
         &crate::adapters::openai_compatible::driver::ZhipuDriver,
+        "test-model",
     );
     let mut body = base_body();
     ZhipuDriver.apply_reasoning_fields(&mut body, Some(&scoped), true);
@@ -484,4 +485,71 @@ fn zhipu_glm_53_scope_medium_sends_effort_high_and_never_disabled() {
         body.get("thinking"),
         Some(&serde_json::json!({"type": "enabled"}))
     );
+}
+
+// ── #2206：MiniMax 思考深度档位 wire 契约 ──
+
+#[test]
+fn minimax_effort_depth_models_send_five_level_effort_and_never_disable_thinking() {
+    for model in [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M3.1-Flash-Preview",
+    ] {
+        for level in ReasoningLevel::ALL {
+            let effective = MinimaxDriver.server_effective_effort(model, level);
+            let scoped = ReasoningConfig::from_scope(effective, &MinimaxDriver, model);
+            let mut body = serde_json::json!({"model": model, "messages": []});
+            MinimaxDriver.apply_reasoning_fields(
+                &mut body,
+                Some(&scoped),
+                effective != ReasoningLevel::Off,
+            );
+            assert_ne!(
+                body.get("thinking").and_then(|value| value.get("type")),
+                Some(&serde_json::json!("disabled")),
+                "model={model} level={level:?}：强制思考模型传 disabled 会 400"
+            );
+            assert_eq!(
+                body.get("reasoning_split"),
+                Some(&serde_json::json!(true)),
+                "model={model} level={level:?}"
+            );
+            let effort = body
+                .get("reasoning_effort")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("model={model} level={level:?} 必须下发思考深度档位"));
+            assert!(
+                ["low", "medium", "high", "xhigh", "max"].contains(&effort),
+                "model={model} level={level:?} effort={effort}（官方不支持 none）"
+            );
+        }
+    }
+}
+
+#[test]
+fn minimax_toggle_models_never_send_reasoning_effort() {
+    for model in ["MiniMax-M3", "MiniMax-M2.7", "test-model"] {
+        for level in [ReasoningLevel::Off, ReasoningLevel::Medium] {
+            let scoped = ReasoningConfig::from_scope(level, &MinimaxDriver, model);
+            let mut body = serde_json::json!({"model": model, "messages": []});
+            MinimaxDriver.apply_reasoning_fields(
+                &mut body,
+                Some(&scoped),
+                level != ReasoningLevel::Off,
+            );
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "model={model} level={level:?}：不支持思考深度的模型不得下发 reasoning_effort"
+            );
+        }
+        // Off 仍可跳过 thinking（MiniMax-M3 语义）。
+        let mut off_body = serde_json::json!({"model": model, "messages": []});
+        MinimaxDriver.apply_reasoning_fields(&mut off_body, None, false);
+        assert_eq!(
+            off_body.get("thinking"),
+            Some(&serde_json::json!({"type": "disabled"})),
+            "model={model}"
+        );
+    }
 }

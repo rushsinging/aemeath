@@ -24,12 +24,13 @@ impl ReasoningConfig {
         &self,
         level: crate::domain::capability::ReasoningLevel,
         driver: &dyn ChatApiDriver,
+        model: &str,
     ) -> ReasoningConfig {
         if matches!(level, crate::domain::capability::ReasoningLevel::Off) {
             return Self::Bool(false);
         }
 
-        let effort = driver.resolve_effort(level).to_string();
+        let effort = driver.resolve_effort(model, level).to_string();
         match self {
             Self::Bool(_) => Self::Bool(true),
             Self::Object(value) => {
@@ -53,12 +54,13 @@ impl ReasoningConfig {
     pub(super) fn from_scope(
         level: crate::domain::capability::ReasoningLevel,
         driver: &dyn ChatApiDriver,
+        model: &str,
     ) -> ReasoningConfig {
         if matches!(level, crate::domain::capability::ReasoningLevel::Off) {
             Self::Bool(false)
         } else {
             Self::Object(serde_json::json!({
-                "effort": driver.resolve_effort(level)
+                "effort": driver.resolve_effort(model, level)
             }))
         }
     }
@@ -69,11 +71,11 @@ impl ReasoningConfig {
     /// `ThinkingBudget` 与 effort 正交（#1393），保留原值不参与 clamp；
     /// `Bool` 不携带 effort 信息，直接返回自身。
     #[cfg(test)]
-    pub(super) fn clamped(&self, driver: &dyn ChatApiDriver) -> ReasoningConfig {
+    pub(super) fn clamped(&self, driver: &dyn ChatApiDriver, model: &str) -> ReasoningConfig {
         match self {
             Self::Object(obj) => {
                 if let Some(effort) = obj.get("effort").and_then(|v| v.as_str()) {
-                    let clamped = driver.clamp_effort(effort);
+                    let clamped = driver.clamp_effort(model, effort);
                     if clamped != effort {
                         let mut new_obj = obj.clone();
                         new_obj["effort"] = serde_json::Value::String(clamped.to_string());

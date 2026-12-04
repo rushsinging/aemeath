@@ -43,7 +43,7 @@ impl OpenAICompatibleProvider {
         // capability→wire mapping (resolve_effort), not a duplicated special case.
         if !matches!(resolved.effective_reasoning, ReasoningLevel::Off) {
             body["reasoning"] = serde_json::json!({
-                "effort": self.driver.resolve_effort(resolved.effective_reasoning)
+                "effort": self.driver.resolve_effort(&resolved.model, resolved.effective_reasoning)
             });
         }
 
