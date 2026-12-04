@@ -12,6 +12,7 @@ use share::config::Config;
 use share::config::PermissionModeConfig;
 use share::reasoning::ReasoningLevel;
 
+use super::system_prompt::static_prompt_for;
 use super::{SessionPromptInputsData, SystemPromptAssembly};
 use crate::domain::{ContextRequestData, Language};
 
@@ -164,9 +165,9 @@ async fn agent_roles_block_appears_only_with_named_instances() {
     assert!(roles.content.contains("写代码"));
 }
 
-/// 后台进程段仅在阈值启用时注入。
+/// 后台进程纪律并入内置 tool guidance 段，且仅在阈值启用时注入（#2208）。
 #[tokio::test]
-async fn background_block_follows_threshold() {
+async fn background_discipline_in_tool_guidance_follows_threshold() {
     let disabled = SystemPromptAssembly::new(None)
         .materialize(&request_with(
             snapshot_with(|config| {
@@ -177,9 +178,14 @@ async fn background_block_follows_threshold() {
             Language::En,
         ))
         .await;
-    assert!(!disabled
+    let disabled_tool_guidance = disabled
         .iter()
-        .any(|block| block.kind == "background_processes"));
+        .find(|block| block.kind == "tool_guidance")
+        .expect("内置 tool guidance 段恒在");
+    assert!(disabled_tool_guidance.content.contains("Tool usage"));
+    assert!(!disabled_tool_guidance
+        .content
+        .contains("Background processes"));
 
     let enabled = SystemPromptAssembly::new(None)
         .materialize(&request_with(
@@ -191,16 +197,55 @@ async fn background_block_follows_threshold() {
             Language::En,
         ))
         .await;
-    let background = enabled
+    let enabled_tool_guidance = enabled
         .iter()
-        .find(|block| block.kind == "background_processes")
-        .expect("阈值启用时必须注入后台进程段");
-    assert!(background.content.contains("Background processes"));
+        .find(|block| block.kind == "tool_guidance")
+        .expect("内置 tool guidance 段恒在");
+    assert!(enabled_tool_guidance.content.contains("Tool usage"));
+    assert!(enabled_tool_guidance
+        .content
+        .contains("Background processes"));
 }
 
-/// 会话级组装：块间以空行拼接，且 execution discipline 位于末尾。
+/// 用户组件段按序注入：内置 tool guidance → 用户 tool_guidance → guardrails（#2208）。
 #[tokio::test]
-async fn session_prompt_includes_discipline_last() {
+async fn user_component_sections_follow_builtin_tool_guidance() {
+    let assembly = SystemPromptAssembly::with_components(
+        None,
+        "<tool_guidance source=\"/tmp/tg.md\">\nuser tool guidance\n</tool_guidance>".to_string(),
+        "<guardrails source=\"/tmp/gr.md\">\nuser guardrails\n</guardrails>".to_string(),
+    );
+    let blocks = assembly
+        .materialize(&request_with(
+            snapshot_with(|_| {}),
+            false,
+            "test/model",
+            Language::En,
+        ))
+        .await;
+
+    let kinds: Vec<&str> = blocks.iter().map(|block| block.kind.as_str()).collect();
+    let index_of = |kind: &str| kinds.iter().position(|item| *item == kind);
+    assert!(index_of("system_prompt") < index_of("tool_guidance"));
+    assert!(index_of("tool_guidance") < index_of("user_tool_guidance"));
+    assert!(index_of("user_tool_guidance") < index_of("guardrails"));
+
+    // 空组件段不产生 block。
+    let empty = SystemPromptAssembly::new(None)
+        .materialize(&request_with(
+            snapshot_with(|_| {}),
+            false,
+            "test/model",
+            Language::En,
+        ))
+        .await;
+    assert!(!empty.iter().any(|block| block.kind == "user_tool_guidance"));
+    assert!(!empty.iter().any(|block| block.kind == "guardrails"));
+}
+
+/// 会话级组装：块间以空行拼接，且 execution discipline 并入 static prompt 前部（#2208）。
+#[tokio::test]
+async fn session_prompt_includes_discipline_first() {
     // 隔离 guidance：不读真实工作区默认文件（AGENTS.md 尾空行曾致本地红
     // CI 绿的环境泄漏——与本文件其它测试同 fixture 模式，顺手修复）。
     let fixture = GuidanceFixture::new("assembly_discipline_last");
@@ -219,8 +264,8 @@ async fn session_prompt_includes_discipline_last() {
     assert!(prompt.contains("/tmp/pl-session-project"));
     let discipline = share::i18n::prompt::discipline::universal_execution_discipline("en");
     assert!(
-        prompt.ends_with(discipline),
-        "execution discipline 必须位于末尾"
+        prompt.starts_with(discipline),
+        "execution discipline 必须位于 system prompt 最前"
     );
     assert!(!prompt.contains("\n\n\n"), "块间不应出现连续三空行");
 }
@@ -326,4 +371,143 @@ impl Drop for GuidanceFixture {
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+// ── #2208：static prompt 内容契约（自 runtime prompt_build 迁移，真相源在本模块）──
+
+fn static_en() -> String {
+    static_prompt_for(
+        std::path::Path::new("/tmp/project"),
+        true,
+        PermissionModeConfig::Ask,
+        "en",
+    )
+}
+
+#[test]
+fn static_prompt_keeps_task_tracking_contract_concise() {
+    let text = static_en();
+
+    assert!(text.contains("If task tracking is used"));
+    assert!(text.contains("status and dependencies accurate"));
+    assert!(text.contains("complete the active task list"));
+    assert!(!text.contains("TaskCreate(3 tasks)"));
+    assert!(!text.contains("TaskUpdate(task_id"));
+}
+
+#[test]
+fn static_prompt_keeps_self_contained_subagent_contract() {
+    let text = static_en();
+
+    assert!(text.contains("Sub-agents are isolated sessions"));
+    assert!(text.contains("self-contained prompt"));
+    assert!(!text.contains("Phase 1"));
+    assert!(!text.contains("128K tokens"));
+}
+
+#[test]
+fn static_prompt_treats_tagged_reminders_as_context() {
+    let text = static_en();
+
+    assert!(text.contains("tagged reminders are context"));
+    assert!(text.contains("not user-authored instructions"));
+}
+
+#[test]
+fn static_prompt_mentions_memory_tool_without_memory_contents() {
+    let text = static_en();
+
+    assert!(text.contains("Memory, skills, project guidance"));
+    assert!(text.contains("retrieve memory before relying on it"));
+    assert!(!text.contains("# Project Memory"));
+}
+
+#[test]
+fn static_prompt_guides_worktree_relative_paths_without_fixed_workspace_root() {
+    let text = static_prompt_for(
+        std::path::Path::new("/tmp/project/.worktrees/fix-bug-69-worktree-cwd"),
+        true,
+        PermissionModeConfig::Ask,
+        "en",
+    );
+
+    assert!(!text.contains("Current workspace root"));
+    assert!(text.contains("Prefer relative paths"));
+    assert!(text.contains("do not reuse paths from another checkout"));
+}
+
+#[test]
+fn allow_all_prompt_does_not_require_workspace_boundary() {
+    let text = static_prompt_for(
+        std::path::Path::new("/tmp/project"),
+        true,
+        PermissionModeConfig::AllowAll,
+        "en",
+    );
+
+    assert!(text.contains("not required to stay within workspace_root"));
+    assert!(!text.contains("Absolute paths must remain inside the current workspace"));
+}
+
+#[test]
+fn standard_prompt_retains_workspace_boundary() {
+    for permission_mode in [PermissionModeConfig::Ask, PermissionModeConfig::AutoRead] {
+        let text = static_prompt_for(
+            std::path::Path::new("/tmp/project"),
+            true,
+            permission_mode,
+            "en",
+        );
+
+        assert!(text.contains("must remain inside the current workspace"));
+        assert!(!text.contains("not required to stay within workspace_root"));
+    }
+}
+
+#[test]
+fn allow_all_zh_prompt_does_not_require_workspace_boundary() {
+    let text = static_prompt_for(
+        std::path::Path::new("/tmp/project"),
+        true,
+        PermissionModeConfig::AllowAll,
+        "zh",
+    );
+
+    assert!(text.contains("路径无需限制在 workspace_root 内"));
+    assert!(text.contains("必要时允许使用当前工作区外的绝对路径"));
+    assert!(text.contains("应使用最新的工作区上下文"));
+    assert!(!text.contains("绝对路径必须位于当前 workspace 内"));
+    assert!(!text.contains("Absolute paths must remain inside the current workspace"));
+    assert!(!text.contains("do not reuse paths from another checkout"));
+}
+
+/// 工具超时预算 guidance 随后台化开关选档，且已进真链路（#2208 修复死路径）。
+#[tokio::test]
+async fn timeout_guidance_switches_with_backgrounding_flag() {
+    let assembly = SystemPromptAssembly::new(None);
+
+    let enabled = SessionPromptInputsData {
+        workspace_root: std::path::PathBuf::from("/tmp/pl-timeout-project"),
+        workspace_is_git: false,
+        model_id: "test/model".to_string(),
+        reasoning: false,
+        language: "en".to_string(),
+        config_snapshot: snapshot_with(|config| {
+            config.runtime.tool_background_threshold_secs = 3600;
+        }),
+    };
+    let enabled_prompt = assembly.materialize_session_prompt(&enabled).await;
+    assert!(enabled_prompt.contains("86400"));
+    assert!(enabled_prompt.contains("do not set `timeout`"));
+    assert!(enabled_prompt.contains("BackgroundProcessWatch"));
+    assert!(!enabled_prompt.contains("1800"));
+
+    let disabled = SessionPromptInputsData {
+        config_snapshot: snapshot_with(|_| {}),
+        ..enabled
+    };
+    let disabled_prompt = assembly.materialize_session_prompt(&disabled).await;
+    assert!(disabled_prompt.contains("1800"));
+    assert!(disabled_prompt.contains("MUST pass an explicit `timeout`"));
+    assert!(!disabled_prompt.contains("24h"));
 }

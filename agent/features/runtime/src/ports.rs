@@ -18,6 +18,7 @@
 
 pub mod context_port;
 pub mod policy_port;
+pub mod prompt_rebuild;
 pub mod provider_factory;
 pub mod provider_port;
 pub mod session_query;
@@ -37,6 +38,7 @@ pub use context_port::{
     CompactionDecisionData, DecisionReason, SystemBlock, TokenBudget, ToolOutcomeKindData, Urgency,
 };
 pub use policy_port::Policy;
+pub use prompt_rebuild::{PromptRebuildInputs, PromptRebuildOutcome, PromptRebuildPort};
 pub use provider_factory::{ProviderBindingData, ProviderBuildSpecData, ProviderFactory};
 pub use provider_port::{
     LlmInvokePort, ModelInfo, ProviderRequestData, StopReason, TokenUsageData,

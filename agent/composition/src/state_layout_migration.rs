@@ -128,6 +128,14 @@ pub fn migrate_state_layout(
         false,
         &mut report,
     );
+    // #2208：guardrails 与 tool_guidance 同侧，落在 ~/.aemeath（项目级已取消）。
+    migrate_entry(
+        agents_dir,
+        aemeath_home,
+        share::config::paths::GUARDRAILS_FILE_NAME,
+        false,
+        &mut report,
+    );
 
     if !report.failed.is_empty() {
         return Err(format!(

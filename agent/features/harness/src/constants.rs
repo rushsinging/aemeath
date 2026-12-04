@@ -59,9 +59,10 @@ pub(crate) const CROSS_SCOPE_DUPLICATE_RECALL_THRESHOLD: f64 = 0.24;
 /// 单个 project overlay 的跨 scope 重复判定候选上限。
 pub(crate) const CROSS_SCOPE_DUPLICATE_CANDIDATE_LIMIT: usize = 24;
 
-/// RSI 可落盘的内建 prose 组件 body 预算（token；低于 runtime 注入预算，
-/// 为 source 标签包装保留余量；超限走 LLM 压缩，NEVER 硬截断）。
-pub(crate) const RSI_BUILTIN_COMPONENT_BODY_BUDGET_TOKENS: usize = 3800;
+/// RSI 可落盘的内建 prose 组件 body 预算（token；#2208：与注入侧
+/// `GUARDRAILS_SECTION_MAX_TOKENS` / `TOOL_GUIDANCE_SECTION_MAX_TOKENS` 同值，
+/// source 标签包装在预算外；超限走 LLM 压缩，NEVER 硬截断）。
+pub(crate) const RSI_BUILTIN_COMPONENT_BODY_BUDGET_TOKENS: usize = 4000;
 
 /// RSI 可落盘的 overlay body 预算（token；低于 runtime overlay 注入预算）。
 pub(crate) const RSI_OVERLAY_COMPONENT_BODY_BUDGET_TOKENS: usize = 7800;

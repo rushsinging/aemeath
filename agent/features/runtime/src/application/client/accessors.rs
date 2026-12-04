@@ -159,6 +159,8 @@ pub struct SessionRuntime {
     pub prompt_model_id: String,
     /// 工作区是否为 git 仓库：Context 组装系统提示的输入事实。
     pub workspace_is_git: bool,
+    /// #2208：`/clear` 重组 system prompt 的端口（composition 实现）。
+    pub prompt_rebuild: Option<Arc<dyn crate::ports::PromptRebuildPort>>,
 
     // ── Skills ──
     pub skill_catalog: Arc<dyn tools::published::skill::SkillCatalogPort>,
@@ -227,6 +229,7 @@ impl SessionRuntime {
         user_context: String,
         prompt_model_id: String,
         workspace_is_git: bool,
+        prompt_rebuild: Option<Arc<dyn crate::ports::PromptRebuildPort>>,
         skill_catalog: Arc<dyn tools::published::skill::SkillCatalogPort>,
         initial_skill_snapshot: tools::published::skill::SkillCatalogSnapshot,
         skill_refresh: crate::application::client::SkillCatalogRefresh,
@@ -274,6 +277,7 @@ impl SessionRuntime {
             user_context,
             prompt_model_id,
             workspace_is_git,
+            prompt_rebuild,
             skill_catalog,
             initial_skill_snapshot,
             skill_refresh,

@@ -93,6 +93,7 @@ fn test_prompt_assembly() -> runtime::PromptAssemblyData {
         user_context: String::new(),
         model_id: "test-model".to_string(),
         workspace_is_git: false,
+        prompt_rebuild: None,
     }
 }
 

@@ -407,7 +407,8 @@ fn builtin_prose_component_paths_under(
             kind: harness::ComponentKind::Guardrails,
             name: harness::ComponentName::new("default"),
         },
-        agents_dir.join("guardrails.md"),
+        // #2208：guardrails 落点自 ~/.agents 迁至 ~/.aemeath（与 tool_guidance 同侧）。
+        aemeath_home.join(share::config::paths::GUARDRAILS_FILE_NAME),
     );
     component_paths.insert(
         harness::ComponentId {

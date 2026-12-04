@@ -3,105 +3,6 @@ use share::config::hooks::{HookEntry, HookEvent, HooksConfig};
 use std::collections::HashMap;
 
 #[test]
-fn test_static_prompt_keeps_task_tracking_contract_concise() {
-    let text = static_system_prompt_for_test("/tmp/project", true, "en");
-
-    assert!(text.contains("If task tracking is used"));
-    assert!(text.contains("status and dependencies accurate"));
-    assert!(text.contains("complete the active task list"));
-    assert!(!text.contains("TaskCreate(3 tasks)"));
-    assert!(!text.contains("TaskUpdate(task_id"));
-}
-
-#[test]
-fn test_static_prompt_keeps_self_contained_subagent_contract() {
-    let text = static_system_prompt_for_test("/tmp/project", true, "en");
-
-    assert!(text.contains("Sub-agents are isolated sessions"));
-    assert!(text.contains("self-contained prompt"));
-    assert!(!text.contains("Phase 1"));
-    assert!(!text.contains("128K tokens"));
-}
-
-#[test]
-fn test_static_prompt_treats_tagged_reminders_as_context() {
-    let text = static_system_prompt_for_test("/tmp/project", true, "en");
-
-    assert!(text.contains("tagged reminders are context"));
-    assert!(text.contains("not user-authored instructions"));
-}
-
-#[test]
-fn test_static_prompt_mentions_memory_tool_without_memory_contents() {
-    let text = static_system_prompt_for_test("/tmp/project", true, "en");
-
-    assert!(text.contains("Memory, skills, project guidance"));
-    assert!(text.contains("retrieve memory before relying on it"));
-    assert!(!text.contains("# Project Memory"));
-}
-
-#[test]
-fn test_static_prompt_guides_worktree_relative_paths_without_fixed_workspace_root() {
-    let text = static_system_prompt_for_test(
-        "/tmp/project/.worktrees/fix-bug-69-worktree-cwd",
-        true,
-        "en",
-    );
-
-    assert!(!text.contains("Current workspace root"));
-    assert!(text.contains("Prefer relative paths"));
-    assert!(text.contains("do not reuse paths from another checkout"));
-}
-
-#[test]
-fn test_allow_all_prompt_does_not_require_workspace_boundary() {
-    let text = static_system_prompt_for_test_with_permission_mode(
-        "/tmp/project",
-        true,
-        "en",
-        share::config::PermissionModeConfig::AllowAll,
-    );
-
-    assert!(text.contains("not required to stay within workspace_root"));
-    assert!(!text.contains("Absolute paths must remain inside the current workspace"));
-}
-
-#[test]
-fn test_standard_prompt_retains_workspace_boundary() {
-    for permission_mode in [
-        share::config::PermissionModeConfig::Ask,
-        share::config::PermissionModeConfig::AutoRead,
-    ] {
-        let text = static_system_prompt_for_test_with_permission_mode(
-            "/tmp/project",
-            true,
-            "en",
-            permission_mode,
-        );
-
-        assert!(text.contains("must remain inside the current workspace"));
-        assert!(!text.contains("not required to stay within workspace_root"));
-    }
-}
-
-#[test]
-fn test_allow_all_zh_prompt_does_not_require_workspace_boundary() {
-    let text = static_system_prompt_for_test_with_permission_mode(
-        "/tmp/project",
-        true,
-        "zh",
-        share::config::PermissionModeConfig::AllowAll,
-    );
-
-    assert!(text.contains("路径无需限制在 workspace_root 内"));
-    assert!(text.contains("必要时允许使用当前工作区外的绝对路径"));
-    assert!(text.contains("应使用最新的工作区上下文"));
-    assert!(!text.contains("绝对路径必须位于当前 workspace 内"));
-    assert!(!text.contains("Absolute paths must remain inside the current workspace"));
-    assert!(!text.contains("do not reuse paths from another checkout"));
-}
-
-#[test]
 fn test_build_commit_guidance_includes_provider_model_trailer() {
     let guidance = build_commit_guidance(Some("zhipu"), Some("glm-5.1"), "en");
 
@@ -244,43 +145,7 @@ fn test_project_instruction_walk_does_not_scan_descendants_when_climbing_parents
 }
 
 #[tokio::test]
-async fn timeout_guidance_switches_with_backgrounding_flag() {
-    let hook_runner: Arc<dyn HookDispatcher> = hook::wire_hook_dispatcher(
-        &share::config::domain::snapshot::ConfigSnapshot::new(share::config::Config::default()),
-    )
-    .unwrap();
-    let cwd = PathBuf::from("/tmp/project");
-
-    let enabled_context = PromptContextData::new(
-        &cwd,
-        None,
-        None,
-        share::config::PermissionModeConfig::Ask,
-        true,
-    );
-    let enabled_parts = build_system_prompt_parts(&enabled_context, &hook_runner, "en").await;
-    assert!(enabled_parts.static_part.contains("86400"));
-    assert!(enabled_parts.static_part.contains("do not set `timeout`"));
-    assert!(enabled_parts.static_part.contains("BackgroundProcessWatch"));
-    assert!(!enabled_parts.static_part.contains("1800"));
-
-    let disabled_context = PromptContextData::new(
-        &cwd,
-        None,
-        None,
-        share::config::PermissionModeConfig::Ask,
-        false,
-    );
-    let disabled_parts = build_system_prompt_parts(&disabled_context, &hook_runner, "en").await;
-    assert!(disabled_parts.static_part.contains("1800"));
-    assert!(disabled_parts
-        .static_part
-        .contains("MUST pass an explicit `timeout`"));
-    assert!(!disabled_parts.static_part.contains("24h"));
-}
-
-#[tokio::test]
-async fn build_system_prompt_parts_captures_git_once_without_changing_static_prompt() {
+async fn build_system_prompt_parts_captures_git_once_without_changing_overlay() {
     let cwd = tempfile::tempdir().unwrap();
     let init = std::process::Command::new("git")
         .args(["init", "-q"])
@@ -303,8 +168,10 @@ async fn build_system_prompt_parts_captures_git_once_without_changing_static_pro
     let parts = build_system_prompt_parts(&context, &hook_runner, "en").await;
 
     assert!(!parts.initial_git_context.is_empty());
-    assert!(!parts.static_part.contains(&parts.initial_git_context));
-    assert!(!parts.static_part.contains("# Commit Message Guidance"));
+    // #2208：stable 段由 Context 组装；本结构只保留 git 上下文与 overlay，
+    // git 上下文 NEVER 混入 overlay。
+    assert!(!parts.claude_md.contains(&parts.initial_git_context));
+    assert!(!parts.claude_md.contains("# Commit Message Guidance"));
 }
 
 #[tokio::test]
@@ -608,117 +475,6 @@ async fn test_load_agents_md_preserves_identical_content_from_distinct_sources()
 
     assert_eq!(content.matches("<guidance source=").count(), 2);
     assert_eq!(content.matches("identical content").count(), 2);
-}
-
-// ---- #2021 guardrails 注入契约 ----
-
-#[test]
-fn guardrails_section_wraps_content_with_source_tag() {
-    let section = render_guardrails_section("/home/u/.agents/guardrails.md", "NEVER 删除生产数据");
-    assert!(section.contains("<guardrails source=\"/home/u/.agents/guardrails.md\">"));
-    assert!(section.contains("NEVER 删除生产数据"));
-    assert!(section.contains("</guardrails>"));
-}
-
-#[test]
-fn guardrails_section_truncates_at_budget_with_marker() {
-    let oversized = "规则".repeat(crate::constants::GUARDRAILS_SECTION_MAX_TOKENS * 2);
-    let section = render_guardrails_section("p", &oversized);
-    assert!(section.contains("（截断）"), "超预算必须带截断标记");
-    let body = section
-        .strip_prefix("<guardrails source=\"p\">\n")
-        .and_then(|s| s.strip_suffix("\n</guardrails>"))
-        .expect("标签结构");
-    assert!(
-        share::token_budget::estimate_tokens(body)
-            <= crate::constants::GUARDRAILS_SECTION_MAX_TOKENS,
-        "正文必须受 token 预算约束：{}",
-        share::token_budget::estimate_tokens(body)
-    );
-}
-
-#[test]
-fn guardrails_section_truncates_mixed_cjk_latin_by_token_budget() {
-    let oversized = "规则abc".repeat(crate::constants::GUARDRAILS_SECTION_MAX_TOKENS);
-    let section = render_guardrails_section("p", &oversized);
-    let body = section
-        .strip_prefix("<guardrails source=\"p\">\n")
-        .and_then(|s| s.strip_suffix("\n</guardrails>"))
-        .expect("标签结构");
-    assert!(body.ends_with("…（截断）"));
-    assert!(
-        share::token_budget::estimate_tokens(body)
-            <= crate::constants::GUARDRAILS_SECTION_MAX_TOKENS
-    );
-}
-
-#[tokio::test]
-async fn guardrails_missing_files_yield_no_section() {
-    let _guard = TOOL_GUIDANCE_ENV_LOCK.lock().await;
-    let cwd = tempfile::tempdir().unwrap();
-    // 全局/项目 guardrails 均不存在（全局路径指向临时隔离目录）
-    std::env::set_var("AEMEATH_AGENTS_DIR", cwd.path());
-    let sections = load_guardrails_sections(cwd.path()).await;
-    std::env::remove_var("AEMEATH_AGENTS_DIR");
-    assert!(sections.is_empty(), "缺文件 NEVER 产生空段");
-}
-
-// ---- #2022 tool_guidance（c4）注入契约：user-context 消息侧（通道 B） ----
-
-/// env 依赖测试互斥（AEMEATH_AGENTS_DIR 全局变量并行踩踏防护；
-/// tokio 互斥——guard 可跨 await 持有）。
-static TOOL_GUIDANCE_ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-#[test]
-fn tool_guidance_section_wraps_content_with_source_tag() {
-    let section = render_tool_guidance_section("/home/u/.agents/tool_guidance.md", "优先用 Grep");
-    assert!(section.contains("<tool_guidance source=\"/home/u/.agents/tool_guidance.md\">"));
-    assert!(section.contains("优先用 Grep"));
-    assert!(section.contains("</tool_guidance>"));
-}
-
-#[test]
-fn tool_guidance_section_truncates_at_budget_with_marker() {
-    let oversized = "指南".repeat(crate::constants::TOOL_GUIDANCE_SECTION_MAX_TOKENS * 2);
-    let section = render_tool_guidance_section("p", &oversized);
-    let body = section
-        .strip_prefix("<tool_guidance source=\"p\">\n")
-        .and_then(|s| s.strip_suffix("\n</tool_guidance>"))
-        .expect("标签结构");
-    assert!(body.ends_with("…（截断）"), "超预算必须带截断标记");
-    assert!(
-        share::token_budget::estimate_tokens(body)
-            <= crate::constants::TOOL_GUIDANCE_SECTION_MAX_TOKENS
-    );
-}
-
-#[tokio::test]
-async fn tool_guidance_missing_file_yields_none() {
-    let _guard = TOOL_GUIDANCE_ENV_LOCK.lock().await;
-    let cwd = tempfile::tempdir().unwrap();
-    // #2179：canonical 落点已迁到 ~/.aemeath（AEMEATH_HOME_DIR），
-    // 不做运行时 fallback。
-    std::env::set_var("AEMEATH_HOME_DIR", cwd.path());
-    let section = load_tool_guidance_section().await;
-    std::env::remove_var("AEMEATH_HOME_DIR");
-    assert!(section.is_none(), "缺文件 NEVER 产生空段");
-}
-
-#[tokio::test]
-async fn claude_md_message_appends_tool_guidance_section() {
-    let _guard = TOOL_GUIDANCE_ENV_LOCK.lock().await;
-    let cwd = tempfile::tempdir().unwrap();
-    std::env::set_var("AEMEATH_HOME_DIR", cwd.path());
-    std::fs::write(
-        cwd.path().join("tool_guidance.md"),
-        "# 工具指南\n优先并行派发",
-    )
-    .unwrap();
-    let section = load_tool_guidance_section().await;
-    std::env::remove_var("AEMEATH_HOME_DIR");
-    let section = section.expect("tool_guidance 必须加载");
-    assert!(section.contains("优先并行派发"));
 }
 
 // ---- #2063 overlay 注入预算 ----

@@ -85,6 +85,9 @@ impl TypedTool for AgentTool {
 
         // Runtime validates that the required agent exactly matches AgentsConfig::names.
 
+        // #2208：base 只保留框架硬约束与通用工作方式；可按角色差异化的内容
+        // （limit 用法、Grep/Glob 优先、每轮读文件上限、是否可写）由 runtime
+        // 注入的 role working_style 承载（见 `specs/3.5-tools.md`）。
         let system = format!(
             r#"You are a sub-agent performing a specific task. You have access to tools for running commands, reading and editing files, and searching codebases.
 
@@ -92,15 +95,12 @@ Working directory: {cwd_str}
 
 CRITICAL — Context budget:
 - Your context window and output budget come from the model bound to the required agent in `config.agents.names`. Every file you read consumes tokens.
-- ALWAYS use `limit` parameter when reading files: `Read(file_path, limit: 100)` for overviews, `limit: 50` for quick checks. Only omit limit for very small files (<100 lines).
-- Use Grep to find specific code instead of reading entire files — this is much more token-efficient.
-- Use Glob to discover files, then read only the most relevant ones.
-- NEVER read more than 3 files per tool call round.
 - This Run has a wall-clock timeout: {timeout_secs} seconds. StuckGuard independently detects repeated text, tool loops, and blocked completion.
 - You cannot use TaskData*, AskUserQuestion, or Agent tools. TaskData tracking and user clarification belong to the parent agent.
 - If the task is ambiguous or needs user input, return a concise `blocked:` explanation instead of asking the user.
 
-Instructions:- Complete the task described in the user message
+Instructions:
+- Complete the task described in the user message
 - Be thorough but concise
 - Once you have enough information, STOP using tools and write your final response immediately
 - Do not ask questions — make reasonable decisions and proceed"#

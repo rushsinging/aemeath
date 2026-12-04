@@ -308,7 +308,7 @@ fn block_prompt_carries_project_and_global_scope_contract() {
 fn block_prompt_states_component_body_budget() {
     let chunk = vec![(id("alpha"), body_content("old"))];
     let prompt = build_block_prompt(&chunk, &[], &evidence_with_signal());
-    assert!(prompt.contains("正文预算 3800 tokens"));
+    assert!(prompt.contains("正文预算 4000 tokens"));
     assert!(prompt.contains("超预算时会被要求再压缩一轮"));
     assert!(prompt.contains("NEVER 通过硬截断"));
 }

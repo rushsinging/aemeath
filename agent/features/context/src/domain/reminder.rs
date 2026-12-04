@@ -641,13 +641,13 @@ pub fn render_invocation_reminder_body(
         crate::domain::InvocationReminderData::GuidanceSourcesChanged { paths } => {
             let path_list = paths.join("\n");
             match language {
-                "zh" if paths.is_empty() => "guidance 来源已变更；当前 Session 的冻结系统提示保持不变。新 Session 才会重新物化这些来源。".to_string(),
+                "zh" if paths.is_empty() => "guidance 来源已变更；当前 Session 的冻结系统提示保持不变。新 Session 或 /clear 才会重新物化这些来源。".to_string(),
                 "zh" => format!(
-                    "guidance 来源已变更；当前 Session 的冻结系统提示保持不变。需要最新内容时用 Read 工具重新读取以下文件，NEVER 凭记忆假设其内容：\n{path_list}"
+                    "guidance 来源已变更；当前 Session 的冻结系统提示保持不变（其中内容为会话开始或最近一次 /clear 时的版本）。需要最新纪律时用 Read 工具重新读取以下文件，并以文件内容为准，NEVER 凭记忆假设其内容：\n{path_list}"
                 ),
-                _ if paths.is_empty() => "Guidance sources changed. This Session's frozen system prompt remains unchanged; a new Session will materialize the updated sources.".to_string(),
+                _ if paths.is_empty() => "Guidance sources changed. This Session's frozen system prompt remains unchanged; a new Session or /clear will materialize the updated sources.".to_string(),
                 _ => format!(
-                    "Guidance sources changed. This Session's frozen system prompt remains unchanged. Use the Read tool to reload the following files when you need their latest content instead of assuming from memory:\n{path_list}"
+                    "Guidance sources changed. This Session's frozen system prompt remains unchanged (its content is the version from session start or the latest /clear). Use the Read tool to reload the following files when you need their latest rules, and treat the file content as authoritative instead of assuming from memory:\n{path_list}"
                 ),
             }
         }

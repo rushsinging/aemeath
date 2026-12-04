@@ -31,8 +31,8 @@ impl ConfigDiff {
 /// - 指令文件：从 cwd 向上 5 级祖先目录，每层 `CLAUDE.md` + `AGENTS.md`；
 ///   全局指令 `~/.agents/AGENTS.md`，fallback `~/.claude/CLAUDE.md`
 /// - Guidance 文件：`~/.agents/guidance/` 下动态发现的 `*.md`
-/// - 组件面（#2015 热载 watch 扩展）：guardrails（全局+项目）、
-///   tool_guidance（全局）、skills 目录（全局+项目 `.agents`/`.claude`）；
+/// - 组件面（#2015 热载 watch 扩展）：guardrails（用户级 `~/.aemeath`）、
+///   tool_guidance（用户级 `~/.aemeath`）、skills 目录（全局+项目 `.agents`/`.claude`）；
 ///   scripts 目录已退役并入 skills（#2060）
 ///
 /// config 文件（全局/项目 `aemeath.json`）**不在此列表**：配置热载由
@@ -58,10 +58,9 @@ pub fn collect_watched_files(cwd: &Path) -> Vec<PathBuf> {
     files.extend(discover_markdown_files(&guidance_dir));
 
     // ── 组件面（#2015）──
-    // guardrails：全局 + 项目
+    // guardrails：用户级（#2208：项目级取消，落点迁至 ~/.aemeath）
     files.push(expand_home(&paths::global_guardrails_path()));
-    files.push(paths::project_guardrails_path(cwd));
-    // tool_guidance 覆盖层：全局
+    // tool_guidance 覆盖层：用户级
     files.push(expand_home(&paths::global_tool_guidance_path()));
     // skills 目录（目录级监控）
     files.push(expand_home(&paths::global_skills_dir()));

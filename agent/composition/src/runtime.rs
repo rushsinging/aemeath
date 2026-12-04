@@ -350,6 +350,19 @@ pub(crate) async fn from_args_with_gateways(
     }
     let scoring_ports = scoring_assembly.assignment;
     let startup_notices = crate::systemone::scoring_startup_notices(&scoring_assembly.outcome);
+    // #2208：会话级冻结的用户组件段（用户 tool_guidance + guardrails）由 composition
+    // 读取并渲染后注入 Context assembly；Context **NEVER** 读组件文件。
+    let components_workspace_root = workspace.read().current_workspace_root();
+    let tool_guidance_body = crate::prompt_components::load_tool_guidance_section(
+        &hook_runner,
+        &components_workspace_root,
+    )
+    .await
+    .unwrap_or_default();
+    let guardrails_body =
+        crate::prompt_components::load_guardrails_section(&hook_runner, &components_workspace_root)
+            .await
+            .unwrap_or_default();
     let deps = runtime::SessionSwitchDependencies {
         workspace: workspace.clone(),
         task_restore: std::sync::Arc::new(task::TaskRestoreAccessAdapter::new(
@@ -375,6 +388,8 @@ pub(crate) async fn from_args_with_gateways(
                     Arc::new(context::WorkspaceSkillQueryFactory::new(workspace.read())),
                 )
                 .with_persistence(task_wiring.persist(), workspace.persist())
+                // #2208：会话级冻结的用户组件段。
+                .with_prompt_components(tool_guidance_body.clone(), guardrails_body.clone())
                 // 指令加载通知端口：Context 组装系统提示时触发，Runtime 实现派发。
                 .with_instructions_loaded(Arc::new(runtime::HookInstructionsNotifier::new(
                     hook_runner.clone(),
@@ -492,6 +507,8 @@ pub(crate) async fn from_args_with_gateways(
         Some(&snapshot),
         &hook_runner,
         workspace_is_git,
+        tool_guidance_body,
+        guardrails_body,
     )
     .await;
     let prompt = runtime::PromptAssemblyData {
@@ -500,6 +517,13 @@ pub(crate) async fn from_args_with_gateways(
         user_context: prompt_parts.claude_md,
         model_id: initial_provider.binding().model.model.clone(),
         workspace_is_git,
+        // #2208：/clear 重组端口（复用同一组装路径）。
+        prompt_rebuild: Some(Arc::new(
+            crate::prompt_rebuild::CompositionPromptRebuild::new(
+                prompt_root.clone(),
+                hook_runner.clone(),
+            ),
+        )),
     };
 
     let available_tools = tool_assembly

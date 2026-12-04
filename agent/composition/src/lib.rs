@@ -10,6 +10,8 @@ pub mod delivery_logging;
 pub mod disk_cleanup;
 pub mod harness;
 pub mod memory;
+mod prompt_components;
+mod prompt_rebuild;
 /// 本 crate 的日志 target。所有 log::xxx! 调用必须引用此常量。
 pub mod provider;
 pub mod runtime;

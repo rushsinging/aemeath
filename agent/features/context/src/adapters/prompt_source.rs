@@ -27,16 +27,8 @@ impl BaselinePromptSource {
         &self,
         request: &ContextRequestData,
     ) -> Result<(Vec<SystemBlock>, Vec<SystemBlock>), PromptMaterializationError> {
-        let mut cacheable = self.assembly.materialize(request).await;
-        cacheable.push(SystemBlock {
-            kind: "execution_discipline".to_string(),
-            content: share::i18n::prompt::discipline::universal_execution_discipline(
-                request.language.as_str(),
-            )
-            .to_string(),
-            cacheable: true,
-            cache_break: false,
-        });
+        // #2208：execution discipline 已并入 static prompt 前部，不再单独成块。
+        let cacheable = self.assembly.materialize(request).await;
         Ok((cacheable, Vec::new()))
     }
 }

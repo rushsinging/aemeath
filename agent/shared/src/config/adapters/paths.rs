@@ -296,14 +296,9 @@ pub fn old_project_skills_dir(cwd: &Path) -> PathBuf {
     cwd.join(OLD_AEMEATH_DIR_NAME).join(SKILLS_DIR_NAME)
 }
 
-/// 全局 guardrails 组件文件（c2，#2021）。
+/// 用户级 guardrails 组件文件（c2，#2208：落点自 `~/.agents` 迁至 `~/.aemeath`，项目级取消）。
 pub fn global_guardrails_path() -> PathBuf {
-    global_agents_dir().join(GUARDRAILS_FILE_NAME)
-}
-
-/// 项目级 guardrails 组件文件（c2，#2021）。
-pub fn project_guardrails_path(cwd: &Path) -> PathBuf {
-    cwd.join(AGENTS_DIR_NAME).join(GUARDRAILS_FILE_NAME)
+    aemeath_home_dir().join(GUARDRAILS_FILE_NAME)
 }
 
 /// `~/.aemeath/tool_guidance.md` — aemeath 工具纪律（canonical 落点）。

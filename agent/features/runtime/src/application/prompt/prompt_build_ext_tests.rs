@@ -14,7 +14,7 @@ fn make_snapshot(names: HashMap<String, AgentInstanceConfig>, language: &str) ->
 }
 
 #[tokio::test]
-async fn build_static_prompt_does_not_embed_execution_discipline() {
+async fn build_static_prompt_embeds_execution_discipline_at_front() {
     let hook_port: Arc<dyn HookDispatcher> = hook::wire_hook_dispatcher(
         &share::config::domain::snapshot::ConfigSnapshot::new(share::config::Config::default()),
     )
@@ -23,18 +23,16 @@ async fn build_static_prompt_does_not_embed_execution_discipline() {
         std::path::Path::new("/tmp/project"),
         "fake/model",
         false,
-        None,
+        Some(&make_snapshot(HashMap::new(), "en")),
         &hook_port,
-        crate::application::prompt::build::SystemPromptParts {
-            static_part: "core-system".to_string(),
-            initial_git_context: String::new(),
-            claude_md: String::new(),
-        },
+        false,
+        String::new(),
+        String::new(),
     )
     .await;
 
-    assert!(prompt.contains("core-system"));
-    assert!(!prompt.contains(universal_execution_discipline("en")));
+    // #2208：execution discipline 并入 static prompt 前部。
+    assert!(prompt.starts_with(universal_execution_discipline("en")));
 }
 
 // ── append_agent_roles ────────────────────────────────────
@@ -381,11 +379,9 @@ async fn build_static_prompt_dispatches_instructions_loaded_per_file() {
         false,
         None,
         &port,
-        crate::application::prompt::build::SystemPromptParts {
-            static_part: "core-system".to_string(),
-            initial_git_context: String::new(),
-            claude_md: String::new(),
-        },
+        false,
+        String::new(),
+        String::new(),
     )
     .await;
 
@@ -417,11 +413,9 @@ async fn build_static_prompt_skips_hook_when_no_guidance_file_loaded() {
         false,
         None,
         &port,
-        crate::application::prompt::build::SystemPromptParts {
-            static_part: "core-system".to_string(),
-            initial_git_context: String::new(),
-            claude_md: String::new(),
-        },
+        false,
+        String::new(),
+        String::new(),
     )
     .await;
 

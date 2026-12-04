@@ -307,10 +307,39 @@ impl AgentRunner for CliAgentRunner {
 
             let hook_port = derived.instance.context().hooks();
 
+            // #2208：base 只保留框架硬约束；内置 system tool guidance 与 role
+            // working_style 由 runtime 按 role 与语言注入（用户可定义 tool_guidance
+            // 不注入子 agent，见 `specs/3.5-tools.md`）。
+            let prompt_config = derived.instance.context().config_ref().config().clone();
+            let prompt_language = prompt_config.language().to_string();
+            let system = {
+                let mut system = system.to_string();
+                system.push_str("\n\n");
+                system.push_str(share::i18n::prompt::tool_guidance::system_tool_guidance(
+                    &prompt_language,
+                ));
+                if prompt_config.tool_background_threshold_secs() > 0 {
+                    system.push_str("\n\n");
+                    system.push_str(
+                        share::i18n::prompt::tool_guidance::background_processes_guidance(
+                            &prompt_language,
+                        ),
+                    );
+                }
+                system.push_str("\n\n");
+                system.push_str(
+                    share::i18n::prompt::sub_agent_role::sub_agent_role_style(
+                        &resolved_agent.role_name,
+                        &prompt_language,
+                    ),
+                );
+                system
+            };
+
             // Append role-specific system suffix if configured
             let system = match resolved_agent.system_suffix.as_ref() {
                 Some(suffix) => format!("{}\n\n{}", system, suffix),
-                None => system.to_string(),
+                None => system,
             };
 
             let source_context = AgentProgressSourceContext::new(

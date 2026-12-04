@@ -9,10 +9,10 @@
 
 | # | 组件 | 承载物 | 注入通道 / 成本 | 可编辑面 |
 |---|---|---|---|---|
-| c1 | systemprompt overlay | 全局 `~/.agents/AGENTS.md` + 项目 AGENTS.md/CLAUDE.md 链（5 级祖先遍历） | **user-context 消息**（现状链路，非 system prompt 主体），每 turn | 仅 overlay；STATIC_SYSTEM_PROMPT 本体编译期固定，NEVER 开放 |
-| c2 | guardrails | 全局 `~/.agents/guardrails.md` + 项目 `.agents/guardrails.md`（新增） | always-on 段（通道见 05 D1） | 行为规则 prose；与 policy（能力门控）分层，NEVER 合并 |
+| c1 | systemprompt overlay | 全局 `~/.agents/AGENTS.md` + 项目 AGENTS.md/CLAUDE.md 链（5 级祖先遍历） | 拼到 system prompt 尾部（`user_context` 经 `run_launch` 续接 stable 段），每 turn | 仅 overlay；STATIC_SYSTEM_PROMPT 本体编译期固定，NEVER 开放 |
+| c2 | guardrails | 用户级 `~/.aemeath/guardrails.md`（#2208：项目级 `.agents/guardrails.md` 取消） | always-on stable 段（tool guidance 之后、model.guidance 之前，见 `specs/3.7-prompt.md` 3.7.5） | 行为规则 prose；与 policy（能力门控）分层，NEVER 合并 |
 | c3 | memory | `~/.agents/memory/` corpus | 注入时 | 由 memory reflect 治理；registry 提供只读视图，RSI NEVER 直接改写 |
-| c4 | tool_guidance 覆盖层 | `~/.agents/tool_guidance.md`（新增） | always-on 段（通道见 05 D1） | 仅使用指南 prose；工具 schema/描述本体编译期固定，NEVER 外置 |
+| c4 | tool_guidance 覆盖层 | 用户级 `~/.aemeath/tool_guidance.md` | always-on stable 段（内置 system tool guidance 之后、guardrails 之前，见 `specs/3.7-prompt.md` 3.7.5） | 仅使用指南 prose；工具 schema/描述本体编译期固定，NEVER 外置 |
 | c5 | skills | 全局 `~/.agents/skills/` + 项目 `.agents/skills/`、`.claude/skills/` | 按需 | 单个 `SKILL.md` 整文件（frontmatter 校验对齐现有加载器） |
 | c6 | sub_agents | `aemeath.json` 的 agents 定义（names + role 绑定） | 派发时 | config 热载生效（见 02 分片），RSI 编辑后置 |
 > c8 plugin：**RSI 不可见**（2026-10-24 拍板——客户端/UI 相关，暂停 RSI 自动编辑）；seam 执行面（run 边界 reload、tool result 变换）保留。
@@ -26,7 +26,7 @@ c1 overlay、c2 guardrails、c4 tool_guidance 的**机制高度一致**（markdo
 | 内容性质 | 描述性（项目知识与约定） | 规定性（MUST/NEVER 行为约束） | 操作性（跨工具使用技巧） |
 | RSI 改进判断 | 知识完备性 | 行为约束力（有**行为信号**对照：违规/纠错事件） | 工具使用效率（误用/重试信号丰富） |
 | 预算记账 | 知识账，随项目自然膨胀 | 规则账，每 run 必付，独立上限与审计 | 技巧账，独立上限 |
-| Remind 语义 | 项目知识已更新 | 规则已更新，立即遵守 | 工具指南已更新 |
+| Remind 语义 | 项目知识已更新 | 规则已更新（列出变更路径 + 引导 Read 最新正文） | 工具指南已更新（列出变更路径 + 引导 Read 最新正文） |
 
 ## 2. ComponentRegistry 契约
 
@@ -77,6 +77,6 @@ enum ComponentEdit {
 
 ## 5. 不变量
 
-1. STATIC_SYSTEM_PROMPT、工具 schema/描述本体 NEVER 出现在 registry 可写面。
+1. STATIC_SYSTEM_PROMPT、内置 system tool guidance（#2208）、工具 schema/描述本体 NEVER 出现在 registry 可写面。内置 system tool guidance 无文件承载、无 `ComponentId`，RSI 只能感知不可编辑；RSI 提案 **MUST NOT** 复述其已覆盖的纪律。
 2. registry 是组件读写的**唯一**通道；TUI 诊断视图与 RSI daemon 均经此（c3 memory 只读视图除外，其写路径归 memory 模块）。
 3. `list()` 结果稳定排序（kind, name 升序），保证 diff 与快照可复现。
