@@ -876,9 +876,24 @@ async fn l4_real_assembly_direct_log_end_to_end_chain() {
             );
             break;
         }
+        // CI 诊断（#2208 排查）：打印路径/存在性/父目录内容/正文，区分
+        // 「路径不存在」「文件存在但未写入」「写入内容不匹配」三类根因。
         assert!(
             std::time::Instant::now() < deadline,
-            "任务日志文件未在限期内包含完整输出：{}",
+            "任务日志文件未在限期内包含完整输出：path={} exists={} parent={} siblings={:?} content={:?}",
+            log_path.display(),
+            log_path.exists(),
+            log_path
+                .parent()
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_default(),
+            log_path
+                .parent()
+                .and_then(|parent| std::fs::read_dir(parent).ok())
+                .map(|entries| entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()),
             std::fs::read_to_string(&log_path).unwrap_or_default()
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
