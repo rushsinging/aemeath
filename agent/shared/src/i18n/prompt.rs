@@ -8,5 +8,6 @@ pub mod discipline;
 pub mod git_context_labels;
 pub mod sections;
 pub mod sub_agent_role;
+pub mod sub_agent_static;
 pub mod system;
 pub mod tool_guidance;

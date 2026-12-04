@@ -44,6 +44,8 @@ pub(crate) struct ContextRequest<'a> {
     pub context_size: usize,
     pub max_output_tokens: usize,
     pub raw_tool_schemas: Vec<serde_json::Value>,
+    /// 子 agent 专用输入；`None` = main agent（#2208）。
+    pub sub_agent: Option<context::SubAgentPromptData>,
 }
 
 pub(crate) struct RuntimeStepPersistence<'a, O> {
@@ -84,6 +86,7 @@ where
             context_size: self.context_request.context_size,
             max_output_tokens: self.context_request.max_output_tokens,
             raw_tool_schemas: self.context_request.raw_tool_schemas.clone(),
+            sub_agent: self.context_request.sub_agent.clone(),
         }
     }
 }

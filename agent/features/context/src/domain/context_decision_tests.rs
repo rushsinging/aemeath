@@ -29,6 +29,7 @@ fn request(last_api_total_tokens: Option<u64>) -> ContextRequestData {
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     }
 }
 
@@ -159,6 +160,7 @@ fn heuristic_estimate_with_realistic_mix_no_longer_triggers_at_43_percent() {
         max_output_tokens,
         last_api_total_tokens: None,
         tool_schema_tokens: super::estimate_tool_schemas_tokens(&tool_schemas),
+        sub_agent: None,
         ..request(None)
     };
     let messages = vec![

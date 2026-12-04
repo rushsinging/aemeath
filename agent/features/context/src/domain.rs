@@ -264,6 +264,20 @@ pub enum TaskProgressStatus {
     Pending,
 }
 
+/// 子 agent system prompt 输入（#2208）：`None` 表示 main agent。
+///
+/// sub 与 main 共用同一 context 装配；本类型只提供 sub 静态内容的差异化输入
+/// （role working_style、wall-clock 超时、`system_suffix`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAgentPromptData {
+    /// 角色名（内置 planner/coder/explorer/tester/reviewer 或 config 自定义）。
+    pub role: String,
+    /// 本 Run 的 wall-clock 超时（秒）。
+    pub timeout_secs: u64,
+    /// `agents.names.<name>.system_suffix`，追加在 sub static prompt 最末。
+    pub system_suffix: Option<String>,
+}
+
 /// 构建 window 的不可变输入；历史由 Context backing 独占。
 #[derive(Debug, Clone)]
 pub struct ContextRequestData {
@@ -295,6 +309,8 @@ pub struct ContextRequestData {
     /// 工具 schema（`tools::ToolDefinition` 稳定类型；估算由 context 内部完成）。
     pub tool_schemas: Vec<tools::ToolDefinition>,
     pub tool_schema_tokens: usize,
+    /// 子 agent 专用输入；`None` = main agent（#2208）。
+    pub sub_agent: Option<SubAgentPromptData>,
 }
 
 /// Context-owned system block；不是任何 Provider wire DTO。

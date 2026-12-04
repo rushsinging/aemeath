@@ -32,6 +32,7 @@ fn context_request(step_id: &str) -> ContextRequestData {
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     }
 }
 

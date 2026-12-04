@@ -57,11 +57,13 @@ async fn test_agent_tool_uses_finite_default_timeout() {
         *runner.captured_timeout.lock().unwrap(),
         std::time::Duration::from_secs(3600)
     );
+    // #2208：sub 的实际 system 由 context 装配；本字段只保留 hook 可见标识，
+    // timeout 文案不再出现在 agent_tool 的 system 里。
     assert!(runner
         .captured_system
         .lock()
         .unwrap()
-        .contains("wall-clock timeout: 3600 seconds"));
+        .contains("You are a sub-agent performing a specific task"));
 }
 
 /// `timeout` 上限属工具参数契约：解析归 `get_timeout_secs`（框架在派发前调用）。

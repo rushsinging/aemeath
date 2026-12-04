@@ -82,23 +82,40 @@ impl SystemPromptAssembly {
 
     /// 组装本轮全部 cacheable 系统提示块。
     ///
-    /// 顺序即 cache prefix 顺序（#2208）：静态提示 → 内置 tool guidance →
-    /// 用户 tool_guidance → guardrails → model.guidance → agent 名册。
-    /// 除静态提示与内置 tool guidance 外每段都可能为空，空段不产生 block。
+    /// 顺序即 cache prefix 顺序（#2208）：
+    /// - main：静态提示 → 内置 tool guidance → 用户 tool_guidance → guardrails →
+    ///   model.guidance → agent 名册。除静态提示与内置 tool guidance 外每段都可能为空。
+    /// - sub：sub static prompt（按角色，含 role working_style 与 `system_suffix`）→
+    ///   内置 tool guidance → model.guidance。**不含** agent 名册、用户 tool_guidance、
+    ///   guardrails（用户组件段是否注入 sub 见 #2210）。
     pub async fn materialize(&self, request: &ContextRequestData) -> Vec<SystemBlock> {
         let language = request.language.as_str();
         let backgrounding_enabled = request.config_snapshot.tool_background_threshold_secs() > 0;
-        let mut static_text = static_prompt_for(
-            &request.workspace_root,
-            request.workspace_is_git,
-            request.config_snapshot.permission_mode(),
-            language,
-        );
-        // #2208：工具超时预算 guidance 移入真链路（原只在已删除的 runtime 死路径 append）。
-        static_text.push_str(share::i18n::prompt::system::tool_timeout_guidance(
-            language,
-            backgrounding_enabled,
-        ));
+        let is_sub_agent = request.sub_agent.is_some();
+        let static_text = match &request.sub_agent {
+            Some(sub) => share::i18n::prompt::sub_agent_static::sub_agent_static_prompt(
+                language,
+                &request.workspace_root.to_string_lossy(),
+                request.workspace_is_git,
+                sub.timeout_secs,
+                &sub.role,
+                sub.system_suffix.as_deref(),
+            ),
+            None => {
+                let mut text = static_prompt_for(
+                    &request.workspace_root,
+                    request.workspace_is_git,
+                    request.config_snapshot.permission_mode(),
+                    language,
+                );
+                // #2208：工具超时预算 guidance 移入真链路（原只在已删除的 runtime 死路径 append）。
+                text.push_str(share::i18n::prompt::system::tool_timeout_guidance(
+                    language,
+                    backgrounding_enabled,
+                ));
+                text
+            }
+        };
         let mut blocks = vec![SystemBlock {
             kind: "system_prompt".to_string(),
             content: static_text,
@@ -113,22 +130,25 @@ impl SystemPromptAssembly {
             cache_break: false,
         });
 
-        if !self.tool_guidance_body.is_empty() {
-            blocks.push(SystemBlock {
-                kind: "user_tool_guidance".to_string(),
-                content: self.tool_guidance_body.clone(),
-                cacheable: true,
-                cache_break: false,
-            });
-        }
+        // 用户组件段（tool_guidance / guardrails）只注入 main（#2208 / #2210）。
+        if !is_sub_agent {
+            if !self.tool_guidance_body.is_empty() {
+                blocks.push(SystemBlock {
+                    kind: "user_tool_guidance".to_string(),
+                    content: self.tool_guidance_body.clone(),
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
 
-        if !self.guardrails_body.is_empty() {
-            blocks.push(SystemBlock {
-                kind: "guardrails".to_string(),
-                content: self.guardrails_body.clone(),
-                cacheable: true,
-                cache_break: false,
-            });
+            if !self.guardrails_body.is_empty() {
+                blocks.push(SystemBlock {
+                    kind: "guardrails".to_string(),
+                    content: self.guardrails_body.clone(),
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
         }
 
         let guidance = self
@@ -148,13 +168,16 @@ impl SystemPromptAssembly {
             });
         }
 
-        if let Some(roles) = agent_roles_section_for(&request.config_snapshot, language) {
-            blocks.push(SystemBlock {
-                kind: "agent_roles".to_string(),
-                content: roles,
-                cacheable: true,
-                cache_break: false,
-            });
+        // agent 名册只对 main 有意义（sub 不能派发 agent）。
+        if !is_sub_agent {
+            if let Some(roles) = agent_roles_section_for(&request.config_snapshot, language) {
+                blocks.push(SystemBlock {
+                    kind: "agent_roles".to_string(),
+                    content: roles,
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
         }
 
         blocks

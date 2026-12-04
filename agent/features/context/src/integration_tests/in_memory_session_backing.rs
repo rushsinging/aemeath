@@ -185,6 +185,7 @@ async fn build_window_applies_l3_to_isolated_subagent_history() {
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     };
 
     let window = service.build_window(&request).await.unwrap();

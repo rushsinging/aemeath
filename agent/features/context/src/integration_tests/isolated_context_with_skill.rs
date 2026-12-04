@@ -40,6 +40,7 @@ fn base_request() -> ContextRequestData {
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     }
 }
 

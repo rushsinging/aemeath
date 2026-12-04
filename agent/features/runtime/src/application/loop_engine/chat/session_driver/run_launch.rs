@@ -1030,6 +1030,8 @@ where
                             )
                             .map(|snapshot| snapshot.model_schemas())
                             .unwrap_or_default(),
+                        // #2208：main run 无 sub 输入。
+                        sub_agent: None,
                     };
                 let mut persistence =
                     crate::application::loop_engine::run_services::RuntimeStepPersistence::new(

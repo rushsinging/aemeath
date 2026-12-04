@@ -62,6 +62,7 @@ fn request_with(
         heuristic_calibration: None,
         tool_schemas: Vec::new(),
         tool_schema_tokens: 0,
+        sub_agent: None,
     }
 }
 
@@ -205,6 +206,50 @@ async fn background_discipline_in_tool_guidance_follows_threshold() {
     assert!(enabled_tool_guidance
         .content
         .contains("Background processes"));
+}
+
+/// #2208：sub 分流——sub static prompt（按角色）+ 内置 tool guidance；
+/// 无 agent 名册、用户 tool_guidance、guardrails。
+#[tokio::test]
+async fn sub_agent_uses_sub_static_prompt_and_skips_main_only_sections() {
+    let assembly = SystemPromptAssembly::with_components(
+        None,
+        "<tool_guidance source=\"/tmp/tg.md\">\nuser tool guidance\n</tool_guidance>".to_string(),
+        "<guardrails source=\"/tmp/gr.md\">\nuser guardrails\n</guardrails>".to_string(),
+    );
+    let mut request = request_with(snapshot_with(|_| {}), false, "test/model", Language::En);
+    request.sub_agent = Some(crate::domain::SubAgentPromptData {
+        role: "coder".to_string(),
+        timeout_secs: 600,
+        system_suffix: Some("instance suffix".to_string()),
+    });
+
+    let blocks = assembly.materialize(&request).await;
+    let kinds: Vec<&str> = blocks.iter().map(|block| block.kind.as_str()).collect();
+    assert!(kinds.contains(&"system_prompt"));
+    assert!(kinds.contains(&"tool_guidance"));
+    assert!(
+        !kinds.contains(&"agent_roles"),
+        "sub 不能派发 agent，无 agent 名册"
+    );
+    assert!(
+        !kinds.contains(&"user_tool_guidance"),
+        "用户 tool_guidance 不注入 sub"
+    );
+    assert!(
+        !kinds.contains(&"guardrails"),
+        "guardrails 暂不注入 sub（#2210）"
+    );
+
+    let static_text = &blocks[0].content;
+    assert!(static_text.contains("You are a sub-agent performing a specific task"));
+    assert!(static_text.contains("# Role: coder"));
+    assert!(static_text.contains("wall-clock timeout: 600s"));
+    assert!(static_text.ends_with("instance suffix"));
+    assert!(
+        !static_text.contains("You are an interactive software-engineering agent"),
+        "sub 使用自己的 static prompt，不叠加 main static prompt"
+    );
 }
 
 /// 用户组件段按序注入：内置 tool guidance → 用户 tool_guidance → guardrails（#2208）。

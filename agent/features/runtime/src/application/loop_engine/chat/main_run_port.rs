@@ -326,6 +326,8 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
                 context_size: self.context_size,
                 max_output_tokens: 0,
                 raw_tool_schemas: Vec::new(),
+                // #2208：main run 无 sub 输入。
+                sub_agent: None,
             };
         let request =
             crate::application::loop_engine::context_request::ContextRequestCoordinator::new(
