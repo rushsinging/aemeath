@@ -23,7 +23,10 @@ fn every_openai_compatible_driver_derives_maximum_from_capability() {
             expected_maximum,
             "driver={kind:?}"
         );
-        assert_eq!(driver.max_reasoning_level(), maximum_supported(&capability));
+        assert_eq!(
+            driver.max_reasoning_level_for("test-model"),
+            maximum_supported(&capability)
+        );
         assert_eq!(
             resolve_supported(&capability, ReasoningLevel::Off),
             ReasoningLevel::Off
@@ -356,4 +359,84 @@ fn opencode_go_headers_carry_session_id_and_other_drivers_do_not() {
         openai.get(&session).is_none(),
         "其它 driver 不得注入 OpenCode 专属头"
     );
+}
+
+// ── #2206：MiniMax 思考深度档位（真相源：MiniMax 开放平台「OpenAI SDK」
+// 文档 `reasoning_effort` / `thinking` 章节） ──
+
+#[test]
+fn minimax_capability_is_model_aware_for_effort_depth_models() {
+    let driver = driver_for_provider_driver(ProviderDriverKind::Minimax);
+    for model in [
+        "MiniMax-M4",
+        "MiniMax-M3.1-Flash",
+        "MiniMax-M3.1-Flash-Preview",
+    ] {
+        assert_eq!(
+            driver.reasoning_capability_for(model).as_slice(),
+            [
+                ReasoningLevel::Off,
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::Xhigh,
+                ReasoningLevel::Max,
+            ]
+            .as_slice(),
+            "model={model}"
+        );
+        assert_eq!(
+            driver.max_reasoning_level_for(model),
+            ReasoningLevel::Max,
+            "model={model}"
+        );
+    }
+    // 不支持思考深度的模型保持 toggle 阶梯。
+    for model in ["MiniMax-M3", "MiniMax-M2.7", "test-model"] {
+        assert_eq!(
+            driver.reasoning_capability_for(model).as_slice(),
+            [ReasoningLevel::Off, ReasoningLevel::Medium].as_slice(),
+            "model={model}"
+        );
+        assert_eq!(
+            driver.max_reasoning_level_for(model),
+            ReasoningLevel::Medium,
+            "model={model}"
+        );
+    }
+    // 无模型上下文默认回退保持 toggle，既有断言不受影响。
+    assert_eq!(
+        driver.reasoning_capability().as_slice(),
+        [ReasoningLevel::Off, ReasoningLevel::Medium].as_slice()
+    );
+}
+
+#[test]
+fn minimax_server_effective_effort_merges_off_and_minimal_to_low() {
+    let driver = driver_for_provider_driver(ProviderDriverKind::Minimax);
+    for model in ["MiniMax-M4", "MiniMax-M3.1-Flash"] {
+        for (requested, expected) in [
+            (ReasoningLevel::Off, ReasoningLevel::Low),
+            (ReasoningLevel::Minimal, ReasoningLevel::Low),
+            (ReasoningLevel::Low, ReasoningLevel::Low),
+            (ReasoningLevel::Medium, ReasoningLevel::Medium),
+            (ReasoningLevel::High, ReasoningLevel::High),
+            (ReasoningLevel::Xhigh, ReasoningLevel::Xhigh),
+            (ReasoningLevel::Max, ReasoningLevel::Max),
+        ] {
+            assert_eq!(
+                driver.server_effective_effort(model, requested),
+                expected,
+                "model={model} requested={requested:?}"
+            );
+        }
+    }
+    // 不支持思考深度的模型恒等（thinking 开关语义不变）。
+    for level in ReasoningLevel::ALL {
+        assert_eq!(
+            driver.server_effective_effort("MiniMax-M3", level),
+            level,
+            "MiniMax-M3 requested={level:?}"
+        );
+    }
 }

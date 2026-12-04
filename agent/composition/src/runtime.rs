@@ -282,11 +282,8 @@ pub(crate) async fn from_args_with_gateways(
         }
     };
     let resolved_model = runtime_model.resolved_model().clone();
-    let runtime_settings = runtime::resolve_model_runtime_settings(
-        runtime_model.max_tokens(),
-        &resolved_model.model,
-        !args.no_think,
-    );
+    let runtime_settings =
+        runtime::resolve_model_runtime_settings(runtime_model.max_tokens(), &resolved_model.model);
     let api_key = (!resolved_model.source_config.api_key.is_empty())
         .then(|| resolved_model.source_config.api_key.clone())
         .ok_or_else(|| {

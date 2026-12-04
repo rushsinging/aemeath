@@ -73,27 +73,46 @@ pub trait ChatApiDriver: Send + Sync {
 
     /// 对 ReasoningLevel 做 capability resolve + wire_effort 映射，一步到位。
     ///
-    /// 等价于 `self.wire_effort(self.resolve_capability(level))`，
+    /// 等价于 `self.wire_effort(resolve_supported(self.reasoning_capability_for(model), level))`，
     /// 但避免 `clamp_effort` 所需的 `as_str() → parse()` 字符串往返。
-    fn resolve_effort(&self, level: ReasoningLevel) -> &'static str {
-        self.wire_effort(resolve_supported(&self.reasoning_capability(), level))
+    ///
+    /// #2206：阶梯按模型解析（同一 driver 下不同模型能力可分裂），
+    /// NEVER 保留无 model 的双口径。
+    fn resolve_effort(&self, model: &str, level: ReasoningLevel) -> &'static str {
+        self.wire_effort(resolve_supported(
+            &self.reasoning_capability_for(model),
+            level,
+        ))
     }
 
     /// 将测试中的 legacy effort 字符串投影到 capability 允许的 wire 档位。
     #[cfg(test)]
-    fn clamp_effort<'a>(&self, effort: &'a str) -> &'a str {
+    fn clamp_effort<'a>(&self, model: &str, effort: &'a str) -> &'a str {
         ReasoningLevel::parse(effort)
             .map(|requested| {
-                self.wire_effort(resolve_supported(&self.reasoning_capability(), requested))
+                self.wire_effort(resolve_supported(
+                    &self.reasoning_capability_for(model),
+                    requested,
+                ))
             })
             .unwrap_or(effort)
     }
 
     /// 支持档位阶梯（升序去重；#1861 v4 摊平为 `ModelInfo.supported_reasoning` 同构）。
+    ///
+    /// 无模型上下文时的默认阶梯；能力随模型分裂的 driver 覆写
+    /// [`ChatApiDriver::reasoning_capability_for`]。
     fn reasoning_capability(&self) -> Vec<ReasoningLevel>;
 
-    fn max_reasoning_level(&self) -> ReasoningLevel {
-        maximum_supported(&self.reasoning_capability())
+    /// 按模型解析支持档位阶梯（#2206）。默认回退
+    /// [`ChatApiDriver::reasoning_capability`]，既有 driver 行为零变化。
+    fn reasoning_capability_for(&self, _model: &str) -> Vec<ReasoningLevel> {
+        self.reasoning_capability()
+    }
+
+    /// 按模型解析最高档（#2206）；provider 侧 clamp 与 ModelInfo 阶梯以此为准。
+    fn max_reasoning_level_for(&self, model: &str) -> ReasoningLevel {
+        maximum_supported(&self.reasoning_capability_for(model))
     }
 
     /// 服务端对请求档位的归并行为（#2032）：driver 是协议形状唯一知识源，
@@ -311,9 +330,44 @@ impl ChatApiDriver for VolcengineDriver {
     }
 }
 
+/// MiniMax 思考深度可控模型判定（#2206，真相源：MiniMax 开放平台
+/// 「OpenAI SDK」文档 `reasoning_effort` / `thinking` 章节，
+/// <https://platform.minimaxi.com/docs/api-reference/text-openai-api>）。
+///
+/// - `MiniMax-M4`、`MiniMax-M3.1-Flash`（含 `-Preview` 等后缀）：支持
+///   `low`/`medium`/`high`/`xhigh`/`max` 五档深度，省略时默认 `max`；
+///   不支持 `none`；强制开启 thinking（`thinking.type="disabled"` 返回 400）。
+/// - `MiniMax-M3` 等：传入 `reasoning_effort` 会被忽略，保持 toggle 语义。
+fn minimax_supports_effort_depth(model: &str) -> bool {
+    model.starts_with("MiniMax-M4") || model.starts_with("MiniMax-M3.1-Flash")
+}
+
 impl ChatApiDriver for MinimaxDriver {
     fn reasoning_capability(&self) -> Vec<ReasoningLevel> {
         toggle_capability(ReasoningLevel::Medium)
+    }
+
+    fn reasoning_capability_for(&self, model: &str) -> Vec<ReasoningLevel> {
+        if minimax_supports_effort_depth(model) {
+            effort_capability(ReasoningLevel::Max)
+        } else {
+            self.reasoning_capability()
+        }
+    }
+
+    /// MiniMax 服务端归并（#2206，官方文档锚点同
+    /// [`minimax_supports_effort_depth`]）：`MiniMax-M4` /
+    /// `MiniMax-M3.1-Flash` 强制思考且不支持 `none`，`off` / `minimal`
+    /// 归并到最低可执行档 `low`；其余模型恒等。
+    fn server_effective_effort(&self, model: &str, level: ReasoningLevel) -> ReasoningLevel {
+        if minimax_supports_effort_depth(model) {
+            match level {
+                ReasoningLevel::Off | ReasoningLevel::Minimal => ReasoningLevel::Low,
+                other => other,
+            }
+        } else {
+            level
+        }
     }
 
     fn max_tokens_field(&self) -> &'static str {
@@ -326,7 +380,14 @@ impl ChatApiDriver for MinimaxDriver {
         reasoning_config: Option<&ReasoningConfig>,
         reasoning_enabled: bool,
     ) {
-        let thinking_type = match reasoning_config {
+        // base_request_body 已写入 `model`，此处按模型决定 wire 形态
+        // （#2206：M4 / M3.1-Flash 需要思考深度档位）。
+        let model = request_body
+            .get("model")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        let effort_depth = minimax_supports_effort_depth(model);
+        let mut thinking_type = match reasoning_config {
             Some(ReasoningConfig::Object(value)) => value
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -352,8 +413,20 @@ impl ChatApiDriver for MinimaxDriver {
                 }
             }
         };
+        if effort_depth && thinking_type == "disabled" {
+            // 强制思考模型传 `disabled` 会 400（官方错误码 2013），NEVER 下发。
+            thinking_type = "adaptive";
+        }
         request_body["thinking"] = serde_json::json!({ "type": thinking_type });
         request_body["reasoning_split"] = serde_json::Value::Bool(true);
+        if effort_depth {
+            if let Some(effort) = reasoning_config.and_then(|config| config.as_effort()) {
+                // 官方词汇仅五档；`none`/`off` 等一律不发（省略时服务端默认 max）。
+                if matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                    request_body["reasoning_effort"] = serde_json::Value::String(effort);
+                }
+            }
+        }
     }
 }
 
