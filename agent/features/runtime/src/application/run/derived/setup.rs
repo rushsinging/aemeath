@@ -307,11 +307,10 @@ impl AgentRunner for CliAgentRunner {
 
             let hook_port = derived.instance.context().hooks();
 
-            // Append role-specific system suffix if configured
-            let system = match resolved_agent.system_suffix.as_ref() {
-                Some(suffix) => format!("{}\n\n{}", system, suffix),
-                None => system.to_string(),
-            };
+            // #2208：sub 的实际 system 由 context 装配（sub static prompt 按角色 +
+            // 内置 tool guidance + model.guidance，见 `specs/3.5-tools.md`）；此处仅
+            // 保留 hook 可见的简短标识（agent_tool 传入），NEVER 再拼接 provider 内容。
+            let system = system.to_string();
 
             let source_context = AgentProgressSourceContext::new(
                 agent_name_for_log.clone(),
@@ -611,6 +610,13 @@ impl AgentRunner for CliAgentRunner {
                         context_size,
                         max_output_tokens: max_tokens as usize,
                         raw_tool_schemas: tool_schemas,
+                        // #2208：sub static prompt 按 role 分化；sub 的实际 system 由
+                        // context 装配（含 role working_style 与 system_suffix）。
+                        sub_agent: Some(context::SubAgentPromptData {
+                            role: resolved_agent.role_name.clone(),
+                            timeout_secs: timeout.as_secs(),
+                            system_suffix: resolved_agent.system_suffix.clone(),
+                        }),
                     },
                     None,
                     crate::application::loop_engine::step_persistence::NoopAcceptedInputObserver,

@@ -20,6 +20,8 @@ pub(crate) struct ContextRequestSource<'a> {
     pub context_size: usize,
     pub max_output_tokens: usize,
     pub raw_tool_schemas: Vec<serde_json::Value>,
+    /// 子 agent 专用输入；`None` = main agent（#2208）。
+    pub sub_agent: Option<context::SubAgentPromptData>,
 }
 
 /// Role-neutral owner of ContextRequestData assembly.
@@ -69,6 +71,7 @@ impl<'a> ContextRequestCoordinator<'a> {
             heuristic_calibration: Some(self.source.runtime_context.usage().calibration_factor()),
             tool_schema_tokens: context::compact::estimate_tool_schemas_tokens(&tool_schemas),
             tool_schemas,
+            sub_agent: self.source.sub_agent.clone(),
         }
     }
 }

@@ -43,3 +43,10 @@ pub(crate) const STATE_LAYOUT_MARKER_FILE: &str = ".layout-migration.json";
 /// tool_guidance 的内建 bootstrap 骨架内容：目标文件只是该占位时，允许迁移
 /// 用真实源覆盖一次（#2179）。
 pub(crate) const BOOTSTRAP_TOOL_GUIDANCE_BODY: &str = "# Tool Guidance\n";
+
+/// guardrails 注入段正文预算（token；c2 组件）。#2208：与 RSI 产出预算
+/// （`RSI_BUILTIN_COMPONENT_BODY_BUDGET_TOKENS`）同值，标签包裹在预算外。
+pub(crate) const GUARDRAILS_SECTION_MAX_TOKENS: usize = 4000;
+
+/// 用户 tool_guidance 注入段正文预算（token；c4 组件）。#2208：与 RSI 产出预算同值。
+pub(crate) const TOOL_GUIDANCE_SECTION_MAX_TOKENS: usize = 4000;

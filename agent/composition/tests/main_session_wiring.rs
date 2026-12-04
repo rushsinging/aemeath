@@ -517,6 +517,7 @@ async fn runtime_session_id_matches_wiring_committed_session() {
             user_context: String::new(),
             model_id: "test-model".to_string(),
             workspace_is_git: false,
+            prompt_rebuild: None,
         },
         runtime::SkillBootstrapAssemblyData::new(
             tools::composition::wire_skills().catalog(),

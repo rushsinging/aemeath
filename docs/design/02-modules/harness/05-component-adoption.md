@@ -34,13 +34,12 @@
 
 ### c2 guardrails
 - always-on 注入段，进入 prompt 装配链；token 预算记账（加规则要付账，注入段有界）。
+- 落点（#2208）：用户级 `~/.aemeath/guardrails.md`；项目级 `.agents/guardrails.md` 取消（不装载、不 watch）。
 - 与 AGENTS.md 分层：AGENTS.md = 项目知识与约定；guardrails = 行为约束。
 
 ### c4 tool_guidance 覆盖层
-- 形态二选一（开放决策 D1）：独立文件 vs 并入 guardrails 段（省 always-on 预算）。
-- **注入通道**（D1 第二维度，NEVER 进工具 schema——外置 schema 会版本漂移破坏调用）：
-  - 通道 A：system prompt stable 段尾（prompt caching 友好、每 run 必见；代价：修改使缓存失效）
-  - 通道 B：user-context 消息（与 AGENTS.md 同通道；改动不破缓存）
+- **形态**（#2208 拍板，关闭 D1 第一维度）：独立文件 `~/.aemeath/tool_guidance.md`，与 `~/.aemeath/guardrails.md` 并列；NEVER 并入 guardrails 段。
+- **注入通道**（#2208 拍板，关闭 D1 第二维度）：通道 A —— 进 system prompt stable 段，顺序为「内置 system tool guidance → 用户 tool_guidance → guardrails」（见 `specs/3.7-prompt.md` 3.7.5）；随会话冻结，`/clear` 重组。NEVER 进工具 schema（外置 schema 会版本漂移破坏调用）。
 - 注入内容：跨工具使用技巧 prose（工具选择、超时策略、分段读取、大结果处理）——RSI 证据最丰富（工具误用/重试信号）的槽位。
 - **落点隔离**：证据来源只来自项目布局 `<project>/<session>.dataset`；`scope=global` 只承接跨项目通用规律，单项目经验与项目 A → 项目 B 写入均被宿主路由与 prompt 契约双重禁止。
 - **跨 scope 去重**：global tool-guidance/guardrails/overlay 与 project overlay 的规则单元先做词法召回，再结构化判定 duplicate/specialization/conflict/distinct；duplicate/conflict 提案由宿主拒绝，specialization 只保留项目差异。周期开始自动收敛存量重复，并把单项目 global 专属规则下沉到 project overlay。
@@ -61,7 +60,7 @@
 
 | # | 决策 | 默认倾向 | 拍板时点 |
 |---|---|---|---|
-| D1 | c4 形态：独立文件 vs 并入 guardrails 段；**注入通道**：A（system prompt stable 段，prompt caching 友好但修改破缓存）vs B（user-context 消息，改动不破缓存、语义权重略低） | 并入段 + 通道 B | P3 实施前 |
+| D1 | ~~c4 形态：独立文件 vs 并入 guardrails 段；**注入通道**：A（system prompt stable 段）vs B（user-context 消息）~~ | **已拍板（#2208）**：独立文件 + 通道 A（stable 段，内置 system tool guidance 在前） | 已关闭 |
 | D2 | run 内 background process 跨边界的组件版本归属 | 按发起 run 快照 | 热载实施时 |
 | D3 | overlay 全局文件是否开放 RSI 编辑 | 先只开放项目级 | P1 验收后 |
 | D4 | 经验库 Active 容量与整理策略数值 | 100 条/超限 LLM 整理 | daemon 实施时 |

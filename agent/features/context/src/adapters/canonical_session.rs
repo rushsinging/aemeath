@@ -76,6 +76,10 @@ pub struct MainContextFactory {
     query_factory: Option<Arc<dyn crate::ports::SkillQueryFactory>>,
     /// Hook BC 注入的指令加载通知端口：Context 组装系统提示时触发。
     instructions_loaded: Option<Arc<dyn share::instructions::InstructionsLoadedNotifier>>,
+    /// #2208：会话级冻结的用户可定义 tool_guidance 段（composition 读取渲染后注入）。
+    tool_guidance_body: String,
+    /// #2208：会话级冻结的用户 guardrails 段（composition 读取渲染后注入）。
+    guardrails_body: String,
 }
 
 impl MainContextFactory {
@@ -87,6 +91,8 @@ impl MainContextFactory {
             skill_catalog: None,
             query_factory: None,
             instructions_loaded: None,
+            tool_guidance_body: String::new(),
+            guardrails_body: String::new(),
         }
     }
 
@@ -96,6 +102,19 @@ impl MainContextFactory {
         notifier: Arc<dyn share::instructions::InstructionsLoadedNotifier>,
     ) -> Self {
         self.instructions_loaded = Some(notifier);
+        self
+    }
+
+    /// 注入会话级冻结的用户组件段（#2208）。
+    ///
+    /// 二者由 composition 读取 `~/.aemeath` 下组件文件并渲染；Context **NEVER** 读组件文件。
+    pub fn with_prompt_components(
+        mut self,
+        tool_guidance_body: String,
+        guardrails_body: String,
+    ) -> Self {
+        self.tool_guidance_body = tool_guidance_body;
+        self.guardrails_body = guardrails_body;
         self
     }
 
@@ -137,8 +156,10 @@ impl MainContextFactory {
             .workspace_persist
             .clone()
             .expect("factory workspace persistence must be injected via with_persistence");
-        let assembly = Arc::new(crate::adapters::SystemPromptAssembly::new(
+        let assembly = Arc::new(crate::adapters::SystemPromptAssembly::with_components(
             self.instructions_loaded.clone(),
+            self.tool_guidance_body.clone(),
+            self.guardrails_body.clone(),
         ));
         let prompt: Arc<dyn crate::ports::ContextPromptSource> =
             match (&self.skill_catalog, &self.query_factory) {
@@ -1180,6 +1201,9 @@ impl SubRunContextFactory {
             skill_catalog: self.skill_catalog.clone(),
             query_factory: self.query_factory.clone(),
             instructions_loaded: self.instructions_loaded.clone(),
+            // #2208：子 agent 不注入主会话的用户组件段（见 `specs/3.5-tools.md`）。
+            tool_guidance_body: String::new(),
+            guardrails_body: String::new(),
         };
         factory.build(
             Arc::new(RwLock::new(Arc::new(session))),

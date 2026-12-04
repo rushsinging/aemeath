@@ -182,6 +182,7 @@ fn request(enabled: bool, inject_token_budget: Option<usize>) -> ContextRequestD
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     }
 }
 

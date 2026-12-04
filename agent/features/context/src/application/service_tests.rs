@@ -141,6 +141,7 @@ fn request(last_api_total_tokens: Option<u64>) -> ContextRequestData {
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     }
 }
 

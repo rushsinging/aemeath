@@ -116,6 +116,7 @@ async fn a_new_session_injects_again() {
         heuristic_calibration: None,
         tool_schemas: vec![],
         tool_schema_tokens: 0,
+        sub_agent: None,
     };
 
     let window = service.build_window(&other_session).await.unwrap();

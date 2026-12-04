@@ -60,8 +60,9 @@ pub use application::reflection::{
 pub use application::run::context::ParentRunContextSource;
 pub use application::run::context_factory::RuntimeContextFactory;
 pub use ports::{
-    LlmInvokePort, ProviderBindingData, ProviderBuildSpecData, ProviderFactory,
-    ToolResultBlobError, ToolResultBlobPort, ToolResultBlobRef, UnavailableUsageSink, UsageSink,
+    LlmInvokePort, PromptRebuildInputs, PromptRebuildOutcome, PromptRebuildPort,
+    ProviderBindingData, ProviderBuildSpecData, ProviderFactory, ToolResultBlobError,
+    ToolResultBlobPort, ToolResultBlobRef, UnavailableUsageSink, UsageSink,
 };
 
 #[cfg(test)]

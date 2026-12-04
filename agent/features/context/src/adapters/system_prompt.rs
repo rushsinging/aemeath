@@ -48,45 +48,107 @@ struct GuidanceText {
 pub struct SystemPromptAssembly {
     instructions_loaded: Option<Arc<dyn share::instructions::InstructionsLoadedNotifier>>,
     guidance_cache: Mutex<Option<(GuidanceCacheKey, GuidanceText)>>,
+    /// #2208：会话级冻结的用户可定义 tool_guidance 段（composition 读取渲染后注入）。
+    tool_guidance_body: String,
+    /// #2208：会话级冻结的用户 guardrails 段（composition 读取渲染后注入）。
+    guardrails_body: String,
 }
 
 impl SystemPromptAssembly {
     /// 构造组装器；`instructions_loaded` 为 Hook BC 定义的通知端口，
-    /// 由 Runtime 在装配期注入实现。
+    /// 由 Runtime 在装配期注入实现。组件段为空（无用户组件文件）。
     pub fn new(
         instructions_loaded: Option<Arc<dyn share::instructions::InstructionsLoadedNotifier>>,
+    ) -> Self {
+        Self::with_components(instructions_loaded, String::new(), String::new())
+    }
+
+    /// 构造组装器并注入会话级冻结的用户组件段（#2208）。
+    ///
+    /// `tool_guidance_body` / `guardrails_body` 由 composition 读取 `~/.aemeath`
+    /// 下组件文件并渲染（含 source 标签与预算截断）；Context **NEVER** 读组件文件。
+    pub fn with_components(
+        instructions_loaded: Option<Arc<dyn share::instructions::InstructionsLoadedNotifier>>,
+        tool_guidance_body: String,
+        guardrails_body: String,
     ) -> Self {
         Self {
             instructions_loaded,
             guidance_cache: Mutex::new(None),
+            tool_guidance_body,
+            guardrails_body,
         }
     }
 
     /// 组装本轮全部 cacheable 系统提示块。
     ///
-    /// 顺序即 cache prefix 顺序：静态提示 → agent 名册 → guidance → 后台进程段。
-    /// 除静态提示外每段都可能为空（未配置 / 未命中文件），空段不产生 block。
+    /// 顺序即 cache prefix 顺序（#2208）：
+    /// - main：静态提示 → 内置 tool guidance → 用户 tool_guidance → guardrails →
+    ///   model.guidance → agent 名册。除静态提示与内置 tool guidance 外每段都可能为空。
+    /// - sub：sub static prompt（按角色，含 role working_style 与 `system_suffix`）→
+    ///   内置 tool guidance → model.guidance。**不含** agent 名册、用户 tool_guidance、
+    ///   guardrails（用户组件段是否注入 sub 见 #2210）。
     pub async fn materialize(&self, request: &ContextRequestData) -> Vec<SystemBlock> {
         let language = request.language.as_str();
+        let backgrounding_enabled = request.config_snapshot.tool_background_threshold_secs() > 0;
+        let is_sub_agent = request.sub_agent.is_some();
+        let static_text = match &request.sub_agent {
+            Some(sub) => share::i18n::prompt::sub_agent_static::sub_agent_static_prompt(
+                language,
+                &request.workspace_root.to_string_lossy(),
+                request.workspace_is_git,
+                sub.timeout_secs,
+                &sub.role,
+                sub.system_suffix.as_deref(),
+            ),
+            None => {
+                let mut text = static_prompt_for(
+                    &request.workspace_root,
+                    request.workspace_is_git,
+                    request.config_snapshot.permission_mode(),
+                    language,
+                );
+                // #2208：工具超时预算 guidance 移入真链路（原只在已删除的 runtime 死路径 append）。
+                text.push_str(share::i18n::prompt::system::tool_timeout_guidance(
+                    language,
+                    backgrounding_enabled,
+                ));
+                text
+            }
+        };
         let mut blocks = vec![SystemBlock {
             kind: "system_prompt".to_string(),
-            content: static_prompt_for(
-                &request.workspace_root,
-                request.workspace_is_git,
-                request.config_snapshot.permission_mode(),
-                language,
-            ),
+            content: static_text,
             cacheable: true,
             cache_break: false,
         }];
 
-        if let Some(roles) = agent_roles_section_for(&request.config_snapshot, language) {
-            blocks.push(SystemBlock {
-                kind: "agent_roles".to_string(),
-                content: roles,
-                cacheable: true,
-                cache_break: false,
-            });
+        blocks.push(SystemBlock {
+            kind: "tool_guidance".to_string(),
+            content: builtin_tool_guidance_text(language, backgrounding_enabled),
+            cacheable: true,
+            cache_break: false,
+        });
+
+        // 用户组件段（tool_guidance / guardrails）只注入 main（#2208 / #2210）。
+        if !is_sub_agent {
+            if !self.tool_guidance_body.is_empty() {
+                blocks.push(SystemBlock {
+                    kind: "user_tool_guidance".to_string(),
+                    content: self.tool_guidance_body.clone(),
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
+
+            if !self.guardrails_body.is_empty() {
+                blocks.push(SystemBlock {
+                    kind: "guardrails".to_string(),
+                    content: self.guardrails_body.clone(),
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
         }
 
         let guidance = self
@@ -106,13 +168,16 @@ impl SystemPromptAssembly {
             });
         }
 
-        if request.config_snapshot.tool_background_threshold_secs() > 0 {
-            blocks.push(SystemBlock {
-                kind: "background_processes".to_string(),
-                content: background_processes_guidance_section(language).to_string(),
-                cacheable: true,
-                cache_break: false,
-            });
+        // agent 名册只对 main 有意义（sub 不能派发 agent）。
+        if !is_sub_agent {
+            if let Some(roles) = agent_roles_section_for(&request.config_snapshot, language) {
+                blocks.push(SystemBlock {
+                    kind: "agent_roles".to_string(),
+                    content: roles,
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
         }
 
         blocks
@@ -120,19 +185,31 @@ impl SystemPromptAssembly {
 
     /// 组装会话级静态系统提示全文（块间空行拼接）。
     ///
-    /// 与每轮 `materialize` 同源同序，末尾追加 execution discipline。
-    /// 会话启动调用一次，产物冻结进 prompt 装配数据。
+    /// 与每轮 `materialize` 同源同序（#2208）：静态提示 → 内置 tool guidance →
+    /// 用户 tool_guidance → guardrails → model.guidance → agent 名册。
+    /// 会话启动（或 `/clear` 重组）调用一次，产物冻结进 prompt 装配数据。
     pub async fn materialize_session_prompt(&self, inputs: &SessionPromptInputsData) -> String {
         let language = inputs.language.as_str();
-        let mut sections: Vec<String> = vec![static_prompt_for(
+        let backgrounding_enabled = inputs.config_snapshot.tool_background_threshold_secs() > 0;
+        let mut static_text = static_prompt_for(
             &inputs.workspace_root,
             inputs.workspace_is_git,
             inputs.config_snapshot.permission_mode(),
             language,
-        )];
+        );
+        // #2208：工具超时预算 guidance 移入真链路（与 per-run `materialize` 同源）。
+        static_text.push_str(share::i18n::prompt::system::tool_timeout_guidance(
+            language,
+            backgrounding_enabled,
+        ));
+        let mut sections: Vec<String> = vec![static_text];
 
-        if let Some(roles) = agent_roles_section_for(&inputs.config_snapshot, language) {
-            sections.push(roles);
+        sections.push(builtin_tool_guidance_text(language, backgrounding_enabled));
+        if !self.tool_guidance_body.is_empty() {
+            sections.push(self.tool_guidance_body.clone());
+        }
+        if !self.guardrails_body.is_empty() {
+            sections.push(self.guardrails_body.clone());
         }
         let guidance = self
             .guidance_for(
@@ -145,12 +222,9 @@ impl SystemPromptAssembly {
         if !guidance.body.is_empty() {
             sections.push(guidance.body);
         }
-        if inputs.config_snapshot.tool_background_threshold_secs() > 0 {
-            sections.push(background_processes_guidance_section(language).to_string());
+        if let Some(roles) = agent_roles_section_for(&inputs.config_snapshot, language) {
+            sections.push(roles);
         }
-        sections.push(
-            share::i18n::prompt::discipline::universal_execution_discipline(language).to_string(),
-        );
         // 段间分隔固定为单个空行：各段（尤其磁盘 guidance 文件）可能自带
         // 尾部换行，直接 join 会叠出连续三空行，故逐段裁掉尾部空白。
         sections
@@ -237,10 +311,17 @@ pub fn static_prompt_for(
     let prompt = static_system_prompt(language)
         .replace("{cwd_str}", &cwd_str)
         .replace("{is_git}", &workspace_is_git.to_string());
-    match permission_mode {
+    let prompt = match permission_mode {
         PermissionModeConfig::AllowAll => allow_all_rewrite(prompt, language),
         PermissionModeConfig::Ask | PermissionModeConfig::AutoRead => prompt,
-    }
+    };
+    // #2208：execution discipline 并入 static prompt 前部（原为 materialize 末尾独立段）。
+    // 单一真相源仍是 `share::i18n::prompt::discipline`，此处只做前置拼接。
+    format!(
+        "{}\n\n{}",
+        share::i18n::prompt::discipline::universal_execution_discipline(language),
+        prompt
+    )
 }
 
 /// agent 名册段：枚举 enabled 具名实例，标注角色、描述、模型与可用性。
@@ -346,26 +427,15 @@ fn allow_all_rewrite(prompt: String, lang: &str) -> String {
         )
 }
 
-/// 后台进程特性 system prompt 段（#252 D6 / 设计 §8，双语）。
-pub(crate) fn background_processes_guidance_section(lang: &str) -> &'static str {
-    match lang {
-        "zh" => {
-            "# 后台进程\n\
-            超过前台等待阈值（当前会话已启用）的 tool call 会自动转后台运行：你会先收到一条占位结果（标注任务已转后台、非终态，并附任务日志文件路径），任务完成会主动通知你并回注结果，届时可继续处理。\n\
-            - 转后台不等于完成：不要重复派发同一任务；先处理其他可并发的工作，或等待完成通知唤醒后继续。\n\
-            - 优先等待完成通知；NEVER 对同一 task_id 忙等轮询 BackgroundProcessStatus。\n\
-            - 确需中途进度时用 BackgroundProcessLogs（task_id + 增量游标，全量字节无截断）或直接读占位里的日志文件路径；不要为「等完成」反复调用 Logs。\n\
-            - BackgroundProcessStatus 仅偶发一次用于确认（例如怀疑通知丢失）；用 BackgroundProcessList 查看列表，用 BackgroundProcessWatch 做前台短等。\n\
-            - 只有当多个任务确实互不依赖时才并行；有依赖关系时按顺序执行。"
-        }
-        _ => {
-            "# Background processes\n\
-            Tool calls exceeding the foreground wait threshold (enabled in this session) are moved to the background automatically: you first receive a placeholder result (marked as moved to the background, non-terminal, with the task log file path), and you will be notified when the task completes with its result injected back.\n\
-            - Moved to background does not mean done: do not re-dispatch the same task; work on other concurrent work instead, or wait for the completion notification to wake you.\n\
-            - Prefer waiting for the completion notification; NEVER busy-poll BackgroundProcessStatus for the same task_id.\n\
-            - For mid-run progress use BackgroundProcessLogs (task_id + incremental cursor, full bytes without truncation) or read the log file path from the placeholder; do not repeatedly call Logs just to wait for completion.\n\
-            - BackgroundProcessStatus is only for an occasional confirmation (e.g. suspecting a lost notification); use BackgroundProcessList for the task list and BackgroundProcessWatch for a foreground short wait.\n\
-            - Only parallelize tasks that are genuinely independent; run dependent tasks sequentially."
-        }
+/// 内置 system tool guidance 正文（#2208）：基础工具纪律 + 条件后台进程纪律。
+///
+/// 单一真相源为 `share::i18n::prompt::tool_guidance`；后台进程纪律仅在
+/// `tool_background_threshold_secs > 0` 时附加。
+fn builtin_tool_guidance_text(language: &str, backgrounding_enabled: bool) -> String {
+    let mut text = share::i18n::prompt::tool_guidance::system_tool_guidance(language).to_string();
+    if backgrounding_enabled {
+        text.push_str("\n\n");
+        text.push_str(share::i18n::prompt::tool_guidance::background_processes_guidance(language));
     }
+    text
 }

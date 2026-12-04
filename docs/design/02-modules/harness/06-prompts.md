@@ -30,7 +30,8 @@
 - `scope=global` 只承接跨项目通用规律；单项目的项目特定经验 NEVER 写 global；项目 A 证据 NEVER 写项目 B；没有同项目候选时输出 no_change/no_issue。
 - 跨 scope 重复由宿主硬门禁处理：规则单元先词法召回，再结构化判定 duplicate/specialization/conflict/distinct；duplicate/conflict 拒绝，specialization/distinct 放行。周期开始自动收敛存量重复与单项目 global 专属规则。
 - 工具参数类问题 NEVER 复述或改写工具 schema（必填性、类型、枚举、示例）。只写「读取错误 → 核对当前 schema → 修正 payload → 禁止无效原样重试」的通用纪律。
-- guardrails/tool-guidance body 预算 3800 tokens，overlay 7800 tokens。初次产出超预算时 runtime 追加一次压缩 prompt；仍超预算整份提案作废，NEVER 硬截断。既有正文已超预算时，执行 prompt 的第一任务是语义压缩，而非逐字保留超长原文。
+- **内置 system tool guidance 隔离**（#2208）：宿主内置 system tool guidance（`share::i18n::prompt::tool_guidance`，编译期固定、无文件、不进 registry）已覆盖「专用工具优先于 Bash、禁止用 Bash 做编辑工具的事、后台进程纪律」等纪律。RSI 提案 **MUST NOT** 复述或改写这些纪律；命中此类证据时输出 no_change，或只补内置未覆盖的差异部分。
+- guardrails/tool-guidance body 预算 4000 tokens（#2208：与注入侧 `GUARDRAILS_SECTION_MAX_TOKENS` / `TOOL_GUIDANCE_SECTION_MAX_TOKENS` 同值，原 3800 已对齐），overlay 7800 tokens。初次产出超预算时 runtime 追加一次压缩 prompt；仍超预算整份提案作废，NEVER 硬截断。既有正文已超预算时，执行 prompt 的第一任务是语义压缩，而非逐字保留超长原文。
 - 空文本响应最多重试一次；成功时 usage 聚合并在 `llm_call.attempts` 记录 2，连续空文本显式失败。
 - TwoPhase 诊断/执行 JSON 解析失败各追加一次紧凑 JSON 重试：诊断重试仍失败则周期失败；执行重试仍失败则该任务作废。NEVER 把解析失败当作 no_issue、空 issues 或空正文继续收口。
 

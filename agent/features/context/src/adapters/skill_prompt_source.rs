@@ -115,19 +115,14 @@ impl ContextPromptSource for SkillPromptSource {
         let selected = select_within_budget(&descriptors, budget, header_tokens);
 
         if !selected.is_empty() {
-            let block = crate::domain::SystemBlock {
+            // #2208：execution discipline 已并入 static prompt 前部，不再有独立块；
+            // skills 块按需追加到 cacheable 序列末尾。
+            cacheable.push(crate::domain::SystemBlock {
                 kind: "skills".to_string(),
                 content: render_skills_block(&selected, request.language.as_str()),
                 cacheable: true,
                 cache_break: false,
-            };
-            let index = cacheable
-                .iter()
-                .position(|item| item.kind == "execution_discipline");
-            match index {
-                Some(index) => cacheable.insert(index + 1, block),
-                None => cacheable.push(block),
-            }
+            });
         }
 
         Ok(PromptMaterialization {

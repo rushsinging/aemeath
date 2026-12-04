@@ -94,7 +94,12 @@ where
         .iter()
         .zip(config_diff.changed_keys.iter())
         .filter(|(change, key)| {
-            (key.starts_with("guidance:") || key.starts_with("instruction:"))
+            // #2208：guardrails 与 tool_guidance 进 stable 段并随会话冻结，
+            // 变更 MUST 同样产生 LLM reminder（列出路径 + 引导 Read 最新正文）。
+            (key.starts_with("guidance:")
+                || key.starts_with("instruction:")
+                || key.starts_with("guardrails:")
+                || key.starts_with("tool_guidance:"))
                 && !rejected_paths.contains(&change.path.display().to_string())
         })
         .map(|(change, _)| change.path.display().to_string())

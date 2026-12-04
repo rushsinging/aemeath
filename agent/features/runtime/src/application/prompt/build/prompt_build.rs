@@ -4,19 +4,20 @@ use std::sync::Arc;
 use hook::{HookDispatchContextData, HookDispatcher, HookInvocationData};
 use share::config::paths;
 use share::config::PermissionModeConfig;
-use share::i18n::prompt::system::static_system_prompt;
 
 use super::git_context::{collect_git_context, is_git_repo};
 use crate::application::constants::INSTRUCTION_SEARCH_DEPTH;
 
-/// System prompt and the one-time Git context snapshot for a chat session.
+/// 会话启动期 prompt 组装产物（#2208）。
+///
+/// stable 段（static prompt / 内置 tool guidance / 用户 tool_guidance / guardrails /
+/// model.guidance / agent 名册）由 Context `SystemPromptAssembly` 组装；本结构只保留
+/// 一次性 git 上下文与 overlay。
 #[derive(Clone)]
 pub struct SystemPromptParts {
-    /// Stable instructions eligible for prompt caching.
-    pub static_part: String,
     /// Git context captured once at session startup; Runtime sends it as an ordinary message.
     pub initial_git_context: String,
-    /// AGENTS.md content, injected separately as a user-context message.
+    /// AGENTS.md / CLAUDE.md overlay，拼到 system prompt 尾部（`user_context`）。
     pub claude_md: String,
 }
 
@@ -50,90 +51,6 @@ impl PromptContextData {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Static system prompt — bilingual (EN / ZH)
-//
-// 文案已迁至 `share::i18n::prompt::system`（项目级 i18n catalog 单一真相）。
-// ---------------------------------------------------------------------------
-
-/// Falls back to English for unknown languages.
-fn static_system_prompt_for(
-    cwd_str: &str,
-    is_git: bool,
-    lang: &str,
-    permission_mode: PermissionModeConfig,
-    backgrounding_enabled: bool,
-) -> String {
-    let prompt = static_system_prompt(lang)
-        .replace("{cwd_str}", cwd_str)
-        .replace("{is_git}", &is_git.to_string());
-
-    let prompt_with_mode = match permission_mode {
-        PermissionModeConfig::AllowAll => {
-            let (workspace_boundary, relative_path_guidance, worktree_guidance) = match lang {
-                "zh" => (
-                    "path_base 是相对路径解析基（相对路径会与 path_base 拼接成绝对路径）。在 allow_all 模式下，workspace_root 仅用于提供上下文信息；路径无需限制在 workspace_root 内。",
-                    "工作目录内的操作优先使用相对路径；必要时允许使用当前工作区外的绝对路径。",
-                    "当 EnterWorktree 或 ExitWorktree 的工具结果返回新的 path_base/workspace_root 时，应使用最新的工作区上下文。",
-                ),
-                _ => (
-                    "path_base is the base for resolving relative paths (relative paths are joined to path_base to form absolute paths). In allow-all mode, workspace_root is informational: paths are not required to stay within workspace_root.",
-                    "Prefer relative paths for operations in the working directory. Absolute paths may be used outside the current workspace when required.",
-                    "When EnterWorktree or ExitWorktree returns a new path_base/workspace_root in its tool result, use that latest tool result as the current workspace context.",
-                ),
-            };
-
-            prompt
-                .replace(
-                    "path_base is the base for resolving relative paths; workspace_root is the safety boundary.",
-                    workspace_boundary,
-                )
-                .replace(
-                    "path_base 是相对路径解析基；workspace_root 是安全边界。",
-                    workspace_boundary,
-                )
-                .replace(
-                    "Prefer relative paths. Absolute paths must remain inside the current workspace.",
-                    relative_path_guidance,
-                )
-                .replace(
-                    "优先使用相对路径；绝对路径必须位于当前 workspace 内。",
-                    relative_path_guidance,
-                )
-                .replace(
-                    "After EnterWorktree or ExitWorktree, use the latest path_base/workspace_root returned by the tool and do not reuse paths from another checkout.",
-                    worktree_guidance,
-                )
-                .replace(
-                    "EnterWorktree 或 ExitWorktree 后，以工具返回的最新 path_base/workspace_root 为准，禁止复用其他 checkout 的路径。",
-                    worktree_guidance,
-                )
-        }
-        PermissionModeConfig::Ask | PermissionModeConfig::AutoRead => prompt,
-    };
-    let mut prompt = prompt_with_mode;
-    prompt.push_str(share::i18n::prompt::system::tool_timeout_guidance(
-        lang,
-        backgrounding_enabled,
-    ));
-    prompt
-}
-
-#[cfg(test)]
-fn static_system_prompt_for_test(cwd_str: &str, is_git: bool, lang: &str) -> String {
-    static_system_prompt_for(cwd_str, is_git, lang, PermissionModeConfig::Ask, false)
-}
-
-#[cfg(test)]
-fn static_system_prompt_for_test_with_permission_mode(
-    cwd_str: &str,
-    is_git: bool,
-    lang: &str,
-    permission_mode: PermissionModeConfig,
-) -> String {
-    static_system_prompt_for(cwd_str, is_git, lang, permission_mode, false)
-}
-
 /// Build commit guidance with provider/model trailer. 文案模板迁自 `share::i18n::prompt::commit`。
 #[cfg(test)]
 fn build_commit_guidance(
@@ -159,23 +76,7 @@ pub async fn build_system_prompt_parts(
     lang: &str,
 ) -> SystemPromptParts {
     let cwd = &context.cwd;
-    let cwd_str = cwd.to_string_lossy();
     let is_git = is_git_repo(cwd).await;
-
-    // --- Static part: instructions that don't change between sessions ---
-    let mut static_part = static_system_prompt_for(
-        &cwd_str,
-        is_git,
-        lang,
-        context.permission_mode,
-        context.backgrounding_enabled,
-    );
-
-    // --- guardrails（c2 组件）：全局 + 项目 guardrails.md 追加进 stable 段 ---
-    for section in load_guardrails_sections(cwd).await {
-        static_part.push_str("\n\n");
-        static_part.push_str(&section);
-    }
 
     // --- One-time Git context: injected as a regular message, never system prompt ---
     let initial_git_context = if is_git {
@@ -185,18 +86,12 @@ pub async fn build_system_prompt_parts(
         utils::describe_cwd_gone(cwd, "git 上下文").unwrap_or_default()
     };
 
-    // --- Project instructions: will be injected as a separate user-context message ---
-    let mut claude_md = load_agents_md(cwd, hook_port, cwd).await;
-
-    // --- tool_guidance（c4 组件）：user-context 消息尾部追加（通道 B：
-    // 修改不破 stable 段 prompt cache，#2022） ---
-    if let Some(section) = load_tool_guidance_section().await {
-        claude_md.push_str("\n\n");
-        claude_md.push_str(&section);
-    }
+    // --- Project instructions (overlay)：拼到 system prompt 尾部（`user_context`）。
+    // #2208：guardrails 与 tool_guidance 改由 composition 读取后传入 Context stable 段，
+    // 不再拼接进 overlay。 ---
+    let claude_md = load_agents_md(cwd, hook_port, cwd).await;
 
     SystemPromptParts {
-        static_part,
         initial_git_context,
         claude_md,
     }
@@ -343,66 +238,3 @@ pub async fn load_agents_md(
 #[cfg(test)]
 #[path = "prompt_build_tests.rs"]
 mod prompt_build_tests;
-
-// ---- #2021 guardrails（c2）注入：全局 + 项目 guardrails.md → static_part ----
-
-/// 渲染单个 guardrails 段（source 标签包裹 + token 预算截断）。
-fn render_guardrails_section(source_path: &str, content: &str) -> String {
-    let body = share::token_budget::truncate_to_token_budget(
-        content.trim(),
-        crate::constants::GUARDRAILS_SECTION_MAX_TOKENS,
-        "…（截断）",
-    );
-    format!("<guardrails source=\"{source_path}\">\n{body}\n</guardrails>")
-}
-
-/// 加载全局 + 项目 guardrails 段（缺文件跳过，NEVER 产生空段）。
-async fn load_guardrails_sections(cwd: &Path) -> Vec<String> {
-    let candidates = [
-        paths::global_guardrails_path(),
-        paths::project_guardrails_path(cwd),
-    ];
-    let mut sections = Vec::new();
-    for path in candidates {
-        match tokio::fs::read_to_string(&path).await {
-            Ok(content) if !content.trim().is_empty() => {
-                sections.push(render_guardrails_section(&path.to_string_lossy(), &content));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                log::warn!(target: crate::LOG_TARGET, "Failed to read guardrails {}: {}", path.display(), error);
-            }
-        }
-    }
-    sections
-}
-
-// ---- #2022 tool_guidance（c4）注入：user-context 消息侧（通道 B） ----
-
-/// 渲染 tool_guidance 段（source 标签包裹 + token 预算截断）。
-fn render_tool_guidance_section(source_path: &str, content: &str) -> String {
-    let body = share::token_budget::truncate_to_token_budget(
-        content.trim(),
-        crate::constants::TOOL_GUIDANCE_SECTION_MAX_TOKENS,
-        "…（截断）",
-    );
-    format!("<tool_guidance source=\"{source_path}\">\n{body}\n</tool_guidance>")
-}
-
-/// 加载全局 tool_guidance 覆盖段（缺文件/空内容 → None）。
-async fn load_tool_guidance_section() -> Option<String> {
-    let path = paths::global_tool_guidance_path();
-    match tokio::fs::read_to_string(&path).await {
-        Ok(content) if !content.trim().is_empty() => Some(render_tool_guidance_section(
-            &path.to_string_lossy(),
-            &content,
-        )),
-        Ok(_) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            log::warn!(target: crate::LOG_TARGET, "Failed to read tool_guidance {}: {}", path.display(), error);
-            None
-        }
-    }
-}

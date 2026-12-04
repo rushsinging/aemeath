@@ -145,6 +145,8 @@ pub struct PromptAssemblyData {
     pub user_context: String,
     pub model_id: String,
     pub workspace_is_git: bool,
+    /// #2208：`/clear` 重组 system prompt 的端口（composition 实现）。
+    pub prompt_rebuild: Option<Arc<dyn crate::ports::PromptRebuildPort>>,
 }
 
 pub struct InitialProviderAssemblyData {
@@ -424,6 +426,7 @@ pub async fn wire_agent_client_from_args(
         user_context,
         model_id,
         workspace_is_git,
+        prompt_rebuild,
     } = prompt;
 
     // 19. Concurrency
@@ -461,6 +464,7 @@ pub async fn wire_agent_client_from_args(
         user_context,
         model_id,
         workspace_is_git,
+        prompt_rebuild,
         skill_catalog,
         initial_skill_snapshot,
         skill_refresh,

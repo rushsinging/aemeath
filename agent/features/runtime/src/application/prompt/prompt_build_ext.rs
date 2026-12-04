@@ -14,6 +14,8 @@ use crate::application::prompt::instructions_notifier::HookInstructionsNotifier;
 /// 组装会话级静态系统提示。
 ///
 /// `workspace_is_git` 由调用方探测后传入——Context 组装提示时不触发子进程。
+/// `tool_guidance_body` / `guardrails_body` 是 composition 已读取并渲染的会话级
+/// 冻结用户组件段（#2208；Context **NEVER** 读组件文件）。
 pub async fn build_static_prompt(
     cwd: &std::path::Path,
     model: &str,
@@ -21,6 +23,8 @@ pub async fn build_static_prompt(
     config_file: Option<&ConfigSnapshot>,
     hook_port: &Arc<dyn HookDispatcher>,
     workspace_is_git: bool,
+    tool_guidance_body: String,
+    guardrails_body: String,
 ) -> String {
     let snapshot = match config_file {
         Some(snapshot) => snapshot.clone(),
@@ -31,7 +35,11 @@ pub async fn build_static_prompt(
     let notifier: Arc<dyn hook::InstructionsLoadedNotifier> = Arc::new(
         HookInstructionsNotifier::new(Arc::clone(hook_port), cwd.to_path_buf()),
     );
-    let assembly = context::SystemPromptAssembly::new(Some(notifier));
+    let assembly = context::SystemPromptAssembly::with_components(
+        Some(notifier),
+        tool_guidance_body,
+        guardrails_body,
+    );
     let inputs = context::SessionPromptInputsData {
         workspace_root: cwd.to_path_buf(),
         workspace_is_git,

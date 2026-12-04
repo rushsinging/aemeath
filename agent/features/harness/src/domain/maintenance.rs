@@ -254,6 +254,9 @@ pub async fn run_maintenance_compose_phase(
 - delete MUST 给出理由；
 - merge 只输出合并后的单行规则文本，MUST 保留来源规则的可执行语义；
 - NEVER 新增来源之外的知识；
+- 内置 system tool guidance 已覆盖的纪律（专用工具优先于 Bash、禁止用 Bash
+  改写文件内容、后台进程纪律）若与组件规则重复，MUST delete 并在 reason
+  说明「已由内置 tool guidance 覆盖」（#2208）；
 - 只输出紧凑 JSON。
 
 输出格式：

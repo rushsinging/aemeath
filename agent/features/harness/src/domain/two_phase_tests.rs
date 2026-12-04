@@ -458,7 +458,7 @@ async fn two_phase_routes_candidate_then_executes_fixed_component() {
     assert!(diagnosis_prompt.contains("工具参数类问题 NEVER 复述或改写工具 schema"));
     let execution_prompt = llm.prompt(1);
     assert!(execution_prompt.contains("目标 scope：global"));
-    assert!(execution_prompt.contains("正文预算：3800 tokens"));
+    assert!(execution_prompt.contains("正文预算：4000 tokens"));
     assert_eq!(outcome.outcome.adopted.len(), 1);
     assert_eq!(outcome.outcome.adopted[0].id, target);
     assert_eq!(
@@ -599,7 +599,7 @@ async fn two_phase_execution_parse_failure_retries_once() {
     let retry_prompt = llm.prompt(2);
     assert!(retry_prompt.contains("执行应答解析失败"));
     assert!(retry_prompt.contains("紧凑 JSON"));
-    assert!(retry_prompt.contains("body 不超过 3800 tokens"));
+    assert!(retry_prompt.contains("body 不超过 4000 tokens"));
     assert_eq!(
         registry
             .content_of(&target)
@@ -660,7 +660,7 @@ async fn two_phase_oversized_body_gets_one_llm_compaction_pass() {
         "decision": "propose",
         "reason": "初稿超预算",
         "evidence_refs": ["E0"],
-        "body": "长".repeat(6400),
+        "body": "长".repeat(8000),
     })
     .to_string();
     let compact = serde_json::json!({
@@ -714,7 +714,7 @@ async fn two_phase_rejects_body_still_oversized_after_compaction() {
         "decision": "propose",
         "reason": "仍超预算",
         "evidence_refs": ["E0"],
-        "body": "长".repeat(6400),
+        "body": "长".repeat(8000),
     })
     .to_string();
     let llm = TwoPhaseLlm::new(vec![
@@ -757,7 +757,7 @@ async fn two_phase_rejects_body_still_oversized_after_compaction() {
 async fn two_phase_oversized_existing_body_gets_compaction_first_prompt() {
     let target = tool_guidance();
     let mut registry =
-        FakeRegistry::with_entries(vec![(target.clone(), body_content(&"长".repeat(6400)))]);
+        FakeRegistry::with_entries(vec![(target.clone(), body_content(&"长".repeat(8000)))]);
     let lesson_dir = tempfile::tempdir().expect("tempdir");
     let lesson_store = LessonStore::new(lesson_dir.path().join("library.jsonl"));
     let response = serde_json::json!({

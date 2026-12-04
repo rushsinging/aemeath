@@ -463,8 +463,11 @@ pub fn build_execution_prompt(
 - **schema 隔离**：工具参数类任务 NEVER 复述或改写工具 schema；
   NEVER 枚举字段必填性/类型/示例，只写按错误与当前 schema 修正 payload
   的通用纪律。
+- **内置 tool guidance 隔离**（#2208）：宿主内置 system tool guidance 已覆盖
+  「专用工具优先于 Bash、禁止用 Bash 做编辑工具的事、后台进程纪律」；
+  NEVER 复述或改写这些纪律，命中此类证据时返回 no_change 或只补差异。
 - **成本意识**：always-on 组件每轮付费，用最短篇幅表达完整语义；
-  guardrails/tool_guidance 正文预算 3800 tokens，global overlay 预算
+  guardrails/tool_guidance 正文预算 4000 tokens，global overlay 预算
   7800 tokens；超预算会再压缩一轮，NEVER 硬截断。
 - 每条编辑的 reason MUST 引用该任务的 target_signal。
 
@@ -588,9 +591,12 @@ pub fn build_block_prompt(
   优先输出 patch；old_string 或 anchor MUST 在正文中唯一且非空。只有新建
   组件或短小正文才使用 upsert 完整正文。
 - **不冲突**：新规则不得与现有内容矛盾；与已有条款重复时只补差异部分。
+- **内置 tool guidance 隔离**（#2208）：宿主内置 system tool guidance 已覆盖
+  「专用工具优先于 Bash、禁止用 Bash 做编辑工具的事、后台进程纪律」；
+  NEVER 复述或改写这些纪律，命中此类证据时输出 no_change 或只补差异。
 - **成本意识**：always-on 组件（guardrails/tool_guidance/overlay）每轮
   对话都要付费，越简洁越好——用最短的篇幅表达完整语义。
-- **正文预算**：guardrails/tool_guidance 正文预算 3800 tokens，global overlay
+- **正文预算**：guardrails/tool_guidance 正文预算 4000 tokens，global overlay
   预算 7800 tokens；超预算时会被要求再压缩一轮，NEVER 通过硬截断交付。
 
 改进时优先关注的失效模式（证据命中哪类就修哪类，未命中不臆测）：

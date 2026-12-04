@@ -38,7 +38,7 @@ where
             let SessionCommandDriverInput {
                 sink,
                 input_events,
-                session: shell,
+                session: mut shell,
                 read_files,
                 session_queries,
                 mut background_wakeup,
@@ -51,8 +51,9 @@ where
 
             // ── #1385: Compute session-level locals from shell (single source of truth) ──
             let initial_git_context = shell.initial_git_context.clone();
-            let user_context = shell.user_context.clone();
-            let system_prompt_text = shell.system_prompt_text.clone();
+            // #2208：/clear 重组后更新这三个会话级局部变量。
+            let mut user_context = shell.user_context.clone();
+            let mut system_prompt_text = shell.system_prompt_text.clone();
             let workspace = shell.workspace.clone();
             let workspace_root = workspace.read().current_workspace_root();
             let wiring = shell.session_switch.clone();
@@ -530,6 +531,47 @@ where
                                 // Run 计数器（Reflection interval 频控）绑定
                                 // session epoch：/clear 即新 epoch，从 0 重数。
                                 run_count = 0;
+                                // #2208：/clear 开启新会话 epoch → 重组 system prompt
+                                // （重新读取组件文件与 guidance）。失败时保留旧冻结产物
+                                // 继续运行，NEVER 让会话进入无 prompt 状态。
+                                if let Some(rebuild) = shell.prompt_rebuild.clone() {
+                                    let binding = shell.model_state.binding();
+                                    let inputs = crate::ports::PromptRebuildInputs {
+                                        model_id: binding.model.model.clone(),
+                                        reasoning: shell
+                                            .session_switch
+                                            .committed_reasoning_control(binding.requested_reasoning)
+                                            .requested()
+                                            != share::reasoning::ReasoningLevel::Off,
+                                        config_snapshot: shell.config_query.committed_snapshot(),
+                                    };
+                                    match rebuild.rebuild(inputs).await {
+                                        Some(outcome) => {
+                                            shell.system_prompt_text =
+                                                outcome.system_prompt_text.clone();
+                                            shell.user_context = outcome.user_context.clone();
+                                            shell.initial_git_context =
+                                                outcome.initial_git_context.clone();
+                                            shell.prompt_model_id =
+                                                outcome.prompt_model_id.clone();
+                                            shell.workspace_is_git = outcome.workspace_is_git;
+                                            system_prompt_text = outcome.system_prompt_text;
+                                            user_context = outcome.user_context;
+                                            initial_git_context =
+                                                (!outcome.initial_git_context.is_empty()).then_some(
+                                                    Message::system_generated_user(
+                                                        outcome.initial_git_context,
+                                                    ),
+                                                );
+                                        }
+                                        None => {
+                                            log::warn!(
+                                                target: crate::LOG_TARGET,
+                                                "prompt_rebuild_failed_on_clear: 保留旧冻结 system prompt",
+                                            );
+                                        }
+                                    }
+                                }
                                 // #2089：Workflow 只清 Session 可见性（索引 +
                                 // 内存表），实体保留待统一清理回收。失败不阻断
                                 // 会话 reset，但必须如实回报，避免 Workflow 残留
@@ -988,6 +1030,8 @@ where
                             )
                             .map(|snapshot| snapshot.model_schemas())
                             .unwrap_or_default(),
+                        // #2208：main run 无 sub 输入。
+                        sub_agent: None,
                     };
                 let mut persistence =
                     crate::application::loop_engine::run_services::RuntimeStepPersistence::new(

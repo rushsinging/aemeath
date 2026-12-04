@@ -359,6 +359,7 @@ async fn make_test_shell(
         String::new(),
         "test-model".to_string(),
         false,
+        None,
         skill_wiring.catalog(),
         initial_skill_snapshot,
         skill_refresh,
@@ -676,6 +677,7 @@ async fn from_args_preserves_workspace_views_and_main_policy_identity() {
             user_context: String::new(),
             model_id: "test-model".to_string(),
             workspace_is_git: false,
+            prompt_rebuild: None,
         },
         SkillBootstrapAssemblyData::new(
             skill_wiring.catalog(),
