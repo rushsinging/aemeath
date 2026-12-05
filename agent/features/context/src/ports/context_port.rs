@@ -104,7 +104,7 @@ pub trait ContextAppendPort: Send + Sync {
 /// 由 composition 实现并注入（context 不依赖 workflow crate）：返回**已完成节点**
 /// 的 summary 投影，窗口组装时置于 summaries 区（system prompt 之后、当前节点段之前）。
 /// 实现 MUST 只返回携带 `(workflow_id, node_id, attempt)` 的条目。
-pub trait WorkflowSummarySourcePort: crate::sealed::Sealed + Send + Sync {
+pub trait WorkflowSummarySourcePort: Send + Sync {
     fn head_summaries(&self) -> Vec<crate::domain::compact::node_summary::NodeSummaryData>;
 }
 
@@ -125,8 +125,6 @@ impl WorkflowSummaryFn {
         Self(std::sync::Arc::new(source))
     }
 }
-
-impl crate::sealed::Sealed for WorkflowSummaryFn {}
 
 impl WorkflowSummarySourcePort for WorkflowSummaryFn {
     fn head_summaries(&self) -> Vec<crate::domain::compact::node_summary::NodeSummaryData> {

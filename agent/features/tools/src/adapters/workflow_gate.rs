@@ -81,8 +81,6 @@ impl WorkflowGateExecution {
     }
 }
 
-impl crate::sealed::Sealed for WorkflowGateExecution {}
-
 #[async_trait]
 impl ToolExecutionPort for WorkflowGateExecution {
     async fn execute(

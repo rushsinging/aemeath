@@ -105,12 +105,41 @@ fn empty_candidates_hint_points_to_create() {
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// 本 crate 内异步执行替身：脚本返回 Future。
+///
+/// 不复用 testkit：tools dev-depend testkit 且 testkit depend tools，依赖图里
+/// 存在两个 tools 实例，跨用替身会使 `ToolExecutionPort` trait 类型不一致。
+struct ScriptedExecution<F> {
+    script: F,
+}
+
+#[async_trait::async_trait]
+impl<F, Fut> ToolExecutionPort for ScriptedExecution<F>
+where
+    F: for<'a> Fn(ToolInvocation, &'a ToolExecutionContext) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = ToolOutcome> + Send,
+{
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        context: &ToolExecutionContext,
+    ) -> ToolOutcome {
+        (self.script)(invocation, context).await
+    }
+}
+
+fn scripted_execution_async<F, Fut>(script: F) -> Arc<dyn ToolExecutionPort>
+where
+    F: for<'a> Fn(ToolInvocation, &'a ToolExecutionContext) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ToolOutcome> + Send,
+{
+    Arc::new(ScriptedExecution { script })
+}
+
 fn execution_context() -> crate::domain::ToolExecutionContext {
     let workspace = tempfile::tempdir().expect("workspace");
-    crate::domain::test_support::TestToolExecutionContextBuilder::new(
-        workspace.path().to_path_buf(),
-    )
-    .build()
+    crate::domain::fakes::TestToolExecutionContextBuilder::new(workspace.path().to_path_buf())
+        .build()
 }
 
 /// 可编程的 Session 上下文端口替身。
@@ -149,12 +178,11 @@ impl workflow::WorkflowSessionContextPort for FakeContextPort {
 async fn decorator_blocks_and_never_calls_inner_while_selecting() {
     let inner_calls = Arc::new(AtomicUsize::new(0));
     let counter = inner_calls.clone();
-    let inner =
-        crate::domain::test_support::scripted_tool_execution_async(move |_invocation, _context| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            let calls = counter.load(Ordering::SeqCst);
-            async move { ToolOutcome::success_text(format!("inner-{calls}")) }
-        });
+    let inner = scripted_execution_async(move |_invocation, _context| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let calls = counter.load(Ordering::SeqCst);
+        async move { ToolOutcome::success_text(format!("inner-{calls}")) }
+    });
     let gate = WorkflowGateExecution::new(
         inner,
         Arc::new(FakeContextPort {
@@ -179,11 +207,10 @@ async fn decorator_blocks_and_never_calls_inner_while_selecting() {
 async fn decorator_passes_through_while_executing() {
     let inner_calls = Arc::new(AtomicUsize::new(0));
     let counter = inner_calls.clone();
-    let inner =
-        crate::domain::test_support::scripted_tool_execution_async(move |_invocation, _context| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            async move { ToolOutcome::success_text("passthrough") }
-        });
+    let inner = scripted_execution_async(move |_invocation, _context| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move { ToolOutcome::success_text("passthrough") }
+    });
     let gate = WorkflowGateExecution::new(
         inner,
         Arc::new(FakeContextPort {
@@ -202,9 +229,7 @@ async fn decorator_passes_through_while_executing() {
 #[tokio::test]
 async fn decorator_allows_activate_but_blocks_other_update_actions() {
     let inner =
-        crate::domain::test_support::scripted_tool_execution_async(|_invocation, _context| async {
-            ToolOutcome::success_text("ok")
-        });
+        scripted_execution_async(|_invocation, _context| async { ToolOutcome::success_text("ok") });
     let gate = WorkflowGateExecution::new(
         inner,
         Arc::new(FakeContextPort {
