@@ -299,7 +299,8 @@ impl WorkflowAggregate {
                     stopped_node_ids: stopped,
                 })
             }
-            crate::domain::tool_data::NodeAction::Complete => {
+            crate::domain::tool_data::NodeAction::Complete
+            | crate::domain::tool_data::NodeAction::CompleteWorkflow => {
                 if is_complete_node {
                     if !successors.is_empty() {
                         return Err(WorkflowToolError::InvalidSuccessor {

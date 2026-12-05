@@ -74,6 +74,14 @@ pub enum WorkflowNodeActionInput {
     Fail,
 }
 
+/// 节点完成的范围。缺省为 `node`，避免计划完成被误判为整个目标完成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowCompletionScopeInput {
+    Node,
+    Workflow,
+}
+
 /// 证据引用的可解析定位（#2160）：指向 canonical 存档中的某条消息。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
@@ -240,6 +248,10 @@ pub struct WorkflowNodeUpdateInput {
     pub workflow_id: String,
     pub node_id: String,
     pub action: WorkflowNodeActionInput,
+    /// 仅 action=complete 有效：`node`（默认）只完成节点；`workflow` 显式确认整个
+    /// 用户目标完成，并仅对未拆分的最小图执行 D2 原子收口。
+    #[serde(default)]
+    pub completion_scope: Option<WorkflowCompletionScopeInput>,
     pub conclusion: String,
     #[serde(default)]
     pub evidence_refs: Option<Vec<WorkflowEvidenceRefInput>>,

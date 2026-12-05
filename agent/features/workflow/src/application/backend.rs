@@ -26,6 +26,8 @@ pub struct InMemoryWorkflowBackend {
     clock: Box<dyn Fn() -> String + Send + Sync>,
     /// 执行轨迹索引（#2160 §15.9）；写入 fail-open，缺失时零开销。
     trace: Option<Arc<dyn crate::ports::WorkflowTracePort>>,
+    /// workflow 级完成的在途 Agent 防线；未装配时由 tests / 非生产装配显式承担。
+    completion_guard: Option<Arc<dyn crate::ports::WorkflowCompletionGuard>>,
 }
 
 impl InMemoryWorkflowBackend {
@@ -39,7 +41,17 @@ impl InMemoryWorkflowBackend {
             id_generator,
             clock,
             trace: None,
+            completion_guard: None,
         }
+    }
+
+    /// 注入 workflow 级完成前的在途 Agent 检查。
+    pub fn with_completion_guard(
+        mut self,
+        guard: Arc<dyn crate::ports::WorkflowCompletionGuard>,
+    ) -> Self {
+        self.completion_guard = Some(guard);
+        self
     }
 
     /// 注入执行轨迹索引（#2160 §15.9）。
@@ -249,11 +261,37 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         }
         let node_id = command.node_id.clone();
         let conclusion = command.conclusion.clone();
-        // D2：最小图收口时 successor 唯一且必为 CompleteNode，调用方无需显式提交
-        // 出口决定——补一条默认 decision，让既有 successors 校验规则保持单一实现点。
+        let workflow_completion =
+            command.action == crate::domain::tool_data::NodeAction::CompleteWorkflow;
+        if workflow_completion {
+            if !aggregate.simple_exit_eligible() {
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: "workflow completion requires a minimal, never-replanned graph; complete the node and use workflow_update instead".to_owned(),
+                });
+            }
+            let running = self
+                .completion_guard
+                .as_ref()
+                .map(|guard| guard.running_agent_task_ids())
+                .unwrap_or_default();
+            if !running.is_empty() {
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: format!(
+                        "running Agent tasks must reach a terminal state before workflow completion: {}",
+                        running.join(", ")
+                    ),
+                });
+            }
+        }
+        // 最小图的节点级完成自动选择唯一 done 后继，但不会完成整个 workflow。
+        // 整个 workflow 的完成还要求上面的显式 CompleteWorkflow 动作。
         let mut successors = command.successors.clone();
         if successors.is_empty()
-            && command.action == crate::domain::tool_data::NodeAction::Complete
+            && matches!(
+                command.action,
+                crate::domain::tool_data::NodeAction::Complete
+                    | crate::domain::tool_data::NodeAction::CompleteWorkflow
+            )
             && aggregate.simple_exit_eligible()
         {
             if let Some(edge) = aggregate
@@ -276,7 +314,8 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         )?;
         // D2 简单出口：最小图且未分裂时，完成 plan 节点即原子完成整个 Workflow。
         // 一次领域提交内完成，不要求第二次显式 complete。
-        if outcome.node_status == NodeStatus::Completed && aggregate.simple_exit_eligible() {
+        if workflow_completion && outcome.node_status == NodeStatus::Completed {
+            debug_assert!(aggregate.simple_exit_eligible());
             let summary = if conclusion.trim().is_empty() {
                 format!("{node_id} completed")
             } else {

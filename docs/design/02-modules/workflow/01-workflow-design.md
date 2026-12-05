@@ -199,9 +199,12 @@ Replanning 同构的状态硬约束，不是提示约束。无退出通道：用
 最小图走 D2 简单出口。sub run 有独立 SessionState，不受该模式约束。
 
 **简单出口（D2，#2160）**：图自创建后未分裂、仍为 `plan→done` 最小结构时，
-`workflow_update_node(complete)` 完成 plan 节点即**原子完成整个 Workflow**（同一领域提交内
-完成 CompleteNode 与 Workflow，无需第二次显式 `workflow_update(complete)`），一问一答场景
-固定开销为一次工具调用。图一旦分裂过，回到常规显式提交流程。
+`workflow_update_node(complete, completion_scope=workflow)` 显式确认整个用户目标已交付后，
+完成 plan 节点即**原子完成整个 Workflow**（同一领域提交内完成 CompleteNode 与 Workflow，
+无需第二次显式 `workflow_update(complete)`），一问一答场景固定开销为一次工具调用。
+`completion_scope` 缺省为 `node`，只完成当前节点；计划完成、存在待确认事项或仍有运行中
+Agent 时不得声明 workflow 级完成，backend 对非终态 Agent 进行硬拒绝。图一旦分裂过，
+回到常规显式提交流程。
 
 ### 2.3 Session reset（`/clear`）
 
@@ -722,8 +725,9 @@ Output
 
 其它行为：
 
-- `complete`：提交节点结果、证据引用和出口决定；触发隐式 AND-join 激活判定。**最小图
-  例外（D2）**：图未分裂过时，完成 plan 节点即原子完成整个 Workflow（§2.2）；
+- `complete`：提交节点结果、证据引用和出口决定；触发隐式 AND-join 激活判定。默认
+  `completion_scope=node` 只完成节点；**最小图例外（D2）**仅在显式
+  `completion_scope=workflow` 且无运行中 Agent 时原子完成整个 Workflow（§2.2）；
 - `fail`：提交失败结论和证据引用，不激活后继；整个 Workflow 立即进入 `Active(Replanning)`，
   其他并行 Active Node 在同一领域提交中进入 Stopped；Tool Result 返回 Replanning 模式、
   冻结事实与合法下一步；
@@ -1255,7 +1259,7 @@ Goal），最后 P13、P14。
 | # | 决策 | 内容 |
 |---|---|---|
 | D1 | 全程激活 | 无 Inactive 候选 → Runtime 默认建 `plan→done` 最小图；有候选 → Selecting（§2.2） |
-| D2 | 简单出口 | 最小图未分裂时 plan complete 原子收口整个 Workflow，一次调用（§2.2、§5.5） |
+| D2 | 简单出口 | 最小图未分裂且显式 `completion_scope=workflow`、无运行中 Agent 时，plan complete 原子收口整个 Workflow；缺省只完成节点（§2.2、§5.5） |
 | D3 | main run 永久禁写 | 固定 Profile 白名单，无退出通道（§11.1、§15.3） |
 | D4 | agent 结论管道 | 节点 = 单次 agent 派发；草稿自动写入，Completed 由 main 显式提交（§6.3、§15.4） |
 | D5 | 两级上下文 | summaries 区 + 当前节点段；区段感知 compact（§4.4） |

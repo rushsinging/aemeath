@@ -25,6 +25,28 @@ impl tools::BackgroundProcessAccessSource for WiringBackgroundProcessSource {
     }
 }
 
+/// workflow 级完成防线：本 session 任何 Agent 尚未终态时都拒绝提前收口。
+struct AgentCompletionGuard {
+    background: Arc<dyn tools::BackgroundProcessAccessSource>,
+}
+
+impl workflow::WorkflowCompletionGuard for AgentCompletionGuard {
+    fn running_agent_task_ids(&self) -> Vec<String> {
+        self.background
+            .current()
+            .list_tasks()
+            .into_iter()
+            .filter(|task| {
+                task.tool_name == "Agent"
+                    && !tools::types::background_processes::is_background_process_terminal_state(
+                        &task.state,
+                    )
+            })
+            .map(|task| task.task_id)
+            .collect()
+    }
+}
+
 /// 未绑定期的空实现（安全降级：空列表 / 未找到 / stop 报错）。
 struct UnboundBackgroundProcessAccess;
 
@@ -142,6 +164,9 @@ fn wire_runtime_tool_assembly(
                 Box::new(|| share::ids::new_typed_id("wfl")),
                 Box::new(|| chrono::Utc::now().to_rfc3339()),
             )
+            .with_completion_guard(std::sync::Arc::new(AgentCompletionGuard {
+                background: background_source.clone(),
+            }))
             .with_trace(trace.clone()),
         ) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
         (backend, probe, reset, session_context, trace, draft_sink)

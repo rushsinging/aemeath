@@ -35,6 +35,64 @@ fn noop_background_source() -> std::sync::Arc<dyn tools::BackgroundProcessAccess
     std::sync::Arc::new(NoopSource)
 }
 
+/// workflow 完成防线只拦截非终态 Agent，不误伤 Bash 或已结束 Agent。
+#[test]
+fn agent_completion_guard_filters_only_running_agents() {
+    use tools::types::background_processes::BackgroundProcessSummaryData as Summary;
+    struct Access;
+    impl tools::BackgroundProcessAccess for Access {
+        fn list_tasks(&self) -> Vec<Summary> {
+            [
+                ("bgp_agent", "Agent", "backgrounded"),
+                ("bgp_bash", "Bash", "backgrounded"),
+                ("bgp_done", "Agent", "succeeded"),
+            ]
+            .into_iter()
+            .map(|(task_id, tool_name, state)| Summary {
+                task_id: task_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+                state: state.to_owned(),
+                goal: String::new(),
+                duration_ms: None,
+            })
+            .collect()
+        }
+        fn task_status(
+            &self,
+            _: &str,
+        ) -> Option<tools::types::background_processes::BackgroundProcessDetailData> {
+            None
+        }
+        fn read_task_log(
+            &self,
+            _: &str,
+            _: Option<u64>,
+            _: usize,
+        ) -> Option<tools::types::background_processes::BackgroundProcessLogData> {
+            None
+        }
+        fn stop_task(
+            &self,
+            _: &str,
+        ) -> Result<tools::types::background_processes::BackgroundProcessStopData, String> {
+            unreachable!()
+        }
+    }
+    struct Source;
+    impl tools::BackgroundProcessAccessSource for Source {
+        fn current(&self) -> Arc<dyn tools::BackgroundProcessAccess> {
+            Arc::new(Access)
+        }
+    }
+    let guard = super::AgentCompletionGuard {
+        background: Arc::new(Source),
+    };
+    assert_eq!(
+        workflow::WorkflowCompletionGuard::running_agent_task_ids(&guard),
+        vec!["bgp_agent".to_owned()]
+    );
+}
+
 fn noop_memory_source() -> Arc<dyn tools::MemoryPortSource> {
     Arc::new(TestMemoryPortSource {
         memory: Arc::new(memory::api::NoOpMemory),

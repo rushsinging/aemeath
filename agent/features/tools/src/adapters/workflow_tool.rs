@@ -743,7 +743,15 @@ impl TypedTool for WorkflowNodeUpdateTool {
         };
         let action = match parsed.action {
             crate::domain::types::workflow::WorkflowNodeActionInput::Complete => {
-                workflow::NodeAction::Complete
+                match parsed.completion_scope {
+                    Some(
+                        crate::domain::types::workflow::WorkflowCompletionScopeInput::Workflow,
+                    ) => workflow::NodeAction::CompleteWorkflow,
+                    None
+                    | Some(crate::domain::types::workflow::WorkflowCompletionScopeInput::Node) => {
+                        workflow::NodeAction::Complete
+                    }
+                }
             }
             crate::domain::types::workflow::WorkflowNodeActionInput::Fail => {
                 workflow::NodeAction::Fail

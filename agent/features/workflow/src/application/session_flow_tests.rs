@@ -45,7 +45,68 @@ async fn create_minimal(backend: &InMemoryWorkflowBackend) -> String {
         .workflow_id
 }
 
-/// D2：完成 plan 节点即一次调用收口整个 Workflow。
+/// 默认节点级完成不能隐式结束整个 workflow：复杂任务必须继续拆图或显式收口。
+#[tokio::test]
+async fn node_completion_does_not_implicitly_complete_workflow() {
+    let (backend, _store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    let outcome = backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.clone(),
+            node_id: nid("plan"),
+            action: NodeAction::Complete,
+            conclusion: "计划完成，但实现与验证仍待执行".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("node completion");
+    assert_eq!(outcome.status, WorkflowStatus::Active);
+    assert_eq!(outcome.activated_node_ids, vec![nid("done")]);
+}
+
+/// 任何非终态 Agent 都禁止 workflow 级完成；失败不得改变节点或图状态。
+#[tokio::test]
+async fn running_agent_rejects_workflow_completion() {
+    struct RunningAgent;
+    impl crate::ports::WorkflowCompletionGuard for RunningAgent {
+        fn running_agent_task_ids(&self) -> Vec<String> {
+            vec!["bgp_running_coder".to_owned()]
+        }
+    }
+    let (backend, _store) = backend();
+    let backend = backend.with_completion_guard(Arc::new(RunningAgent));
+    let workflow_id = create_minimal(&backend).await;
+    let error = backend
+        .node_update(UpdateNodeCommand {
+            workflow_id,
+            node_id: nid("plan"),
+            action: NodeAction::CompleteWorkflow,
+            conclusion: "coder 仍在运行".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect_err("running agent must reject completion");
+    assert!(matches!(
+        error,
+        crate::domain::tool_error::WorkflowToolError::CompletionConditionsUnsatisfied { subject }
+            if subject.contains("bgp_running_coder")
+    ));
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id: "wf_01".to_owned(),
+            include_facts: false,
+        })
+        .await
+        .expect("query");
+    assert_eq!(detail.status, WorkflowStatus::Active);
+    assert!(detail.nodes.iter().any(
+        |node| node.node_id == nid("plan") && node.status == crate::domain::NodeStatus::Active
+    ));
+}
+
+/// D2：只有显式确认整个目标完成，才能一次调用收口整个 Workflow。
 #[tokio::test]
 async fn d2_simple_exit_completes_workflow_in_one_call() {
     let (backend, store) = backend();
@@ -59,8 +120,8 @@ async fn d2_simple_exit_completes_workflow_in_one_call() {
         .node_update(UpdateNodeCommand {
             workflow_id: workflow_id.clone(),
             node_id: nid("plan"),
-            action: NodeAction::Complete,
-            conclusion: "计划完成".to_owned(),
+            action: NodeAction::CompleteWorkflow,
+            conclusion: "目标完成".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
         })

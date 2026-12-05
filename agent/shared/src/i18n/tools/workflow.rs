@@ -35,8 +35,8 @@ pub fn workflow_update(lang: &str) -> &'static str {
 /// `workflow_update_node` description。
 pub fn workflow_update_node(lang: &str) -> &'static str {
     match lang {
-        "zh" => "更新单个 Active 节点：complete（提交结论、证据引用与一个或多个后继决定；后继必须是静态 Edge 的直接指向且 description 必填）或 fail（提交失败结论；随后整个 Workflow 进入 Replanning，其他并行 Active 节点转为 Stopped）。",
-        _ => "Update one Active node: complete (submit conclusion, evidence references and one or more successors; successors must be direct edge targets and their description is required) or fail (submit failure conclusion; the whole workflow then switches to Replanning and other parallel Active nodes become Stopped).",
+        "zh" => "更新单个 Active 节点：complete 默认只完成当前节点（提交结论、证据引用与后继决定；后继必须是静态 Edge 的直接指向且 description 必填）。只有整个用户目标已交付、无待确认事项或运行中 Agent 时，才可传 completion_scope=workflow，在未拆分的 plan→done 最小图中原子完成整个 Workflow；计划完成不等于目标完成。fail 提交失败结论，随后整个 Workflow 进入 Replanning，其他并行 Active 节点转为 Stopped。",
+        _ => "Update one Active node: complete only finishes the current node by default (submit conclusion, evidence references and successors; successors must be direct static-edge targets with descriptions). Pass completion_scope=workflow only when the entire user goal is delivered, with no pending confirmations or running Agents; this atomically completes an unsplit plan->done minimal graph. Completing a plan is not completing the goal. fail submits a failure conclusion, switches the workflow to Replanning and stops other parallel Active nodes.",
     }
 }
 

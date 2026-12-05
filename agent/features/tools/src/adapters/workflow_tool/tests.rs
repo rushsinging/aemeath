@@ -478,6 +478,39 @@ async fn workflow_update_node_maps_full_command() {
     assert!(data.stopped_node_ids.is_empty());
 }
 
+/// workflow 级完成必须显式传递 completion_scope。
+#[tokio::test]
+async fn workflow_update_node_maps_explicit_workflow_scope() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowNodeUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "node_id": "root",
+                "action": "complete",
+                "completion_scope": "workflow",
+                "conclusion": "user goal delivered",
+                "successors": []
+            }),
+            &context(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        backend
+            .node_command
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .action,
+        NodeAction::CompleteWorkflow
+    );
+}
+
 /// 业务错误以结构化 JSON 文本透传，不使用粗分类。
 #[tokio::test]
 async fn business_error_is_structured_json() {

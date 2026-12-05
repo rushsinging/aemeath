@@ -13,6 +13,14 @@ use crate::domain::tool_data::{
 };
 use crate::domain::tool_error::WorkflowToolError;
 
+/// 整个 workflow 完成前的在途执行检查。
+///
+/// 实现方返回尚未到达终态的 Agent task id；返回非空即拒绝 workflow 级完成。
+/// 节点级完成不经过此检查，避免阻塞重派与拆图。
+pub trait WorkflowCompletionGuard: Send + Sync {
+    fn running_agent_task_ids(&self) -> Vec<String>;
+}
+
 /// 六个 Workflow Tool 的共享执行端口。
 #[async_trait]
 pub trait WorkflowToolBackend: Send + Sync {

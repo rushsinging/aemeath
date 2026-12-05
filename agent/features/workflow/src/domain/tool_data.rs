@@ -122,7 +122,10 @@ pub struct UpdateWorkflowCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeAction {
+    /// 仅完成当前节点；即使是最小图，也不会隐式完成整个 workflow。
     Complete,
+    /// 完成当前节点，并显式确认整个用户目标已完成（D2 简单出口）。
+    CompleteWorkflow,
     Fail,
 }
 

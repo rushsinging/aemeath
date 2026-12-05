@@ -710,13 +710,13 @@ pub fn render_invocation_reminder_body(
             let zh = language == "zh";
             match (mode, zh) {
                 (crate::domain::WorkflowStateModeData::Executing, true) => format!(
-                    "当前 Session 的 Active Workflow {workflow_id} 处于 Executing。执行或更新前先调用 workflow_query 获取当前 Graph、Active Node 与已有结论。"
+                    "当前 Session 的 Active Workflow {workflow_id} 处于 Executing。执行或更新前先调用 workflow_query 获取当前 Graph、Active Node 与已有结论。workflow_update_node 默认只完成节点；仅当用户目标全部交付、无待确认事项或运行中 Agent 时，才使用 completion_scope=workflow 完成整个 workflow。计划完成不等于目标完成。"
                 ),
                 (crate::domain::WorkflowStateModeData::Replanning, true) => format!(
                     "当前 Session 的 Active Workflow {workflow_id} 处于 Replanning。按 system prompt 中的重规划纪律处理：先 workflow_query，再 workflow_replan 或 workflow_update(fail / cancel / deactivate)。"
                 ),
                 (crate::domain::WorkflowStateModeData::Executing, false) => format!(
-                    "Active workflow {workflow_id} in this session is Executing. Call workflow_query before acting on it to read the current graph, active nodes and existing conclusions."
+                    "Active workflow {workflow_id} in this session is Executing. Call workflow_query before acting on it to read the current graph, active nodes and existing conclusions. workflow_update_node completes only the node by default. Use completion_scope=workflow only when the entire user goal is delivered, with no pending confirmations or running Agents; completing a plan is not completing the goal."
                 ),
                 (crate::domain::WorkflowStateModeData::Replanning, false) => format!(
                     "Active workflow {workflow_id} in this session is Replanning. Follow the replanning discipline from the system prompt: call workflow_query first, then workflow_replan or workflow_update(fail / cancel / deactivate)."
