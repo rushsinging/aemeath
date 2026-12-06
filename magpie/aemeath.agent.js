@@ -4,7 +4,6 @@
 export const agent = {
   id: "aemeath",
   name: "aemeath",
-  icon: "https://raw.githubusercontent.com/rushsinging/aemeath/main/docs/visual/aemeath-icon-circle.png",
   bin: "aemeath",
   config: "~/.agents/aemeath.json",
   model: "models.default",

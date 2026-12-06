@@ -18,6 +18,10 @@ magpie plugin add /path/to/aemeath
 
 To uninstall the plugin, run `magpie plugin remove`.
 
+## Icon
+
+The plugin icon is inlined as a data URI in `package.json` under `magpie.icon`. The GitHub repository is private, so magpie cannot anonymously fetch an icon from a raw GitHub URL. The agent definition intentionally omits `icon`, allowing magpie to use the plugin's inline icon without making an external icon request.
+
 ## Use
 
 Choose a model in **aemeath**'s row on magpie's **Agents** page. Restart aemeath after changing the model or switching the integration off: aemeath reads its configuration at startup.

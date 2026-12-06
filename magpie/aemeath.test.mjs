@@ -93,9 +93,12 @@ test("handles empty input and a non-array model list without throwing", () => {
   expect(provider(connect()).models).toEqual([])
 })
 
-test("publishes a declarative package with a matching icon", async () => {
+test("publishes a declarative package with an inline plugin icon", async () => {
   const pkg = await Bun.file(new URL("../package.json", import.meta.url)).json()
-  expect(pkg.magpie).toEqual({ agent: "./magpie/aemeath.agent.js", icon: agent.icon })
+  expect(agent.icon).toBeUndefined()
+  expect(pkg.magpie.agent).toBe("./magpie/aemeath.agent.js")
+  expect(pkg.magpie.icon.startsWith("data:image/png;base64,")).toBe(true)
+  expect(pkg.magpie.icon.length).toBeLessThan(1_000_000)
   expect(pkg).not.toHaveProperty("main")
   expect(pkg).not.toHaveProperty("dependencies")
 })
