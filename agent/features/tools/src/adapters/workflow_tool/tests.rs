@@ -479,6 +479,31 @@ async fn workflow_update_node_maps_full_command() {
     assert!(data.stopped_node_ids.is_empty());
 }
 
+/// wnd_ 手误必须原样拒绝，不能静默映射成 UUID 后伪装成 invalid successor。
+#[tokio::test]
+async fn workflow_update_node_rejects_malformed_typed_id_before_backend() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowNodeUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "node_id": "wnd_too_short",
+                "action": "complete",
+                "conclusion": "x",
+                "successors": []
+            }),
+            &context(),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(result.text.contains("wnd_too_short"), "{}", result.text);
+    assert!(result.text.contains("workflow_query"), "{}", result.text);
+    assert!(backend.node_command.lock().unwrap().is_none());
+}
+
 /// successors 省略 node_id 并提供 kind/role 时创建新节点，而非伪造静态 id。
 #[tokio::test]
 async fn workflow_update_node_maps_new_successor() {

@@ -741,6 +741,22 @@ impl TypedTool for WorkflowNodeUpdateTool {
                 ));
             }
         };
+        let malformed = std::iter::once(&parsed.node_id)
+            .chain(
+                parsed
+                    .successors
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|successor| &successor.node_id),
+            )
+            .filter(|raw| raw.starts_with("wnd_"))
+            .find(|raw| workflow::NodeId::parse(raw).is_err());
+        if let Some(raw) = malformed {
+            return TypedToolResult::error(format!(
+                "workflow_update_node: malformed node id `{raw}`; do not repair or remap it manually—call workflow_query and copy the exact wnd_ id"
+            ));
+        }
         let action = match parsed.action {
             crate::domain::types::workflow::WorkflowNodeActionInput::Complete => {
                 match parsed.completion_scope {

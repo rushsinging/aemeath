@@ -334,7 +334,11 @@ impl WorkflowAggregate {
         for decision in &successors {
             if !direct_successors.contains(&decision.node_id.as_str()) {
                 return Err(WorkflowToolError::InvalidSuccessor {
-                    subject: decision.node_id.to_string(),
+                    subject: format!(
+                        "{}; valid direct successors: {}",
+                        decision.node_id,
+                        direct_successors.join(", ")
+                    ),
                 });
             }
             if seen.contains(&decision.node_id.as_str()) {

@@ -348,7 +348,9 @@ SuccessorDecision
 - 任一非 CompleteNode 可选择多个直接后继，从而形成并行 Active Node；
 - CompleteNode 无后继，因此完成时不提交出口决定；
 - `description` 必填，Kernel 只校验结构，不解释其业务语义；
-- 同一提交内重复的 `node_id` 被拒绝。
+- 同一提交内重复的 `node_id` 被拒绝；LLM 提交的 `wnd_` 形态非法时直接返回输入错误并提示
+  重新 query，**禁止**沿用语义名兼容映射把错误 id 静默改成 UUID；非直接后继错误列出合法
+  直接后继，避免靠试错恢复。
 
 ### 3.4 隐式 AND-join
 
