@@ -107,6 +107,7 @@ impl WorkflowToolBackend for MockBackend {
                 successors: vec![SuccessorDecision {
                     node_id: nid("done"),
                     description: "finish".to_owned(),
+                    new_node: None,
                 }],
             }],
             edges: vec![workflow::EdgeDefinition {
@@ -476,6 +477,40 @@ async fn workflow_update_node_maps_full_command() {
     assert_eq!(data.node_status, "completed");
     assert_eq!(data.activated_node_ids, vec![nid("done").to_string()]);
     assert!(data.stopped_node_ids.is_empty());
+}
+
+/// successors 省略 node_id 并提供 kind/role 时创建新节点，而非伪造静态 id。
+#[tokio::test]
+async fn workflow_update_node_maps_new_successor() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowNodeUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "node_id": "plan",
+                "action": "complete",
+                "conclusion": "plan ready",
+                "successors": [{
+                    "description": "研究真实插件协议",
+                    "kind": "work",
+                    "role": "explorer",
+                    "completion_criteria": "未知项均有真实来源"
+                }]
+            }),
+            &context(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    let command = backend.node_command.lock().unwrap();
+    let successor = &command.as_ref().unwrap().successors[0];
+    let node = successor.new_node.as_ref().expect("new node definition");
+    assert_eq!(node.node_id, successor.node_id);
+    assert_eq!(node.role, Some(workflow::Role::Explorer));
+    assert_eq!(node.kind, workflow::NodeKind::Work);
+    assert!(node.node_id.as_str().starts_with("wnd_"));
 }
 
 /// workflow 级完成必须显式传递 completion_scope。

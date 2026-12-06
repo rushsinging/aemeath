@@ -283,6 +283,8 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
                 workflow_id: id.clone(),
                 node_id: node.node_id.clone(),
                 attempt: aggregate.node_attempt(node.node_id.as_str()),
+                role: node.role.unwrap_or(crate::domain::Role::Implementer),
+                draft_pending: aggregate.node_draft(node.node_id.as_str()).is_some(),
             })
         })
     }
@@ -355,6 +357,10 @@ impl crate::ports::WorkflowSessionContextPort for InMemoryWorkflowStore {
         };
         let context = self.context.lock().expect("context lock");
         context.candidates(|id| statuses.get(id).copied())
+    }
+
+    fn serving_node(&self) -> Option<crate::ports::ServingNodeHint> {
+        <Self as crate::ports::WorkflowStateProbe>::serving_node(self)
     }
 }
 

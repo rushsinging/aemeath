@@ -47,6 +47,7 @@ fn successor(node_id: &str) -> SuccessorDecision {
     SuccessorDecision {
         node_id: nid(node_id),
         description: "next step".to_owned(),
+        new_node: None,
     }
 }
 
@@ -72,6 +73,68 @@ fn diamond() -> WorkflowAggregate {
         ],
     };
     WorkflowAggregate::new(spec, "wf_1", "t0").expect("valid diamond")
+}
+
+/// 正常续接：完成 plan 时创建新 work 节点，不经过 fail/replan。
+#[test]
+fn complete_can_create_new_successor_and_activate_it() {
+    let mut agg = WorkflowAggregate::new(
+        crate::domain::tool_data::CreateWorkflowSpec {
+            name: "minimal".to_owned(),
+            objective: "task".to_owned(),
+            root_node_id: nid("plan"),
+            nodes: vec![
+                node("plan", NodeKind::Work, Some(Role::Planner)),
+                node("done", NodeKind::Complete, None),
+            ],
+            edges: vec![edge("plan", "done")],
+        },
+        "wf_1",
+        "t0",
+    )
+    .expect("minimal");
+    let research = node("research", NodeKind::Work, Some(Role::Explorer));
+    let outcome = agg
+        .advance_node(
+            "plan",
+            NodeAction::Complete,
+            "先调研再实现".to_owned(),
+            vec![],
+            vec![SuccessorDecision {
+                node_id: research.node_id.clone(),
+                description: research.description.clone(),
+                new_node: Some(research.clone()),
+            }],
+        )
+        .expect("create successor");
+    assert_eq!(outcome.node_status, NodeStatus::Completed);
+    assert_eq!(outcome.activated_node_ids, vec![research.node_id.clone()]);
+    assert_eq!(agg.node_status("research"), Some(NodeStatus::Active));
+    assert_eq!(agg.node_status("done"), Some(NodeStatus::Pending));
+    assert_eq!(agg.active_mode(), Some(ActiveMode::Executing));
+}
+
+/// 新节点不允许取代唯一 CompleteNode，失败时原图保持不变。
+#[test]
+fn new_complete_successor_is_rejected_without_mutating_graph() {
+    let mut agg = diamond();
+    let before = agg.to_snapshot();
+    let illegal = node("another_done", NodeKind::Complete, None);
+    let error = agg
+        .advance_node(
+            "root",
+            NodeAction::Complete,
+            "invalid".to_owned(),
+            vec![],
+            vec![SuccessorDecision {
+                node_id: illegal.node_id.clone(),
+                description: "invalid".to_owned(),
+                new_node: Some(illegal),
+            }],
+        )
+        .expect_err("second complete node must fail");
+    assert!(matches!(error, WorkflowToolError::InvalidSuccessor { .. }));
+    assert_eq!(agg.to_snapshot(), before);
 }
 
 /// B1：单后继完成 → 后继激活，activated 一致。

@@ -753,6 +753,9 @@ impl TypedTool for WorkflowNodeUpdateTool {
                     }
                 }
             }
+            crate::domain::types::workflow::WorkflowNodeActionInput::Redispatch => {
+                workflow::NodeAction::Redispatch
+            }
             crate::domain::types::workflow::WorkflowNodeActionInput::Fail => {
                 workflow::NodeAction::Fail
             }

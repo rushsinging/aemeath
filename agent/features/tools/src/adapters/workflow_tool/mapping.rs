@@ -147,9 +147,28 @@ pub(super) fn evidence_refs_from_input(
 }
 
 pub(super) fn successor_from_input(input: &WorkflowSuccessorInput) -> SuccessorDecision {
+    let new_node = input.kind.map(|kind| {
+        let kind = match kind {
+            crate::domain::types::workflow::WorkflowNodeKindInput::Work => NodeKind::Work,
+            crate::domain::types::workflow::WorkflowNodeKindInput::Confirm => NodeKind::Confirm,
+            crate::domain::types::workflow::WorkflowNodeKindInput::Complete => NodeKind::Complete,
+        };
+        NodeDefinition {
+            node_id: new_node_id(),
+            kind,
+            role: input.role.map(role_from_input),
+            description: input.description.clone(),
+            completion_criteria: input.completion_criteria.clone(),
+        }
+    });
+    let node_id = new_node
+        .as_ref()
+        .map(|node| node.node_id.clone())
+        .unwrap_or_else(|| NodeId::new(&input.node_id));
     SuccessorDecision {
-        node_id: NodeId::new(&input.node_id),
+        node_id,
         description: input.description.clone(),
+        new_node,
     }
 }
 
@@ -363,6 +382,9 @@ fn node_view_to_result(node: NodeViewData) -> WorkflowNodeViewResult {
             .map(|decision| WorkflowSuccessorInput {
                 node_id: decision.node_id.to_string(),
                 description: decision.description,
+                kind: None,
+                role: None,
+                completion_criteria: None,
             })
             .collect(),
     }

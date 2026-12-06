@@ -71,6 +71,7 @@ pub enum WorkflowLifecycleActionInput {
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowNodeActionInput {
     Complete,
+    Redispatch,
     Fail,
 }
 
@@ -107,10 +108,19 @@ pub struct WorkflowEvidenceRefInput {
 /// 节点出口决定。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WorkflowSuccessorInput {
-    /// 必须是当前节点的静态 Edge 直接指向的后继。
+    /// 选择既有节点时填真实 node_id；创建新后继时省略，由协议层生成 `wnd_` id。
+    #[serde(default)]
     pub node_id: String,
-    /// 为何进入该后继、后继要继续什么。
+    /// 为何进入该后继；创建新节点时同时作为节点 description。
     pub description: String,
+    /// 创建新后继时必填（仅 work / confirm）；选择既有节点时省略。
+    #[serde(default)]
+    pub kind: Option<WorkflowNodeKindInput>,
+    /// 新 work 节点必填；confirm 禁止；选择既有节点时省略。
+    #[serde(default)]
+    pub role: Option<WorkflowRoleInput>,
+    #[serde(default)]
+    pub completion_criteria: Option<String>,
 }
 
 /// 节点定义。

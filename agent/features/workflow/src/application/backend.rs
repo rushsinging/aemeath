@@ -260,15 +260,55 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             });
         }
         let node_id = command.node_id.clone();
+        if command.action == crate::domain::tool_data::NodeAction::Redispatch {
+            if !command.successors.is_empty() || !command.conclusion.trim().is_empty() {
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: "redispatch accepts neither conclusion nor successors".to_owned(),
+                });
+            }
+            let previous_attempt = aggregate.node_attempt(node_id.as_str());
+            let attempt = aggregate.redispatch_node(node_id.as_str())?;
+            let snapshot = aggregate.to_snapshot();
+            drop(aggregate);
+            self.store.persist_snapshot(&snapshot);
+            self.record_trace(crate::domain::TraceEvent::AttemptAbandoned {
+                workflow_id: command.workflow_id.clone(),
+                node_id: node_id.clone(),
+                attempt: previous_attempt,
+                at: (self.clock)(),
+            });
+            self.record_trace(crate::domain::TraceEvent::SegmentOpened {
+                workflow_id: command.workflow_id.clone(),
+                node_id: node_id.clone(),
+                attempt,
+                run_id: None,
+                at: (self.clock)(),
+                project_dir: None,
+            });
+            return Ok(NodeUpdateResultData {
+                workflow_id: command.workflow_id,
+                node_id,
+                node_status: NodeStatus::Active,
+                activated_node_ids: Vec::new(),
+                stopped_node_ids: Vec::new(),
+                status: crate::domain::WorkflowStatus::Active,
+                active_mode: Some(crate::domain::ActiveMode::Executing),
+                replan_boundary: None,
+            });
+        }
         let conclusion = command.conclusion.clone();
         let workflow_completion =
             command.action == crate::domain::tool_data::NodeAction::CompleteWorkflow;
-        if workflow_completion {
-            if !aggregate.simple_exit_eligible() {
-                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
-                    subject: "workflow completion requires a minimal, never-replanned graph; complete the node and use workflow_update instead".to_owned(),
-                });
-            }
+        if workflow_completion && !aggregate.simple_exit_eligible() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "workflow completion requires a minimal, never-replanned graph; complete the node and use workflow_update instead".to_owned(),
+            });
+        }
+        if matches!(
+            command.action,
+            crate::domain::tool_data::NodeAction::Complete
+                | crate::domain::tool_data::NodeAction::CompleteWorkflow
+        ) {
             let running = self
                 .completion_guard
                 .as_ref()
@@ -277,7 +317,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             if !running.is_empty() {
                 return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                     subject: format!(
-                        "running Agent tasks must reach a terminal state before workflow completion: {}",
+                        "running Agent tasks must reach a terminal state before node/workflow completion: {}",
                         running.join(", ")
                     ),
                 });
@@ -302,6 +342,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 successors.push(crate::domain::tool_data::SuccessorDecision {
                     node_id: edge.to_node_id.clone(),
                     description: "complete workflow".to_owned(),
+                    new_node: None,
                 });
             }
         }

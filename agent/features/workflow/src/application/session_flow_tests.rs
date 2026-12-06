@@ -106,6 +106,38 @@ async fn running_agent_rejects_workflow_completion() {
     ));
 }
 
+/// 显式 redispatch 清理旧草稿并推进 attempt，不触发 replan。
+#[tokio::test]
+async fn redispatch_advances_attempt_and_clears_pending_draft() {
+    let (backend, store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    let aggregate = store.get(&workflow_id).expect("aggregate");
+    aggregate
+        .lock()
+        .expect("aggregate lock")
+        .set_node_draft(nid("plan").as_str(), "first agent draft");
+    let outcome = backend
+        .node_update(UpdateNodeCommand {
+            workflow_id,
+            node_id: nid("plan"),
+            action: NodeAction::Redispatch,
+            conclusion: String::new(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+        })
+        .await
+        .expect("redispatch");
+    assert_eq!(outcome.status, WorkflowStatus::Active);
+    assert_eq!(outcome.node_status, crate::domain::NodeStatus::Active);
+    let aggregate = aggregate.lock().expect("aggregate lock");
+    assert_eq!(aggregate.node_attempt(nid("plan").as_str()), 2);
+    assert_eq!(aggregate.node_draft(nid("plan").as_str()), None);
+    assert_eq!(
+        aggregate.active_mode(),
+        Some(crate::domain::ActiveMode::Executing)
+    );
+}
+
 /// D2：只有显式确认整个目标完成，才能一次调用收口整个 Workflow。
 #[tokio::test]
 async fn d2_simple_exit_completes_workflow_in_one_call() {
@@ -201,6 +233,7 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
             successors: vec![crate::domain::tool_data::SuccessorDecision {
                 node_id: nid("impl"),
                 description: "go".to_owned(),
+                new_node: None,
             }],
         })
         .await

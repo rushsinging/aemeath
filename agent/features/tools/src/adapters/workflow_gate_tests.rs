@@ -101,6 +101,42 @@ fn empty_candidates_hint_points_to_create() {
     assert!(reason.contains("workflow_create"), "{reason}");
 }
 
+/// plan 只能规划，业务调研也必须先创建 research/work 节点。
+#[test]
+fn planner_agent_dispatch_is_rejected() {
+    let reason = evaluate_agent_dispatch(Some(workflow::ServingNodeHint {
+        workflow_id: "wf_1".to_owned(),
+        node_id: workflow::NodeId::new("plan"),
+        attempt: 1,
+        role: workflow::Role::Planner,
+        draft_pending: false,
+    }))
+    .expect("planner dispatch blocked");
+    assert!(reason.contains("successors"), "{reason}");
+}
+
+/// 草稿未提交时禁止叠加另一个任务；显式 redispatch 是唯一重试入口。
+#[test]
+fn pending_draft_blocks_second_agent_dispatch() {
+    let reason = evaluate_agent_dispatch(Some(workflow::ServingNodeHint {
+        workflow_id: "wf_1".to_owned(),
+        node_id: workflow::NodeId::new("research"),
+        attempt: 1,
+        role: workflow::Role::Explorer,
+        draft_pending: true,
+    }))
+    .expect("pending draft blocked");
+    assert!(reason.contains("redispatch"), "{reason}");
+    assert!(evaluate_agent_dispatch(Some(workflow::ServingNodeHint {
+        workflow_id: "wf_1".to_owned(),
+        node_id: workflow::NodeId::new("research"),
+        attempt: 2,
+        role: workflow::Role::Explorer,
+        draft_pending: false,
+    }))
+    .is_none());
+}
+
 // ── 装饰器级：真实包装行为 ─────────────────────────────────────────
 
 use std::sync::atomic::{AtomicUsize, Ordering};

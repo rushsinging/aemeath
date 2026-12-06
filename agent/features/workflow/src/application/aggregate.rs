@@ -255,6 +255,70 @@ impl WorkflowAggregate {
                 })
             }
         }
+        // 正常续接允许创建当前节点的直接后继。先在克隆图上完成全部结构校验，
+        // 任一违规都不污染原图；这与 fail→replan 的错误图重建是不同入口。
+        if successors
+            .iter()
+            .any(|decision| decision.new_node.is_some())
+        {
+            if action != crate::domain::tool_data::NodeAction::Complete {
+                return Err(WorkflowToolError::InvalidSuccessor {
+                    subject: node_id.to_owned(),
+                });
+            }
+            let mut expanded = self.clone();
+            let complete_node_id = self
+                .nodes
+                .iter()
+                .find(|node| node.kind == crate::domain::NodeKind::Complete)
+                .map(|node| node.node_id.clone())
+                .expect("kernel guarantees exactly one complete node");
+            // 当前节点经新后继续接时，移除当前→done 的旧捷径；否则 done 的
+            // AND-join 会永远等待当前节点选择一个已被替换掉的出口。
+            expanded.edges.retain(|edge| {
+                !(edge.from_node_id.as_str() == node_id && edge.to_node_id == complete_node_id)
+            });
+            for decision in &successors {
+                let Some(new_node) = &decision.new_node else {
+                    continue;
+                };
+                if new_node.node_id != decision.node_id
+                    || new_node.kind == crate::domain::NodeKind::Complete
+                    || self.node_status(decision.node_id.as_str()).is_some()
+                {
+                    return Err(WorkflowToolError::InvalidSuccessor {
+                        subject: decision.node_id.to_string(),
+                    });
+                }
+                expanded
+                    .node_states
+                    .insert(decision.node_id.to_string(), NodeStatus::Pending);
+                expanded.nodes.push(new_node.clone());
+                expanded.edges.push(crate::domain::EdgeDefinition {
+                    from_node_id: NodeId::new(node_id),
+                    to_node_id: decision.node_id.clone(),
+                });
+                // 每个新节点必须保留通往唯一 CompleteNode 的路径；done 仍需
+                // 后继节点完成时显式选择，不会因创建节点而提前激活。
+                expanded.edges.push(crate::domain::EdgeDefinition {
+                    from_node_id: decision.node_id.clone(),
+                    to_node_id: complete_node_id.clone(),
+                });
+            }
+            let definition = crate::domain::WorkflowDefinition {
+                name: expanded.name.clone(),
+                objective: expanded.objective.clone(),
+                root_node_id: expanded.root_node_id.clone(),
+                nodes: expanded.nodes.clone(),
+                edges: expanded.edges.clone(),
+            };
+            crate::domain::Kernel::validate(&definition).map_err(|error| {
+                WorkflowToolError::InvalidSuccessor {
+                    subject: format!("new successor violates graph kernel: {error}"),
+                }
+            })?;
+            *self = expanded;
+        }
         let is_complete_node = self.nodes.iter().any(|node| {
             node.node_id.as_str() == node_id && node.kind == crate::domain::NodeKind::Complete
         });
@@ -285,6 +349,12 @@ impl WorkflowAggregate {
             .adopt_conclusion(node_id, Some(conclusion))
             .unwrap_or_default();
         match action {
+            crate::domain::tool_data::NodeAction::Redispatch => {
+                Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: "redispatch is handled as an attempt transition, not node completion"
+                        .to_owned(),
+                })
+            }
             crate::domain::tool_data::NodeAction::Fail => {
                 if !successors.is_empty() {
                     return Err(WorkflowToolError::InvalidSuccessor {
@@ -884,6 +954,22 @@ impl WorkflowAggregate {
         let next = self.node_attempts.get(&key).copied().unwrap_or(1) + 1;
         self.node_attempts.insert(key, next);
         next
+    }
+
+    /// 显式重派同一节点：要求当前有未提交草稿，推进 attempt 并清除旧草稿。
+    pub fn redispatch_node(&mut self, node_id: &str) -> Result<u32, WorkflowToolError> {
+        if self.node_status(node_id) != Some(NodeStatus::Active) {
+            return Err(WorkflowToolError::NodeNotActive {
+                node_id: node_id.to_owned(),
+            });
+        }
+        if self.node_draft(node_id).is_none() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "redispatch requires an unsubmitted Agent draft".to_owned(),
+            });
+        }
+        self.node_drafts.remove(node_id);
+        Ok(self.open_node_attempt(node_id))
     }
 
     /// 是否仍是最小图 `plan → done`（D2 前提之一）。

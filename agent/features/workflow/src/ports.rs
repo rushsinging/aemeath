@@ -270,6 +270,11 @@ pub trait WorkflowSessionContextPort: Send + Sync {
 
     /// Selecting 候选：处于 Inactive 的可见 Workflow id（升序）。
     fn selecting_candidates(&self) -> Vec<String>;
+
+    /// Agent 派发时的当前服务节点；无唯一 Active Work 节点时返回 None。
+    fn serving_node(&self) -> Option<ServingNodeHint> {
+        None
+    }
 }
 
 /// 当前 Active Workflow 的状态快照（#2088 提示注入用；只读、无 IO）。
@@ -285,6 +290,9 @@ pub struct ServingNodeHint {
     pub workflow_id: String,
     pub node_id: crate::domain::NodeId,
     pub attempt: u32,
+    pub role: crate::domain::Role,
+    /// 是否有 Agent 已写入、main 尚未提交的结论草稿。
+    pub draft_pending: bool,
 }
 
 /// Workflow 状态查询端口：供 reminder source 同步读取当前状态。

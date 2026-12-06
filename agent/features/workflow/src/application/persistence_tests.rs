@@ -100,6 +100,7 @@ fn snapshot_carries_full_node_state() {
         vec![crate::domain::tool_data::SuccessorDecision {
             node_id: nid("done"),
             description: "finish".to_owned(),
+            new_node: None,
         }],
     )
     .expect("root complete");

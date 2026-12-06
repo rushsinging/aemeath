@@ -98,6 +98,7 @@ fn node_update(
             .map(|node_id| SuccessorDecision {
                 node_id: nid(node_id),
                 description: "d".to_owned(),
+                new_node: None,
             })
             .collect(),
     }

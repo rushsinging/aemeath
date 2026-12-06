@@ -335,13 +335,15 @@ Graph 只保存静态 Edge；Edge 不包含由 Kernel 解释的业务条件。LL
 
 ```text
 SuccessorDecision
-  ├─ node_id      必须是当前 Node 的静态 Edge 直接指向的后继
-  └─ description  为何进入该后继、后继要继续什么（必填）
+  ├─ node_id      选择既有直接后继时必填；新建后继时省略，由协议层生成 wnd_ id
+  ├─ description  为何进入该后继；新建时同时作为节点 description（必填）
+  └─ kind/role/completion_criteria  仅新建后继使用（work / confirm）
 ```
 
 规则：
 
-- `node_id` 必须是**直接后继**，不是「可达后继」；
+- 既有 `node_id` 必须是**直接后继**，不是「可达后继」；新节点则原子成为当前节点的直接后继，
+  并自动接往唯一 CompleteNode，同时移除被替换的当前节点→CompleteNode 捷径；
 - 即使只有一个后继，也必须由 LLM 显式提交；
 - 任一非 CompleteNode 可选择多个直接后继，从而形成并行 Active Node；
 - CompleteNode 无后继，因此完成时不提交出口决定；
@@ -699,12 +701,14 @@ Output
 Input
 ├─ workflow_id: string
 ├─ node_id: string
-├─ action: complete | fail
-├─ conclusion: string                    必填
+├─ action: complete | redispatch | fail
+├─ completion_scope: node | workflow     缺省 node；workflow 仅 D2 最小图显式收口
+├─ conclusion: string                    complete / fail 必填；redispatch 留空
 ├─ evidence_refs: optional [EvidenceRef]
 └─ successors: optional [SuccessorDecision]
-     ├─ node_id: string                  必须是当前 Node 静态 Edge 的直接后继
-     └─ description: string              必填
+     ├─ node_id: string                  既有直接后继必填；新节点省略并自动生成 wnd_ id
+     ├─ description: string              必填；新节点同时作为节点 description
+     └─ kind/role/completion_criteria    仅新节点使用
 
 Output
 ├─ workflow_id, node_id, node_status
@@ -720,7 +724,7 @@ Output
 - 即使只有一个直接后继，也必须显式提交；
 - 多个后继形成并行 Active Node；
 - CompleteNode 完成时禁止提交；
-- `action = fail` 时禁止提交；
+- `action = fail` 或 `redispatch` 时禁止提交；`redispatch` 要求当前有未提交草稿；
 - 同一列表内重复 `node_id` 拒绝。
 
 其它行为：
@@ -1080,8 +1084,11 @@ Runtime facts 以引用形式进入 Node 的 `evidence_refs`；Workflow 只校�
 **agent 结论草稿管道（D4，#2160）**：§6.3 的「Runtime facts 不自动等于节点结论」在终态
 层面保留，但开放一条草稿自动管道（§15.4）：节点 = 单次 agent 派发；agent 完成时 Runtime
 把结论写入服务节点的草稿位（含 Failed / Cancelled 状态，但不自动 fail 节点）；main 显式
-提交节点 Completed 时可采纳或改写草稿为最终 conclusion；重派为同节点新 attempt，替换
-草稿位，不触发 Replanning。
+提交节点 Completed 时可采纳或改写草稿为最终 conclusion。plan 节点禁止派发业务 Agent，
+复杂任务必须在 complete 的 successors 中创建 work 后继（省略 node_id、提供 kind/role/
+description，协议层生成真实 wnd_ id）；这是正常增量拆图，不经过 fail/replan。已有未提交
+草稿时再次派发被工具执行入口拒绝；确需重做同一工作必须显式 redispatch，推进 attempt、
+清除旧草稿并保留旧 attempt 轨迹，不触发 Replanning。新工作一律创建新节点。
 
 ## 9. MVP 一致性与并发边界
 

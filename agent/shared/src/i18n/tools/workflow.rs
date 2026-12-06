@@ -35,8 +35,8 @@ pub fn workflow_update(lang: &str) -> &'static str {
 /// `workflow_update_node` description。
 pub fn workflow_update_node(lang: &str) -> &'static str {
     match lang {
-        "zh" => "更新单个 Active 节点：complete 默认只完成当前节点（提交结论、证据引用与后继决定；后继必须是静态 Edge 的直接指向且 description 必填）。只有整个用户目标已交付、无待确认事项或运行中 Agent 时，才可传 completion_scope=workflow，在未拆分的 plan→done 最小图中原子完成整个 Workflow；计划完成不等于目标完成。fail 提交失败结论，随后整个 Workflow 进入 Replanning，其他并行 Active 节点转为 Stopped。",
-        _ => "Update one Active node: complete only finishes the current node by default (submit conclusion, evidence references and successors; successors must be direct static-edge targets with descriptions). Pass completion_scope=workflow only when the entire user goal is delivered, with no pending confirmations or running Agents; this atomically completes an unsplit plan->done minimal graph. Completing a plan is not completing the goal. fail submits a failure conclusion, switches the workflow to Replanning and stops other parallel Active nodes.",
+        "zh" => "更新 Active 节点。plan 只负责规划，禁止派发业务 Agent：complete 默认只完成节点，可在 successors 中选择既有直接后继，或省略 node_id 并提供 kind=work、role、description 来创建新后继；协议层自动生成 wnd_ id，完成时原子建点建边并形成节点 summary。已有未提交 Agent 草稿时禁止再次派发；确需重做同一工作用 redispatch（attempt+1、清除旧草稿），新工作必须创建新节点。只有整个用户目标已交付、无待确认或运行中 Agent 时才传 completion_scope=workflow 原子收口未拆分最小图。fail 进入 Replanning。",
+        _ => "Update an Active node. A plan node only plans and cannot dispatch business Agents. complete finishes only the node by default: successors can select existing direct targets, or omit node_id and provide kind=work, role and description to create a successor with an auto-generated wnd_ id; creation, edges and the node summary commit atomically. A pending Agent draft blocks another dispatch; use redispatch to retry the same work (attempt+1, clears old draft), and create a new node for new work. Use completion_scope=workflow only when the whole user goal is delivered with no pending confirmation or running Agent. fail enters Replanning.",
     }
 }
 

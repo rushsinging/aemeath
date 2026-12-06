@@ -64,6 +64,23 @@ fn candidates_hint(candidates: &[String]) -> String {
     }
 }
 
+fn evaluate_agent_dispatch(serving: Option<workflow::ServingNodeHint>) -> Option<String> {
+    let serving = serving?;
+    if serving.role == workflow::Role::Planner {
+        return Some(format!(
+            "plan 节点 {} 只负责规划，禁止派发业务 Agent。请先 workflow_update_node(action=complete, completion_scope=node)，在 successors 中创建 research/work 节点；每个业务节点一次派发。",
+            serving.node_id
+        ));
+    }
+    if serving.draft_pending {
+        return Some(format!(
+            "节点 {} 已有未提交的 Agent 结论草稿。请先 workflow_update_node(action=complete) 提交节点；确需重做同一工作时使用 action=redispatch，不能在同一 attempt 继续叠加不同任务。",
+            serving.node_id
+        ));
+    }
+    None
+}
+
 /// 在真实执行端口外叠加 Selecting 约束。
 ///
 /// 只在 `Selecting` 生效；`Executing` 与未装配（开关关闭）时零开销直通。
@@ -101,6 +118,11 @@ impl ToolExecutionPort for WorkflowGateExecution {
                 session.mode().as_str(),
             );
             return ToolOutcome::failure(ToolErrorKind::BlockedByState, reason);
+        }
+        if invocation.tool_name.as_str() == "Agent" {
+            if let Some(reason) = evaluate_agent_dispatch(self.context.serving_node()) {
+                return ToolOutcome::failure(ToolErrorKind::BlockedByState, reason);
+            }
         }
         self.inner.execute(invocation, context).await
     }

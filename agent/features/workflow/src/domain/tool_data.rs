@@ -47,6 +47,10 @@ pub enum EvidenceKind {
 pub struct SuccessorDecision {
     pub node_id: NodeId,
     pub description: String,
+    /// 正常续接时创建的新节点；`None` 表示选择既有静态后继。
+    /// 新节点只能是当前节点的直接后继，id 由协议层生成。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_node: Option<crate::domain::NodeDefinition>,
 }
 
 /// Replan 的历史边界（设计文档 §3.6）。
@@ -126,6 +130,8 @@ pub enum NodeAction {
     Complete,
     /// 完成当前节点，并显式确认整个用户目标已完成（D2 简单出口）。
     CompleteWorkflow,
+    /// 明确重做同一节点：推进 attempt、作废旧草稿，不触发 replan。
+    Redispatch,
     Fail,
 }
 

@@ -225,6 +225,13 @@ impl AgentRunner for CliAgentRunner {
             }
         };
 
+        // #2160 D4：派发开始即占住当前 attempt。空草稿是「在途/未提交」标记，
+        // 终态时由真实结论覆盖；这样运行中重派与空结果重派都经过同一门禁。
+        mark_workflow_dispatch(
+            self.workflow_probe.as_ref(),
+            self.workflow_draft_sink.as_ref(),
+        );
+
         let sub_request = SubRunRequest {
             agent_name: agent_name.to_string(),
             timeout,
@@ -710,6 +717,25 @@ impl AgentRunner for CliAgentRunner {
             sub_run_terminal
         })
         .await
+    }
+}
+
+/// #2160 D4：派发开始写入空草稿占位；不写节点状态，失败沿用 fail-open。
+fn mark_workflow_dispatch(
+    probe: Option<&Arc<dyn workflow::WorkflowStateProbe>>,
+    sink: Option<&Arc<dyn workflow::WorkflowDraftSink>>,
+) {
+    let (Some(probe), Some(sink)) = (probe, sink) else {
+        return;
+    };
+    let Some(serving) = probe.serving_node() else {
+        return;
+    };
+    if let Err(error) = sink.write_draft(&serving.workflow_id, &serving.node_id, "") {
+        log::warn!(
+            target: "runtime.workflow",
+            "workflow_dispatch_marker_failed error={error}"
+        );
     }
 }
 

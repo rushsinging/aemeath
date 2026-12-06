@@ -87,6 +87,7 @@ fn decision(node_id: &str) -> SuccessorDecision {
     SuccessorDecision {
         node_id: nid(node_id),
         description: "go".to_owned(),
+        new_node: None,
     }
 }
 
