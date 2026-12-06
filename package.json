@@ -1,0 +1,16 @@
+{
+  "name": "aemeath-magpie-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "aemeath as a magpie agent: pick a magpie model on the Agents page",
+  "type": "module",
+  "files": ["magpie/aemeath.agent.js", "magpie/README.md"],
+  "keywords": ["magpie", "magpie-agent", "aemeath", "llm-gateway"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/rushsinging/aemeath.git" },
+  "scripts": { "test": "bun test magpie" },
+  "magpie": {
+    "agent": "./magpie/aemeath.agent.js",
+    "icon": "https://raw.githubusercontent.com/rushsinging/aemeath/main/docs/visual/aemeath-icon-circle.png"
+  }
+}
