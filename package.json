@@ -1,5 +1,5 @@
 {
-  "name": "aemeath-magpie-agent",
+  "name": "magpie-aemeath-agent",
   "version": "0.1.0",
   "private": true,
   "description": "aemeath as a magpie agent: pick a magpie model on the Agents page",
