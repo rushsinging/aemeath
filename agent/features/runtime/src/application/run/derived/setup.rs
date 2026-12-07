@@ -225,6 +225,50 @@ impl AgentRunner for CliAgentRunner {
             }
         };
 
+        // 角色兼容校验必须先于任何 workflow 状态写入：不兼容或未知实例被拒绝时，
+        // 当前 attempt 不能留下空草稿占位。
+        if let Some(probe) = self.workflow_probe.as_ref() {
+            let agents = parent_frame.context.config().config().agents();
+            let resolved = match agents.resolve_agent(agent_name) {
+                Some(share::config::ResolveAgentOutcome::Agent(agent)) => agent,
+                Some(share::config::ResolveAgentOutcome::Disabled { instance_name }) => {
+                    return tools::published::agent::AgentRunTerminal::Failed {
+                        error: format!("sub-agent `{instance_name}` is disabled"),
+                    };
+                }
+                None => {
+                    return tools::published::agent::AgentRunTerminal::Failed {
+                        error: format!(
+                            "unknown sub-agent `{agent_name}`; available: {}",
+                            agents.enabled_instance_names().join(", ")
+                        ),
+                    };
+                }
+            };
+            if let Some(serving) = probe.serving_node() {
+                let compatible_roles = serving.role.compatible_subagent_roles();
+                let compatible_instances = agents
+                    .enabled_instance_names()
+                    .into_iter()
+                    .filter(|name| {
+                        matches!(
+                            agents.resolve_agent(name),
+                            Some(share::config::ResolveAgentOutcome::Agent(agent))
+                                if compatible_roles.contains(&agent.role_name.as_str())
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(error) = role_compatibility_error(
+                    &serving,
+                    agent_name,
+                    &resolved.role_name,
+                    &compatible_instances,
+                ) {
+                    return tools::published::agent::AgentRunTerminal::Failed { error };
+                }
+            }
+        }
+
         // #2160 D4：派发开始即占住当前 attempt。空草稿是「在途/未提交」标记，
         // 终态时由真实结论覆盖；这样运行中重派与空结果重派都经过同一门禁。
         mark_workflow_dispatch(
@@ -718,6 +762,34 @@ impl AgentRunner for CliAgentRunner {
         })
         .await
     }
+}
+
+/// 纯函数：当前节点与所选 Agent 实例的角色不兼容时生成可恢复错误。
+pub(super) fn role_compatibility_error(
+    serving: &workflow::ServingNodeHint,
+    agent_name: &str,
+    agent_role: &str,
+    compatible_instances: &[String],
+) -> Option<String> {
+    let compatible_roles = serving.role.compatible_subagent_roles();
+    if compatible_roles.contains(&agent_role) {
+        return None;
+    }
+    Some(format!(
+        "workflow node {} has role {:?}; sub-agent `{agent_name}` has role `{agent_role}`. Compatible roles: {}. Compatible instances: {}",
+        serving.node_id,
+        serving.role,
+        if compatible_roles.is_empty() {
+            "none".to_owned()
+        } else {
+            compatible_roles.join(", ")
+        },
+        if compatible_instances.is_empty() {
+            "none".to_owned()
+        } else {
+            compatible_instances.join(", ")
+        }
+    ))
 }
 
 /// #2160 D4：派发开始写入空草稿占位；不写节点状态，失败沿用 fail-open。

@@ -374,14 +374,27 @@ Planner / Explorer / Architect / Implementer / Verifier / Reviewer
 Confirm / Complete 由 NodeKind 表达，不设置 Confirmer / Completer。Node 只引用 Role，不直接
 声明 `allowed_tools`，也不支持在 Role 之上按 Node 增删 Tool。
 
-> **MVP 状态：Node Role 对普通 Tool 的裁剪整体不启用。**
+> **Node Role 不裁剪普通 Tool，但约束 Agent 派发类别（#2160）。**
 >
-> MVP 期间 Role 只是语义标签：不发布 Role capability Profile、不计算并行 Active Node 的
-> 能力并集、不投影普通 Tool Schema、不装配 Replanning Profile。普通 Tool 可见性与授权完全
-> 由现有 Run 级 Tool Profile、Policy、Hook 与用户审批决定；八个 `workflow_*` Tool 始终可用
-> 且不参与裁剪。
+> 普通 Tool 可见性仍由 Run 级 Tool Profile、Policy、Hook 与用户审批决定；八个
+> `workflow_*` Tool 始终可用。Role 也不发布 capability Profile。
 >
-> 具体映射与装配契约见 §11 POST-MVP 清单。
+> Sub-agent Role 是可配置的运行实例类别（`agents.names.<instance>.role`），与 Node Role
+> 保持两套独立概念。Agent schema 不变；派发入口在解析实例后按下表校验，类型不兼容时
+> typed reject 并列出兼容实例：
+>
+> | Node Role | 兼容 Sub-agent role_name |
+> |---|---|
+> | Planner | 无（plan 禁止派发业务 Agent） |
+> | Explorer | `explorer` |
+> | Architect | `architect` / `planner` |
+> | Implementer | `coder` |
+> | Verifier | `tester` / `reviewer` |
+> | Reviewer | `reviewer` |
+>
+> 校验先于任何 workflow attempt / 草稿写入，被拒绝的派发不占当前 attempt。
+>
+> 具体普通 Tool 映射与装配契约见 §11 POST-MVP 清单。
 
 ### 3.6 Replanning、Replan 与不可变历史
 

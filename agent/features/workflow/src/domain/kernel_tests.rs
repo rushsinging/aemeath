@@ -285,6 +285,23 @@ fn role_constraints_enforced() {
     );
 }
 
+/// Node Role 与 Sub-agent Role 保持两套概念，但派发类别必须兼容。
+#[test]
+fn node_roles_define_compatible_subagent_roles() {
+    assert!(Role::Planner.compatible_subagent_roles().is_empty());
+    assert_eq!(Role::Explorer.compatible_subagent_roles(), &["explorer"]);
+    assert_eq!(
+        Role::Architect.compatible_subagent_roles(),
+        &["architect", "planner"]
+    );
+    assert_eq!(Role::Implementer.compatible_subagent_roles(), &["coder"]);
+    assert_eq!(
+        Role::Verifier.compatible_subagent_roles(),
+        &["tester", "reviewer"]
+    );
+    assert_eq!(Role::Reviewer.compatible_subagent_roles(), &["reviewer"]);
+}
+
 /// Kernel 4：从 root 不可达的 Node。
 #[test]
 fn unreachable_from_root_rejected() {

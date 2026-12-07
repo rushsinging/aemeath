@@ -56,7 +56,9 @@ pub enum NodeStatus {
     Stopped,
 }
 
-/// Node Role 六元封闭集合（设计文档 §3.5；MVP 仅语义标签，不驱动 Tool 裁剪）。
+/// Node Role 六元封闭集合（设计文档 §3.5）。
+///
+/// 与可配置的 Sub-agent Role 保持独立；派发时只校验兼容类别，不绑定具体模型或实例。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -66,6 +68,23 @@ pub enum Role {
     Implementer,
     Verifier,
     Reviewer,
+}
+
+impl Role {
+    /// Node Role 与 Sub-agent 配置 `role_name` 的兼容集合。
+    ///
+    /// 两套 Role 保持独立：本方法只约束派发实例的职责类别，不绑定具体模型或
+    /// Agent 实例。Planner 只规划，不返回任何可派发类别。
+    pub fn compatible_subagent_roles(self) -> &'static [&'static str] {
+        match self {
+            Self::Planner => &[],
+            Self::Explorer => &["explorer"],
+            Self::Architect => &["architect", "planner"],
+            Self::Implementer => &["coder"],
+            Self::Verifier => &["tester", "reviewer"],
+            Self::Reviewer => &["reviewer"],
+        }
+    }
 }
 
 /// Node 身份标识：shared typed id（`wnd_`，兼容 legacy UUIDv7）。

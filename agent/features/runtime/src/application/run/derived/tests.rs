@@ -1790,6 +1790,58 @@ impl ScriptedLlmProvider for ErrorProvider {
     }
 }
 
+// ── #2160：Node Role 与 Sub-agent Role 兼容 ──
+
+fn serving(role: workflow::Role) -> workflow::ServingNodeHint {
+    workflow::ServingNodeHint {
+        workflow_id: "wf_1".to_owned(),
+        node_id: workflow::NodeId::new("work"),
+        attempt: 1,
+        role,
+        draft_pending: false,
+    }
+}
+
+#[test]
+fn compatible_agent_role_is_allowed() {
+    assert!(setup::role_compatibility_error(
+        &serving(workflow::Role::Implementer),
+        "coder-kimi",
+        "coder",
+        &["coder-kimi".to_owned()]
+    )
+    .is_none());
+    assert!(setup::role_compatibility_error(
+        &serving(workflow::Role::Verifier),
+        "reviewer-ds",
+        "reviewer",
+        &["reviewer-ds".to_owned()]
+    )
+    .is_none());
+}
+
+#[test]
+fn incompatible_agent_role_lists_recovery_choices() {
+    let error = setup::role_compatibility_error(
+        &serving(workflow::Role::Implementer),
+        "tester-ds",
+        "tester",
+        &["coder-kimi".to_owned(), "coder-ds".to_owned()],
+    )
+    .expect("role mismatch");
+    assert!(error.contains("tester-ds"), "{error}");
+    assert!(error.contains("coder"), "{error}");
+    assert!(error.contains("coder-kimi, coder-ds"), "{error}");
+    assert!(setup::role_compatibility_error(
+        &serving(workflow::Role::Planner),
+        "coder-kimi",
+        "coder",
+        &[]
+    )
+    .expect("planner never dispatches")
+    .contains("Compatible roles: none"));
+}
+
 // ── #1385 TaskData 6: Sub Context Derivation RED Tests ──
 
 #[path = "tests/runtime_context_derivation.rs"]
