@@ -157,14 +157,10 @@ impl WorkflowAggregate {
         self.node_context.get(node_id).cloned().unwrap_or_default()
     }
 
-    pub(crate) fn bind_main_step(&mut self, node_id: &str, step_id: &str) {
+    pub(crate) fn bind_main_span(&mut self, node_id: &str, span: crate::domain::StepSpan) {
         let state = self.node_context.entry(node_id.to_owned()).or_default();
-        if !state
-            .main_step_ids
-            .iter()
-            .any(|existing| existing == step_id)
-        {
-            state.main_step_ids.push(step_id.to_owned());
+        if !state.main_spans.iter().any(|existing| existing == &span) {
+            state.main_spans.push(span);
         }
     }
 

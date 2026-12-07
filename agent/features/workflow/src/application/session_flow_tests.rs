@@ -417,7 +417,12 @@ async fn confirm_blocks_dispatch_and_done_gets_finalization_advice() {
         .await
         .expect("create")
         .workflow_id;
-    store.bind_main_step("stp_plan");
+    store.bind_main_step(&crate::domain::StepSpan {
+        session_id: "ses_main".to_owned(),
+        run_id: "run_main".to_owned(),
+        step_id: "stp_plan".to_owned(),
+        message_count: None,
+    });
     backend
         .node_update(UpdateNodeCommand {
             workflow_id: created.clone(),

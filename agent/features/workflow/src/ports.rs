@@ -319,7 +319,7 @@ pub struct ServingNodeHint {
 /// 走 `workflow_query`。
 pub trait WorkflowStateProbe: Send + Sync {
     /// main RunStep 在请求边界记录当前服务区段；canonical 不变。
-    fn bind_main_step(&self, _step_id: &str) {}
+    fn bind_main_step(&self, _span: &crate::domain::StepSpan) {}
 
     /// 每次 main 请求前的最终收口检查，只提醒、不自动提交领域状态。
     fn finalization_advice(&self) -> Option<String> {

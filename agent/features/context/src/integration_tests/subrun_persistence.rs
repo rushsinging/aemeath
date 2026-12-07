@@ -135,6 +135,20 @@ async fn subrun_session_excluded_from_project_list() {
         .expect("list for project");
     assert_eq!(listed.len(), 1, "sub run 不得出现在 session 枚举中");
     assert_eq!(listed[0].id, "ses_main");
+
+    let loaded = management
+        .load_subrun_for_project("ses_sub", &identity())
+        .await
+        .expect("sub run canonical 必须可按 id 精确回查");
+    assert_eq!(loaded.id, "ses_sub");
+    assert_eq!(
+        loaded.metadata.parent_session_id.as_deref(),
+        Some("ses_main")
+    );
+    assert!(management
+        .load_subrun_for_project("ses_missing", &identity())
+        .await
+        .is_err());
 }
 
 #[tokio::test]

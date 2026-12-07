@@ -451,6 +451,45 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 project_dir: None,
             });
         }
+        if let Some(entry) = snapshot
+            .node_entries
+            .iter()
+            .find(|entry| entry.node_id == result.node_id)
+        {
+            let context = snapshot.node_context.get(result.node_id.as_str());
+            for span in context
+                .into_iter()
+                .flat_map(|state| state.main_spans.iter())
+            {
+                self.record_trace(crate::domain::TraceEvent::SpanAdded {
+                    workflow_id: workflow_id_for_trace.clone(),
+                    node_id: result.node_id.clone(),
+                    attempt,
+                    span: span.clone(),
+                });
+            }
+            for evidence in &entry.evidence_refs {
+                self.record_trace(crate::domain::TraceEvent::SpanAdded {
+                    workflow_id: workflow_id_for_trace.clone(),
+                    node_id: result.node_id.clone(),
+                    attempt,
+                    span: crate::domain::StepSpan {
+                        session_id: evidence.locator.session_id.to_string(),
+                        run_id: evidence.locator.run_id.to_string(),
+                        step_id: evidence.locator.step_id.to_string(),
+                        message_count: None,
+                    },
+                });
+                if evidence.kind == crate::domain::tool_data::EvidenceKind::SubAgentOutput {
+                    self.record_trace(crate::domain::TraceEvent::SubRunBound {
+                        workflow_id: workflow_id_for_trace.clone(),
+                        node_id: result.node_id.clone(),
+                        attempt,
+                        sub_run_id: evidence.locator.session_id.to_string(),
+                    });
+                }
+            }
+        }
         if let Some(state) = trace_state {
             self.record_trace(crate::domain::TraceEvent::AttemptClosed {
                 workflow_id: workflow_id_for_trace.clone(),

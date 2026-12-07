@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::tool_data::{EvidenceRef, SuccessorDecision};
+use super::trace::StepSpan;
 use super::{ActiveMode, EdgeDefinition, NodeDefinition, NodeId, NodeStatus, WorkflowStatus};
 
 /// 单节点的持久化状态条目。
@@ -31,6 +32,9 @@ pub struct NodeContextState {
     pub completion_seq: u64,
     #[serde(default)]
     pub supersedes: Vec<NodeId>,
+    #[serde(default)]
+    pub main_spans: Vec<StepSpan>,
+    /// 旧快照兼容：只有 step id、无 session/run，无法进入轨迹索引但仍可撤离窗口。
     #[serde(default)]
     pub main_step_ids: Vec<String>,
 }

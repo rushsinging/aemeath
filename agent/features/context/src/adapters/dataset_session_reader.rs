@@ -101,6 +101,25 @@ impl DatasetSessionReader {
             .map(|prepared| prepared.active_session)
     }
 
+    /// 按已知 dataset key 精确读取（sub run 子空间回查用；不参与 session 枚举）。
+    pub async fn load_key(
+        &self,
+        dataset_key: &DatasetKeyData,
+    ) -> Result<CanonicalSession, SessionGenerationWireError> {
+        let manifest_name = safe_member_name(SessionGenerationManifest::manifest_member_name())?;
+        let primary_manifest = self
+            .dataset
+            .read_consistent(dataset_key, std::slice::from_ref(&manifest_name))
+            .await
+            .map_err(storage_error)?;
+        if matches!(primary_manifest, DatasetReadOutcomeData::NotFound) {
+            return Err(SessionGenerationWireError::NotFound);
+        }
+        self.decode_with_previous_fallback(dataset_key, primary_manifest, &manifest_name)
+            .await
+            .map(|prepared| prepared.active_session)
+    }
+
     /// 按 project 分目录布局加载：优先探测 `<project-dir>/<id>.dataset`，
     /// 未命中再退回平铺 `<id>.dataset`，最后回退 legacy blob（兼容迁移期）。
     pub async fn load_for_resume(

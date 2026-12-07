@@ -11,7 +11,7 @@ use crate::domain::tool_data::{
     CreateWorkflowSpec, NodeAction, QueryWorkflowQuery, UpdateNodeCommand,
 };
 use crate::domain::{AttemptState, NodeKind, Role, TraceEvent};
-use crate::ports::{WorkflowToolBackend, WorkflowTracePort};
+use crate::ports::{WorkflowStateProbe, WorkflowToolBackend, WorkflowTracePort};
 
 fn nid(name: &str) -> crate::domain::NodeId {
     crate::domain::NodeId::new(name)
@@ -104,6 +104,63 @@ async fn completing_node_writes_attempt_closed_with_conclusion() {
     assert_eq!(latest.state, AttemptState::Completed);
     assert_eq!(latest.conclusion.as_deref(), Some("shipped"));
     assert!(latest.closed_at.is_some());
+}
+
+/// main Span 与 sub evidence 在节点完成时进入轨迹，locate_trace 可回查。
+#[tokio::test]
+async fn completing_node_indexes_main_span_and_sub_evidence() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let trace = Arc::new(FileWorkflowTraceStore::new(dir.path()));
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_1".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_trace(trace.clone());
+    backend.create(minimal_spec()).await.expect("create");
+    store.bind_main_step(&crate::domain::StepSpan {
+        session_id: "ses_main".to_owned(),
+        run_id: "run_main".to_owned(),
+        step_id: "stp_main".to_owned(),
+        message_count: None,
+    });
+    let evidence = crate::domain::tool_data::EvidenceRef {
+        locator: crate::domain::EvidenceLocator {
+            session_id: share::ids::SessionId::new("ses_sub"),
+            run_id: share::ids::RunId::new("run_sub"),
+            step_id: share::ids::RunStepId::new("stp_sub"),
+            message_index: 0,
+        },
+        kind: crate::domain::tool_data::EvidenceKind::SubAgentOutput,
+    };
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            conclusion: "shipped".to_owned(),
+            evidence_refs: vec![evidence],
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+        })
+        .await
+        .expect("complete");
+
+    let latest = trace
+        .latest("wf_1", &nid("root"))
+        .expect("latest")
+        .expect("some");
+    assert_eq!(latest.spans.len(), 2);
+    assert!(latest.spans.iter().any(|span| span.step_id == "stp_main"));
+    assert!(latest
+        .spans
+        .iter()
+        .any(|span| span.step_id == share::ids::RunStepId::new("stp_sub").to_string()));
+    assert_eq!(
+        latest.sub_run_ids,
+        vec![share::ids::SessionId::new("ses_sub").to_string()]
+    );
 }
 
 #[tokio::test]

@@ -79,6 +79,41 @@ impl SessionManagementPort for DatasetSessionManagement {
         }
     }
 
+    async fn load_subrun_for_project(
+        &self,
+        id: &str,
+        project: &share::session_types::ProjectIdentityData,
+    ) -> Result<CanonicalSession, SessionManagementError> {
+        let project_dir = project_dir_segment(project);
+        let expected_name = format!("{id}.dataset");
+        let dataset_keys = self
+            .dataset
+            .list_datasets(StorageNamespaceData::Session)
+            .await
+            .map_err(|error| SessionManagementError::Storage(error.to_string()))?;
+        for dataset_key in dataset_keys {
+            let segments = dataset_key.segments();
+            if segments.len() != 4
+                || segments[0] != project_dir
+                || segments[1].as_str() != "subruns"
+                || segments[3].as_str() != expected_name
+            {
+                continue;
+            }
+            let session = self
+                .reader
+                .load_key(&dataset_key)
+                .await
+                .map_err(|error| map_reader_error(id, error))?;
+            return if session_matches_project(&session, project) {
+                Ok(session)
+            } else {
+                Err(SessionManagementError::ProjectMismatch(id.to_owned()))
+            };
+        }
+        Err(SessionManagementError::NotFound(id.to_owned()))
+    }
+
     async fn load_for_resume(
         &self,
         id: &str,

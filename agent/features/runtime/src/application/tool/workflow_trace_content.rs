@@ -180,11 +180,25 @@ pub(crate) fn fetch_from_session(
 impl WorkflowTraceContentPort for CanonicalTraceContent {
     async fn fetch(&self, query: TraceContentQuery) -> Result<TraceContentPage, TraceContentError> {
         let session_id = query.locator.session_id.to_string();
-        let session = self
+        let session = match self
             .session_management
             .load_for_project(&session_id, &self.project)
             .await
-            .map_err(|error| TraceContentError::Unavailable(format!("{session_id}: {error}")))?;
+        {
+            Ok(session) => session,
+            Err(context::SessionManagementError::NotFound(_)) => self
+                .session_management
+                .load_subrun_for_project(&session_id, &self.project)
+                .await
+                .map_err(|error| {
+                    TraceContentError::Unavailable(format!("{session_id}: {error}"))
+                })?,
+            Err(error) => {
+                return Err(TraceContentError::Unavailable(format!(
+                    "{session_id}: {error}"
+                )))
+            }
+        };
         fetch_from_session(&session, &query)
     }
 }

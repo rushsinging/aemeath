@@ -209,7 +209,7 @@ impl InMemoryWorkflowStore {
 }
 
 impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
-    fn bind_main_step(&self, step_id: &str) {
+    fn bind_main_step(&self, span: &crate::domain::StepSpan) {
         let Some(binding) = <Self as crate::ports::WorkflowStateProbe>::serving_node(self) else {
             return;
         };
@@ -223,7 +223,7 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
             {
                 return;
             }
-            aggregate.bind_main_step(binding.node_id.as_str(), step_id);
+            aggregate.bind_main_span(binding.node_id.as_str(), span.clone());
             aggregate.to_snapshot()
         };
         self.persist_snapshot(&snapshot);
@@ -296,7 +296,12 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
                     evidence_ptrs,
                     completion_seq: context.completion_seq,
                     supersedes: context.supersedes.iter().map(ToString::to_string).collect(),
-                    retired_step_ids: context.main_step_ids,
+                    retired_step_ids: context
+                        .main_spans
+                        .iter()
+                        .map(|span| span.step_id.clone())
+                        .chain(context.main_step_ids.iter().cloned())
+                        .collect(),
                 });
             }
         }

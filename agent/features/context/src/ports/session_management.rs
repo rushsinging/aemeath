@@ -21,6 +21,16 @@ pub trait SessionManagementPort: Send + Sync {
         project: &ProjectIdentityData,
     ) -> Result<CanonicalSession, SessionManagementError>;
 
+    /// 按 sub run session id 精确回查 canonical；不参与普通 session 枚举。
+    async fn load_subrun_for_project(
+        &self,
+        id: &str,
+        project: &ProjectIdentityData,
+    ) -> Result<CanonicalSession, SessionManagementError> {
+        let _ = (id, project);
+        Err(SessionManagementError::NotFound(id.to_owned()))
+    }
+
     async fn load_for_resume(
         &self,
         id: &str,

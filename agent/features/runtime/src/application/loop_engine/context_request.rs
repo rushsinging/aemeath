@@ -96,7 +96,12 @@ impl<'a> ContextRequestCoordinator<'a> {
         let workflow_probe = self.source.runtime_context.workflow_probe();
         if self.source.sub_agent.is_none() {
             if let Some(probe) = workflow_probe.as_ref() {
-                probe.bind_main_step(step_id.as_ref());
+                probe.bind_main_step(&workflow::StepSpan {
+                    session_id: self.source.session_id.to_owned(),
+                    run_id: run_id.to_string(),
+                    step_id: step_id.to_string(),
+                    message_count: None,
+                });
             }
         }
         let mut pending_messages = pending_messages;
