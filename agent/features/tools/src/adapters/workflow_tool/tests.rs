@@ -806,6 +806,11 @@ async fn workflow_fetch_trace_returns_text_and_flags_truncation() {
     };
     let result = tool.call(fetch_input(), &context()).await;
     assert!(!result.is_error, "fetch must succeed: {}", result.text);
+    assert!(
+        result.text.contains("[0] assistant\nhello"),
+        "{}",
+        result.text
+    );
     let data = result.data.expect("typed data");
     assert_eq!(data.messages.len(), 1);
     assert!(!data.truncated);
@@ -825,6 +830,11 @@ async fn workflow_fetch_trace_returns_text_and_flags_truncation() {
     let data = truncated.data.expect("typed data");
     assert!(data.truncated, "over-budget content must be flagged");
     assert!(truncated.text.contains("truncated: true"));
+    assert!(
+        truncated.text.contains(&"x".repeat(1024)),
+        "正文必须进入 LLM 文本通道"
+    );
+    assert!(data.messages[0].text.len() <= TRACE_SINGLE_MESSAGE_LIMIT);
 }
 
 /// fetch trace：内容已清理 / 不可用走错误通道，不返回空成功。

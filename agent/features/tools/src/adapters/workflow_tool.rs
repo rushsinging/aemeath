@@ -630,12 +630,16 @@ impl TypedTool for WorkflowFetchTraceTool {
         let mut truncated = page.truncated;
         let mut kept = Vec::new();
         let mut used = 0usize;
-        for message in page.messages {
-            let single_over = message.text.len() > TRACE_SINGLE_MESSAGE_LIMIT;
-            if single_over {
+        for mut message in page.messages {
+            if message.text.len() > TRACE_SINGLE_MESSAGE_LIMIT {
                 truncated = true;
+                let mut boundary = TRACE_SINGLE_MESSAGE_LIMIT;
+                while !message.text.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                message.text.truncate(boundary);
             }
-            let cost = message.text.len().min(TRACE_SINGLE_MESSAGE_LIMIT);
+            let cost = message.text.len();
             if used + cost > TRACE_PAGE_LIMIT {
                 truncated = true;
                 break;
@@ -652,7 +656,11 @@ impl TypedTool for WorkflowFetchTraceTool {
             page.total
         );
         for message in &kept {
-            text.push_str(&format!("\n  [{}] {}", message.index, message.role));
+            // Tool 文本是 LLM 唯一稳定的正文通道；typed data 不能替代它。
+            text.push_str(&format!(
+                "\n  [{}] {}\n{}",
+                message.index, message.role, message.text
+            ));
         }
         if truncated {
             text.push('\n');
