@@ -101,6 +101,7 @@ fn node_update(
                 new_node: None,
             })
             .collect(),
+        supersedes: Vec::new(),
     }
 }
 

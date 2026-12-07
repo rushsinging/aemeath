@@ -6,7 +6,9 @@ use crate::domain::tool_data::{
     LifecycleAction, ListWorkflowsQuery, NodeAction, UpdateNodeCommand, UpdateWorkflowCommand,
 };
 use crate::domain::{minimal_plan_spec, SessionWorkflowMode, WorkflowStatus};
-use crate::ports::{WorkflowSessionContextPort, WorkflowToolBackend};
+use crate::ports::{
+    WorkflowDraftSink, WorkflowSessionContextPort, WorkflowStateProbe, WorkflowToolBackend,
+};
 
 use super::{InMemoryWorkflowBackend, InMemoryWorkflowStore};
 
@@ -58,6 +60,7 @@ async fn node_completion_does_not_implicitly_complete_workflow() {
             conclusion: "计划完成，但实现与验证仍待执行".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("node completion");
@@ -85,6 +88,7 @@ async fn running_agent_rejects_workflow_completion() {
             conclusion: "coder 仍在运行".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect_err("running agent must reject completion");
@@ -124,6 +128,7 @@ async fn redispatch_advances_attempt_and_clears_pending_draft() {
             conclusion: String::new(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("redispatch");
@@ -156,6 +161,7 @@ async fn d2_simple_exit_completes_workflow_in_one_call() {
             conclusion: "目标完成".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("simple exit");
@@ -235,6 +241,7 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
                 description: "go".to_owned(),
                 new_node: None,
             }],
+            supersedes: Vec::new(),
         })
         .await
         .expect("complete root");
@@ -309,4 +316,156 @@ async fn list_after_context_wiring_is_consistent() {
         .await
         .expect("list");
     assert_eq!(listed.total, 1);
+}
+
+/// 派发占位、证据回写与 redispatch 后的 stale 结果必须逐层闭合。
+#[tokio::test]
+async fn dispatch_binding_is_atomic_and_evidence_is_kept() {
+    let (backend, store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    let binding = WorkflowStateProbe::serving_node(store.as_ref()).expect("plan serving");
+    assert!(store.begin_dispatch(&binding).is_ok());
+    assert!(
+        store.begin_dispatch(&binding).is_err(),
+        "同一 attempt 不得重复派发"
+    );
+    let evidence = crate::domain::tool_data::EvidenceRef {
+        locator: crate::domain::EvidenceLocator {
+            session_id: share::ids::SessionId::new("ses_test"),
+            run_id: share::ids::RunId::new("run_test"),
+            step_id: share::ids::RunStepId::new("stp_test"),
+            message_index: 0,
+        },
+        kind: crate::domain::tool_data::EvidenceKind::SubAgentOutput,
+    };
+    store
+        .finish_dispatch(&binding, "agent result", std::slice::from_ref(&evidence))
+        .expect("finish");
+    let aggregate = store.get(&workflow_id).expect("aggregate");
+    assert_eq!(
+        aggregate
+            .lock()
+            .unwrap()
+            .node_evidence(binding.node_id.as_str()),
+        Some(vec![evidence])
+    );
+
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id,
+            node_id: binding.node_id.clone(),
+            action: NodeAction::Redispatch,
+            conclusion: String::new(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+        })
+        .await
+        .expect("redispatch");
+    assert!(
+        store.finish_dispatch(&binding, "late result", &[]).is_err(),
+        "旧 attempt 晚到结果必须拒绝"
+    );
+    let current = WorkflowStateProbe::serving_node(store.as_ref()).expect("next attempt");
+    assert_eq!(current.attempt, 2);
+    assert!(store.begin_dispatch(&current).is_ok());
+}
+
+/// Confirm 等待用户时不提供服务节点；提交 Confirm 后才只剩 done。
+#[tokio::test]
+async fn confirm_blocks_dispatch_and_done_gets_finalization_advice() {
+    let (backend, store) = backend();
+    let created = backend
+        .create(crate::domain::tool_data::CreateWorkflowSpec {
+            name: "confirm".to_owned(),
+            objective: "wait".to_owned(),
+            root_node_id: nid("plan"),
+            nodes: vec![
+                crate::domain::NodeDefinition {
+                    node_id: nid("plan"),
+                    kind: crate::domain::NodeKind::Work,
+                    role: Some(crate::domain::Role::Planner),
+                    description: "plan".to_owned(),
+                    completion_criteria: None,
+                },
+                crate::domain::NodeDefinition {
+                    node_id: nid("confirm"),
+                    kind: crate::domain::NodeKind::Confirm,
+                    role: None,
+                    description: "confirm".to_owned(),
+                    completion_criteria: None,
+                },
+                crate::domain::NodeDefinition {
+                    node_id: nid("done"),
+                    kind: crate::domain::NodeKind::Complete,
+                    role: None,
+                    description: "done".to_owned(),
+                    completion_criteria: None,
+                },
+            ],
+            edges: vec![
+                crate::domain::EdgeDefinition {
+                    from_node_id: nid("plan"),
+                    to_node_id: nid("confirm"),
+                },
+                crate::domain::EdgeDefinition {
+                    from_node_id: nid("confirm"),
+                    to_node_id: nid("done"),
+                },
+            ],
+        })
+        .await
+        .expect("create")
+        .workflow_id;
+    store.bind_main_step("stp_plan");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: created.clone(),
+            node_id: nid("plan"),
+            action: NodeAction::Complete,
+            conclusion: "plan".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision {
+                node_id: nid("confirm"),
+                description: "wait".to_owned(),
+                new_node: None,
+            }],
+            supersedes: Vec::new(),
+        })
+        .await
+        .expect("complete plan");
+    let plan_summary = store
+        .completed_node_summaries()
+        .into_iter()
+        .find(|summary| summary.node_id == nid("plan"))
+        .expect("plan summary");
+    assert_eq!(plan_summary.retired_step_ids, vec!["stp_plan".to_owned()]);
+    assert!(
+        WorkflowStateProbe::serving_node(store.as_ref()).is_none(),
+        "Confirm 不提供服务节点"
+    );
+    assert!(store
+        .finalization_advice()
+        .expect("confirm advice")
+        .contains("Confirm"));
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: created,
+            node_id: nid("confirm"),
+            action: NodeAction::Complete,
+            conclusion: "user confirmed".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision {
+                node_id: nid("done"),
+                description: "finish".to_owned(),
+                new_node: None,
+            }],
+            supersedes: Vec::new(),
+        })
+        .await
+        .expect("complete confirm");
+    assert!(store
+        .finalization_advice()
+        .expect("done advice")
+        .contains("done Active"));
 }

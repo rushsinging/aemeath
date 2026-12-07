@@ -22,6 +22,8 @@ use tools::published::execution::ToolExecutionContext;
 pub struct SubRunRequest {
     pub agent_name: String,
     pub timeout: Duration,
+    /// 派发入口捕获的不可变归属，后续不得重新查询当前服务节点。
+    pub workflow_binding: Option<workflow::ServingNodeHint>,
 }
 
 /// Result of [`derive_sub_run`]: a single-source-of-truth bundle for the
@@ -151,7 +153,8 @@ pub fn derive_sub_run(
         resolved_spec.clone(),
         config_snapshot.config().clone(),
     );
-    let parent_facts = ParentRunFacts::new(parent_run_id.clone(), parent_spec.clone());
+    let parent_facts = ParentRunFacts::new(parent_run_id.clone(), parent_spec.clone())
+        .with_workflow_binding(request.workflow_binding.clone());
     let parent_bindings = ParentRunBindings::from_active_run(
         Arc::new(parent_context.clone()),
         parent_workspace.clone(),
@@ -227,7 +230,17 @@ impl AgentRunner for CliAgentRunner {
 
         // 角色兼容校验必须先于任何 workflow 状态写入：不兼容或未知实例被拒绝时，
         // 当前 attempt 不能留下空草稿占位。
-        if let Some(probe) = self.workflow_probe.as_ref() {
+        let workflow_binding = self
+            .workflow_probe
+            .as_ref()
+            .and_then(|probe| probe.serving_node());
+        if self.workflow_probe.is_some() && workflow_binding.is_none() {
+            return tools::published::agent::AgentRunTerminal::Failed {
+                error: "没有唯一可服务的 Active work 节点；请先 query/serve，或收口旧图后创建新图"
+                    .to_owned(),
+            };
+        }
+        if self.workflow_probe.is_some() {
             let agents = parent_frame.context.config().config().agents();
             let resolved = match agents.resolve_agent(agent_name) {
                 Some(share::config::ResolveAgentOutcome::Agent(agent)) => agent,
@@ -245,7 +258,7 @@ impl AgentRunner for CliAgentRunner {
                     };
                 }
             };
-            if let Some(serving) = probe.serving_node() {
+            if let Some(serving) = workflow_binding.as_ref() {
                 let compatible_roles = serving.role.compatible_subagent_roles();
                 let compatible_instances = agents
                     .enabled_instance_names()
@@ -259,7 +272,7 @@ impl AgentRunner for CliAgentRunner {
                     })
                     .collect::<Vec<_>>();
                 if let Some(error) = role_compatibility_error(
-                    &serving,
+                    serving,
                     agent_name,
                     &resolved.role_name,
                     &compatible_instances,
@@ -271,14 +284,23 @@ impl AgentRunner for CliAgentRunner {
 
         // #2160 D4：派发开始即占住当前 attempt。空草稿是「在途/未提交」标记，
         // 终态时由真实结论覆盖；这样运行中重派与空结果重派都经过同一门禁。
-        mark_workflow_dispatch(
-            self.workflow_probe.as_ref(),
-            self.workflow_draft_sink.as_ref(),
-        );
+        if let Some(binding) = workflow_binding.as_ref() {
+            let Some(sink) = self.workflow_draft_sink.as_ref() else {
+                return tools::published::agent::AgentRunTerminal::Failed {
+                    error: "workflow 草稿写入口未装配，拒绝无归属派发".to_owned(),
+                };
+            };
+            if let Err(error) = sink.begin_dispatch(binding) {
+                return tools::published::agent::AgentRunTerminal::Failed {
+                    error: error.to_string(),
+                };
+            }
+        }
 
         let sub_request = SubRunRequest {
             agent_name: agent_name.to_string(),
             timeout,
+            workflow_binding: workflow_binding.clone(),
         };
         let mut derived = match derive_sub_run(
             &parent_frame.spec,
@@ -753,10 +775,20 @@ impl AgentRunner for CliAgentRunner {
             // #2160 D4：agent 完成时把结论写入 main 当前服务节点的草稿位。
             // 只写草稿、**不改节点状态**；Completed 仍由 main 显式提交。
             // 全链 fail-open：workflow 关闭或写入失败都不影响 sub run 结果。
+            let evidence = derived.instance.run().steps().last().map(|step| workflow::EvidenceRef {
+                locator: workflow::EvidenceLocator {
+                    session_id: share::ids::SessionId::new(&session_id),
+                    run_id: run_id.clone(),
+                    step_id: step.id().clone(),
+                    message_index: 0,
+                },
+                kind: workflow::EvidenceKind::SubAgentOutput,
+            });
             write_workflow_draft(
-                self.workflow_probe.as_ref(),
+                workflow_binding.as_ref(),
                 self.workflow_draft_sink.as_ref(),
                 &sub_run_terminal,
+                &evidence.into_iter().collect::<Vec<_>>(),
             );
             sub_run_terminal
         })
@@ -792,52 +824,20 @@ pub(super) fn role_compatibility_error(
     ))
 }
 
-/// #2160 D4：派发开始写入空草稿占位；不写节点状态，失败沿用 fail-open。
-fn mark_workflow_dispatch(
-    probe: Option<&Arc<dyn workflow::WorkflowStateProbe>>,
-    sink: Option<&Arc<dyn workflow::WorkflowDraftSink>>,
-) {
-    let (Some(probe), Some(sink)) = (probe, sink) else {
-        return;
-    };
-    let Some(serving) = probe.serving_node() else {
-        return;
-    };
-    if let Err(error) = sink.write_draft(&serving.workflow_id, &serving.node_id, "") {
-        log::warn!(
-            target: "runtime.workflow",
-            "workflow_dispatch_marker_failed error={error}"
-        );
-    }
-}
-
-/// #2160 D4：把 sub run 终态结论写入 main 当前服务节点的草稿位。
-///
-/// Failed / Cancelled 也记录（文档 §15.4），但不自动 fail 节点。
+/// 终态只回写派发入口捕获的归属，不重新探测服务节点。
+/// 关闭/重派后的晚到结果保留 canonical，sink 返回 orphan/abandoned 诊断。
 fn write_workflow_draft(
-    probe: Option<&Arc<dyn workflow::WorkflowStateProbe>>,
+    binding: Option<&workflow::ServingNodeHint>,
     sink: Option<&Arc<dyn workflow::WorkflowDraftSink>>,
     terminal: &tools::published::agent::AgentRunTerminal,
+    evidence: &[workflow::EvidenceRef],
 ) {
-    let (Some(probe), Some(sink)) = (probe, sink) else {
+    let (Some(binding), Some(sink)) = (binding, sink) else {
         return;
     };
-    let Some(serving) = probe.serving_node() else {
-        return;
-    };
-    let draft = terminal.output();
-    if draft.trim().is_empty() {
-        return;
+    if let Err(error) = sink.finish_dispatch(binding, &terminal.output(), evidence) {
+        log::warn!(target: crate::LOG_TARGET,
+            "workflow_orphan_result workflow_id={} node_id={} attempt={} error={error}",
+            binding.workflow_id, binding.node_id, binding.attempt);
     }
-    if let Err(error) = sink.write_draft(&serving.workflow_id, &serving.node_id, &draft) {
-        log::warn!(
-            target: crate::LOG_TARGET,
-            "workflow_draft_write_failed workflow_id={} node_id={} error={error}",
-            serving.workflow_id,
-            serving.node_id
-        );
-    }
-    // attempt 递增**不在这里**做：收口属于当前 attempt，递增必须发生在新派发
-    // 开始（并由 backend 同时补 SegmentOpened），否则会出现
-    // 「attempt_closed(N+1) 但无 segment_opened(N+1)」的孤儿段。
 }

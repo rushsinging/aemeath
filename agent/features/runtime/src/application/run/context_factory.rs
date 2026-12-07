@@ -554,11 +554,9 @@ impl RuntimeContextFactory {
             // #2160 D4：workflow 模式下由 adaptor 依据 main 当前服务节点注入
             // 归属（不改 Agent 工具 schema，LLM 不参与填写）。开关关闭或
             // Selecting/Replanning 时 serving 为 None，保持既有行为。
-            let serving = self
-                .services
-                .workflow_probe
-                .as_ref()
-                .and_then(|probe| probe.serving_node());
+            let serving = request
+                .parent()
+                .and_then(|parent| parent.workflow_binding());
             let origin = context::SubRunOriginData {
                 parent_session_id: parent.context().skill_load_session_id().to_owned(),
                 parent_run_id: request

@@ -89,6 +89,44 @@ impl ContextReadCandidate {
         &self.runs
     }
 
+    /// 显式退休已完成 step 的 main 过程（#2160 D5）。
+    ///
+    /// 只移除**已 finalized 且命中** step 的 outcome 消息：
+    /// - accepted 用户输入（含当前请求）始终保留；
+    /// - 未 finalized / 未命中的 step 原样保留，tool call 与 result 配对不被拆散；
+    /// - 显式退休来自 summary，**不受 run 保护位阻挡**（当前 run 的旧 step 也可退休）。
+    ///
+    /// 只作用于窗口候选，调用方 MUST NOT 据此修改 canonical。
+    pub fn without_finalized_steps(
+        &self,
+        retired_step_ids: &std::collections::HashSet<String>,
+    ) -> Self {
+        if retired_step_ids.is_empty() {
+            return self.clone();
+        }
+        let runs = self
+            .runs
+            .iter()
+            .map(|run| ContextReadRun {
+                run_id: run.run_id.clone(),
+                protected: run.protected,
+                steps: run
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        if !step.is_finalized() || !retired_step_ids.contains(step.step_id()) {
+                            return step.clone();
+                        }
+                        let mut retired = step.clone();
+                        retired.outcome_messages = None;
+                        retired
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self { runs }
+    }
+
     pub fn map_unprotected_outcomes(
         &self,
         mut transform: impl FnMut(

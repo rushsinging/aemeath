@@ -178,6 +178,7 @@ async fn end_to_end_resume_via_files() {
                 conclusion: "boom".to_owned(),
                 evidence_refs: vec![],
                 successors: vec![],
+                supersedes: Vec::new(),
             })
             .await
             .expect("fail");

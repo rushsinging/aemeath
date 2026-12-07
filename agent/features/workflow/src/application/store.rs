@@ -209,6 +209,42 @@ impl InMemoryWorkflowStore {
 }
 
 impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
+    fn bind_main_step(&self, step_id: &str) {
+        let Some(binding) = <Self as crate::ports::WorkflowStateProbe>::serving_node(self) else {
+            return;
+        };
+        let Ok(aggregate) = self.get(&binding.workflow_id) else {
+            return;
+        };
+        let snapshot = {
+            let mut aggregate = aggregate.lock().expect("aggregate lock");
+            if aggregate.node_status(binding.node_id.as_str())
+                != Some(crate::domain::NodeStatus::Active)
+            {
+                return;
+            }
+            aggregate.bind_main_step(binding.node_id.as_str(), step_id);
+            aggregate.to_snapshot()
+        };
+        self.persist_snapshot(&snapshot);
+    }
+
+    fn finalization_advice(&self) -> Option<String> {
+        let workflows = self.workflows.lock().expect("store lock");
+        workflows.values().find_map(|aggregate| {
+            let aggregate = aggregate.lock().expect("aggregate lock");
+            if aggregate.status() != WorkflowStatus::Active { return None; }
+            let active: Vec<_> = aggregate.nodes.iter().filter(|node| aggregate.node_status(node.node_id.as_str()) == Some(crate::domain::NodeStatus::Active)).collect();
+            if active.iter().any(|node| node.kind == crate::domain::NodeKind::Confirm) {
+                return Some("当前有 Active Confirm：等待用户确认时保持 Confirm，不选择 done，不派发业务 Agent；收到用户答复后显式提交 Confirm 再推进后继。".to_owned());
+            }
+            if active.iter().all(|node| node.kind == crate::domain::NodeKind::Complete) && !active.is_empty() {
+                return Some(format!("workflow {} 只剩 done Active：给最终交付前检查所有业务已验证、无待确认和运行中 Agent，然后 complete done 并 workflow_update(complete)。若收到新的追问，先明确旧目标完成并收口，再 workflow_create 新图；禁止从 done 裸派发。", aggregate.workflow_id));
+            }
+            None
+        })
+    }
+
     fn active_state(&self) -> Option<crate::ports::WorkflowStateHint> {
         let workflows = self.workflows.lock().expect("store lock");
         workflows.iter().find_map(|(id, aggregate)| {
@@ -251,15 +287,26 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
                         )
                     })
                     .collect();
+                let context = aggregate.node_context(node.node_id.as_str());
                 out.push(crate::ports::CompletedNodeSummary {
                     workflow_id: id.clone(),
                     node_id: node.node_id.clone(),
                     attempt: aggregate.node_attempt(node.node_id.as_str()),
                     conclusion: conclusion.to_owned(),
                     evidence_ptrs,
+                    completion_seq: context.completion_seq,
+                    supersedes: context.supersedes.iter().map(ToString::to_string).collect(),
+                    retired_step_ids: context.main_step_ids,
                 });
             }
         }
+        out.sort_by(|left, right| {
+            (left.completion_seq, &left.workflow_id, &left.node_id).cmp(&(
+                right.completion_seq,
+                &right.workflow_id,
+                &right.node_id,
+            ))
+        });
         out
     }
 
@@ -270,15 +317,7 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
             if aggregate.status() != WorkflowStatus::Active {
                 return None;
             }
-            // 只有 Executing 模式下才存在「当前服务节点」。
-            if aggregate.active_mode() != Some(crate::domain::ActiveMode::Executing) {
-                return None;
-            }
-            let node = aggregate.nodes.iter().find(|node| {
-                node.kind == crate::domain::NodeKind::Work
-                    && aggregate.node_status(node.node_id.as_str())
-                        == Some(crate::domain::NodeStatus::Active)
-            })?;
+            let node = aggregate.serving_work_node()?;
             Some(crate::ports::ServingNodeHint {
                 workflow_id: id.clone(),
                 node_id: node.node_id.clone(),
@@ -291,6 +330,48 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
 }
 
 impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
+    fn begin_dispatch(
+        &self,
+        binding: &crate::ports::ServingNodeHint,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        let aggregate = self
+            .get(&binding.workflow_id)
+            .map_err(|error| crate::ports::PersistenceError::Corrupt(error.to_string()))?;
+        let snapshot = {
+            let mut aggregate = aggregate.lock().expect("aggregate lock");
+            aggregate.check_dispatch_binding(binding)?;
+            if aggregate.node_draft(binding.node_id.as_str()).is_some() {
+                return Err(crate::ports::PersistenceError::Corrupt(
+                    "该 attempt 已派发，先提交结论或显式 redispatch".to_owned(),
+                ));
+            }
+            aggregate.set_node_draft(binding.node_id.as_str(), "");
+            aggregate.to_snapshot()
+        };
+        self.persist_snapshot(&snapshot);
+        Ok(())
+    }
+
+    fn finish_dispatch(
+        &self,
+        binding: &crate::ports::ServingNodeHint,
+        draft: &str,
+        evidence: &[crate::domain::tool_data::EvidenceRef],
+    ) -> Result<(), crate::ports::PersistenceError> {
+        let aggregate = self
+            .get(&binding.workflow_id)
+            .map_err(|error| crate::ports::PersistenceError::Corrupt(error.to_string()))?;
+        let snapshot = {
+            let mut aggregate = aggregate.lock().expect("aggregate lock");
+            aggregate.check_dispatch_binding(binding)?;
+            aggregate.set_node_draft(binding.node_id.as_str(), draft);
+            aggregate.merge_draft_evidence(binding.node_id.as_str(), evidence);
+            aggregate.to_snapshot()
+        };
+        self.persist_snapshot(&snapshot);
+        Ok(())
+    }
+
     fn write_draft(
         &self,
         workflow_id: &str,

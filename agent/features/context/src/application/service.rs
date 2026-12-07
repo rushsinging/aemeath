@@ -81,6 +81,21 @@ impl ContextApplicationService {
         self
     }
 
+    /// 从**未合并**的 head summaries 收集需要退休的已完成 step（#2160 D5）。
+    /// 退休只影响窗口候选，不修改 canonical。
+    fn retired_step_ids(&self) -> std::collections::HashSet<String> {
+        self.workflow_summaries
+            .as_ref()
+            .map(|source| {
+                source
+                    .head_summaries()
+                    .iter()
+                    .flat_map(|summary| summary.retired_step_ids.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// 组装 summaries 区（已 append 的顺序，最旧在前）。
     ///
     /// 区段感知 compact（#2160 D5）的第一半：summaries 区**不走 LLM**，超阈值时
@@ -236,6 +251,9 @@ impl ContextApplicationService {
                 request.run_id.as_ref(),
                 crate::domain::compact::ProtectedRunPolicy::latest_complete_runs(3),
             );
+            // 已完成节点退休：先于 snip/microcompact，只删 finalized 命中 step 的过程。
+            let retired_step_ids = self.retired_step_ids();
+            let candidate = candidate.without_finalized_steps(&retired_step_ids);
             let candidate = if request.config_snapshot.context_snip_enabled() {
                 crate::domain::compact::snip_superseded_exploration(&candidate)
             } else {

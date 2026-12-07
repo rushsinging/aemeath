@@ -9,6 +9,7 @@ fn summary(node: &str, attempt: u32, conclusion: &str, evidence: &[&str]) -> Nod
         attempt,
         conclusion: conclusion.to_owned(),
         evidence_ptrs: evidence.iter().map(|ptr| (*ptr).to_owned()).collect(),
+        ..Default::default()
     }
 }
 
@@ -177,4 +178,64 @@ fn window_prefix_is_placed_before_committed_and_pending() {
     let replaced = with_prefix.with_prefix(Vec::new());
     assert_eq!(replaced.prefix_len(), 0);
     assert_eq!(replaced.len(), 3);
+}
+
+// ── 扩展指针（#2160 D5：已完成节点退休）────────────────────────────
+
+#[test]
+fn summary_roundtrip_preserves_retired_seq_and_supersedes() {
+    let data = NodeSummaryData {
+        workflow_id: "wfl_1".to_owned(),
+        node_id: "wnd_b".to_owned(),
+        attempt: 2,
+        conclusion: "done".to_owned(),
+        evidence_ptrs: vec!["ses_1/run_1/stp_1#0".to_owned()],
+        retired_step_ids: vec!["stp_old".to_owned(), "stp_older".to_owned()],
+        completion_seq: 7,
+        supersedes: vec!["wnd_a#1".to_owned()],
+    };
+    let parsed =
+        NodeSummaryData::from_message(&data.to_message("2026-11-07T00:00:00Z", 3)).expect("parse");
+    assert_eq!(parsed, data);
+}
+
+#[test]
+fn legacy_summary_body_defaults_extension_fields() {
+    let body = "workflow: wfl_1\nnode: wnd_a#1\nconclusion: shipped";
+    let parsed = NodeSummaryData::parse_body(body).expect("legacy parse");
+    assert!(parsed.retired_step_ids.is_empty());
+    assert_eq!(parsed.completion_seq, 0);
+    assert!(parsed.supersedes.is_empty());
+}
+
+#[test]
+fn digest_merge_preserves_retired_and_supersedes_pointers() {
+    let mut first = summary("wnd_a", 1, "a done", &[]);
+    first.retired_step_ids = vec!["stp_a".to_owned()];
+    first.completion_seq = 3;
+    first.supersedes = vec!["wnd_prev#1".to_owned()];
+    let mut second = summary("wnd_b", 1, "b done", &[]);
+    second.retired_step_ids = vec!["stp_b".to_owned(), "stp_a".to_owned()];
+    second.supersedes = vec!["wnd_a#1".to_owned()];
+    let messages: Vec<Message> = vec![
+        first.to_message("t", 0),
+        second.to_message("t", 1),
+        summary("wnd_c", 1, "c done", &[]).to_message("t", 2),
+        summary("wnd_d", 1, "d done", &[]).to_message("t", 3),
+    ];
+
+    let merged = merge_oldest_summaries(&messages, 2).expect("merge");
+    let body = merged[0]
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Reminder { body, .. } => Some(body.clone()),
+            _ => None,
+        })
+        .expect("body");
+    assert!(body.contains("stp_a"), "body: {body}");
+    assert!(body.contains("stp_b"), "body: {body}");
+    assert!(body.contains("wnd_prev#1"), "body: {body}");
+    assert!(body.contains("wnd_a#1"), "body: {body}");
+    assert_eq!(body.matches("stp_a").count(), 1, "body: {body}");
 }

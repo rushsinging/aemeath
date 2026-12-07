@@ -65,7 +65,9 @@ fn candidates_hint(candidates: &[String]) -> String {
 }
 
 fn evaluate_agent_dispatch(serving: Option<workflow::ServingNodeHint>) -> Option<String> {
-    let serving = serving?;
+    let Some(serving) = serving else {
+        return Some("没有唯一可服务的 Active work 节点，禁止匿名派发 Agent。请 workflow_query：并行 work 先 workflow_update_node(action=serve)；Confirm 等待用户输入；仅 done Active 时先收口旧 workflow，再为追问创建新图。".to_owned());
+    };
     if serving.role == workflow::Role::Planner {
         return Some(format!(
             "plan 节点 {} 只负责规划，禁止派发业务 Agent。请先 workflow_update_node(action=complete, completion_scope=node)，在 successors 中创建 research/work 节点；每个业务节点一次派发。",

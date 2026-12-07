@@ -75,6 +75,69 @@ fn diamond() -> WorkflowAggregate {
     WorkflowAggregate::new(spec, "wf_1", "t0").expect("valid diamond")
 }
 
+#[test]
+fn captured_dispatch_binding_rejects_late_results_after_redispatch_or_completion() {
+    let mut aggregate = diamond();
+    let binding = crate::ports::ServingNodeHint {
+        workflow_id: "wf_1".to_owned(),
+        node_id: nid("root"),
+        attempt: 1,
+        role: Role::Implementer,
+        draft_pending: false,
+    };
+    aggregate.check_dispatch_binding(&binding).unwrap();
+    aggregate.set_node_draft(binding.node_id.as_str(), "first");
+    aggregate.redispatch_node(binding.node_id.as_str()).unwrap();
+    assert!(aggregate.check_dispatch_binding(&binding).is_err());
+    let current = crate::ports::ServingNodeHint {
+        attempt: 2,
+        ..binding.clone()
+    };
+    aggregate.check_dispatch_binding(&current).unwrap();
+    aggregate
+        .advance_node(
+            "root",
+            NodeAction::Complete,
+            "finished".to_owned(),
+            vec![],
+            vec![successor("left"), successor("right")],
+        )
+        .unwrap();
+    assert!(aggregate.check_dispatch_binding(&current).is_err());
+}
+
+#[test]
+fn parallel_active_nodes_require_explicit_service_selection_and_resume_preserves_it() {
+    let mut aggregate = diamond();
+    aggregate
+        .advance_node(
+            "root",
+            NodeAction::Complete,
+            "split".to_owned(),
+            vec![],
+            vec![successor("left"), successor("right")],
+        )
+        .unwrap();
+    assert!(aggregate.serving_work_node().is_none());
+    aggregate
+        .select_serving_node(nid("right").as_str())
+        .unwrap();
+    assert_eq!(aggregate.serving_work_node().unwrap().node_id, nid("right"));
+    let restored = WorkflowAggregate::from_snapshot(aggregate.to_snapshot()).unwrap();
+    assert_eq!(restored.serving_work_node().unwrap().node_id, nid("right"));
+    aggregate
+        .advance_node(
+            "right",
+            NodeAction::Complete,
+            "done".to_owned(),
+            vec![],
+            vec![successor("join")],
+        )
+        .unwrap();
+    assert_eq!(aggregate.serving_work_node().unwrap().node_id, nid("left"));
+    assert!(aggregate.select_serving_node(nid("done").as_str()).is_err());
+}
+
 /// 正常续接：完成 plan 时创建新 work 节点，不经过 fail/replan。
 #[test]
 fn complete_can_create_new_successor_and_activate_it() {

@@ -24,6 +24,17 @@ pub struct NodeSnapshotEntry {
     pub exits: Vec<SuccessorDecision>,
 }
 
+/// 节点窗口索引：保留完成次序、显式取代关系与 main step 归属，不改 canonical。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeContextState {
+    #[serde(default)]
+    pub completion_seq: u64,
+    #[serde(default)]
+    pub supersedes: Vec<NodeId>,
+    #[serde(default)]
+    pub main_step_ids: Vec<String>,
+}
+
 /// 聚合全量快照：Graph 定义 + 节点状态 + 生命周期 + 结论 / 证据 / 出口。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowSnapshotData {
@@ -31,6 +42,11 @@ pub struct WorkflowSnapshotData {
     pub name: String,
     pub objective: String,
     pub root_node_id: NodeId,
+    /// 多 Active work 时由 main 显式 serve；旧快照缺省无选择。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_node_id: Option<NodeId>,
+    #[serde(default)]
+    pub node_context: std::collections::HashMap<String, NodeContextState>,
     pub nodes: Vec<NodeDefinition>,
     pub edges: Vec<EdgeDefinition>,
     pub node_entries: Vec<NodeSnapshotEntry>,

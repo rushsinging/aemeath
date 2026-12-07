@@ -194,11 +194,28 @@ impl SessionItem {
 pub struct ParentRunFacts {
     run_id: RunId,
     spec: RunSpec,
+    workflow_binding: Option<workflow::ServingNodeHint>,
 }
 
 impl ParentRunFacts {
     pub fn new(run_id: RunId, spec: RunSpec) -> Self {
-        Self { run_id, spec }
+        Self {
+            run_id,
+            spec,
+            workflow_binding: None,
+        }
+    }
+
+    pub(crate) fn with_workflow_binding(
+        mut self,
+        binding: Option<workflow::ServingNodeHint>,
+    ) -> Self {
+        self.workflow_binding = binding;
+        self
+    }
+
+    pub(crate) fn workflow_binding(&self) -> Option<&workflow::ServingNodeHint> {
+        self.workflow_binding.as_ref()
     }
 
     pub fn run_id(&self) -> &RunId {

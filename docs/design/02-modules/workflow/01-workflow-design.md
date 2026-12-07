@@ -352,6 +352,24 @@ SuccessorDecision
   重新 query，**禁止**沿用语义名兼容映射把错误 id 静默改成 UUID；非直接后继错误列出合法
   直接后继，避免靠试错恢复。
 
+**服务节点与等待确认（#2160）**：
+
+- 唯一 Active WorkNode 自动成为服务节点；多个 Active WorkNode 时必须由 main 显式
+  `workflow_update_node(action=serve, node_id=...)` 选择，选择进入快照并可 resume；
+- `serve` 不接受 conclusion / successors、不改变节点状态；被选节点关闭后选择自动失效；
+- ConfirmNode Active 表示等待用户输入，**不提供服务节点且禁止业务 Agent**；收到答复后
+  main 显式 complete Confirm 并选择后继；
+- 只有 CompleteNode Active 时禁止匿名 Agent：旧目标已交付则先完成 done、收口 Workflow，
+  再 `workflow_create` 新图；不得从 done 旁裸派。
+
+**取代关系（#2160）**：`complete` 可选 `supersedes`，只允许引用同图已完成节点；它不修改
+immutable 历史，只标记旧 summary 被新结论取代。窗口按 `completion_seq` 排序，较新的已验证
+结论优先，并保留被取代节点的 evidence 指针供回查。
+
+**main 区段归属（#2160）**：每个 main RunStep 在 Context 请求边界绑定当前服务节点并持久化；
+节点完成时这些 step id 随 summary 退休，窗口只移除对应**已 finalized outcome**，用户输入、
+未 finalized step 与 tool call/result 配对保持完整，canonical 永不修改。
+
 ### 3.4 隐式 AND-join
 
 多前驱 Node（含 WorkNode、ConfirmNode、CompleteNode）使用隐式 AND-join：
@@ -1308,17 +1326,21 @@ Goal），最后 P13、P14。
 ### 15.4 D4 结论管道与 Q7 workflow adaptor
 
 - **Q7 归属注入不改 Agent 工具**：Agent 工具参数 schema 与调用语义零改动。main run 在
-  workflow 模式下，Agent 派发路径经 **workflow adaptor**：由 adaptor 依据 main 当前服务
-  节点，把 `workflow_id / node_id` 注入 `AgentRunRequest` 的 system prompt 扩展与 sub 元
-  数据。「多 Active 归属谁」由 adaptor 读 workflow 状态判定，不靠 LLM 填参数；开关关闭
-  时 adaptor 不装配；
-- **结论草稿**：agent 完成时 Runtime 经写入口二把结论原文写入节点草稿位（单条当前有
-  效值，无集合），Failed / Cancelled 也记录状态但不自动 fail 节点；
+  workflow 模式下，Agent 派发路径经 **workflow adaptor**：唯一 Active WorkNode 自动归属；多个
+  Active WorkNode 由 main 先 `workflow_update_node(action=serve)` 明确选择，adaptor 不再猜测；
+  归属在派发开始时捕获为不可变 `(workflow_id, node_id, attempt)`，注入 sub 元数据并在终态
+  沿用，**禁止**终态重新查询当前服务节点。开关关闭时 adaptor 不装配；
+- **原子占位与 stale 防护**：派发开始原子占用捕获的 attempt；同一 attempt 重复派发被拒。
+  终态只回写捕获归属；节点已关闭、已 redispatch 或 attempt 已变化时返回 orphan/abandoned
+  诊断，保留 sub canonical 但不改 workflow 状态；
+- **结论草稿与证据**：agent 完成时 Runtime 经写入口二把结论原文写入捕获节点的草稿位，并
+  自动附加指向 sub 终态 canonical 的 `EvidenceRef`；main complete 时继承这些 refs。Failed /
+  Cancelled 也记录状态但不自动 fail 节点；
 - **提交权在 main**：main 显式 `workflow_update_node(complete)` 时采纳或改写草稿为最终
   conclusion；压缩责任在 main 提交时，runtime 搬运路径不做压缩、不做硬截断；
-- **重派 = attempt**：同节点再派一次替换草稿位，旧 attempt 过程留 sub 存档；不触发
-  Replanning（replan 只管「图错了」，不管「同一节点再试一次」）；
-- 与 D6 共用 sub 收尸挂点：flush 落盘 + 写草稿 + 回 tool result，一次实现。
+- **重派 = attempt**：显式 `redispatch` 推进 attempt 并清除旧草稿，旧 attempt 过程留 sub
+  存档；不触发 Replanning（replan 只管「图错了」，不管「同一节点再试一次」）；
+- 与 D6 共用 sub 收尸挂点：flush 落盘 + 固定归属回写 + 回 tool result，一次实现。
 
 ### 15.5 D6 sub run 落盘与展示
 

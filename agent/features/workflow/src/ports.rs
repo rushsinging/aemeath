@@ -130,6 +130,9 @@ pub struct CompletedNodeSummary {
     pub conclusion: String,
     /// evidence 指针（`session/run/step#index`）。
     pub evidence_ptrs: Vec<String>,
+    pub completion_seq: u64,
+    pub supersedes: Vec<String>,
+    pub retired_step_ids: Vec<String>,
 }
 
 /// 跨 workflow 检索请求（#2160 D5 最后一条）：在轨迹索引上按关键词找节点段。
@@ -238,6 +241,21 @@ pub trait WorkflowTraceContentPort: Send + Sync {
 ///
 /// 只写草稿位、**不改节点状态**：Completed 仍必须由 main 显式提交。
 pub trait WorkflowDraftSink: Send + Sync {
+    /// 原子占用捕获的 attempt；已占用、节点已关闭或 attempt 变化时拒绝。
+    fn begin_dispatch(&self, binding: &ServingNodeHint) -> Result<(), PersistenceError> {
+        self.write_draft(&binding.workflow_id, &binding.node_id, "")
+    }
+
+    /// 回写捕获的 attempt，证据归该节点；stale/orphan 必须显式报错。
+    fn finish_dispatch(
+        &self,
+        binding: &ServingNodeHint,
+        draft: &str,
+        _evidence: &[crate::domain::tool_data::EvidenceRef],
+    ) -> Result<(), PersistenceError> {
+        self.write_draft(&binding.workflow_id, &binding.node_id, draft)
+    }
+
     fn write_draft(
         &self,
         workflow_id: &str,
@@ -300,6 +318,14 @@ pub struct ServingNodeHint {
 /// 不暴露 Graph 内容——提示只需 `workflow_id` 与模式，节点详情一律
 /// 走 `workflow_query`。
 pub trait WorkflowStateProbe: Send + Sync {
+    /// main RunStep 在请求边界记录当前服务区段；canonical 不变。
+    fn bind_main_step(&self, _step_id: &str) {}
+
+    /// 每次 main 请求前的最终收口检查，只提醒、不自动提交领域状态。
+    fn finalization_advice(&self) -> Option<String> {
+        None
+    }
+
     /// 当前 Session 的 Active Workflow 状态；无 Active 返回 `None`。
     fn active_state(&self) -> Option<WorkflowStateHint>;
 

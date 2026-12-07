@@ -71,6 +71,7 @@ pub enum WorkflowLifecycleActionInput {
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowNodeActionInput {
     Complete,
+    Serve,
     Redispatch,
     Fail,
 }
@@ -268,6 +269,9 @@ pub struct WorkflowNodeUpdateInput {
     /// complete 且非 CompleteNode 时必填、至少一个；fail 与 CompleteNode 完成时禁止。
     #[serde(default)]
     pub successors: Option<Vec<WorkflowSuccessorInput>>,
+    /// 本次产出取代的同图已完成旧节点 id；空或省略表示不取代。
+    #[serde(default)]
+    pub supersedes: Option<Vec<String>>,
 }
 
 /// `workflow_replan` 输入。

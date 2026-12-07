@@ -131,6 +131,8 @@ pub enum NodeAction {
     /// 完成当前节点，并显式确认整个用户目标已完成（D2 简单出口）。
     CompleteWorkflow,
     /// 明确重做同一节点：推进 attempt、作废旧草稿，不触发 replan。
+    /// 选择当前服务的 Active work 节点，不改变节点状态。
+    Serve,
     Redispatch,
     Fail,
 }
@@ -147,6 +149,9 @@ pub struct UpdateNodeCommand {
     /// 非 CompleteNode 完成时必填、≥1；fail 与 CompleteNode 完成时禁止。
     #[serde(default)]
     pub successors: Vec<SuccessorDecision>,
+    /// 本次节点产出取代的同图已完成旧节点；空表示不取代任何节点。
+    #[serde(default)]
+    pub supersedes: Vec<NodeId>,
 }
 
 /// `workflow_replan` 的领域命令。

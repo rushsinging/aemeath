@@ -29,6 +29,12 @@ pub struct NodeSummaryData {
     pub conclusion: String,
     /// evidence 指针（`session/run/step#index` 形态），可为空。
     pub evidence_ptrs: Vec<String>,
+    /// 已被本节点取代、可从窗口退休的已完成 step（main 过程）。
+    pub retired_step_ids: Vec<String>,
+    /// 完成顺序（跨节点单调，0 表示未提供）。
+    pub completion_seq: u64,
+    /// 被本节点取代的旧节点指针（如 `wnd_a#1`）。
+    pub supersedes: Vec<String>,
 }
 
 impl NodeSummaryData {
@@ -47,6 +53,18 @@ impl NodeSummaryData {
         if !self.evidence_ptrs.is_empty() {
             body.push_str("\nevidence: ");
             body.push_str(&self.evidence_ptrs.join(", "));
+        }
+        if !self.retired_step_ids.is_empty() {
+            body.push_str("\nretired_steps: ");
+            body.push_str(&self.retired_step_ids.join(", "));
+        }
+        if self.completion_seq > 0 {
+            body.push_str("\ncompletion_seq: ");
+            body.push_str(&self.completion_seq.to_string());
+        }
+        if !self.supersedes.is_empty() {
+            body.push_str("\nsupersedes: ");
+            body.push_str(&self.supersedes.join(", "));
         }
         body
     }
@@ -82,6 +100,9 @@ impl NodeSummaryData {
         let mut node = None;
         let mut conclusion = String::new();
         let mut evidence_ptrs = Vec::new();
+        let mut retired_step_ids = Vec::new();
+        let mut completion_seq = 0;
+        let mut supersedes = Vec::new();
         for line in body.lines() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
@@ -95,13 +116,11 @@ impl NodeSummaryData {
                 }
                 "conclusion" => conclusion = value.to_owned(),
                 "evidence" => {
-                    evidence_ptrs = value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|ptr| !ptr.is_empty())
-                        .map(str::to_owned)
-                        .collect();
+                    evidence_ptrs = split_pointer_list(value);
                 }
+                "retired_steps" => retired_step_ids = split_pointer_list(value),
+                "completion_seq" => completion_seq = value.parse::<u64>().unwrap_or(0),
+                "supersedes" => supersedes = split_pointer_list(value),
                 _ => {}
             }
         }
@@ -112,9 +131,22 @@ impl NodeSummaryData {
             attempt,
             conclusion,
             evidence_ptrs,
+            retired_step_ids,
+            completion_seq,
+            supersedes,
         };
         summary.has_locator().then_some(summary)
     }
+}
+
+/// 解析逗号分隔的指针列表（空项丢弃）。
+fn split_pointer_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|ptr| !ptr.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// 消息是否是节点 summary。
@@ -157,12 +189,26 @@ pub fn merge_oldest_summaries(messages: &[Message], keep: usize) -> Option<Vec<M
         .map(|item| item.workflow_id.clone())
         .unwrap_or_default();
     let mut evidence: Vec<String> = Vec::new();
+    let mut retired_steps: Vec<String> = Vec::new();
+    let mut supersedes: Vec<String> = Vec::new();
+    let mut completion_seq = 0;
     for item in &merged {
         for ptr in &item.evidence_ptrs {
             if !evidence.contains(ptr) {
                 evidence.push(ptr.clone());
             }
         }
+        for step_id in &item.retired_step_ids {
+            if !retired_steps.contains(step_id) {
+                retired_steps.push(step_id.clone());
+            }
+        }
+        for pointer in &item.supersedes {
+            if !supersedes.contains(pointer) {
+                supersedes.push(pointer.clone());
+            }
+        }
+        completion_seq = completion_seq.max(item.completion_seq);
     }
     let mut body = format!(
         "workflow: {workflow_id}\nmerged: {}\nnodes: {}",
@@ -181,6 +227,18 @@ pub fn merge_oldest_summaries(messages: &[Message], keep: usize) -> Option<Vec<M
     if !evidence.is_empty() {
         body.push_str("\nevidence: ");
         body.push_str(&evidence.join(", "));
+    }
+    if !retired_steps.is_empty() {
+        body.push_str("\nretired_steps: ");
+        body.push_str(&retired_steps.join(", "));
+    }
+    if completion_seq > 0 {
+        body.push_str("\ncompletion_seq: ");
+        body.push_str(&completion_seq.to_string());
+    }
+    if !supersedes.is_empty() {
+        body.push_str("\nsupersedes: ");
+        body.push_str(&supersedes.join(", "));
     }
 
     let at = messages

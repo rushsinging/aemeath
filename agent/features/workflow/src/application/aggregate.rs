@@ -38,6 +38,8 @@ pub struct WorkflowAggregate {
     node_attempts: HashMap<String, u32>,
     /// 每个节点的 agent 结论草稿（D4：单条当前有效值，重派即替换）。
     node_drafts: HashMap<String, String>,
+    selected_node_id: Option<NodeId>,
+    node_context: HashMap<String, crate::domain::snapshot::NodeContextState>,
     status: WorkflowStatus,
     active_mode: Option<ActiveMode>,
     pending_mode: Option<ActiveMode>,
@@ -91,6 +93,8 @@ impl WorkflowAggregate {
             edges: spec.edges,
             node_attempts,
             node_drafts: HashMap::new(),
+            selected_node_id: None,
+            node_context: HashMap::new(),
             node_states,
             node_conclusions: HashMap::new(),
             node_evidence: HashMap::new(),
@@ -109,6 +113,82 @@ impl WorkflowAggregate {
     /// `root`）映射为确定性 UUIDv7，保证同一输入恒等。
     fn key(node_id: &str) -> String {
         crate::domain::NodeId::new(node_id).to_string()
+    }
+
+    /// 唯一 Active work 自动选；多个 work 只能使用 main 显式 serve 的选择。
+    pub fn serving_work_node(&self) -> Option<&NodeDefinition> {
+        if self.status != WorkflowStatus::Active || self.active_mode != Some(ActiveMode::Executing)
+        {
+            return None;
+        }
+        let active = |node: &&NodeDefinition| {
+            node.kind == crate::domain::NodeKind::Work
+                && self.node_status(node.node_id.as_str()) == Some(NodeStatus::Active)
+        };
+        let nodes: Vec<_> = self.nodes.iter().filter(active).collect();
+        match nodes.as_slice() {
+            [only] => Some(*only),
+            _ => self
+                .selected_node_id
+                .as_ref()
+                .and_then(|selected| nodes.into_iter().find(|node| &node.node_id == selected)),
+        }
+    }
+
+    pub fn select_serving_node(&mut self, node_id: &str) -> Result<(), WorkflowToolError> {
+        let node_id = NodeId::new(node_id);
+        if self.status != WorkflowStatus::Active
+            || self.active_mode != Some(ActiveMode::Executing)
+            || !self.nodes.iter().any(|node| {
+                node.node_id == node_id
+                    && node.kind == crate::domain::NodeKind::Work
+                    && self.node_status(node_id.as_str()) == Some(NodeStatus::Active)
+            })
+        {
+            return Err(WorkflowToolError::NodeNotActive {
+                node_id: node_id.to_string(),
+            });
+        }
+        self.selected_node_id = Some(node_id);
+        Ok(())
+    }
+
+    pub(crate) fn node_context(&self, node_id: &str) -> crate::domain::snapshot::NodeContextState {
+        self.node_context.get(node_id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn bind_main_step(&mut self, node_id: &str, step_id: &str) {
+        let state = self.node_context.entry(node_id.to_owned()).or_default();
+        if !state
+            .main_step_ids
+            .iter()
+            .any(|existing| existing == step_id)
+        {
+            state.main_step_ids.push(step_id.to_owned());
+        }
+    }
+
+    pub(crate) fn validate_supersedes(
+        &self,
+        node_id: &str,
+        supersedes: &[NodeId],
+    ) -> Result<(), WorkflowToolError> {
+        if supersedes.iter().any(|previous| {
+            previous.as_str() == node_id
+                || self.node_status(previous.as_str()) != Some(NodeStatus::Completed)
+        }) {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "supersedes 只允许引用同图已完成的旧节点".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_supersedes(&mut self, node_id: &str, supersedes: Vec<NodeId>) {
+        self.node_context
+            .entry(node_id.to_owned())
+            .or_default()
+            .supersedes = supersedes;
     }
 
     pub fn status(&self) -> WorkflowStatus {
@@ -353,7 +433,8 @@ impl WorkflowAggregate {
             .adopt_conclusion(node_id, Some(conclusion))
             .unwrap_or_default();
         match action {
-            crate::domain::tool_data::NodeAction::Redispatch => {
+            crate::domain::tool_data::NodeAction::Serve
+            | crate::domain::tool_data::NodeAction::Redispatch => {
                 Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                     subject: "redispatch is handled as an attempt transition, not node completion"
                         .to_owned(),
@@ -387,6 +468,17 @@ impl WorkflowAggregate {
                     });
                 }
                 // 状态迁移 + 记录。
+                let next_seq = self
+                    .node_context
+                    .values()
+                    .map(|state| state.completion_seq)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                self.node_context
+                    .entry(node_id.to_owned())
+                    .or_default()
+                    .completion_seq = next_seq;
                 self.node_states
                     .insert(node_id.to_owned(), NodeStatus::Completed);
                 self.node_conclusions.insert(node_id.to_owned(), conclusion);
@@ -856,6 +948,8 @@ impl WorkflowAggregate {
             name: self.name.clone(),
             objective: self.objective.clone(),
             root_node_id: self.root_node_id.clone(),
+            selected_node_id: self.selected_node_id.clone(),
+            node_context: self.node_context.clone(),
             nodes: self.nodes.clone(),
             edges: self.edges.clone(),
             node_entries,
@@ -915,6 +1009,8 @@ impl WorkflowAggregate {
             node_exits,
             node_attempts,
             node_drafts,
+            selected_node_id: snapshot.selected_node_id,
+            node_context: snapshot.node_context,
             status: snapshot.status,
             active_mode: snapshot.active_mode,
             pending_mode: snapshot.pending_mode,
@@ -932,6 +1028,33 @@ impl WorkflowAggregate {
     ///
     /// 权限：草稿由 Runtime 在 agent 完成时写入；Completed 仍必须由 main
     /// 显式提交（§6.3）。
+    /// 捕获的派发归属在开始与结束都校验，禁止晚到结果写入已关闭/重派节点。
+    pub(crate) fn check_dispatch_binding(
+        &self,
+        binding: &crate::ports::ServingNodeHint,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        if self.status != WorkflowStatus::Active
+            || self.active_mode != Some(ActiveMode::Executing)
+            || self.node_status(binding.node_id.as_str()) != Some(NodeStatus::Active)
+            || self.node_attempt(binding.node_id.as_str()) != binding.attempt
+        {
+            return Err(crate::ports::PersistenceError::Corrupt(format!(
+                "orphan/abandoned Agent result: {}/{} attempt {}",
+                binding.workflow_id, binding.node_id, binding.attempt
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge_draft_evidence(&mut self, node_id: &str, evidence: &[EvidenceRef]) {
+        let stored = self.node_evidence.entry(node_id.to_owned()).or_default();
+        for item in evidence {
+            if !stored.contains(item) {
+                stored.push(item.clone());
+            }
+        }
+    }
+
     pub fn set_node_draft(&mut self, node_id: &str, draft: impl Into<String>) {
         self.node_drafts.insert(node_id.to_owned(), draft.into());
     }

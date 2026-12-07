@@ -90,7 +90,6 @@ impl RunStep {
             })
     }
 
-    #[cfg(test)]
     pub fn id(&self) -> &RunStepId {
         &self.id
     }

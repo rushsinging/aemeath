@@ -92,6 +92,7 @@ async fn completing_node_writes_attempt_closed_with_conclusion() {
             conclusion: "shipped".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("complete");
@@ -196,6 +197,7 @@ async fn serving_node_is_none_when_not_executing() {
             conclusion: "done".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("complete");
@@ -226,6 +228,7 @@ async fn draft_is_adopted_when_main_submits_without_conclusion() {
             conclusion: String::new(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("complete");
@@ -339,6 +342,7 @@ async fn activating_node_opens_new_attempt_with_segment() {
             conclusion: "done".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("complete");

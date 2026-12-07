@@ -263,6 +263,7 @@ fn workflow_tool_schemas_exposed() {
         "conclusion",
         "evidence_refs",
         "successors",
+        "supersedes",
     ] {
         assert!(
             node_schema["properties"].get(field).is_some(),
@@ -477,6 +478,64 @@ async fn workflow_update_node_maps_full_command() {
     assert_eq!(data.node_status, "completed");
     assert_eq!(data.activated_node_ids, vec![nid("done").to_string()]);
     assert!(data.stopped_node_ids.is_empty());
+}
+
+/// 显式 supersedes 必须映射成 typed NodeId 并到达 backend。
+#[tokio::test]
+async fn workflow_update_node_maps_supersedes_to_backend() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowNodeUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "node_id": "root",
+                "action": "complete",
+                "conclusion": "merged summary",
+                "successors": [{ "node_id": "done", "description": "finish now" }],
+                "supersedes": ["archived_summary"]
+            }),
+            &context(),
+        )
+        .await;
+    assert!(
+        !result.is_error,
+        "node_update must succeed: {}",
+        result.text
+    );
+    let command = backend
+        .node_command
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("command recorded");
+    assert_eq!(command.supersedes, vec![nid("archived_summary")]);
+}
+
+/// supersedes 省略时映射为空集合，不伪造引用。
+#[tokio::test]
+async fn workflow_update_node_defaults_empty_supersedes() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowNodeUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "node_id": "root",
+                "action": "complete",
+                "conclusion": "no supersede",
+                "successors": []
+            }),
+            &context(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    let command = backend.node_command.lock().unwrap();
+    assert!(command.as_ref().unwrap().supersedes.is_empty());
 }
 
 /// wnd_ 手误必须原样拒绝，不能静默映射成 UUID 后伪装成 invalid successor。

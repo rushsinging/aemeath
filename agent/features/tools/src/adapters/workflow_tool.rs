@@ -750,6 +750,7 @@ impl TypedTool for WorkflowNodeUpdateTool {
                     .iter()
                     .map(|successor| &successor.node_id),
             )
+            .chain(parsed.supersedes.as_deref().unwrap_or_default().iter())
             .filter(|raw| raw.starts_with("wnd_"))
             .find(|raw| workflow::NodeId::parse(raw).is_err());
         if let Some(raw) = malformed {
@@ -769,6 +770,9 @@ impl TypedTool for WorkflowNodeUpdateTool {
                     }
                 }
             }
+            crate::domain::types::workflow::WorkflowNodeActionInput::Serve => {
+                workflow::NodeAction::Serve
+            }
             crate::domain::types::workflow::WorkflowNodeActionInput::Redispatch => {
                 workflow::NodeAction::Redispatch
             }
@@ -783,14 +787,62 @@ impl TypedTool for WorkflowNodeUpdateTool {
             conclusion: parsed.conclusion,
             evidence_refs: mapping::evidence_refs_from_input(&parsed.evidence_refs),
             successors: mapping::successors_from_input(&parsed.successors),
+            supersedes: parsed
+                .supersedes
+                .unwrap_or_default()
+                .iter()
+                .map(workflow::NodeId::new)
+                .collect(),
         };
         match self.backend.node_update(command).await {
             Ok(data) => {
-                let text = format!(
-                    "workflow_update_node: {} is {}",
+                let mut text = format!(
+                    "workflow_update_node: {} is {}\nactivated: {}",
                     data.node_id,
-                    mapping::node_status_label(data.node_status)
+                    mapping::node_status_label(data.node_status),
+                    data.activated_node_ids
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
+                if let Ok(detail) = self
+                    .backend
+                    .query(workflow::QueryWorkflowQuery {
+                        workflow_id: data.workflow_id.clone(),
+                        include_facts: false,
+                    })
+                    .await
+                {
+                    let active_work: Vec<_> = detail
+                        .nodes
+                        .iter()
+                        .filter(|node| {
+                            node.kind == workflow::NodeKind::Work
+                                && node.status == workflow::NodeStatus::Active
+                        })
+                        .map(|node| node.node_id.to_string())
+                        .collect();
+                    let direct: Vec<_> = detail
+                        .edges
+                        .iter()
+                        .filter(|edge| {
+                            edge.from_node_id == data.node_id
+                                || data.activated_node_ids.contains(&edge.from_node_id)
+                        })
+                        .map(|edge| format!("{}→{}", edge.from_node_id, edge.to_node_id))
+                        .collect();
+                    text.push_str(&format!(
+                        "\nactive work: {}\ndirect successors: {}\n{}",
+                        active_work.join(", "),
+                        direct.join(", "),
+                        if active_work.len() > 1 {
+                            "多个 Active work：先 action=serve 选择节点，再派发 Agent"
+                        } else {
+                            "新建节点与激活节点使用以上真实 id；无 work 时不得派发 Agent"
+                        }
+                    ));
+                }
                 TypedToolResult::success(text, mapping::node_update_result(data))
             }
             Err(error) => business_error(&error),

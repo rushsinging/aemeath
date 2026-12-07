@@ -260,6 +260,27 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             });
         }
         let node_id = command.node_id.clone();
+        if command.action == crate::domain::tool_data::NodeAction::Serve {
+            if !command.successors.is_empty() || !command.conclusion.trim().is_empty() {
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: "serve 只选择服务节点，结论和后继必须为空".to_owned(),
+                });
+            }
+            aggregate.select_serving_node(node_id.as_str())?;
+            let snapshot = aggregate.to_snapshot();
+            drop(aggregate);
+            self.store.persist_snapshot(&snapshot);
+            return Ok(NodeUpdateResultData {
+                workflow_id: command.workflow_id,
+                node_id,
+                node_status: NodeStatus::Active,
+                activated_node_ids: Vec::new(),
+                stopped_node_ids: Vec::new(),
+                status: crate::domain::WorkflowStatus::Active,
+                active_mode: Some(crate::domain::ActiveMode::Executing),
+                replan_boundary: None,
+            });
+        }
         if command.action == crate::domain::tool_data::NodeAction::Redispatch {
             if !command.successors.is_empty() || !command.conclusion.trim().is_empty() {
                 return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
@@ -346,6 +367,16 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 });
             }
         }
+        aggregate.validate_supersedes(node_id.as_str(), &command.supersedes)?;
+        let mut command = command;
+        for evidence in aggregate
+            .node_evidence(node_id.as_str())
+            .unwrap_or_default()
+        {
+            if !command.evidence_refs.contains(&evidence) {
+                command.evidence_refs.push(evidence);
+            }
+        }
         let outcome = aggregate.advance_node(
             node_id.as_str(),
             command.action,
@@ -353,6 +384,9 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             command.evidence_refs.clone(),
             successors,
         )?;
+        if outcome.node_status == NodeStatus::Completed {
+            aggregate.record_supersedes(node_id.as_str(), command.supersedes);
+        }
         // D2 简单出口：最小图且未分裂时，完成 plan 节点即原子完成整个 Workflow。
         // 一次领域提交内完成，不要求第二次显式 complete。
         if workflow_completion && outcome.node_status == NodeStatus::Completed {

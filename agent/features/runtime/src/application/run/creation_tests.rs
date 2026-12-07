@@ -42,12 +42,8 @@ fn p6_9_5_parent_facts_are_separate_from_live_bindings() {
         .and_then(|tail| tail.split("impl ParentRunFacts").next())
         .expect("ParentRunFacts definition");
 
-    for forbidden in [
-        "RuntimeContext",
-        "RuntimeWorkspaceAccess",
-        "Arc<",
-        "Option<",
-    ] {
+    // Optional typed facts are pure values; reject capabilities rather than Option itself.
+    for forbidden in ["RuntimeContext", "RuntimeWorkspaceAccess", "Arc<", "dyn "] {
         assert!(
             !facts.contains(forbidden),
             "ParentRunFacts contains live binding: {forbidden}"

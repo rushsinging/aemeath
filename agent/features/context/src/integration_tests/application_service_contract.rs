@@ -5,6 +5,7 @@ use share::ids::{RunStepId, SessionId};
 use std::sync::Arc;
 
 use crate::tool_receipt::ToolCallReceiptData;
+use crate::AcceptedInputRecord;
 use crate::CommittedMemoryRetrieveAdapter;
 use crate::ContextApplicationService;
 use crate::{CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory};
@@ -862,6 +863,7 @@ async fn build_window_places_workflow_summaries_before_history() {
                 attempt: 1,
                 conclusion: "shipped".to_owned(),
                 evidence_ptrs: vec!["ses_1/run_1/stp_1#0".to_owned()],
+                ..Default::default()
             }]
         })));
     let window = service.build_window(&request()).await.expect("window");
@@ -908,6 +910,7 @@ async fn build_window_merges_oldest_summaries_without_llm() {
         attempt: 1,
         conclusion: format!("c{index}"),
         evidence_ptrs: Vec::new(),
+        ..Default::default()
     };
     let service =
         service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(move || {
@@ -938,5 +941,102 @@ async fn build_window_merges_oldest_summaries_without_llm() {
             .count(),
         4,
         "kinds: {reminder_kinds:?}"
+    );
+}
+
+/// #2160 D5：summary 列出已完成 step 时，窗口退休其过程，但保留用户输入与当前段。
+#[tokio::test]
+async fn build_window_retires_completed_steps_listed_in_summaries() {
+    use crate::domain::compact::node_summary::NodeSummaryData;
+
+    let accepted_at = |text: &str, fingerprint: &str| {
+        AcceptedInputRecord::new(vec![Message::user(text)], fingerprint, 1)
+    };
+    let old_step = CommittedRunStep {
+        step_id: "old-step".to_owned(),
+        accepted_input: Some(accepted_at("old request", "fp-old")),
+        outcome: Some(FinalizedOutcomeRecord {
+            fingerprint: "fp-old".into(),
+            finalize_cause: FinalizeCause::Completed,
+            duration_ms: None,
+            messages: CommittedStepMessages::from(vec![Message {
+                role: share::message::Role::Assistant,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "old-call".into(),
+                    content: serde_json::json!({"typed": "obsolete output"}),
+                    is_error: false,
+                    text: Some("obsolete output".into()),
+                }],
+                metadata: None,
+            }]),
+            receipts: Vec::new(),
+            api_input_tokens: None,
+            committed_revision: 2,
+        }),
+        tool_receipts: Vec::new(),
+    };
+    let current_step = CommittedRunStep::accepted_only(
+        "current-step",
+        accepted_at("current request", "fp-current"),
+    );
+    let history = SessionHistory::from_slices(vec![
+        CommittedRunSlice::new(RunId::new("old-run").as_ref(), vec![old_step]),
+        CommittedRunSlice::new(RunId::new("run").as_ref(), vec![current_step]),
+    ]);
+    let canonical_before = serde_json::to_vec(&history).unwrap();
+    let canonical_snapshot = history.clone();
+    let mut session = simple_fake_session();
+    session.structured_history = Some(history);
+
+    let service = service_with_session(session).with_workflow_summaries(Arc::new(
+        crate::WorkflowSummaryFn::new(|| {
+            vec![NodeSummaryData {
+                workflow_id: "wfl_1".to_owned(),
+                node_id: "wnd_done".to_owned(),
+                attempt: 1,
+                conclusion: "node finished".to_owned(),
+                evidence_ptrs: Vec::new(),
+                retired_step_ids: vec!["old-step".to_owned()],
+                ..Default::default()
+            }]
+        }),
+    ));
+    let window = service.build_window(&request()).await.expect("window");
+
+    let all_text: Vec<String> = window
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.clone()),
+            ContentBlock::ToolResult { text, .. } => text.clone(),
+            ContentBlock::Reminder { body, .. } => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        all_text.iter().any(|text| text.contains("node finished")),
+        "{all_text:?}"
+    );
+    assert!(
+        all_text.iter().any(|text| text == "old request"),
+        "accepted user input must survive retirement: {all_text:?}"
+    );
+    assert!(
+        all_text.iter().any(|text| text == "current request"),
+        "current user input must survive retirement: {all_text:?}"
+    );
+    assert!(
+        all_text.iter().any(|text| text == "pending"),
+        "pending current message must survive: {all_text:?}"
+    );
+    assert!(
+        !all_text.iter().any(|text| text.contains("obsolete output")),
+        "retired step outcome must leave the window: {all_text:?}"
+    );
+    // 退休只影响窗口视图，不改 canonical 结构化历史。
+    assert_eq!(
+        canonical_before,
+        serde_json::to_vec(&canonical_snapshot).unwrap()
     );
 }

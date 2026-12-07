@@ -101,6 +101,13 @@ fn empty_candidates_hint_points_to_create() {
     assert!(reason.contains("workflow_create"), "{reason}");
 }
 
+#[test]
+fn missing_work_node_blocks_unattributed_agent() {
+    let reason = evaluate_agent_dispatch(None).expect("no node must fail closed");
+    assert!(reason.contains("serve"), "{reason}");
+    assert!(reason.contains("Confirm"), "{reason}");
+}
+
 /// plan 只能规划，业务调研也必须先创建 research/work 节点。
 #[test]
 fn planner_agent_dispatch_is_rejected() {

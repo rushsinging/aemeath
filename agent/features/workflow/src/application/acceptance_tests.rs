@@ -177,6 +177,7 @@ async fn c1_single_node_fail_without_parallel_branches() {
                 kind: EvidenceKind::ToolResult,
             }],
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("fail");
@@ -222,6 +223,7 @@ async fn d1_node_update_rejected_in_replanning() {
             conclusion: "boom".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("fail");
@@ -235,6 +237,7 @@ async fn d1_node_update_rejected_in_replanning() {
             conclusion: "should not apply".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect_err("node_update must be rejected in Replanning");
@@ -313,6 +316,7 @@ async fn e7_missing_summary_rejected() {
             conclusion: "broken".to_owned(),
             evidence_refs: Vec::new(),
             successors: Vec::new(),
+            supersedes: Vec::new(),
         })
         .await
         .expect("enter replanning");
@@ -507,6 +511,7 @@ async fn f6_evidence_returns_refs_only() {
                 kind: EvidenceKind::BackgroundTask,
             }],
             successors: vec![decision("done")],
+            supersedes: Vec::new(),
         })
         .await
         .expect("complete");
@@ -549,6 +554,7 @@ async fn f7_structurally_valid_reference_accepted() {
                 kind: EvidenceKind::SubAgentOutput,
             }],
             successors: vec![decision("done")],
+            supersedes: Vec::new(),
         })
         .await
         .expect("structurally valid evidence must be accepted");

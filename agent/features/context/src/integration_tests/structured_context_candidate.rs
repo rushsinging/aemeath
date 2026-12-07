@@ -1,5 +1,6 @@
 use crate::domain::session::CommittedStepMessages;
 use share::ids::SessionId;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use share::message::{ContentBlock, Message};
@@ -976,4 +977,157 @@ fn unchanged_steps_keep_shared_message_backing() {
         candidate_run(&candidate, "run-old").unwrap().steps()[0].outcome_messages();
 
     assert!(Arc::ptr_eq(&source_backing, &candidate_backing));
+}
+
+// ── 已完成节点退休（#2160 D5）────────────────────────────────────────
+
+fn tool_result_text(candidate: &ContextReadCandidate, tool_use_id: &str) -> Option<String> {
+    candidate
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id: candidate_id,
+                text,
+                ..
+            } if candidate_id == tool_use_id => text.clone(),
+            _ => None,
+        })
+}
+
+fn all_text(candidate: &ContextReadCandidate) -> Vec<String> {
+    candidate
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.clone()),
+            ContentBlock::ToolResult { text, .. } => text.clone(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn without_finalized_steps_retires_outcome_but_keeps_accepted_user_input() {
+    let retired_step = ContextReadStep::new(
+        "step-old",
+        Some(CommittedStepMessages::from(vec![Message::user(
+            "old request",
+        )])),
+        Some(CommittedStepMessages::from(vec![tool_message(
+            "old-call",
+            "Read",
+            serde_json::json!({"file_path": "/repo/old.rs"}),
+            "obsolete output",
+        )])),
+        Vec::new(),
+        true,
+    );
+    let kept_step = ContextReadStep::new(
+        "step-kept",
+        None,
+        Some(CommittedStepMessages::from(vec![tool_message(
+            "kept-call",
+            "Read",
+            serde_json::json!({"file_path": "/repo/kept.rs"}),
+            "kept output",
+        )])),
+        Vec::new(),
+        true,
+    );
+    let current_step = ContextReadStep::new(
+        "step-current",
+        Some(CommittedStepMessages::from(vec![Message::user(
+            "current request",
+        )])),
+        Some(CommittedStepMessages::from(vec![tool_message(
+            "current-call",
+            "Read",
+            serde_json::json!({"file_path": "/repo/current.rs"}),
+            "current output",
+        )])),
+        Vec::new(),
+        false,
+    );
+    let candidate = ContextReadCandidate::from_steps(
+        vec![context_read_run(
+            "run-active",
+            vec![retired_step, kept_step, current_step],
+        )],
+        "run-active",
+        ProtectedRunPolicy::latest_complete_runs(3),
+    );
+    // 当前 run 受保护，但显式退休不受保护位阻挡。
+    assert!(candidate_run(&candidate, "run-active")
+        .unwrap()
+        .is_protected());
+
+    let retired = HashSet::from(["step-old".to_owned()]);
+    let filtered = candidate.without_finalized_steps(&retired);
+
+    assert!(tool_result_text(&filtered, "old-call").is_none());
+    let texts = all_text(&filtered);
+    assert!(texts.iter().any(|text| text == "old request"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "current request"),
+        "{texts:?}"
+    );
+    assert_eq!(
+        tool_result_text(&filtered, "kept-call").as_deref(),
+        Some("kept output")
+    );
+    assert_eq!(
+        tool_result_text(&filtered, "current-call").as_deref(),
+        Some("current output")
+    );
+    // 退休 step 的 tool pair 一并移除，不产生单边调用。
+    let tool_uses: Vec<String> = filtered
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !tool_uses.iter().any(|id| id == "old-call"),
+        "{tool_uses:?}"
+    );
+    assert!(
+        tool_uses.iter().any(|id| id == "current-call"),
+        "{tool_uses:?}"
+    );
+}
+
+#[test]
+fn without_finalized_steps_leaves_unfinalized_step_intact() {
+    let current = ContextReadStep::new(
+        "step-current",
+        Some(CommittedStepMessages::from(vec![Message::user(
+            "current request",
+        )])),
+        Some(CommittedStepMessages::from(vec![tool_message(
+            "current-call",
+            "Read",
+            serde_json::json!({"file_path": "/repo/current.rs"}),
+            "current output",
+        )])),
+        Vec::new(),
+        false,
+    );
+    let candidate = ContextReadCandidate::from_steps(
+        vec![context_read_run("run-active", vec![current])],
+        "run-active",
+        ProtectedRunPolicy::latest_complete_runs(0),
+    );
+
+    let filtered = candidate.without_finalized_steps(&HashSet::from(["step-current".to_owned()]));
+
+    assert_eq!(
+        tool_result_text(&filtered, "current-call").as_deref(),
+        Some("current output")
+    );
 }
