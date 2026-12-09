@@ -3048,3 +3048,10 @@ fn compact_invoke_request_carries_binding_model() {
     assert_eq!(request.max_output_tokens, 1024);
     assert_eq!(request.reasoning, share::reasoning::ReasoningLevel::Off);
 }
+
+#[test]
+fn compact_prompt_forbids_historical_snapshots() {
+    assert!(COMPACT_PROMPT.contains("Emit at most one fact per entity+key+dimension"));
+    assert!(COMPACT_PROMPT.contains("Conflicting historical statuses must be collapsed"));
+    assert!(COMPACT_PROMPT.contains("mergeable/mergeStateStatus"));
+}
