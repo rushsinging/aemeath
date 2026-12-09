@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 use crate::application::constants::{DEFAULT_MAX_ATTEMPTS, INITIAL_BACKOFF, MAX_BACKOFF};
 use crate::application::context::coordination::ContextCoordinator;
 use crate::application::loop_engine::chat::{
-    ChatEventSinkHandle, InvocationEventReducer, InvocationResponse,
+    thinking_observability::thinking_replay_stats, ChatEventSinkHandle, InvocationEventReducer,
+    InvocationResponse,
 };
 use crate::application::loop_engine::llm_strategy::{
     build_step_token_usage, extract_invocation_context,
@@ -271,13 +272,19 @@ async fn invoke_model_impl(
             request.static_prefix_len = static_prefix_len;
             request.tools = tools;
             request.cancellation = stream_cancel.clone();
+            let replay = thinking_replay_stats(request.messages.as_ref());
             log::debug!(
                 target: crate::LOG_TARGET,
-                "provider_invocation_request_ready model={} messages={} system_len={} tool_schemas={}",
+                "provider_invocation_request_ready model={} messages={} system_len={} tool_schemas={} \
+                 thinking_blocks={} thinking_chars={} text_chars={} thinking_share_pm={}",
                 request.model,
                 request.messages.len(),
                 request.system.len(),
                 request.tools.len(),
+                replay.blocks,
+                replay.thinking_chars,
+                replay.text_chars,
+                replay.share_pm(),
             );
             // 取消真相源单通道（#2146）：request.cancellation = stream_cancel。
             let stream = provider

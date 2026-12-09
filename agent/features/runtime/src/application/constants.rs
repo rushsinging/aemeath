@@ -100,3 +100,9 @@ pub(crate) const MAX_STUCK_REMINDERS_PER_RUN: usize = 3;
 /// 记忆召回：相关性阈值门——top1 评分概率低于此值时本 turn 不注入
 ///（防噪音稀释上下文）。
 pub(crate) const MEMORY_RECALL_THRESHOLD: f64 = 0.5;
+
+/// #2214：thinking 模板观测统计的祈使词。
+pub(crate) const THINKING_IMPERATIVE_WORDS: [&str; 2] = ["执行", "继续"];
+
+/// #2214：thinking 模板观测跨 delta 匹配的滑动窗口字符数。
+pub(crate) const THINKING_PATTERN_TAIL_CHARS: usize = 16;
