@@ -1,6 +1,7 @@
 use crate::application::loop_engine::chat::events::{
     ChatEventSink, RuntimeRunContext, RuntimeStreamEvent,
 };
+use crate::application::loop_engine::chat::thinking_observability::ThinkingPatternCounter;
 use crate::application::tool::coordination::identity::ToolIdentityRegistry;
 use crate::ports::TokenUsageData;
 use provider::{ProviderContentData, ProviderResponseChunk, ResponseStopReason};
@@ -378,6 +379,8 @@ struct RuntimeEventProjector<S: ChatEventSink> {
     pub tool_identity: ToolIdentityRegistry,
     pub context: RuntimeRunContext,
     progress: Arc<Mutex<StreamProgressState>>,
+    /// #2214：本步 thinking 的模板命中观测，仅在块结束时输出日志并清零。
+    thinking_pattern: ThinkingPatternCounter,
     /// #1494：边流边执行句柄；`Some` 时流中 `ToolCallCompleted` 立即触发执行。
     streaming_tool: Option<
         Arc<dyn crate::application::loop_engine::chat::streaming_tool::StreamingToolSubmitPort>,
@@ -406,6 +409,7 @@ impl<S: ChatEventSink> RuntimeEventProjector<S> {
             tool_identity,
             context,
             progress: Arc::new(Mutex::new(StreamProgressState::default())),
+            thinking_pattern: ThinkingPatternCounter::default(),
             streaming_tool: None,
         }
     }
@@ -449,15 +453,29 @@ impl<S: ChatEventSink> RuntimeEventProjector<S> {
     }
 
     pub fn complete_active_streaming_block(&mut self) {
-        let had_active = {
+        let active = {
             let mut progress = self.progress.lock().unwrap();
-            progress.active_streaming_block.take().is_some()
+            progress.active_streaming_block.take()
         };
-        if had_active {
+        if active.is_some() {
             self.sink.try_send_event(RuntimeStreamEvent::BlockComplete {
                 context: self.context.clone(),
                 text: String::new(),
             });
+        }
+        if active == Some(StreamingBlockKind::Thinking) {
+            let snapshot = self.thinking_pattern.take();
+            if snapshot.chars > 0 {
+                log::info!(
+                    target: crate::LOG_TARGET,
+                    "thinking_observability chat_id={} run_id={} chars={} imperative_hits={} synthetic_counter_hits={}",
+                    self.context.chat_id,
+                    self.context.run_id,
+                    snapshot.chars,
+                    snapshot.imperative_hits,
+                    snapshot.synthetic_counter_hits,
+                );
+            }
         }
     }
     fn on_text(&mut self, text: &str) {
@@ -510,6 +528,7 @@ impl<S: ChatEventSink> RuntimeEventProjector<S> {
             });
     }
     fn on_thinking(&mut self, text: &str) {
+        self.thinking_pattern.observe(text);
         self.mark_visible_event("thinking", || format!("bytes={}", text.len()));
         self.begin_streaming_block(StreamingBlockKind::Thinking);
         self.sink.try_send_event(RuntimeStreamEvent::ThinkingDelta {
