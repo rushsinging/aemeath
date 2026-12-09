@@ -35,3 +35,24 @@ pub(crate) const SECTION_HEADINGS: [&str; 10] = [
 /// 可选分区：旧 summary（尚无该分区）允许缺失，缺失按空处理；
 /// 出现时仍参与顺序校验。当前仅 `Committed Decisions`。
 pub(crate) const OPTIONAL_SECTION_INDICES: [usize; 1] = [7];
+
+/// #2213：Resume Cursor 与 Current Objective 对齐判断时忽略的高频词。
+pub(crate) const RESUME_ALIGNMENT_STOP_WORDS: [&str; 17] = [
+    "the",
+    "and",
+    "with",
+    "from",
+    "that",
+    "this",
+    "then",
+    "into",
+    "only",
+    "have",
+    "were",
+    "will",
+    "must",
+    "next",
+    "action",
+    "current",
+    "objective",
+];
