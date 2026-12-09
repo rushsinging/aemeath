@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::domain::constants::{
     ENVELOPE_VERSION, KIND_BACKGROUND_PROCESS, KIND_MEMORY_RECALL, KIND_MEMORY_UPDATED,
-    KIND_TASK_PROGRESS, KIND_WORKFLOW_STATE, PRIORITY_ENVIRONMENT, PRIORITY_EVENT,
-    PRIORITY_MEMORY_RECALL, PRIORITY_TASK_STATE, PRIORITY_WORKFLOW_STATE,
+    KIND_STUCK_GUARD, KIND_TASK_PROGRESS, KIND_WORKFLOW_STATE, PRIORITY_ENVIRONMENT,
+    PRIORITY_EVENT, PRIORITY_MEMORY_RECALL, PRIORITY_TASK_STATE, PRIORITY_WORKFLOW_STATE,
 };
 
 /// reminder kind 开放标识：新增 kind 只注册新 source，NEVER 扩展闭合 enum。
@@ -43,6 +43,11 @@ impl ReminderKind {
         Self::new(KIND_WORKFLOW_STATE)
     }
 
+    /// StuckGuard 重复行为提醒。
+    pub fn stuck_guard() -> Self {
+        Self::new(KIND_STUCK_GUARD)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -59,6 +64,11 @@ impl ReminderEventSource {
 
     pub fn background_process() -> Self {
         Self::new(KIND_BACKGROUND_PROCESS)
+    }
+
+    /// StuckGuard 提醒事件源（OnEvent 触发）。
+    pub fn stuck_guard() -> Self {
+        Self::new(KIND_STUCK_GUARD)
     }
 
     pub fn as_str(&self) -> &str {
@@ -720,6 +730,17 @@ pub fn render_invocation_reminder_body(
                 ),
                 (crate::domain::WorkflowStateModeData::Replanning, false) => format!(
                     "Active workflow {workflow_id} in this session is Replanning. Follow the replanning discipline from the system prompt: call workflow_query first, then workflow_replan or workflow_update(fail / cancel / deactivate)."
+                ),
+            }
+        }
+        crate::domain::InvocationReminderData::StuckGuard { reason } => {
+            let reason = escape_reminder_text(reason);
+            match language {
+                "zh" => format!(
+                    "━━ 检测到重复行为（StuckGuard） ━━\n{reason}\n请立即改变策略：不要用相同参数重复调用同一工具；先总结已有结果，再换一种方法（不同参数/工具/查询），或向用户说明卡点并请求澄清。"
+                ),
+                _ => format!(
+                    "━━ Repeated behaviour detected (StuckGuard) ━━\n{reason}\nChange strategy now: do not repeat the same tool call with identical arguments. Summarize what you already have, try a different approach (different arguments/tool/query), or tell the user what is blocking you and ask for clarification."
                 ),
             }
         }

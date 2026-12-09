@@ -71,6 +71,9 @@ pub const KIND_MEMORY_RECALL: &str = "memory_recall";
 pub const KIND_BACKGROUND_PROCESS: &str = "background_process";
 /// Workflow 状态提示（Active 出现 / 进入 Replanning 的一次性提示）。
 pub const KIND_WORKFLOW_STATE: &str = "workflow_state";
+/// StuckGuard 重复行为提醒（工具重复 / 周期循环 / 文本停滞）：事件类，
+/// 把「你已经重复了」这一事实告知模型，由模型自行纠偏。
+pub const KIND_STUCK_GUARD: &str = "stuck_guard";
 
 /// 注入优先级缺省：事件类（后台进程完成、memory 更新）最高。
 pub const PRIORITY_EVENT: i32 = 300;
