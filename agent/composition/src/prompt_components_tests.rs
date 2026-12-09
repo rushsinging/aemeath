@@ -19,8 +19,16 @@ struct HomeFixture {
 impl HomeFixture {
     fn new(name: &str) -> Self {
         let previous = std::env::var("AEMEATH_HOME_DIR").ok();
-        let root = std::env::temp_dir().join(format!("aemeath-prompt-components-{name}"));
-        let _ = std::fs::remove_dir_all(&root);
+        // 目录名必须并发唯一：AEMEATH_HOME_DIR 是进程级变量，composition
+        // 测试并行执行时其它用例会读到本 fixture 的值并把运行状态写进来。
+        let root = std::env::temp_dir().join(format!(
+            "aemeath-prompt-components-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after unix epoch")
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         std::env::set_var("AEMEATH_HOME_DIR", &root);
         Self { root, previous }
@@ -39,7 +47,9 @@ impl Drop for HomeFixture {
             Some(value) => std::env::set_var("AEMEATH_HOME_DIR", value),
             None => std::env::remove_var("AEMEATH_HOME_DIR"),
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        // 不删除 self.root：并行用例可能已把状态路径定在该目录下（例如
+        // 真实装配的后台任务日志路径），删除会让这些路径凭空消失，导致
+        // CI 上稳定失败。目录名唯一，残留交给系统临时目录清理。
     }
 }
 
