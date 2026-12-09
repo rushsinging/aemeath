@@ -532,3 +532,28 @@ fn background_process_item_fields_are_serializable_for_fingerprint() {
         serde_json::from_str(&json).expect("可反序列化");
     assert_eq!(round_trip, data);
 }
+
+#[test]
+fn stuck_guard_reminder_renders_reason_and_strategy_change() {
+    let data = crate::domain::InvocationReminderData::stuck_guard(
+        "repeated tool call detected: BackgroundProcessWatch appeared 3 consecutive steps",
+    );
+    let zh = render_invocation_reminder_body(&data, "zh");
+    assert!(zh.contains("StuckGuard"), "zh 标题：{zh}");
+    assert!(
+        zh.contains("BackgroundProcessWatch"),
+        "原因要原样带出：{zh}"
+    );
+    assert!(
+        zh.contains("不要用相同参数重复调用"),
+        "zh 必须给出纠偏指令：{zh}"
+    );
+
+    let en = render_invocation_reminder_body(&data, "en");
+    assert!(en.contains("StuckGuard"), "en title：{en}");
+    assert!(en.contains("BackgroundProcessWatch"));
+    assert!(
+        en.contains("do not repeat the same tool call"),
+        "en 必须给出纠偏指令：{en}"
+    );
+}

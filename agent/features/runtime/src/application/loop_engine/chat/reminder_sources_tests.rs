@@ -706,3 +706,30 @@ fn workflow_state_source_mode_switch_changes_snapshot() {
         replanning.fact().unwrap().data
     );
 }
+
+#[test]
+fn stuck_guard_fact_is_oneshot_tail_reminder_with_reason() {
+    let fact = stuck_guard_fact("repeated tool call: BackgroundProcessWatch".to_string());
+    assert_eq!(fact.kind.as_str(), "stuck_guard");
+    assert_eq!(
+        fact.lifetime,
+        context::ReminderFactLifetime::OneShot,
+        "检测发生在 Run 中段，必须以 OneShot 立即入队"
+    );
+    assert_eq!(fact.enqueue, context::ReminderEnqueue::Event);
+    assert_eq!(
+        fact.policy.refresh,
+        context::RefreshTrigger::OnEvent(context::ReminderEventSource::stuck_guard())
+    );
+    assert_eq!(
+        fact.policy.placement,
+        context::ReminderPlacement::TailUserMessage
+    );
+    assert!(fact.is_valid(), "事实必须自洽（OneShot 需带非空回滚键）");
+    let data: context::InvocationReminderData =
+        serde_json::from_str(&fact.data).expect("载荷可反序列化");
+    let context::InvocationReminderData::StuckGuard { reason } = data else {
+        panic!("载荷 kind 不匹配");
+    };
+    assert!(reason.contains("BackgroundProcessWatch"));
+}

@@ -93,6 +93,10 @@ pub(crate) const MEMORY_RECALL_BUDGET_TOKENS: usize = 2_500;
 /// 记忆召回：单条内容预览 token 上限。
 pub(crate) const MEMORY_RECALL_PREVIEW_TOKENS: usize = 500;
 
+/// 单个 Run 内 StuckGuard 重复行为提醒的注入上限：提醒要能纠正循环，
+/// 但不能在模型持续重复时把上下文刷成噪音。
+pub(crate) const MAX_STUCK_REMINDERS_PER_RUN: usize = 3;
+
 /// 记忆召回：相关性阈值门——top1 评分概率低于此值时本 turn 不注入
 ///（防噪音稀释上下文）。
 pub(crate) const MEMORY_RECALL_THRESHOLD: f64 = 0.5;

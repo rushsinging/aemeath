@@ -163,10 +163,6 @@ impl RunStartFactReminderSource {
     }
 }
 
-#[cfg(test)]
-#[path = "reminder_sources_tests.rs"]
-mod tests;
-
 /// 后台进程完成通知 source（#252 PR2）：`OnEvent("background_process")` 触发。
 ///
 /// `build` 是 **peek 语义**（只读监督器内未通知终态条目，不标记）——
@@ -437,3 +433,34 @@ impl WorkflowStateReminderSource {
         }
     }
 }
+
+/// StuckGuard 重复行为提醒事实（#2146 数据化接口）。
+///
+/// 触发时机在 Run 中段（检测到重复调用/停滞），因此用 `OneShot` 直接入队：
+/// `OnEvent(stuck_guard)` + `TailUserMessage`，下一条用户消息尾部即可见。
+/// `AllowAll` 模式下工具熔断不拦截执行，这条提醒是模型获知「自己在重复」的唯一通道。
+pub(crate) fn stuck_guard_fact(reason: String) -> context::ReminderFactData {
+    let data = context::InvocationReminderData::stuck_guard(reason);
+    context::ReminderFactData {
+        kind: context::ReminderKind::stuck_guard(),
+        policy: context::ReminderPolicy {
+            refresh: context::RefreshTrigger::OnEvent(context::ReminderEventSource::stuck_guard()),
+            placement: context::ReminderPlacement::TailUserMessage,
+            inject: InjectBehavior {
+                dedup: ReminderDedup::SkipIfUnchanged,
+                priority: ReminderPriority::event(),
+            },
+            compact: CompactBehavior::Drop,
+        },
+        enqueue: context::ReminderEnqueue::Event,
+        lifetime: context::ReminderFactLifetime::OneShot,
+        // OneShot 必须携带回滚键（事实自洽校验）；本事实无外部数据源标记，
+        // 用固定键占位即可——Run 收口回滚只会打到后台完成通知的 supervisor。
+        rollback_keys: vec!["stuck_guard".to_string()],
+        data: serde_json::to_string(&data).expect("reminder 快照序列化不可失败"),
+    }
+}
+
+#[cfg(test)]
+#[path = "reminder_sources_tests.rs"]
+mod tests;
