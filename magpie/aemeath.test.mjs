@@ -7,7 +7,7 @@ const provider = (result) => result["models.providers.Magpie"]
 test("registers aemeath's JSON config, default model path and merge boundary", () => {
   expect(agent).toMatchObject({
     id: "aemeath",
-    name: "aemeath",
+    name: "Aemeath",
     bin: "aemeath",
     config: "~/.agents/aemeath.json",
     model: "models.default",

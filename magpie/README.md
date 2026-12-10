@@ -1,6 +1,6 @@
 # @magpie-community/agent-aemeath
 
-Adds [aemeath](https://github.com/rushsinging/aemeath), the Rust-native terminal coding agent, to magpie's Agents page. Pick a magpie model and this plugin connects aemeath to magpie's OpenAI-compatible gateway.
+Adds [Aemeath](https://github.com/rushsinging/aemeath), the Rust-native terminal coding agent, to magpie's Agents page. Pick a magpie model and this plugin connects aemeath to magpie's OpenAI-compatible gateway.
 
 ## Install
 

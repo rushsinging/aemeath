@@ -3,7 +3,7 @@
 // the OpenAI-compatible Magpie provider and its explicitly listed models.
 export const agent = {
   id: "aemeath",
-  name: "aemeath",
+  name: "Aemeath",
   bin: "aemeath",
   config: "~/.agents/aemeath.json",
   model: "models.default",
