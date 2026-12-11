@@ -334,23 +334,25 @@ Graph 只保存静态 Edge；Edge 不包含由 Kernel 解释的业务条件。LL
 `workflow_update_node` 同时提交结果、证据引用和一个或多个出口决定：
 
 ```text
-SuccessorDecision
-  ├─ node_id      选择既有直接后继时必填；新建后继时省略，由协议层生成 wnd_ id
-  ├─ description  为何进入该后继；新建时同时作为节点 description（必填）
-  └─ kind/role/completion_criteria  仅新建后继使用（work / confirm）
+SuccessorDecision = discriminated union
+  ├─ Select { node_id, reason }
+  └─ Create { node: NodeDefinition, next_node_id, reason }
 ```
 
 规则：
 
-- 既有 `node_id` 必须是**直接后继**，不是「可达后继」；新节点则原子成为当前节点的直接后继，
-  并自动接往唯一 CompleteNode，同时移除被替换的当前节点→CompleteNode 捷径；
-- 即使只有一个后继，也必须由 LLM 显式提交；
-- 任一非 CompleteNode 可选择多个直接后继，从而形成并行 Active Node；
-- CompleteNode 无后继，因此完成时不提交出口决定；
-- `description` 必填，Kernel 只校验结构，不解释其业务语义；
-- 同一提交内重复的 `node_id` 被拒绝；LLM 提交的 `wnd_` 形态非法时直接返回输入错误并提示
-  重新 query，**禁止**沿用语义名兼容映射把错误 id 静默改成 UUID；非直接后继错误列出合法
-  直接后继，避免靠试错恢复。
+- `Select.node_id` 必须是扩展前的静态**直接后继**，不是「可达后继」；`reason` 必填；
+- `Create.node` 只允许 Work / Confirm，真实 `wnd_` id 由协议层生成；禁止创建第二个
+  CompleteNode；`completion_criteria` 必填；
+- `Create.next_node_id` 必须是扩展前已存在节点，同批 create 不能互相引用；扩展后整图过
+  Kernel，失败整次原子拒绝；
+- `successors` 是本次执行的**完整出口集合**：未列出的当前 outgoing edge 本次标记 skipped，
+  不参与激活与 join；静态边与 skipped 事实保留供审计；
+- 多个 successor 表示并行路径；新节点链必须逐节点增量创建；
+- 每个新节点经 `next_node_id` 继承「可达唯一 CompleteNode」不变量：原有节点按归纳假设可达
+  done，因此新节点也必可达 done；禁止回指当前节点或其祖先形成环；
+- 即使只有一个后继，也必须显式提交；同一目标重复提交被拒绝；
+- LLM 提交的 `wnd_` 形态非法时直接返回输入错误并提示重新 query，**禁止**静默映射。
 
 **服务节点与等待确认（#2160）**：
 
@@ -374,12 +376,12 @@ immutable 历史，只标记旧 summary 被新结论取代。窗口按 `completi
 
 多前驱 Node（含 WorkNode、ConfirmNode、CompleteNode）使用隐式 AND-join：
 
-- 目标的全部**有效**直接前驱（静态边中非 Failed / Stopped 的前驱）都 Completed 且出口
-  决定均选择该目标时，**只激活一次**；
-- 部分前驱完成时目标保持 Pending；
-- Failed / Stopped 前驱被**忽略**——既不消耗 join，也不阻塞激活。这样 Replan 后被冻结
-  前驱包围的 rejoin target 仍可由 continuation 节点激活；
-- 有效前驱集为空时不激活。
+- Completed 前驱的出边只有两种终态：显式选择了目标，或该边 skipped；两者都不再等待；
+- Pending / Active 前驱仍可能到达目标，必须等待；
+- Failed / Stopped / Skipped 前驱不消耗 join，也不阻塞激活；
+- Pending 节点的全部入边都已 skipped 时，传播为 Skipped；其下游继续按相同规则传播；
+- 目标的所有活动入边满足后只激活一次；活动入边为空时不激活；
+- 若一次出口集合使唯一 CompleteNode 变为 Skipped，说明图已无活动路径，整次提交原子拒绝。
 
 ### 3.5 Node Role
 
@@ -398,19 +400,20 @@ Confirm / Complete 由 NodeKind 表达，不设置 Confirmer / Completer。Node 
 > `workflow_*` Tool 始终可用。Role 也不发布 capability Profile。
 >
 > Sub-agent Role 是可配置的运行实例类别（`agents.names.<instance>.role`），与 Node Role
-> 保持两套独立概念。Agent schema 不变；派发入口在解析实例后按下表校验，类型不兼容时
-> typed reject 并列出兼容实例：
+> 保持两套独立概念。Node Role 唯一映射一个 Sub-agent Role；同 role 的多个实例只代表
+> 不同模型，不扩展能力语义。Agent schema 不变；派发入口在解析实例后按下表校验：
 >
-> | Node Role | 兼容 Sub-agent role_name |
+> | Node Role | 唯一 Sub-agent role_name |
 > |---|---|
 > | Planner | 无（plan 禁止派发业务 Agent） |
 > | Explorer | `explorer` |
-> | Architect | `architect` / `planner` |
+> | Architect | `planner` |
 > | Implementer | `coder` |
-> | Verifier | `tester` / `reviewer` |
+> | Verifier | `tester` |
 > | Reviewer | `reviewer` |
 >
-> 校验先于任何 workflow attempt / 草稿写入，被拒绝的派发不占当前 attempt。
+> 校验先于任何 workflow attempt / 草稿写入，被拒绝的派发不占当前 attempt。Node Role
+> 不增加 `required_capabilities`；角色策略缺能力属于内部装配错误，不得转成用户问题。
 >
 > 具体普通 Tool 映射与装配契约见 §11 POST-MVP 清单。
 
@@ -688,22 +691,23 @@ LLM 以 `locator` 调用 `workflow_fetch_trace` 取回原文（§5.9）；需要
 
 ### 5.4 `workflow_update`
 
-仅负责 Workflow 聚合生命周期，用单一 `action` 枚举承载五个动作，不拆成多个 Tool。
+仅负责 Workflow 聚合生命周期，用单一 `action` 枚举承载六个动作，不拆成多个 Tool。
 
 ```text
 Input
 ├─ workflow_id: string
-├─ action: activate | deactivate | complete | cancel | fail
+├─ action: activate | deactivate | complete | cancel | fail | revise
 ├─ summary: optional string
-│    complete：必填，交付摘要
-│    fail：必填，失败原因
-│    cancel：必填，取消理由
-│    activate / deactivate：禁止
-└─ evidence_refs: optional [EvidenceRef]
+│    complete / fail / cancel / revise：必填
+├─ objective: optional string          revise 必填
+├─ resolved_revision: optional u64     complete 必填
+├─ superseded_by: optional wfl_ id    cancel 可选
+└─ evidence_refs: optional [EvidenceRef]  revise 必须含 user_message
 
 Output
 ├─ workflow_id
 ├─ status
+├─ objective_revision
 ├─ active_mode
 └─ pending_mode         Inactive 时返回
 ```
@@ -716,11 +720,13 @@ Output
   `pending_mode`；
 - `complete`：只允许 `Active(Executing)`；`Active(Replanning)` 一律返回
   `WorkflowReplanning`；
-  - MVP 完成条件：CompleteNode 已 Completed，且当前有效 DAG 中不存在 Active Node；
-  - MVP 允许 Pending 分支残留，但 `workflow_query` 必须如实显示，不得隐去；
-  - 目标态（见 §11）：要求当前有效 DAG 中不存在 Active 与 Pending Node；
-  - `summary` 必填；
+  - 完成条件：CompleteNode 已 Completed，且当前有效 DAG 中不存在 Active Node；
+  - `summary` 与 `resolved_revision` 必填；revision 必须等于当前目标版本，否则拒绝旧目标收口；
+  - 成功后在 `resolution` 记录 `{ revision, summary }`；
+- `revise`：追加目标修订，要求新 objective、理由和至少一条 `user_message` evidence；原始
+  objective 不覆盖，`objective_revisions` 追加版本并更新当前 objective；
 - `cancel`：`Active(Executing)` / `Active(Replanning)` / `Inactive` → Cancelled；要求理由；
+  被新任务取代时记录 `superseded_by`，禁止用 completed 掩盖目标偏离；
 - `fail`：只允许 `Active(Replanning)` → Failed；要求失败原因；
 - `Completed` / `Cancelled` / `Failed` 不可再次更新（`WorkflowAlreadyTerminal`）。
 
@@ -734,14 +740,15 @@ Output
 Input
 ├─ workflow_id: string
 ├─ node_id: string
-├─ action: complete | redispatch | fail
+├─ action: complete | serve | redispatch | fail
 ├─ completion_scope: node | workflow     缺省 node；workflow 仅 D2 最小图显式收口
-├─ conclusion: string                    complete / fail 必填；redispatch 留空
+├─ conclusion: string                    complete / fail 必填；serve/redispatch 留空
 ├─ evidence_refs: optional [EvidenceRef]
-└─ successors: optional [SuccessorDecision]
-     ├─ node_id: string                  既有直接后继必填；新节点省略并自动生成 wnd_ id
-     ├─ description: string              必填；新节点同时作为节点 description
-     └─ kind/role/completion_criteria    仅新节点使用
+├─ resolved_revision: optional u64       completion_scope=workflow 必填
+└─ successors: required [SuccessorDecision]（node-scope complete）
+     ├─ target.action=select { node_id }
+     └─ target.action=create { node, next_node_id }
+     └─ reason: string                    每个 successor 必填
 
 Output
 ├─ workflow_id, node_id, node_status
@@ -754,11 +761,11 @@ Output
 `successors` 提交规则：
 
 - `action = complete` 且 Node 不是 CompleteNode：必填，≥1；
-- 即使只有一个直接后继，也必须显式提交；
-- 多个后继形成并行 Active Node；
+- 数组是本次执行的完整出口集合；未列出的旧 outgoing edge 标记 skipped；
+- 多个 successor 形成并行 Active Node；同批 create 不能互相引用，链式节点逐个创建；
 - CompleteNode 完成时禁止提交；
-- `action = fail` 或 `redispatch` 时禁止提交；`redispatch` 要求当前有未提交草稿；
-- 同一列表内重复 `node_id` 拒绝。
+- `serve` / `fail` / `redispatch` 禁止提交；`redispatch` 要求当前有未提交草稿；
+- 同一目标重复提交被拒绝；create 的真实 id、next_node_id 与 skipped 事实由回执返回。
 
 其它行为：
 
@@ -827,8 +834,8 @@ EvidenceLocator（全部使用 shared typed id，物理落盘仍为字符串）
 └─ message_index: u32           该 RunStep 成员内的消息序号（canonical 无 message id）
 
 SuccessorDecision
-├─ node_id
-└─ description          必填
+ ├─ Select { node_id, reason }
+ └─ Create { node, next_node_id, reason }
 ```
 
 ### 5.8 Typed business errors
@@ -1118,21 +1125,21 @@ Runtime facts 以引用形式进入 Node 的 `evidence_refs`；Workflow 只校�
 层面保留，但开放一条草稿自动管道（§15.4）：节点 = 单次 agent 派发；agent 完成时 Runtime
 把结论写入服务节点的草稿位（含 Failed / Cancelled 状态，但不自动 fail 节点）；main 显式
 提交节点 Completed 时可采纳或改写草稿为最终 conclusion。plan 节点禁止派发业务 Agent，
-复杂任务必须在 complete 的 successors 中创建 work 后继（省略 node_id、提供 kind/role/
-description，协议层生成真实 wnd_ id）；这是正常增量拆图，不经过 fail/replan。已有未提交
-草稿时再次派发被工具执行入口拒绝；确需重做同一工作必须显式 redispatch，推进 attempt、
-清除旧草稿并保留旧 attempt 轨迹，不触发 Replanning。新工作一律创建新节点。
+复杂任务在 complete 的 successors 中用 `target.action=create` 创建 work/confirm 后继并显式
+指定 `next_node_id`；这是正常增量拆图，不经过 fail/replan。已有未提交草稿时再次派发被
+工具执行入口拒绝；确需重做同一工作必须显式 redispatch，推进 attempt、清除旧草稿并保留
+旧 attempt 轨迹，不触发 Replanning。新工作一律创建新节点。
 
 ## 9. MVP 一致性与并发边界
 
 Workflow MVP 不做版本控制或并发写协调：
 
-- 八个 Tool 不带 `expected_revision`；
-- 不发布 Workflow revision 字段；
-- 不实现 CAS、stale revision conflict、自动合并或 mutation_id；
-- 不定义并发写入仲裁协议；
+- 八个 Tool 不带通用 `expected_revision`，不实现 CAS、stale mutation conflict、自动合并或
+  mutation_id；
+- 目标版本是业务语义例外：`workflow_update(revise)` 追加 `objective_revisions`，complete
+  必须携带与当前版本一致的 `resolved_revision`，防止旧目标 summary 收口新目标；
 - 每次更新针对请求到达时的当前状态顺序校验并提交；
-- 若未来真实并发需求出现，另行设计一致性协议，不在当前类型中预埋字段。
+- 若未来真实并发需求出现，另行设计一致性协议，不在当前类型中预埋通用并发字段。
 
 这不放松业务校验：每个请求仍必须基于提交时的当前状态通过状态机、冻结历史与 DAG 不变量
 校验；不满足时返回对应 typed business error。
@@ -1181,9 +1188,8 @@ Role 级精细裁剪仍为暂缓项，D3 不依赖其实现。
 
 | 编号 | 暂缓内容 |
 |---|---|
-| P1 | 六个 Node Role → `ToolCapability` 精确映射 |
-| P2 | Verifier 的 Bash 能力（是否提供 Execute；只读命令如何用既有输入安全声明表达） |
-| P3 | Workflow Role Profile 发布 / 读取契约 |
+| P1 | Node Role → 普通 `ToolCapability` 的精确映射（Agent 派发角色映射已落地） |
+| P2 | Workflow Role Profile 发布 / 读取契约 |
 | P4 | Catalog 可见性与执行期授权同源（schema 投影与执行复验使用同一 Profile） |
 | P5 | 并行 Active Node 的 Profile 装配（标识、缓存与失效策略） |
 | P6 | 八个 Workflow Tool 的 capability 表达（如何在不做名字特判的前提下不被 Role 裁剪） |

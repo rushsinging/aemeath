@@ -122,6 +122,10 @@ impl InMemoryWorkflowBackend {
             workflow_id: aggregate.workflow_id.clone(),
             name: aggregate.name.clone(),
             objective: aggregate.objective.clone(),
+            objective_revision: aggregate.objective_revision(),
+            objective_revisions: aggregate.objective_revisions().to_vec(),
+            resolution: aggregate.resolution().cloned(),
+            superseded_by: aggregate.superseded_by().map(str::to_owned),
             status: aggregate.status(),
             active_mode: aggregate.active_mode(),
             pending_mode: aggregate.pending_mode(),
@@ -223,11 +227,30 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             LifecycleAction::Deactivate => aggregate.deactivate()?,
             LifecycleAction::Complete => {
                 let summary = command.summary.clone().unwrap_or_default();
-                aggregate.complete(&summary)?
+                let revision = command.resolved_revision.ok_or_else(|| {
+                    WorkflowToolError::CompletionConditionsUnsatisfied {
+                        subject: "complete requires resolved_revision from workflow_query"
+                            .to_owned(),
+                    }
+                })?;
+                aggregate.complete_revision(&summary, revision)?
+            }
+            LifecycleAction::Revise => {
+                let objective = command.objective.clone().unwrap_or_default();
+                let reason = command.summary.clone().unwrap_or_default();
+                aggregate.revise_objective(
+                    &objective,
+                    &reason,
+                    &command.evidence_refs,
+                    &(self.clock)(),
+                )?;
             }
             LifecycleAction::Cancel => {
                 let reason = command.summary.clone().unwrap_or_default();
-                aggregate.cancel(&reason)?
+                aggregate.cancel(&reason)?;
+                if let Some(replacement) = command.superseded_by.as_deref() {
+                    aggregate.mark_superseded_by(replacement);
+                }
             }
             LifecycleAction::Fail => {
                 let reason = command.summary.clone().unwrap_or_default();
@@ -237,6 +260,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let result = LifecycleResultData {
             workflow_id: aggregate.workflow_id.clone(),
             status: aggregate.status(),
+            objective_revision: aggregate.objective_revision(),
             active_mode: aggregate.active_mode(),
             pending_mode: aggregate.pending_mode(),
         };
@@ -320,6 +344,17 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let conclusion = command.conclusion.clone();
         let workflow_completion =
             command.action == crate::domain::tool_data::NodeAction::CompleteWorkflow;
+        let resolved_revision = if workflow_completion {
+            Some(command.resolved_revision.ok_or_else(|| {
+                WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject:
+                        "completion_scope=workflow requires resolved_revision from workflow_query"
+                            .to_owned(),
+                }
+            })?)
+        } else {
+            None
+        };
         if workflow_completion && !aggregate.simple_exit_eligible() {
             return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                 subject: "workflow completion requires a minimal, never-replanned graph; complete the node and use workflow_update instead".to_owned(),
@@ -344,15 +379,11 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 });
             }
         }
-        // 最小图的节点级完成自动选择唯一 done 后继，但不会完成整个 workflow。
-        // 整个 workflow 的完成还要求上面的显式 CompleteWorkflow 动作。
+        // D2 显式 workflow 完成只补最小图的唯一 done 出口；node-scope complete
+        // 必须由调用方提交完整 select/create 出口集合，禁止隐式补边。
         let mut successors = command.successors.clone();
         if successors.is_empty()
-            && matches!(
-                command.action,
-                crate::domain::tool_data::NodeAction::Complete
-                    | crate::domain::tool_data::NodeAction::CompleteWorkflow
-            )
+            && command.action == crate::domain::tool_data::NodeAction::CompleteWorkflow
             && aggregate.simple_exit_eligible()
         {
             if let Some(edge) = aggregate
@@ -360,10 +391,9 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 .iter()
                 .find(|edge| edge.from_node_id == node_id)
             {
-                successors.push(crate::domain::tool_data::SuccessorDecision {
+                successors.push(crate::domain::tool_data::SuccessorDecision::Select {
                     node_id: edge.to_node_id.clone(),
-                    description: "complete workflow".to_owned(),
-                    new_node: None,
+                    reason: "explicit minimal-graph workflow completion".to_owned(),
                 });
             }
         }
@@ -396,7 +426,8 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             } else {
                 conclusion
             };
-            aggregate.complete_via_simple_exit(&summary)?;
+            aggregate
+                .complete_via_simple_exit(&summary, resolved_revision.expect("required above"))?;
         }
         let replan_boundary = if outcome.node_status == NodeStatus::Failed {
             Some(crate::domain::tool_data::ReplanBoundary {

@@ -44,13 +44,14 @@ pub use workflow::{
     WorkflowEvidenceKindInput, WorkflowEvidenceLocatorInput, WorkflowEvidenceRefInput,
     WorkflowFactSummaryResult, WorkflowFetchTraceInput, WorkflowFetchTraceResult,
     WorkflowLifecycleActionInput, WorkflowListInput, WorkflowListResult, WorkflowLocateTraceInput,
-    WorkflowLocateTraceResult, WorkflowNodeActionInput, WorkflowNodeInput, WorkflowNodeKindInput,
-    WorkflowNodeSummaryResult, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult,
-    WorkflowNodeViewResult, WorkflowPendingNodeUpdateInput, WorkflowPendingRewritesInput,
-    WorkflowQueryInput, WorkflowQueryResult, WorkflowRejoinEdgeInput, WorkflowReplanBoundaryInput,
-    WorkflowReplanInput, WorkflowReplanResult, WorkflowRoleInput, WorkflowStatusInput,
-    WorkflowSuccessorInput, WorkflowSummaryResult, WorkflowTraceMessageResult,
-    WorkflowTraceSearchHitResult, WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
+    WorkflowLocateTraceResult, WorkflowNewNodeInput, WorkflowNodeActionInput, WorkflowNodeInput,
+    WorkflowNodeKindInput, WorkflowNodeSummaryResult, WorkflowNodeUpdateInput,
+    WorkflowNodeUpdateResult, WorkflowNodeViewResult, WorkflowPendingNodeUpdateInput,
+    WorkflowPendingRewritesInput, WorkflowQueryInput, WorkflowQueryResult, WorkflowRejoinEdgeInput,
+    WorkflowReplanBoundaryInput, WorkflowReplanInput, WorkflowReplanResult, WorkflowRoleInput,
+    WorkflowStatusInput, WorkflowSuccessorInput, WorkflowSuccessorTargetInput,
+    WorkflowSummaryResult, WorkflowTraceMessageResult, WorkflowTraceSearchHitResult,
+    WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
 };
 
 // Re-exports for ergonomic `use crate::domain::types::XxxResult;`.

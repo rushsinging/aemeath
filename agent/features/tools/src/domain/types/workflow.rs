@@ -64,6 +64,8 @@ pub enum WorkflowLifecycleActionInput {
     Cancel,
     /// 仅 Active(Replanning) 允许；需失败原因。
     Fail,
+    /// 追加由用户答复驱动的目标修订；需 objective、summary 与 user_message evidence。
+    Revise,
 }
 
 /// 节点动作。
@@ -107,21 +109,45 @@ pub struct WorkflowEvidenceRefInput {
 }
 
 /// 节点出口决定。
+///
+/// 意图由 [`WorkflowSuccessorTargetInput`] 的 `action` 显式声明，不再按
+/// `node_id` 是否存在推断；旧格式（顶层 `node_id` / `kind` / `role`）不被接受。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WorkflowSuccessorInput {
-    /// 选择既有节点时填真实 node_id；创建新后继时省略，由协议层生成 `wnd_` id。
-    #[serde(default)]
-    pub node_id: String,
-    /// 为何进入该后继；创建新节点时同时作为节点 description。
-    pub description: String,
-    /// 创建新后继时必填（仅 work / confirm）；选择既有节点时省略。
-    #[serde(default)]
-    pub kind: Option<WorkflowNodeKindInput>,
-    /// 新 work 节点必填；confirm 禁止；选择既有节点时省略。
+    pub target: WorkflowSuccessorTargetInput,
+    /// 为何进入该后继；必填非空。
+    pub reason: String,
+}
+
+/// 出口目标：选择既有直接后继，或创建新节点。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WorkflowSuccessorTargetInput {
+    /// 选择当前节点已有的直接后继。
+    Select {
+        /// 既有直接后继的真实 `wnd_` id（取自 workflow_query，原样复制）。
+        node_id: String,
+    },
+    /// 创建一个新节点，并把它接到 `next_node_id`（同一原子提交）。
+    Create {
+        node: WorkflowNewNodeInput,
+        /// 新节点之后的既有直接后继；必须在本次调用前已存在，且能到达 done。
+        next_node_id: String,
+    },
+}
+
+/// `create` 分支的新节点定义；真实 `wnd_` id 由系统生成。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WorkflowNewNodeInput {
+    /// 仅允许 `work` / `confirm`；done 由系统唯一持有。
+    pub node_kind: WorkflowNodeKindInput,
+    /// `node_kind=work` 必填（六选一）；`confirm` 禁止传。
     #[serde(default)]
     pub role: Option<WorkflowRoleInput>,
-    #[serde(default)]
-    pub completion_criteria: Option<String>,
+    /// 节点要做什么 / 确认什么，必填非空。
+    pub description: String,
+    /// 完成判定标准，必填非空。
+    pub completion_criteria: String,
 }
 
 /// 节点定义。
@@ -248,6 +274,15 @@ pub struct WorkflowUpdateInput {
     pub summary: Option<String>,
     #[serde(default)]
     pub evidence_refs: Option<Vec<WorkflowEvidenceRefInput>>,
+    /// revise 必填：新的当前目标；其他动作禁止。
+    #[serde(default)]
+    pub objective: Option<String>,
+    /// complete 必填：本次收口对应的当前目标 revision（初始 0，从 workflow_query 读取）。
+    #[serde(default)]
+    pub resolved_revision: Option<u64>,
+    /// cancel 可选：新 Workflow 取代本图时填写其 wfl_ id。
+    #[serde(default)]
+    pub superseded_by: Option<String>,
 }
 
 /// `workflow_update_node` 输入。
@@ -269,6 +304,9 @@ pub struct WorkflowNodeUpdateInput {
     /// complete 且非 CompleteNode 时必填、至少一个；fail 与 CompleteNode 完成时禁止。
     #[serde(default)]
     pub successors: Option<Vec<WorkflowSuccessorInput>>,
+    /// completion_scope=workflow 必填：收口对应的当前目标 revision（初始 0，从 workflow_query 读取）。
+    #[serde(default)]
+    pub resolved_revision: Option<u64>,
     /// 本次产出取代的同图已完成旧节点 id；空或省略表示不取代。
     #[serde(default)]
     pub supersedes: Option<Vec<String>>,
@@ -501,6 +539,7 @@ pub struct WorkflowQueryResult {
 pub struct WorkflowUpdateResult {
     pub workflow_id: String,
     pub status: String,
+    pub objective_revision: u64,
     pub active_mode: Option<String>,
     pub pending_mode: Option<String>,
 }

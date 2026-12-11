@@ -84,10 +84,9 @@ fn minimal_spec() -> CreateWorkflowSpec {
 }
 
 fn decision(node_id: &str) -> SuccessorDecision {
-    SuccessorDecision {
+    SuccessorDecision::Select {
         node_id: nid(node_id),
-        description: "go".to_owned(),
-        new_node: None,
+        reason: "go".to_owned(),
     }
 }
 
@@ -178,6 +177,7 @@ async fn c1_single_node_fail_without_parallel_branches() {
             }],
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("fail");
@@ -224,6 +224,7 @@ async fn d1_node_update_rejected_in_replanning() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("fail");
@@ -238,6 +239,7 @@ async fn d1_node_update_rejected_in_replanning() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect_err("node_update must be rejected in Replanning");
@@ -272,6 +274,9 @@ async fn e7_missing_summary_rejected() {
             action: LifecycleAction::Complete,
             summary: None,
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: Some(0),
+            superseded_by: None,
         })
         .await
         .expect_err("complete without summary must be rejected");
@@ -292,6 +297,9 @@ async fn e7_missing_summary_rejected() {
             action: LifecycleAction::Cancel,
             summary: None,
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect_err("cancel without reason must be rejected");
@@ -317,6 +325,7 @@ async fn e7_missing_summary_rejected() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("enter replanning");
@@ -326,6 +335,9 @@ async fn e7_missing_summary_rejected() {
             action: LifecycleAction::Fail,
             summary: None,
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect_err("fail without reason must be rejected");
@@ -370,6 +382,9 @@ async fn seed_deactivated(backend: &InMemoryWorkflowBackend, count: usize) {
                 action: LifecycleAction::Deactivate,
                 summary: None,
                 evidence_refs: Vec::new(),
+                objective: None,
+                resolved_revision: None,
+                superseded_by: None,
             })
             .await
             .expect("deactivate");
@@ -512,6 +527,7 @@ async fn f6_evidence_returns_refs_only() {
             }],
             successors: vec![decision("done")],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete");
@@ -555,6 +571,7 @@ async fn f7_structurally_valid_reference_accepted() {
             }],
             successors: vec![decision("done")],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("structurally valid evidence must be accepted");
@@ -585,6 +602,7 @@ async fn g1_backend_allowed_actions_follow_status() {
             crate::domain::tool_data::AllowedAction::Deactivate,
             crate::domain::tool_data::AllowedAction::Complete,
             crate::domain::tool_data::AllowedAction::Cancel,
+            crate::domain::tool_data::AllowedAction::Revise,
             crate::domain::tool_data::AllowedAction::NodeComplete,
             crate::domain::tool_data::AllowedAction::NodeFail,
         ]
@@ -596,6 +614,9 @@ async fn g1_backend_allowed_actions_follow_status() {
             action: LifecycleAction::Deactivate,
             summary: None,
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect("deactivate");
@@ -605,6 +626,7 @@ async fn g1_backend_allowed_actions_follow_status() {
         vec![
             crate::domain::tool_data::AllowedAction::Activate,
             crate::domain::tool_data::AllowedAction::Cancel,
+            crate::domain::tool_data::AllowedAction::Revise,
         ]
     );
 
@@ -614,6 +636,9 @@ async fn g1_backend_allowed_actions_follow_status() {
             action: LifecycleAction::Cancel,
             summary: Some("user gave up".to_owned()),
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect("cancel");

@@ -13,14 +13,20 @@ mod tests;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{json, Value};
+
+use super::constants::{
+    WORKFLOW_CREATE_SUCCESSOR_EXAMPLE as CREATE_EXAMPLE,
+    WORKFLOW_SELECT_SUCCESSOR_EXAMPLE as SELECT_EXAMPLE,
+};
 
 use crate::domain::types::workflow::{
     WorkflowCreateInput, WorkflowCreateResult, WorkflowFetchTraceInput, WorkflowFetchTraceResult,
     WorkflowListInput, WorkflowListResult, WorkflowLocateTraceInput, WorkflowLocateTraceResult,
     WorkflowNodeKindInput, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput,
-    WorkflowQueryResult, WorkflowReplanInput, WorkflowReplanResult, WorkflowTraceMessageResult,
-    WorkflowTraceSearchHitResult, WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
+    WorkflowQueryResult, WorkflowReplanInput, WorkflowReplanResult, WorkflowSuccessorTargetInput,
+    WorkflowTraceMessageResult, WorkflowTraceSearchHitResult, WorkflowTraceStepSpan,
+    WorkflowUpdateInput, WorkflowUpdateResult,
 };
 use crate::domain::types::ToolSchema;
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
@@ -253,10 +259,27 @@ impl TypedTool for WorkflowQueryTool {
                 // 新协议口径：LLM 不填 node id，节点 id 由系统生成——回显
                 // MUST 带真实节点 id，否则后续 node_update / replan 无法引用。
                 let mut text = format!(
-                    "workflow_query: {} [{}]",
+                    "workflow_query: {} [{}]\nobjective_revision: {}\nobjective: {}",
                     data.workflow_id,
-                    mode_label_for(data.status, data.active_mode)
+                    mode_label_for(data.status, data.active_mode),
+                    data.objective_revision,
+                    data.objective
                 );
+                for revision in &data.objective_revisions {
+                    text.push_str(&format!(
+                        "\nobjective_revision {}: {} (reason: {})",
+                        revision.revision, revision.text, revision.reason
+                    ));
+                }
+                if let Some(resolution) = &data.resolution {
+                    text.push_str(&format!(
+                        "\nresolution: revision {} — {}",
+                        resolution.revision, resolution.summary
+                    ));
+                }
+                if let Some(replacement) = &data.superseded_by {
+                    text.push_str(&format!("\nsuperseded_by: {replacement}"));
+                }
                 for node in &data.nodes {
                     let role = node
                         .role
@@ -337,19 +360,26 @@ impl TypedTool for WorkflowUpdateTool {
             crate::domain::types::workflow::WorkflowLifecycleActionInput::Fail => {
                 workflow::LifecycleAction::Fail
             }
+            crate::domain::types::workflow::WorkflowLifecycleActionInput::Revise => {
+                workflow::LifecycleAction::Revise
+            }
         };
         let command = UpdateWorkflowCommand {
             workflow_id: parsed.workflow_id,
             action,
             summary: parsed.summary,
             evidence_refs: mapping::evidence_refs_from_input(&parsed.evidence_refs),
+            objective: parsed.objective,
+            resolved_revision: parsed.resolved_revision,
+            superseded_by: parsed.superseded_by,
         };
         match self.backend.update(command).await {
             Ok(data) => {
                 let text = format!(
-                    "workflow_update: {} is {}",
+                    "workflow_update: {} is {}\nobjective_revision: {}",
                     data.workflow_id,
-                    status_text(data.status)
+                    status_text(data.status),
+                    data.objective_revision
                 );
                 TypedToolResult::success(text, mapping::update_result(data))
             }
@@ -708,6 +738,297 @@ fn mode_label_for(status: workflow::WorkflowStatus, mode: Option<workflow::Activ
     }
 }
 
+/// `workflow_update_node` 的手写 JSON Schema。
+///
+/// successor 的 `select` / `create` 是判别联合（`action` const），不能让
+/// build.rs 把 data enum 展平成字符串枚举，因此这里显式书写。
+fn evidence_refs_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "支撑 conclusion 的 evidence 引用。",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["locator", "kind"],
+            "properties": {
+                "locator": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["session_id", "run_id", "step_id", "message_index"],
+                    "properties": {
+                        "session_id": { "type": "string", "description": "ses_ typed id。" },
+                        "run_id": { "type": "string", "description": "run_ typed id。" },
+                        "step_id": { "type": "string", "description": "stp_ typed id。" },
+                        "message_index": { "type": "integer", "minimum": 0, "description": "该 RunStep 成员内的消息序号（0 基）。" }
+                    }
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["tool_result", "sub_agent_output", "background_task", "user_message"],
+                    "description": "证据来源类型。"
+                }
+            }
+        }
+    })
+}
+
+/// `successors` 数组：判别联合 + 字段语义。
+fn successor_array_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "complete 且非 CompleteNode 时至少一个。多个 successor 表示并行激活；同一批 create 之间不得互相引用 next_node_id；本次未列出的旧出口边将被标记 skipped。select 直接引用既有直接后继；create 由系统生成新节点真实 wnd_ id，并在同一原子提交中接到既有 next_node_id。",
+        "items": successor_item_schema()
+    })
+}
+
+fn successor_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["target", "reason"],
+        "properties": {
+            "target": {
+                "description": "出口目标：select 选择既有直接后继，create 创建新节点后接到既有节点。",
+                "oneOf": [select_target_schema(), create_target_schema()]
+            },
+            "reason": {
+                "type": "string",
+                "description": "为何进入该后继；必填非空，并说明它如何推进用户目标。"
+            }
+        }
+    })
+}
+
+fn select_target_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "node_id"],
+        "properties": {
+            "action": { "const": "select", "description": "选择既有直接后继。" },
+            "node_id": {
+                "type": "string",
+                "description": "当前节点已有的直接后继 wnd_ id；从 workflow_query 的 successors 原样复制，不得是本批 create 生成的新节点。"
+            }
+        }
+    })
+}
+
+fn create_target_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "node", "next_node_id"],
+        "properties": {
+            "action": { "const": "create", "description": "创建新节点并由系统生成真实 wnd_ id。" },
+            "next_node_id": {
+                "type": "string",
+                "description": "新节点之后的既有直接后继 wnd_ id；必须在本次调用前已存在、不在本批 create 中，且最终能到达 done。"
+            },
+            "node": new_successor_node_schema()
+        }
+    })
+}
+
+fn new_successor_node_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node_kind", "description", "completion_criteria"],
+        "properties": {
+            "node_kind": {
+                "type": "string",
+                "enum": ["work", "confirm"],
+                "description": "create 只允许 work / confirm；complete（done）唯一且不可创建。"
+            },
+            "role": {
+                "type": "string",
+                "enum": ["planner", "explorer", "architect", "implementer", "verifier", "reviewer"],
+                "description": "node_kind=work 时必填（六选一）；node_kind=confirm 时禁止传。"
+            },
+            "description": {
+                "type": "string",
+                "description": "节点要做什么 / 确认什么；必填非空。"
+            },
+            "completion_criteria": {
+                "type": "string",
+                "description": "完成判定标准；必填非空。"
+            }
+        },
+        "allOf": [
+            {
+                "if": {
+                    "properties": { "node_kind": { "const": "work" } },
+                    "required": ["node_kind"]
+                },
+                "then": { "required": ["role"] }
+            },
+            {
+                "if": {
+                    "properties": { "node_kind": { "const": "confirm" } },
+                    "required": ["node_kind"]
+                },
+                "then": { "not": { "required": ["role"] } }
+            }
+        ]
+    })
+}
+
+fn node_update_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["workflow_id", "node_id", "action", "conclusion"],
+        "properties": {
+            "goal": {
+                "type": "string",
+                "description": "本次调用意图，仅用于 TUI 卡片标题展示，不参与校验。"
+            },
+            "workflow_id": {
+                "type": "string",
+                "description": "目标 Workflow 的 wfl_ id；须与 workflow_query 返回的一致。"
+            },
+            "node_id": {
+                "type": "string",
+                "description": "要推进的 Active 节点真实 wnd_ id；从 workflow_query 原样复制，禁止手改或重映射。"
+            },
+            "action": {
+                "type": "string",
+                "enum": ["complete", "serve", "redispatch", "fail"],
+                "description": "节点动作。complete 完成节点并提交出口决定；serve 在多 Active work 中指定当前服务节点；redispatch 重试同一工作（attempt+1）；fail 进入 Replanning。"
+            },
+            "completion_scope": {
+                "type": "string",
+                "enum": ["node", "workflow"],
+                "description": "仅 complete 有效。缺省 node 只完成该节点；workflow 仅在用户目标整体交付且图未被拆分时原子收口。"
+            },
+            "conclusion": {
+                "type": "string",
+                "description": "本次推进的结论或失败原因；必须能独立支撑后续决策。"
+            },
+            "evidence_refs": evidence_refs_schema(),
+            "resolved_revision": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "仅 completion_scope=workflow 必填：本次收口对应的当前目标 revision；从 workflow_query.objective_revision 原样复制。缺少或过期将被拒绝。"
+            },
+            "supersedes": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "本次产出取代的同图已完成旧节点 wnd_ id；只引用已完成节点，空或省略表示不取代。"
+            },
+            "successors": successor_array_schema()
+        }
+    })
+}
+
+/// 入口校验：typed id 形状与 successor 形状。
+///
+/// 图可达性（next_node_id 必须既有、未列旧边跳过等）仍由领域 backend 裁决；
+/// 这里只保证畸形输入不会以“修正后的假 id”进入领域。
+fn validate_node_update_input(parsed: &WorkflowNodeUpdateInput) -> Result<(), String> {
+    let successors = parsed.successors.as_deref().unwrap_or_default();
+    let malformed = std::iter::once(&parsed.node_id)
+        .chain(
+            successors
+                .iter()
+                .flat_map(|successor| match &successor.target {
+                    WorkflowSuccessorTargetInput::Select { node_id } => vec![node_id],
+                    WorkflowSuccessorTargetInput::Create { next_node_id, .. } => vec![next_node_id],
+                }),
+        )
+        .chain(parsed.supersedes.as_deref().unwrap_or_default().iter())
+        .filter(|raw| raw.starts_with("wnd_"))
+        .find(|raw| workflow::NodeId::parse(raw).is_err());
+    if let Some(raw) = malformed {
+        return Err(format!(
+            "malformed node id `{raw}`; do not repair or remap it manually—call workflow_query, copy the exact wnd_ id verbatim. For example: {SELECT_EXAMPLE}"
+        ));
+    }
+    for successor in successors {
+        if successor.reason.trim().is_empty() {
+            return Err(format!(
+                "successor reason must be non-empty; explain why this successor advances the goal. For example: {SELECT_EXAMPLE}"
+            ));
+        }
+        match &successor.target {
+            WorkflowSuccessorTargetInput::Select { node_id } => {
+                if node_id.trim().is_empty() {
+                    return Err(format!(
+                        "select successor requires a non-empty node_id copied from workflow_query. For example: {SELECT_EXAMPLE}"
+                    ));
+                }
+            }
+            WorkflowSuccessorTargetInput::Create { node, next_node_id } => {
+                if next_node_id.trim().is_empty() {
+                    return Err(format!(
+                        "create successor requires a non-empty next_node_id of an existing node. For example: {CREATE_EXAMPLE}"
+                    ));
+                }
+                if node.description.trim().is_empty() {
+                    return Err(format!(
+                        "create successor requires a non-empty node.description. For example: {CREATE_EXAMPLE}"
+                    ));
+                }
+                if node.completion_criteria.trim().is_empty() {
+                    return Err(format!(
+                        "create successor requires a non-empty node.completion_criteria. For example: {CREATE_EXAMPLE}"
+                    ));
+                }
+                match node.node_kind {
+                    WorkflowNodeKindInput::Work => {
+                        if node.role.is_none() {
+                            return Err(format!(
+                                "node_kind=work requires role (planner/explorer/architect/implementer/verifier/reviewer). For example: {CREATE_EXAMPLE}"
+                            ));
+                        }
+                    }
+                    WorkflowNodeKindInput::Confirm => {
+                        if node.role.is_some() {
+                            return Err(format!(
+                                "node_kind=confirm forbids role; move the business work into a separate work node. For example: {CREATE_EXAMPLE}"
+                            ));
+                        }
+                    }
+                    WorkflowNodeKindInput::Complete => {
+                        return Err(format!(
+                            "create only allows node_kind=work or confirm; done is unique and cannot be created. For example: {CREATE_EXAMPLE}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 成功文本里的 `selected` / `created` 行（创建项含真实 id → next）。
+fn planned_successor_lines(
+    successors: &[workflow::SuccessorDecision],
+) -> (Vec<String>, Vec<String>) {
+    let mut selected = Vec::new();
+    let mut created = Vec::new();
+    for successor in successors {
+        match successor {
+            workflow::SuccessorDecision::Select { node_id, .. } => {
+                selected.push(node_id.to_string());
+            }
+            workflow::SuccessorDecision::Create {
+                node, next_node_id, ..
+            } => created.push(format!("{}→{}", node.node_id, next_node_id)),
+        }
+    }
+    (selected, created)
+}
+
+fn join_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
 /// `workflow_update_node`
 pub struct WorkflowNodeUpdateTool {
     pub backend: Arc<dyn WorkflowToolBackend>,
@@ -727,7 +1048,7 @@ impl TypedTool for WorkflowNodeUpdateTool {
         std::borrow::Cow::Borrowed(share::i18n::tools::workflow::workflow_update_node(lang))
     }
     fn input_schema(&self) -> Value {
-        WorkflowNodeUpdateInput::data_schema()
+        node_update_input_schema()
     }
     fn data_schema(&self) -> Value {
         WorkflowNodeUpdateResult::data_schema()
@@ -749,22 +1070,8 @@ impl TypedTool for WorkflowNodeUpdateTool {
                 ));
             }
         };
-        let malformed = std::iter::once(&parsed.node_id)
-            .chain(
-                parsed
-                    .successors
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|successor| &successor.node_id),
-            )
-            .chain(parsed.supersedes.as_deref().unwrap_or_default().iter())
-            .filter(|raw| raw.starts_with("wnd_"))
-            .find(|raw| workflow::NodeId::parse(raw).is_err());
-        if let Some(raw) = malformed {
-            return TypedToolResult::error(format!(
-                "workflow_update_node: malformed node id `{raw}`; do not repair or remap it manually—call workflow_query and copy the exact wnd_ id"
-            ));
+        if let Err(error) = validate_node_update_input(&parsed) {
+            return TypedToolResult::error(format!("workflow_update_node: {error}"));
         }
         let action = match parsed.action {
             crate::domain::types::workflow::WorkflowNodeActionInput::Complete => {
@@ -788,13 +1095,23 @@ impl TypedTool for WorkflowNodeUpdateTool {
                 workflow::NodeAction::Fail
             }
         };
+        let successors = mapping::successors_from_input(&parsed.successors);
+        let (selected, created) = planned_successor_lines(&successors);
+        let created_targets: Vec<String> = successors
+            .iter()
+            .filter_map(|decision| match decision {
+                workflow::SuccessorDecision::Create { node, .. } => Some(node.node_id.to_string()),
+                workflow::SuccessorDecision::Select { .. } => None,
+            })
+            .collect();
         let command = UpdateNodeCommand {
             workflow_id: parsed.workflow_id,
             node_id: workflow::NodeId::new(&parsed.node_id),
             action,
             conclusion: parsed.conclusion,
             evidence_refs: mapping::evidence_refs_from_input(&parsed.evidence_refs),
-            successors: mapping::successors_from_input(&parsed.successors),
+            successors,
+            resolved_revision: parsed.resolved_revision,
             supersedes: parsed
                 .supersedes
                 .unwrap_or_default()
@@ -805,15 +1122,17 @@ impl TypedTool for WorkflowNodeUpdateTool {
         match self.backend.node_update(command).await {
             Ok(data) => {
                 let mut text = format!(
-                    "workflow_update_node: {} is {}\nactivated: {}",
+                    "workflow_update_node: {} is {}\nselected: {}\ncreated: {}",
                     data.node_id,
                     mapping::node_status_label(data.node_status),
-                    data.activated_node_ids
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    join_or_none(&selected),
+                    join_or_none(&created)
                 );
+                let mut chosen: Vec<String> = selected.clone();
+                chosen.extend(created_targets);
+                chosen.extend(data.activated_node_ids.iter().map(ToString::to_string));
+                let mut skipped = Vec::new();
+                let mut active_work = Vec::new();
                 if let Ok(detail) = self
                     .backend
                     .query(workflow::QueryWorkflowQuery {
@@ -822,7 +1141,21 @@ impl TypedTool for WorkflowNodeUpdateTool {
                     })
                     .await
                 {
-                    let active_work: Vec<_> = detail
+                    skipped.extend(detail.nodes.iter().filter_map(|node| {
+                        (node.status == workflow::NodeStatus::Skipped)
+                            .then_some(node.node_id.to_string())
+                    }));
+                    // 当前节点 exits 中未被选中 / 创建 / 激活的目标即被跳过的分支。
+                    skipped.extend(
+                        detail
+                            .nodes
+                            .iter()
+                            .filter(|node| node.node_id == data.node_id)
+                            .flat_map(|node| node.successors.iter())
+                            .map(|decision| decision.target_node_id().to_string())
+                            .filter(|target| !chosen.contains(target)),
+                    );
+                    active_work = detail
                         .nodes
                         .iter()
                         .filter(|node| {
@@ -831,26 +1164,19 @@ impl TypedTool for WorkflowNodeUpdateTool {
                         })
                         .map(|node| node.node_id.to_string())
                         .collect();
-                    let direct: Vec<_> = detail
-                        .edges
-                        .iter()
-                        .filter(|edge| {
-                            edge.from_node_id == data.node_id
-                                || data.activated_node_ids.contains(&edge.from_node_id)
-                        })
-                        .map(|edge| format!("{}→{}", edge.from_node_id, edge.to_node_id))
-                        .collect();
-                    text.push_str(&format!(
-                        "\nactive work: {}\ndirect successors: {}\n{}",
-                        active_work.join(", "),
-                        direct.join(", "),
-                        if active_work.len() > 1 {
-                            "多个 Active work：先 action=serve 选择节点，再派发 Agent"
-                        } else {
-                            "新建节点与激活节点使用以上真实 id；无 work 时不得派发 Agent"
-                        }
-                    ));
                 }
+                skipped.sort();
+                skipped.dedup();
+                text.push_str(&format!(
+                    "\nskipped: {}\nactive: {}\n{}",
+                    join_or_none(&skipped),
+                    join_or_none(&active_work),
+                    if active_work.len() > 1 {
+                        "多个 Active work：先 action=serve 选择节点，再派发 Agent"
+                    } else {
+                        "新建节点与激活节点使用以上真实 id；无 work 时不得派发 Agent"
+                    }
+                ));
                 TypedToolResult::success(text, mapping::node_update_result(data))
             }
             Err(error) => business_error(&error),

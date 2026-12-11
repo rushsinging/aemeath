@@ -179,6 +179,7 @@ async fn end_to_end_resume_via_files() {
                 evidence_refs: vec![],
                 successors: vec![],
                 supersedes: Vec::new(),
+                resolved_revision: None,
             })
             .await
             .expect("fail");
@@ -188,6 +189,9 @@ async fn end_to_end_resume_via_files() {
                 action: crate::domain::tool_data::LifecycleAction::Deactivate,
                 summary: None,
                 evidence_refs: vec![],
+                objective: None,
+                resolved_revision: None,
+                superseded_by: None,
             })
             .await
             .expect("deactivate");

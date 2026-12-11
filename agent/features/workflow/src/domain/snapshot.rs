@@ -45,6 +45,12 @@ pub struct WorkflowSnapshotData {
     pub workflow_id: String,
     pub name: String,
     pub objective: String,
+    #[serde(default)]
+    pub objective_revisions: Vec<super::ObjectiveRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<super::ObjectiveResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub root_node_id: NodeId,
     /// 多 Active work 时由 main 显式 serve；旧快照缺省无选择。
     #[serde(default, skip_serializing_if = "Option::is_none")]

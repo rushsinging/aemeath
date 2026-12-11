@@ -59,8 +59,12 @@ async fn node_completion_does_not_implicitly_complete_workflow() {
             action: NodeAction::Complete,
             conclusion: "计划完成，但实现与验证仍待执行".to_owned(),
             evidence_refs: Vec::new(),
-            successors: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "明确进入收口".to_owned(),
+            }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("node completion");
@@ -89,6 +93,7 @@ async fn running_agent_rejects_workflow_completion() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: Some(0),
         })
         .await
         .expect_err("running agent must reject completion");
@@ -129,6 +134,7 @@ async fn redispatch_advances_attempt_and_clears_pending_draft() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("redispatch");
@@ -162,6 +168,7 @@ async fn d2_simple_exit_completes_workflow_in_one_call() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: Some(0),
         })
         .await
         .expect("simple exit");
@@ -236,12 +243,12 @@ async fn d2_does_not_fire_for_non_minimal_graph() {
             action: NodeAction::Complete,
             conclusion: "计划完成".to_owned(),
             evidence_refs: Vec::new(),
-            successors: vec![crate::domain::tool_data::SuccessorDecision {
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
                 node_id: nid("impl"),
-                description: "go".to_owned(),
-                new_node: None,
+                reason: "go".to_owned(),
             }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete root");
@@ -264,6 +271,9 @@ async fn inactive_candidates_enter_selecting() {
             action: LifecycleAction::Deactivate,
             summary: None,
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect("deactivate");
@@ -280,6 +290,9 @@ async fn inactive_candidates_enter_selecting() {
             action: LifecycleAction::Activate,
             summary: None,
             evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect("activate");
@@ -359,6 +372,7 @@ async fn dispatch_binding_is_atomic_and_evidence_is_kept() {
             evidence_refs: Vec::new(),
             successors: Vec::new(),
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("redispatch");
@@ -430,12 +444,12 @@ async fn confirm_blocks_dispatch_and_done_gets_finalization_advice() {
             action: NodeAction::Complete,
             conclusion: "plan".to_owned(),
             evidence_refs: Vec::new(),
-            successors: vec![crate::domain::tool_data::SuccessorDecision {
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
                 node_id: nid("confirm"),
-                description: "wait".to_owned(),
-                new_node: None,
+                reason: "wait".to_owned(),
             }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete plan");
@@ -460,12 +474,12 @@ async fn confirm_blocks_dispatch_and_done_gets_finalization_advice() {
             action: NodeAction::Complete,
             conclusion: "user confirmed".to_owned(),
             evidence_refs: Vec::new(),
-            successors: vec![crate::domain::tool_data::SuccessorDecision {
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
                 node_id: nid("done"),
-                description: "finish".to_owned(),
-                new_node: None,
+                reason: "finish".to_owned(),
             }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete confirm");

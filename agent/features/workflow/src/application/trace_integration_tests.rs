@@ -91,8 +91,12 @@ async fn completing_node_writes_attempt_closed_with_conclusion() {
             action: NodeAction::Complete,
             conclusion: "shipped".to_owned(),
             evidence_refs: Vec::new(),
-            successors: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "test reaches done".to_owned(),
+            }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete");
@@ -141,8 +145,12 @@ async fn completing_node_indexes_main_span_and_sub_evidence() {
             action: NodeAction::Complete,
             conclusion: "shipped".to_owned(),
             evidence_refs: vec![evidence],
-            successors: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "test reaches done".to_owned(),
+            }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete");
@@ -253,8 +261,12 @@ async fn serving_node_is_none_when_not_executing() {
             action: NodeAction::Complete,
             conclusion: "done".to_owned(),
             evidence_refs: Vec::new(),
-            successors: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "test reaches done".to_owned(),
+            }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete");
@@ -284,8 +296,12 @@ async fn draft_is_adopted_when_main_submits_without_conclusion() {
             // main 未写 conclusion → 采纳草稿。
             conclusion: String::new(),
             evidence_refs: Vec::new(),
-            successors: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "test reaches done".to_owned(),
+            }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete");
@@ -398,8 +414,12 @@ async fn activating_node_opens_new_attempt_with_segment() {
             action: NodeAction::Complete,
             conclusion: "done".to_owned(),
             evidence_refs: Vec::new(),
-            successors: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "test reaches done".to_owned(),
+            }],
             supersedes: Vec::new(),
+            resolved_revision: None,
         })
         .await
         .expect("complete");

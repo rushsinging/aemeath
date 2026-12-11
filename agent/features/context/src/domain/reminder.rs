@@ -710,13 +710,13 @@ pub fn render_invocation_reminder_body(
             let zh = language == "zh";
             match (mode, zh) {
                 (crate::domain::WorkflowStateModeData::Executing, true) => format!(
-                    "当前 Session 的 Active Workflow {workflow_id} 处于 Executing。先 workflow_query。plan 禁止派发业务 Agent：复杂任务用 workflow_update_node(complete, completion_scope=node) 并在 successors 中创建 work 节点（新后继无需 id，提供 kind/role/description）；每个业务节点一次派发。多个 Active work 先 action=serve；Confirm 等待用户时不派业务 Agent。已有草稿时先提交节点，确需重做用 redispatch；新工作创建新节点。supersedes 只引用已完成旧节点。仅当整个用户目标交付、无待确认或运行中 Agent 时才用 completion_scope=workflow。"
+                    "当前 Session 的 Active Workflow {workflow_id} 处于 Executing。先 workflow_query。complete 必须声明完整出口：已有路径用 target.action=select，新建路径用 target.action=create 并声明新节点的后续连接；未列出的旧边本次 skipped。plan 禁派业务 Agent；多 Active work 先 serve；Confirm 等待用户；草稿未提交先 complete，重做才 redispatch。completion_scope=workflow 必须把 query 的当前目标版本复制到 resolved_revision。目标偏离时用 revise（需用户答复证据）或 cancel/supersede，禁止用 completed 掩盖。"
                 ),
                 (crate::domain::WorkflowStateModeData::Replanning, true) => format!(
                     "当前 Session 的 Active Workflow {workflow_id} 处于 Replanning。按 system prompt 中的重规划纪律处理：先 workflow_query，再 workflow_replan 或 workflow_update(fail / cancel / deactivate)。"
                 ),
                 (crate::domain::WorkflowStateModeData::Executing, false) => format!(
-                    "Active workflow {workflow_id} is Executing. Call workflow_query first. A plan node cannot dispatch business Agents: for complex work, call workflow_update_node(complete, completion_scope=node) with new work successors (no id for a new successor; provide kind/role/description). One dispatch per business node. With multiple Active work nodes, use action=serve first; a Confirm waiting for the user never dispatches business Agents. Submit a pending draft before completing; use redispatch only to retry the same work and create a new node for new work. supersedes may reference only completed nodes. Use completion_scope=workflow only when the entire goal is delivered with no pending confirmation or running Agent."
+                    "Active workflow {workflow_id} is Executing. Call workflow_query first. complete must declare its complete exit set: use target.action=select for an existing path and target.action=create with the new node's onward connection; unlisted old edges are skipped. Plans never dispatch business Agents; serve selects among multiple Active work; Confirm waits for the user; submit a pending draft before completing and redispatch only to retry. completion_scope=workflow must copy the current goal revision from query into resolved_revision. For goal drift use revise with user-answer evidence or cancel/supersede; never disguise it as completed."
                 ),
                 (crate::domain::WorkflowStateModeData::Replanning, false) => format!(
                     "Active workflow {workflow_id} in this session is Replanning. Follow the replanning discipline from the system prompt: call workflow_query first, then workflow_replan or workflow_update(fail / cancel / deactivate)."

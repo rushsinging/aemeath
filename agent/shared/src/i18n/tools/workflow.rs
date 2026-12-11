@@ -19,24 +19,24 @@ pub fn workflow_list(lang: &str) -> &'static str {
 /// `workflow_query` description。
 pub fn workflow_query(lang: &str) -> &'static str {
     match lang {
-        "zh" => "读取单个 Workflow 详情：Graph 结构、节点状态与结论、证据引用、可选的执行事实摘要，以及当前状态的 allowed_actions 提示。只读。",
-        _ => "Read one Workflow in detail: Graph structure, node statuses and conclusions, evidence references, optional execution fact summaries, and the allowed_actions hint for the current state. Read-only.",
+        "zh" => "读取单个 Workflow 详情：Graph 结构、节点状态与结论、证据引用、当前目标 revision 与修订历史、resolution/superseded_by，以及当前状态的 allowed_actions 提示。complete 前必须从 objective_revision 原样复制 resolved_revision。只读。",
+        _ => "Read one Workflow in detail: graph, node statuses and conclusions, evidence references, the current objective revision and history, resolution/superseded_by, and allowed_actions. Before complete, copy objective_revision exactly into resolved_revision. Read-only.",
     }
 }
 
 /// `workflow_update` description。
 pub fn workflow_update(lang: &str) -> &'static str {
     match lang {
-        "zh" => "用单一 action 管理 Workflow 生命周期：activate（Inactive → Active，按 pending_mode 恢复模式）、deactivate（Active → Inactive，保留 pending_mode；用户被打断时用它挂起）、complete（仅 Active/Executing；需交付摘要且 CompleteNode 已完成）、cancel（需理由）、fail（仅 Active/Replanning；需失败原因）。",
-        _ => "Manage the Workflow lifecycle with one action: activate (Inactive -> Active, restoring the pending mode), deactivate (Active -> Inactive, keeping the pending mode; use it to suspend when the user is interrupted), complete (Active/Executing only; requires a delivery summary and a completed CompleteNode), cancel (requires a reason), or fail (Active/Replanning only; requires a failure reason).",
+        "zh" => "用单一 action 管理 Workflow 生命周期：activate、deactivate、complete、cancel、fail、revise。complete 必须携带 resolved_revision，且只能等于 workflow_query.objective_revision；旧 revision 收口会被拒绝。revise 追加可审计目标修订，必须携带新 objective、理由与 user_message evidence；原始目标不覆盖。目标被新任务取代时用 cancel（可填 superseded_by），不得用 complete 掩盖偏离。",
+        _ => "Manage the Workflow lifecycle with activate, deactivate, complete, cancel, fail or revise. complete must carry resolved_revision exactly equal to workflow_query.objective_revision; a stale revision is rejected. revise appends an auditable objective revision and requires the new objective, a reason and user_message evidence; the original objective is not overwritten. When a new task replaces the goal, use cancel (optionally superseded_by) instead of disguising the drift as complete.",
     }
 }
 
 /// `workflow_update_node` description。
 pub fn workflow_update_node(lang: &str) -> &'static str {
     match lang {
-        "zh" => "更新 Active 节点。plan 只负责规划，禁止派发业务 Agent：complete 默认只完成节点，可在 successors 中选择既有直接后继，或省略 node_id 并提供 kind=work、role、description 来创建新后继；协议层自动生成 wnd_ id，完成时原子建点建边并形成节点 summary。多个 Active work 时先用 serve 明确当前服务节点再派发；Confirm 等待用户时不派业务 Agent。已有未提交 Agent 草稿时禁止再次派发；确需重做同一工作用 redispatch（attempt+1、清除旧草稿），新工作必须创建新节点。supersedes 只引用同图已完成旧节点，用于标记错误结论被取代。只有整个用户目标已交付、无待确认或运行中 Agent 时才传 completion_scope=workflow 原子收口未拆分最小图。fail 进入 Replanning。",
-        _ => "Update an Active node. A plan node only plans and cannot dispatch business Agents. complete finishes only the node by default: successors can select existing direct targets, or omit node_id and provide kind=work, role and description to create a successor with an auto-generated wnd_ id; creation, edges and the node summary commit atomically. With multiple Active work nodes, use serve to select the service node before dispatch; a Confirm waiting for the user never dispatches business Agents. A pending Agent draft blocks another dispatch; use redispatch to retry the same work (attempt+1, clears old draft), and create a new node for new work. supersedes may reference only completed nodes in the same graph and marks an earlier conclusion as replaced. Use completion_scope=workflow only when the whole user goal is delivered with no pending confirmation or running Agent. fail enters Replanning.",
+        "zh" => "更新 Active 节点。complete 同时提交 conclusion/evidence 与本次执行的全部出口 successors：target.action=select 选择已有直接后继；target.action=create 创建 work/confirm 并用 next_node_id 指向既有后续节点。真实 id 由系统生成；多个 successor 表示并行；同批 create 不能互引；未列出的旧出边本次 skipped。node-scope complete 至少一个 successor。plan 禁派业务 Agent；多 Active work 先 serve；Confirm 等待用户；草稿未提交先 complete，重做用 redispatch。supersedes 只引用已完成节点。completion_scope=workflow 还必须携带从 workflow_query.objective_revision 原样复制的 resolved_revision。",
+        _ => "Update an Active node. complete submits conclusion/evidence together with the complete exit set in successors: target.action=select follows an existing direct successor; target.action=create creates a work/confirm node and connects it with next_node_id to an existing node. The system generates real ids; multiple successors are parallel; nodes created in one batch cannot reference each other; unlisted old outgoing edges are skipped. Node-scope complete needs at least one successor. Plans never dispatch business Agents; serve selects among multiple Active work; Confirm waits for the user; submit a pending draft before completing and use redispatch to retry. supersedes references completed nodes only. completion_scope=workflow also requires resolved_revision copied exactly from workflow_query.objective_revision.",
     }
 }
 

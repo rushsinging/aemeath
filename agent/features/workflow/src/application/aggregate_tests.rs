@@ -221,6 +221,7 @@ fn g1_allowed_actions_matrix() {
             AllowedAction::Deactivate,
             AllowedAction::Complete,
             AllowedAction::Cancel,
+            AllowedAction::Revise,
             AllowedAction::NodeComplete,
             AllowedAction::NodeFail,
         ]
@@ -238,7 +239,11 @@ fn g1_allowed_actions_matrix() {
     agg.deactivate().expect("suspend");
     assert_eq!(
         agg.allowed_actions(),
-        vec![AllowedAction::Activate, AllowedAction::Cancel]
+        vec![
+            AllowedAction::Activate,
+            AllowedAction::Cancel,
+            AllowedAction::Revise,
+        ]
     );
     agg.activate().expect("back to replanning");
     agg.fail("done").expect("terminal");
@@ -316,4 +321,84 @@ fn snapshot_without_attempt_defaults_to_one() {
     }
     let restored = crate::application::WorkflowAggregate::from_snapshot(snapshot).expect("restore");
     assert_eq!(restored.node_attempt(nid("root").as_ref()), 1);
+}
+
+/// 目标修订必须由用户答复驱动；完成必须绑定当前 revision。
+#[test]
+fn objective_revision_requires_user_evidence_and_completion_binds_current_revision() {
+    let mut agg = WorkflowAggregate::new(
+        CreateWorkflowSpec {
+            name: "objective".to_owned(),
+            objective: "original goal".to_owned(),
+            root_node_id: nid("root"),
+            nodes: vec![
+                crate::domain::NodeDefinition {
+                    node_id: nid("root"),
+                    kind: NodeKind::Work,
+                    role: Some(Role::Planner),
+                    description: "plan".to_owned(),
+                    completion_criteria: Some("planned".to_owned()),
+                },
+                crate::domain::NodeDefinition {
+                    node_id: nid("done"),
+                    kind: NodeKind::Complete,
+                    role: None,
+                    description: "finish".to_owned(),
+                    completion_criteria: Some("goal delivered".to_owned()),
+                },
+            ],
+            edges: vec![crate::domain::EdgeDefinition {
+                from_node_id: nid("root"),
+                to_node_id: nid("done"),
+            }],
+        },
+        "wf_objective",
+        "t0",
+    )
+    .expect("minimal");
+    let tool_evidence = EvidenceRef {
+        locator: locator(1),
+        kind: EvidenceKind::ToolResult,
+    };
+    assert!(matches!(
+        agg.revise_objective("new goal", "user changed scope", &[tool_evidence], "t1"),
+        Err(WorkflowToolError::CompletionConditionsUnsatisfied { .. })
+    ));
+    let user_evidence = EvidenceRef {
+        locator: locator(2),
+        kind: EvidenceKind::UserMessage,
+    };
+    assert_eq!(
+        agg.revise_objective("new goal", "user changed scope", &[user_evidence], "t1"),
+        Ok(1)
+    );
+    assert_eq!(agg.objective, "new goal");
+    assert_eq!(agg.objective_revisions()[0].text, "new goal");
+
+    agg.advance_node(
+        "root",
+        crate::domain::tool_data::NodeAction::Complete,
+        "planned".to_owned(),
+        vec![],
+        vec![crate::domain::tool_data::SuccessorDecision::Select {
+            node_id: nid("done"),
+            reason: "deliver".to_owned(),
+        }],
+    )
+    .expect("root");
+    agg.advance_node(
+        "done",
+        crate::domain::tool_data::NodeAction::Complete,
+        "delivered".to_owned(),
+        vec![],
+        vec![],
+    )
+    .expect("done");
+    assert!(matches!(
+        agg.complete_revision("delivered", 0),
+        Err(WorkflowToolError::CompletionConditionsUnsatisfied { .. })
+    ));
+    agg.complete_revision("delivered", 1)
+        .expect("current revision");
+    assert_eq!(agg.resolution().expect("resolution").revision, 1);
 }

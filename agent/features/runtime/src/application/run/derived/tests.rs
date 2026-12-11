@@ -1813,11 +1813,18 @@ fn compatible_agent_role_is_allowed() {
     .is_none());
     assert!(setup::role_compatibility_error(
         &serving(workflow::Role::Verifier),
-        "reviewer-ds",
-        "reviewer",
-        &["reviewer-ds".to_owned()]
+        "tester-ds",
+        "tester",
+        &["tester-ds".to_owned()]
     )
     .is_none());
+    assert!(setup::role_compatibility_error(
+        &serving(workflow::Role::Verifier),
+        "reviewer-ds",
+        "reviewer",
+        &["tester-ds".to_owned()]
+    )
+    .is_some());
 }
 
 #[test]
@@ -1839,7 +1846,7 @@ fn incompatible_agent_role_lists_recovery_choices() {
         &[]
     )
     .expect("planner never dispatches")
-    .contains("Compatible roles: none"));
+    .contains("requires sub-agent role `none`"));
 }
 
 // ── #1385 TaskData 6: Sub Context Derivation RED Tests ──

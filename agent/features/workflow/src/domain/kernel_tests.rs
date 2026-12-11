@@ -285,21 +285,15 @@ fn role_constraints_enforced() {
     );
 }
 
-/// Node Role 与 Sub-agent Role 保持两套概念，但派发类别必须兼容。
+/// Node Role 唯一映射一个 Sub-agent Role；同 role 的实例只代表不同模型。
 #[test]
-fn node_roles_define_compatible_subagent_roles() {
-    assert!(Role::Planner.compatible_subagent_roles().is_empty());
-    assert_eq!(Role::Explorer.compatible_subagent_roles(), &["explorer"]);
-    assert_eq!(
-        Role::Architect.compatible_subagent_roles(),
-        &["architect", "planner"]
-    );
-    assert_eq!(Role::Implementer.compatible_subagent_roles(), &["coder"]);
-    assert_eq!(
-        Role::Verifier.compatible_subagent_roles(),
-        &["tester", "reviewer"]
-    );
-    assert_eq!(Role::Reviewer.compatible_subagent_roles(), &["reviewer"]);
+fn node_roles_define_one_subagent_role() {
+    assert_eq!(Role::Planner.subagent_role(), None);
+    assert_eq!(Role::Explorer.subagent_role(), Some("explorer"));
+    assert_eq!(Role::Architect.subagent_role(), Some("planner"));
+    assert_eq!(Role::Implementer.subagent_role(), Some("coder"));
+    assert_eq!(Role::Verifier.subagent_role(), Some("tester"));
+    assert_eq!(Role::Reviewer.subagent_role(), Some("reviewer"));
 }
 
 /// Kernel 4：从 root 不可达的 Node。

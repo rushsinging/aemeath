@@ -259,18 +259,22 @@ impl AgentRunner for CliAgentRunner {
                 }
             };
             if let Some(serving) = workflow_binding.as_ref() {
-                let compatible_roles = serving.role.compatible_subagent_roles();
-                let compatible_instances = agents
-                    .enabled_instance_names()
-                    .into_iter()
-                    .filter(|name| {
-                        matches!(
-                            agents.resolve_agent(name),
-                            Some(share::config::ResolveAgentOutcome::Agent(agent))
-                                if compatible_roles.contains(&agent.role_name.as_str())
-                        )
+                let required_role = serving.role.subagent_role();
+                let compatible_instances = required_role
+                    .map(|required| {
+                        agents
+                            .enabled_instance_names()
+                            .into_iter()
+                            .filter(|name| {
+                                matches!(
+                                    agents.resolve_agent(name),
+                                    Some(share::config::ResolveAgentOutcome::Agent(agent))
+                                        if agent.role_name == required
+                                )
+                            })
+                            .collect::<Vec<_>>()
                     })
-                    .collect::<Vec<_>>();
+                    .unwrap_or_default();
                 if let Some(error) = role_compatibility_error(
                     serving,
                     agent_name,
@@ -803,19 +807,15 @@ pub(super) fn role_compatibility_error(
     agent_role: &str,
     compatible_instances: &[String],
 ) -> Option<String> {
-    let compatible_roles = serving.role.compatible_subagent_roles();
-    if compatible_roles.contains(&agent_role) {
+    let required_role = serving.role.subagent_role();
+    if required_role == Some(agent_role) {
         return None;
     }
     Some(format!(
-        "workflow node {} has role {:?}; sub-agent `{agent_name}` has role `{agent_role}`. Compatible roles: {}. Compatible instances: {}",
+        "workflow node {} has role {:?} and requires sub-agent role `{}`; `{agent_name}` has role `{agent_role}`. Compatible instances: {}",
         serving.node_id,
         serving.role,
-        if compatible_roles.is_empty() {
-            "none".to_owned()
-        } else {
-            compatible_roles.join(", ")
-        },
+        required_role.unwrap_or("none"),
         if compatible_instances.is_empty() {
             "none".to_owned()
         } else {

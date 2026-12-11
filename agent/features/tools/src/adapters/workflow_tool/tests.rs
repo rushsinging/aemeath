@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use super::*;
+use crate::domain::types::workflow::{WorkflowSuccessorInput, WorkflowSuccessorTargetInput};
 use workflow::{
     ActiveMode, AllowedAction, CreateWorkflowSpec, EvidenceKind, EvidenceRef, FactSummaryData,
     LifecycleAction, LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction,
@@ -28,6 +29,8 @@ struct MockBackend {
     update_command: Mutex<Option<UpdateWorkflowCommand>>,
     list_query: Mutex<Option<ListWorkflowsQuery>>,
     fail_with: Option<WorkflowToolError>,
+    /// query 结果中额外拼接的节点（用于 skipped / active 文本推导）。
+    extra_nodes: Vec<NodeViewData>,
 }
 
 fn summary() -> WorkflowSummaryData {
@@ -82,6 +85,10 @@ impl WorkflowToolBackend for MockBackend {
             workflow_id: query.workflow_id,
             name: "design".to_owned(),
             objective: "ship".to_owned(),
+            objective_revision: 0,
+            objective_revisions: Vec::new(),
+            resolution: None,
+            superseded_by: None,
             status: WorkflowStatus::Active,
             active_mode: Some(ActiveMode::Executing),
             pending_mode: None,
@@ -104,12 +111,14 @@ impl WorkflowToolBackend for MockBackend {
                     },
                     kind: EvidenceKind::ToolResult,
                 }],
-                successors: vec![SuccessorDecision {
+                successors: vec![SuccessorDecision::Select {
                     node_id: nid("done"),
-                    description: "finish".to_owned(),
-                    new_node: None,
+                    reason: "finish".to_owned(),
                 }],
-            }],
+            }]
+            .into_iter()
+            .chain(self.extra_nodes.iter().cloned())
+            .collect(),
             edges: vec![workflow::EdgeDefinition {
                 from_node_id: nid("root"),
                 to_node_id: nid("done"),
@@ -142,6 +151,7 @@ impl WorkflowToolBackend for MockBackend {
         Ok(LifecycleResultData {
             workflow_id: "wf_1".to_owned(),
             status: WorkflowStatus::Inactive,
+            objective_revision: 0,
             active_mode: None,
             pending_mode: None,
         })
@@ -392,7 +402,13 @@ async fn workflow_query_maps_labels_and_actions() {
     assert_eq!(data.nodes[0].role.as_deref(), Some("planner"));
     assert_eq!(data.nodes[0].status, "active");
     assert_eq!(data.nodes[0].evidence_refs[0].locator.message_index, 1);
-    assert_eq!(data.nodes[0].successors[0].node_id, nid("done").to_string());
+    assert_eq!(
+        data.nodes[0].successors[0].target,
+        WorkflowSuccessorTargetInput::Select {
+            node_id: nid("done").to_string()
+        }
+    );
+    assert_eq!(data.nodes[0].successors[0].reason, "finish");
     assert_eq!(data.facts[0].kind, "tool_result");
     assert_eq!(
         data.allowed_actions,
@@ -438,6 +454,33 @@ async fn workflow_update_maps_action_and_evidence() {
     assert_eq!(data.active_mode, None);
 }
 
+/// revise：目标修订与用户答复 evidence 全量进入领域命令。
+#[tokio::test]
+async fn workflow_update_maps_objective_revision() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool.call(json!({
+        "workflow_id": "wf_1",
+        "action": "revise",
+        "objective": "ship plugin and CI",
+        "summary": "user expanded scope",
+        "evidence_refs": [{ "locator": { "session_id": "ses_t", "run_id": "run_t", "step_id": "stp_t", "message_index": 1 }, "kind": "user_message" }]
+    }), &context()).await;
+    assert!(!result.is_error, "{}", result.text);
+    let command = backend
+        .update_command
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("command");
+    assert_eq!(command.action, LifecycleAction::Revise);
+    assert_eq!(command.objective.as_deref(), Some("ship plugin and CI"));
+    assert_eq!(command.summary.as_deref(), Some("user expanded scope"));
+    assert_eq!(command.evidence_refs[0].kind, EvidenceKind::UserMessage);
+}
+
 /// node_update：conclusion / successors / evidence 全量映射。
 #[tokio::test]
 async fn workflow_update_node_maps_full_command() {
@@ -453,7 +496,7 @@ async fn workflow_update_node_maps_full_command() {
                 "action": "complete",
                 "conclusion": "plan ready",
                 "evidence_refs": [{ "locator": { "session_id": "ses_t", "run_id": "run_t", "step_id": "stp_t", "message_index": 2 }, "kind": "sub_agent_output" }],
-                "successors": [{ "node_id": "done", "description": "finish now" }]
+                "successors": [{ "target": { "action": "select", "node_id": "done" }, "reason": "finish now" }]
             }),
             &context(),
         )
@@ -472,7 +515,7 @@ async fn workflow_update_node_maps_full_command() {
     assert_eq!(command.action, NodeAction::Complete);
     assert_eq!(command.conclusion, "plan ready");
     assert_eq!(command.evidence_refs[0].kind, EvidenceKind::SubAgentOutput);
-    assert_eq!(command.successors[0].description, "finish now");
+    assert_eq!(command.successors[0].reason(), "finish now");
 
     let data = result.data.expect("data");
     assert_eq!(data.node_status, "completed");
@@ -494,7 +537,7 @@ async fn workflow_update_node_maps_supersedes_to_backend() {
                 "node_id": "root",
                 "action": "complete",
                 "conclusion": "merged summary",
-                "successors": [{ "node_id": "done", "description": "finish now" }],
+                "successors": [{ "target": { "action": "select", "node_id": "done" }, "reason": "finish now" }],
                 "supersedes": ["archived_summary"]
             }),
             &context(),
@@ -563,7 +606,7 @@ async fn workflow_update_node_rejects_malformed_typed_id_before_backend() {
     assert!(backend.node_command.lock().unwrap().is_none());
 }
 
-/// successors 省略 node_id 并提供 kind/role 时创建新节点，而非伪造静态 id。
+/// successors 显式 create 时生成真实 wnd_ id 并保留 next_node_id。
 #[tokio::test]
 async fn workflow_update_node_maps_new_successor() {
     let backend = Arc::new(MockBackend::default());
@@ -578,10 +621,17 @@ async fn workflow_update_node_maps_new_successor() {
                 "action": "complete",
                 "conclusion": "plan ready",
                 "successors": [{
-                    "description": "研究真实插件协议",
-                    "kind": "work",
-                    "role": "explorer",
-                    "completion_criteria": "未知项均有真实来源"
+                    "target": {
+                        "action": "create",
+                        "node": {
+                            "node_kind": "work",
+                            "role": "explorer",
+                            "description": "研究真实插件协议",
+                            "completion_criteria": "未知项均有真实来源"
+                        },
+                        "next_node_id": "done"
+                    },
+                    "reason": "先补齐未知协议再收口"
                 }]
             }),
             &context(),
@@ -589,12 +639,285 @@ async fn workflow_update_node_maps_new_successor() {
         .await;
     assert!(!result.is_error, "{}", result.text);
     let command = backend.node_command.lock().unwrap();
-    let successor = &command.as_ref().unwrap().successors[0];
-    let node = successor.new_node.as_ref().expect("new node definition");
-    assert_eq!(node.node_id, successor.node_id);
+    let SuccessorDecision::Create {
+        node,
+        next_node_id,
+        reason,
+    } = &command.as_ref().unwrap().successors[0]
+    else {
+        panic!("create decision expected");
+    };
     assert_eq!(node.role, Some(workflow::Role::Explorer));
     assert_eq!(node.kind, workflow::NodeKind::Work);
+    assert_eq!(*next_node_id, nid("done"));
+    assert_eq!(reason, "先补齐未知协议再收口");
+    assert_eq!(
+        node.completion_criteria.as_deref(),
+        Some("未知项均有真实来源")
+    );
     assert!(node.node_id.as_str().starts_with("wnd_"));
+    assert!(result.text.contains("created: wnd_"), "{}", result.text);
+    assert!(result.text.contains("→"), "{}", result.text);
+}
+
+fn node_view(node_id: &str, kind: NodeKind, status: NodeStatus) -> NodeViewData {
+    NodeViewData {
+        node_id: nid(node_id),
+        kind,
+        role: None,
+        status,
+        description: node_id.to_owned(),
+        completion_criteria: None,
+        conclusion: None,
+        evidence_refs: Vec::new(),
+        successors: Vec::new(),
+    }
+}
+
+/// 手写 schema 必须表达 select/create 判别联合与完整字段语义。
+#[test]
+fn node_update_schema_declares_successor_union() {
+    let backend = Arc::new(MockBackend::default());
+    let schema = WorkflowNodeUpdateTool { backend }.input_schema();
+    let items = &schema["properties"]["successors"]["items"];
+    assert_eq!(items["additionalProperties"], json!(false));
+    assert_eq!(items["required"], json!(["target", "reason"]));
+    assert!(
+        items["properties"]["reason"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("必填非空"),
+        "reason description: {}",
+        items["properties"]["reason"]
+    );
+
+    let one_of = items["properties"]["target"]["oneOf"]
+        .as_array()
+        .expect("target oneOf");
+    assert_eq!(one_of.len(), 2, "select/create 两个分支: {one_of:?}");
+    let select = one_of
+        .iter()
+        .find(|branch| branch["properties"]["action"]["const"] == json!("select"))
+        .expect("select branch");
+    assert_eq!(select["required"], json!(["action", "node_id"]));
+    let create = one_of
+        .iter()
+        .find(|branch| branch["properties"]["action"]["const"] == json!("create"))
+        .expect("create branch");
+    assert_eq!(
+        create["required"],
+        json!(["action", "node", "next_node_id"])
+    );
+
+    let node = &create["properties"]["node"];
+    assert_eq!(
+        node["required"],
+        json!(["node_kind", "description", "completion_criteria"])
+    );
+    assert_eq!(
+        node["properties"]["node_kind"]["enum"],
+        json!(["work", "confirm"])
+    );
+    assert!(
+        create["properties"]["next_node_id"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("既有"),
+        "next_node_id description: {}",
+        create["properties"]["next_node_id"]
+    );
+    let all_of = node["allOf"].as_array().expect("role rules");
+    assert_eq!(all_of.len(), 2, "work/confirm role rules");
+    assert_eq!(
+        all_of[0]["then"],
+        json!({ "required": ["role"] }),
+        "work 需要 role"
+    );
+    assert_eq!(
+        all_of[1]["then"],
+        json!({ "not": { "required": ["role"] } }),
+        "confirm 禁止 role"
+    );
+    assert!(
+        items["properties"]["target"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("select"),
+        "target description"
+    );
+    assert!(
+        schema["properties"]["successors"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("skipped"),
+        "successors description 必含未列旧边 skip 语义"
+    );
+}
+
+/// 协议层只接受显式 target/reason，不兼容旧的顶层 node_id/kind/role。
+#[test]
+fn successor_protocol_parses_union_and_rejects_legacy_shape() {
+    let select: WorkflowSuccessorInput = serde_json::from_value(json!({
+        "target": { "action": "select", "node_id": "wnd_a" },
+        "reason": "直接后继已完成"
+    }))
+    .expect("select 反序列化");
+    assert_eq!(
+        select.target,
+        WorkflowSuccessorTargetInput::Select {
+            node_id: "wnd_a".to_owned()
+        }
+    );
+
+    let create: WorkflowSuccessorInput = serde_json::from_value(json!({
+        "target": {
+            "action": "create",
+            "node": {
+                "node_kind": "confirm",
+                "description": "确认范围",
+                "completion_criteria": "用户确认"
+            },
+            "next_node_id": "wnd_done"
+        },
+        "reason": "需要用户确认"
+    }))
+    .expect("create 反序列化");
+    assert!(matches!(
+        create.target,
+        WorkflowSuccessorTargetInput::Create { .. }
+    ));
+
+    assert!(
+        serde_json::from_value::<WorkflowSuccessorInput>(json!({
+            "node_id": "done",
+            "description": "legacy"
+        }))
+        .is_err(),
+        "旧格式必须被拒绝"
+    );
+    assert!(
+        serde_json::from_value::<WorkflowSuccessorInput>(json!({
+            "target": {
+                "action": "create",
+                "node": {
+                    "node_kind": "work",
+                    "role": "explorer",
+                    "description": "缺完成标准"
+                },
+                "next_node_id": "wnd_done"
+            },
+            "reason": "x"
+        }))
+        .is_err(),
+        "completion_criteria 必填"
+    );
+}
+
+/// create 只允许 work/confirm，role 规则与必填文本在入口拒绝。
+#[tokio::test]
+async fn workflow_update_node_rejects_invalid_successor_shapes() {
+    let cases = [
+        json!([{ "target": { "action": "create", "node": { "node_kind": "complete", "description": "done", "completion_criteria": "x" }, "next_node_id": "done" }, "reason": "r" }]),
+        json!([{ "target": { "action": "create", "node": { "node_kind": "work", "description": "d", "completion_criteria": "c" }, "next_node_id": "done" }, "reason": "r" }]),
+        json!([{ "target": { "action": "create", "node": { "node_kind": "confirm", "role": "verifier", "description": "d", "completion_criteria": "c" }, "next_node_id": "done" }, "reason": "r" }]),
+        json!([{ "target": { "action": "select", "node_id": "done" }, "reason": "  " }]),
+        json!([{ "target": { "action": "create", "node": { "node_kind": "work", "role": "explorer", "description": "d", "completion_criteria": " " }, "next_node_id": "done" }, "reason": "r" }]),
+    ];
+    for successors in cases {
+        let backend = Arc::new(MockBackend::default());
+        let tool = WorkflowNodeUpdateTool {
+            backend: backend.clone(),
+        };
+        let result = tool
+            .call(
+                json!({
+                    "workflow_id": "wf_1",
+                    "node_id": "root",
+                    "action": "complete",
+                    "conclusion": "x",
+                    "successors": successors
+                }),
+                &context(),
+            )
+            .await;
+        assert!(result.is_error, "必须拒绝: {successors}");
+        assert!(
+            result.text.contains("successors") || result.text.contains("role"),
+            "错误需可恢复: {}",
+            result.text
+        );
+        assert!(backend.node_command.lock().unwrap().is_none());
+    }
+}
+
+/// malformed typed id 覆盖顶层 node_id、select/next_node_id 与 supersedes。
+#[tokio::test]
+async fn workflow_update_node_rejects_malformed_ids_in_every_slot() {
+    let cases = [
+        json!({ "node_id": "wnd_too_short", "successors": [] }),
+        json!({ "node_id": "root", "successors": [{ "target": { "action": "select", "node_id": "wnd_too_short" }, "reason": "r" }] }),
+        json!({ "node_id": "root", "successors": [{ "target": { "action": "create", "node": { "node_kind": "work", "role": "explorer", "description": "d", "completion_criteria": "c" }, "next_node_id": "wnd_too_short" }, "reason": "r" }] }),
+        json!({ "node_id": "root", "successors": [], "supersedes": ["wnd_too_short"] }),
+    ];
+    for case in cases {
+        let backend = Arc::new(MockBackend::default());
+        let tool = WorkflowNodeUpdateTool {
+            backend: backend.clone(),
+        };
+        let mut input = case.clone();
+        input["workflow_id"] = json!("wf_1");
+        input["action"] = json!("complete");
+        input["conclusion"] = json!("x");
+        let result = tool.call(input, &context()).await;
+        assert!(result.is_error, "必须拒绝: {case}");
+        assert!(result.text.contains("wnd_too_short"), "{}", result.text);
+        assert!(result.text.contains("workflow_query"), "{}", result.text);
+        assert!(result.text.contains("example"), "{}", result.text);
+        assert!(backend.node_command.lock().unwrap().is_none());
+    }
+}
+
+/// 成功文本必须列出 selected / created / skipped / active。
+#[tokio::test]
+async fn workflow_update_node_success_text_lists_all_branches() {
+    let backend = Arc::new(MockBackend {
+        extra_nodes: vec![
+            node_view("research", NodeKind::Work, NodeStatus::Active),
+            node_view("old", NodeKind::Work, NodeStatus::Skipped),
+        ],
+        ..Default::default()
+    });
+    let tool = WorkflowNodeUpdateTool { backend };
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "node_id": "root",
+                "action": "complete",
+                "conclusion": "plan ready",
+                "successors": [{ "target": { "action": "select", "node_id": "done" }, "reason": "finish" }]
+            }),
+            &context(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert!(
+        result.text.contains(&format!("selected: {}", nid("done"))),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("created: none"), "{}", result.text);
+    assert!(
+        result.text.contains(&format!("skipped: {}", nid("old"))),
+        "{}",
+        result.text
+    );
+    assert!(
+        result.text.contains(&nid("research").to_string()),
+        "{}",
+        result.text
+    );
+    assert!(result.text.contains("active: "), "{}", result.text);
 }
 
 /// workflow 级完成必须显式传递 completion_scope。
@@ -611,6 +934,7 @@ async fn workflow_update_node_maps_explicit_workflow_scope() {
                 "node_id": "root",
                 "action": "complete",
                 "completion_scope": "workflow",
+                "resolved_revision": 2,
                 "conclusion": "user goal delivered",
                 "successors": []
             }),
@@ -627,6 +951,16 @@ async fn workflow_update_node_maps_explicit_workflow_scope() {
             .unwrap()
             .action,
         NodeAction::CompleteWorkflow
+    );
+    assert_eq!(
+        backend
+            .node_command
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .resolved_revision,
+        Some(2)
     );
 }
 

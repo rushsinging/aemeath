@@ -43,14 +43,93 @@ pub enum EvidenceKind {
 }
 
 /// 节点出口决定（设计文档 §3.2）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SuccessorDecision {
-    pub node_id: NodeId,
-    pub description: String,
-    /// 正常续接时创建的新节点；`None` 表示选择既有静态后继。
-    /// 新节点只能是当前节点的直接后继，id 由协议层生成。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_node: Option<crate::domain::NodeDefinition>,
+///
+/// 判别联合消除「字段是否存在」的隐式分支：select 只引用既有直接后继，
+/// create 创建新节点并显式声明该节点的初始后继。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SuccessorDecision {
+    Select {
+        node_id: NodeId,
+        reason: String,
+    },
+    Create {
+        node: crate::domain::NodeDefinition,
+        next_node_id: NodeId,
+        reason: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TaggedSuccessorDecision {
+    Select {
+        node_id: NodeId,
+        reason: String,
+    },
+    Create {
+        node: NodeDefinition,
+        next_node_id: NodeId,
+        reason: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SuccessorDecisionRepr {
+    Tagged(TaggedSuccessorDecision),
+    /// 旧快照只有 node_id/description/new_node；读取时统一归一为 select。
+    Legacy {
+        node_id: NodeId,
+        description: String,
+        #[serde(default)]
+        new_node: Option<NodeDefinition>,
+    },
+}
+
+impl<'de> Deserialize<'de> for SuccessorDecision {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match SuccessorDecisionRepr::deserialize(deserializer)? {
+            SuccessorDecisionRepr::Tagged(TaggedSuccessorDecision::Select { node_id, reason }) => {
+                Self::Select { node_id, reason }
+            }
+            SuccessorDecisionRepr::Tagged(TaggedSuccessorDecision::Create {
+                node,
+                next_node_id,
+                reason,
+            }) => Self::Create {
+                node,
+                next_node_id,
+                reason,
+            },
+            SuccessorDecisionRepr::Legacy {
+                node_id,
+                description,
+                new_node,
+            } => Self::Select {
+                node_id: new_node.map(|node| node.node_id).unwrap_or(node_id),
+                reason: description,
+            },
+        })
+    }
+}
+
+impl SuccessorDecision {
+    pub fn target_node_id(&self) -> &NodeId {
+        match self {
+            Self::Select { node_id, .. } => node_id,
+            Self::Create { node, .. } => &node.node_id,
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Select { reason, .. } | Self::Create { reason, .. } => reason,
+        }
+    }
 }
 
 /// Replan 的历史边界（设计文档 §3.6）。
@@ -108,6 +187,8 @@ pub enum LifecycleAction {
     Complete,
     Cancel,
     Fail,
+    /// 追加可审计目标修订；必须携带用户答复 evidence。
+    Revise,
 }
 
 /// `workflow_update` 的领域命令。
@@ -120,6 +201,15 @@ pub struct UpdateWorkflowCommand {
     pub summary: Option<String>,
     #[serde(default)]
     pub evidence_refs: Vec<EvidenceRef>,
+    /// revise 必填的新当前目标；其他动作禁止。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objective: Option<String>,
+    /// complete 必填：本次收口对应的当前目标 revision（初始为 0）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_revision: Option<u64>,
+    /// cancel 可选：新 workflow 取代本图时由 create 回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 /// `workflow_update_node` 的节点动作。
@@ -149,6 +239,9 @@ pub struct UpdateNodeCommand {
     /// 非 CompleteNode 完成时必填、≥1；fail 与 CompleteNode 完成时禁止。
     #[serde(default)]
     pub successors: Vec<SuccessorDecision>,
+    /// completion_scope=workflow 必填：收口对应的当前目标 revision。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_revision: Option<u64>,
     /// 本次节点产出取代的同图已完成旧节点；空表示不取代任何节点。
     #[serde(default)]
     pub supersedes: Vec<NodeId>,
@@ -256,6 +349,7 @@ pub enum AllowedAction {
     Complete,
     Cancel,
     Fail,
+    Revise,
     Replan,
     NodeComplete,
     NodeFail,
@@ -267,6 +361,13 @@ pub struct WorkflowDetailData {
     pub workflow_id: String,
     pub name: String,
     pub objective: String,
+    pub objective_revision: u64,
+    #[serde(default)]
+    pub objective_revisions: Vec<crate::domain::ObjectiveRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<crate::domain::ObjectiveResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     pub status: WorkflowStatus,
     pub active_mode: Option<ActiveMode>,
     pub pending_mode: Option<ActiveMode>,
@@ -284,6 +385,7 @@ pub struct WorkflowDetailData {
 pub struct LifecycleResultData {
     pub workflow_id: String,
     pub status: WorkflowStatus,
+    pub objective_revision: u64,
     pub active_mode: Option<ActiveMode>,
     pub pending_mode: Option<ActiveMode>,
 }

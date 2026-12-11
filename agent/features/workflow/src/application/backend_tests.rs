@@ -95,13 +95,13 @@ fn node_update(
         evidence_refs: Vec::new(),
         successors: successors
             .into_iter()
-            .map(|node_id| SuccessorDecision {
+            .map(|node_id| SuccessorDecision::Select {
                 node_id: nid(node_id),
-                description: "d".to_owned(),
-                new_node: None,
+                reason: "d".to_owned(),
             })
             .collect(),
         supersedes: Vec::new(),
+        resolved_revision: None,
     }
 }
 
@@ -136,7 +136,7 @@ async fn b1_backend_round_trip_single_successor() {
         .unwrap();
     assert_eq!(root.status, NodeStatus::Completed);
     assert_eq!(root.successors.len(), 1);
-    assert_eq!(root.successors[0].node_id, nid("left"));
+    assert_eq!(root.successors[0].target_node_id(), &nid("left"));
     let left = detail
         .nodes
         .iter()

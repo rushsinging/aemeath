@@ -17,6 +17,22 @@ mod kernel_tests;
 
 use serde::{Deserialize, Serialize};
 
+/// 目标修订：原始 objective 不覆盖，修订作为可审计版本追加。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectiveRevision {
+    pub revision: u64,
+    pub text: String,
+    pub reason: String,
+    pub recorded_at: String,
+}
+
+/// 完成时绑定到哪个目标版本，避免用旧目标 summary 收口新目标。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectiveResolution {
+    pub revision: u64,
+    pub summary: String,
+}
+
 /// Workflow 聚合五状态（设计文档 §2.1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,7 +61,7 @@ pub enum NodeKind {
     Complete,
 }
 
-/// Node 五状态（设计文档 §3.1）；Completed / Failed / Stopped 为不可逆终态。
+/// Node 六状态；Skipped 表示本次执行未选择且已不可达的分支。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeStatus {
@@ -54,6 +70,7 @@ pub enum NodeStatus {
     Completed,
     Failed,
     Stopped,
+    Skipped,
 }
 
 /// Node Role 六元封闭集合（设计文档 §3.5）。
@@ -71,18 +88,18 @@ pub enum Role {
 }
 
 impl Role {
-    /// Node Role 与 Sub-agent 配置 `role_name` 的兼容集合。
+    /// Node Role 唯一映射的 Sub-agent 配置 `role_name`。
     ///
-    /// 两套 Role 保持独立：本方法只约束派发实例的职责类别，不绑定具体模型或
-    /// Agent 实例。Planner 只规划，不返回任何可派发类别。
-    pub fn compatible_subagent_roles(self) -> &'static [&'static str] {
+    /// 两套 Role 保持独立：Node Role 决定职责与能力契约，Sub-agent Role 是其
+    /// 唯一执行类别；同 role 的多个实例只代表不同模型，不扩展能力语义。
+    pub fn subagent_role(self) -> Option<&'static str> {
         match self {
-            Self::Planner => &[],
-            Self::Explorer => &["explorer"],
-            Self::Architect => &["architect", "planner"],
-            Self::Implementer => &["coder"],
-            Self::Verifier => &["tester", "reviewer"],
-            Self::Reviewer => &["reviewer"],
+            Self::Planner => None,
+            Self::Explorer => Some("explorer"),
+            Self::Architect => Some("planner"),
+            Self::Implementer => Some("coder"),
+            Self::Verifier => Some("tester"),
+            Self::Reviewer => Some("reviewer"),
         }
     }
 }

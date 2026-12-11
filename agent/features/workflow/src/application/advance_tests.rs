@@ -28,7 +28,7 @@ fn node(node_id: &str, kind: NodeKind, role: Option<Role>) -> crate::domain::Nod
         kind,
         role,
         description: format!("{node_id} work"),
-        completion_criteria: None,
+        completion_criteria: Some(format!("{node_id} complete")),
     }
 }
 
@@ -44,10 +44,9 @@ fn edge(from: &str, to: &str) -> crate::domain::EdgeDefinition {
 }
 
 fn successor(node_id: &str) -> SuccessorDecision {
-    SuccessorDecision {
+    SuccessorDecision::Select {
         node_id: nid(node_id),
-        description: "next step".to_owned(),
-        new_node: None,
+        reason: "next step".to_owned(),
     }
 }
 
@@ -163,10 +162,10 @@ fn complete_can_create_new_successor_and_activate_it() {
             NodeAction::Complete,
             "先调研再实现".to_owned(),
             vec![],
-            vec![SuccessorDecision {
-                node_id: research.node_id.clone(),
-                description: research.description.clone(),
-                new_node: Some(research.clone()),
+            vec![SuccessorDecision::Create {
+                node: research.clone(),
+                next_node_id: nid("done"),
+                reason: "先调研再实现".to_owned(),
             }],
         )
         .expect("create successor");
@@ -189,10 +188,10 @@ fn new_complete_successor_is_rejected_without_mutating_graph() {
             NodeAction::Complete,
             "invalid".to_owned(),
             vec![],
-            vec![SuccessorDecision {
-                node_id: illegal.node_id.clone(),
-                description: "invalid".to_owned(),
-                new_node: Some(illegal),
+            vec![SuccessorDecision::Create {
+                node: illegal,
+                next_node_id: nid("join"),
+                reason: "invalid".to_owned(),
             }],
         )
         .expect_err("second complete node must fail");
@@ -218,8 +217,8 @@ fn b1_single_successor_activates_next() {
     assert_eq!(agg.node_status("left"), Some(NodeStatus::Active));
     assert_eq!(
         agg.node_status("right"),
-        Some(NodeStatus::Pending),
-        "未选择的后继不激活"
+        Some(NodeStatus::Skipped),
+        "未选择且无其他活动入边的分支应跳过"
     );
     assert_eq!(agg.status(), WorkflowStatus::Active);
 }
@@ -522,4 +521,180 @@ fn stopped_predecessor_does_not_satisfy_join() {
         .expect("fail");
     assert_eq!(agg.node_status("join"), Some(NodeStatus::Pending));
     assert_eq!(agg.active_mode(), Some(ActiveMode::Replanning));
+}
+
+/// 未选择分支 skipped 后不再阻塞 join。
+#[test]
+fn skipped_branch_does_not_block_join() {
+    let mut agg = diamond();
+    agg.advance_node(
+        "root",
+        NodeAction::Complete,
+        "left only".to_owned(),
+        vec![],
+        vec![successor("left")],
+    )
+    .expect("root");
+    assert_eq!(agg.node_status("right"), Some(NodeStatus::Skipped));
+    agg.advance_node(
+        "left",
+        NodeAction::Complete,
+        "left done".to_owned(),
+        vec![],
+        vec![successor("join")],
+    )
+    .expect("left");
+    assert_eq!(agg.node_status("join"), Some(NodeStatus::Active));
+}
+
+/// select 与 create 同时选择表示并行路径；join 等新节点完成。
+#[test]
+fn select_and_create_are_parallel_paths() {
+    let mut agg = WorkflowAggregate::new(
+        crate::domain::tool_data::CreateWorkflowSpec {
+            name: "parallel".to_owned(),
+            objective: "parallel".to_owned(),
+            root_node_id: nid("plan"),
+            nodes: vec![
+                node("plan", NodeKind::Work, Some(Role::Planner)),
+                node("done", NodeKind::Complete, None),
+            ],
+            edges: vec![edge("plan", "done")],
+        },
+        "wf_parallel",
+        "t0",
+    )
+    .expect("graph");
+    let research = node("research", NodeKind::Work, Some(Role::Explorer));
+    agg.advance_node(
+        "plan",
+        NodeAction::Complete,
+        "parallel".to_owned(),
+        vec![],
+        vec![
+            successor("done"),
+            SuccessorDecision::Create {
+                node: research.clone(),
+                next_node_id: nid("done"),
+                reason: "research in parallel".to_owned(),
+            },
+        ],
+    )
+    .expect("plan");
+    assert_eq!(agg.node_status("research"), Some(NodeStatus::Active));
+    assert_eq!(agg.node_status("done"), Some(NodeStatus::Pending));
+    agg.advance_node(
+        "research",
+        NodeAction::Complete,
+        "researched".to_owned(),
+        vec![],
+        vec![successor("done")],
+    )
+    .expect("research");
+    assert_eq!(agg.node_status("done"), Some(NodeStatus::Active));
+}
+
+/// 多节点链逐个增量创建；每个新节点显式 next_node_id，始终保留 done 可达性。
+#[test]
+fn incremental_created_chain_keeps_complete_node_reachable() {
+    let mut agg = WorkflowAggregate::new(
+        crate::domain::tool_data::CreateWorkflowSpec {
+            name: "chain".to_owned(),
+            objective: "chain".to_owned(),
+            root_node_id: nid("plan"),
+            nodes: vec![
+                node("plan", NodeKind::Work, Some(Role::Planner)),
+                node("done", NodeKind::Complete, None),
+            ],
+            edges: vec![edge("plan", "done")],
+        },
+        "wf_chain",
+        "t0",
+    )
+    .expect("graph");
+    let first = node("first", NodeKind::Work, Some(Role::Explorer));
+    agg.advance_node(
+        "plan",
+        NodeAction::Complete,
+        "first".to_owned(),
+        vec![],
+        vec![SuccessorDecision::Create {
+            node: first,
+            next_node_id: nid("done"),
+            reason: "start chain".to_owned(),
+        }],
+    )
+    .expect("plan");
+    let second = node("second", NodeKind::Work, Some(Role::Implementer));
+    agg.advance_node(
+        "first",
+        NodeAction::Complete,
+        "second".to_owned(),
+        vec![],
+        vec![SuccessorDecision::Create {
+            node: second,
+            next_node_id: nid("done"),
+            reason: "continue chain".to_owned(),
+        }],
+    )
+    .expect("first");
+    assert_eq!(agg.node_status("second"), Some(NodeStatus::Active));
+    agg.advance_node(
+        "second",
+        NodeAction::Complete,
+        "finish".to_owned(),
+        vec![],
+        vec![successor("done")],
+    )
+    .expect("second");
+    assert_eq!(agg.node_status("done"), Some(NodeStatus::Active));
+}
+
+/// create 的 next_node_id 必须是既有节点；失败不改图。
+#[test]
+fn create_requires_existing_next_node_and_is_atomic() {
+    let mut agg = diamond();
+    let before = agg.to_snapshot();
+    let new_node = node("new", NodeKind::Work, Some(Role::Explorer));
+    let error = agg
+        .advance_node(
+            "root",
+            NodeAction::Complete,
+            "invalid".to_owned(),
+            vec![],
+            vec![SuccessorDecision::Create {
+                node: new_node,
+                next_node_id: nid("missing"),
+                reason: "invalid".to_owned(),
+            }],
+        )
+        .expect_err("missing next");
+    assert!(matches!(error, WorkflowToolError::InvalidSuccessor { .. }));
+    assert_eq!(agg.to_snapshot(), before);
+}
+
+/// 持久化读取兼容旧 successor；新格式仍保持显式 select/create。
+#[test]
+fn successor_snapshot_reads_legacy_but_writes_discriminated_union() {
+    let legacy = serde_json::json!({
+        "node_id": nid("left").to_string(),
+        "description": "legacy reason",
+        "new_node": null
+    });
+    let decision: SuccessorDecision = serde_json::from_value(legacy).expect("legacy snapshot");
+    assert!(matches!(decision, SuccessorDecision::Select { .. }));
+    assert_eq!(decision.reason(), "legacy reason");
+
+    let current = SuccessorDecision::Create {
+        node: node("research", NodeKind::Work, Some(Role::Explorer)),
+        next_node_id: nid("done"),
+        reason: "research first".to_owned(),
+    };
+    let encoded = serde_json::to_value(&current).expect("encode");
+    assert_eq!(encoded["action"], "create");
+    assert_eq!(encoded["next_node_id"], nid("done").to_string());
+    assert_eq!(
+        serde_json::from_value::<SuccessorDecision>(encoded).expect("decode"),
+        current
+    );
 }

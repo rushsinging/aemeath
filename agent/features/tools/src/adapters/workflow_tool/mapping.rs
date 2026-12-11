@@ -2,10 +2,11 @@
 
 use crate::domain::types::workflow::{
     WorkflowCreateResult, WorkflowEdgeInput, WorkflowEdgeResult, WorkflowEvidenceRefInput,
-    WorkflowFactSummaryResult, WorkflowListResult, WorkflowNodeInput, WorkflowNodeUpdateResult,
-    WorkflowNodeViewResult, WorkflowPendingRewritesInput, WorkflowQueryResult,
-    WorkflowRejoinEdgeInput, WorkflowReplanBoundaryInput, WorkflowReplanResult, WorkflowRoleInput,
-    WorkflowSuccessorInput, WorkflowSummaryResult, WorkflowUpdateResult,
+    WorkflowFactSummaryResult, WorkflowListResult, WorkflowNewNodeInput, WorkflowNodeInput,
+    WorkflowNodeUpdateResult, WorkflowNodeViewResult, WorkflowPendingRewritesInput,
+    WorkflowQueryResult, WorkflowRejoinEdgeInput, WorkflowReplanBoundaryInput,
+    WorkflowReplanResult, WorkflowRoleInput, WorkflowSuccessorInput, WorkflowSuccessorTargetInput,
+    WorkflowSummaryResult, WorkflowUpdateResult,
 };
 use workflow::{
     ActiveMode, AllowedAction, EdgeDefinition, EvidenceKind, EvidenceRef, FactSummaryData,
@@ -47,6 +48,7 @@ pub(super) fn node_status_label(status: NodeStatus) -> &'static str {
         NodeStatus::Completed => "completed",
         NodeStatus::Failed => "failed",
         NodeStatus::Stopped => "stopped",
+        NodeStatus::Skipped => "skipped",
     }
 }
 
@@ -82,6 +84,7 @@ pub(super) fn allowed_action_label(action: AllowedAction) -> &'static str {
         AllowedAction::Replan => "replan",
         AllowedAction::NodeComplete => "node_complete",
         AllowedAction::NodeFail => "node_fail",
+        AllowedAction::Revise => "revise",
     }
 }
 
@@ -147,28 +150,35 @@ pub(super) fn evidence_refs_from_input(
 }
 
 pub(super) fn successor_from_input(input: &WorkflowSuccessorInput) -> SuccessorDecision {
-    let new_node = input.kind.map(|kind| {
-        let kind = match kind {
-            crate::domain::types::workflow::WorkflowNodeKindInput::Work => NodeKind::Work,
-            crate::domain::types::workflow::WorkflowNodeKindInput::Confirm => NodeKind::Confirm,
-            crate::domain::types::workflow::WorkflowNodeKindInput::Complete => NodeKind::Complete,
-        };
-        NodeDefinition {
-            node_id: new_node_id(),
-            kind,
-            role: input.role.map(role_from_input),
-            description: input.description.clone(),
-            completion_criteria: input.completion_criteria.clone(),
-        }
-    });
-    let node_id = new_node
-        .as_ref()
-        .map(|node| node.node_id.clone())
-        .unwrap_or_else(|| NodeId::new(&input.node_id));
-    SuccessorDecision {
-        node_id,
+    match &input.target {
+        WorkflowSuccessorTargetInput::Select { node_id } => SuccessorDecision::Select {
+            node_id: NodeId::new(node_id),
+            reason: input.reason.clone(),
+        },
+        WorkflowSuccessorTargetInput::Create { node, next_node_id } => SuccessorDecision::Create {
+            node: new_successor_node_from_input(node),
+            next_node_id: NodeId::new(next_node_id),
+            reason: input.reason.clone(),
+        },
+    }
+}
+
+/// `create` 分支：系统生成真实 `wnd_` id，节点定义直接来自协议输入。
+fn new_successor_node_from_input(input: &WorkflowNewNodeInput) -> NodeDefinition {
+    NodeDefinition {
+        node_id: new_node_id(),
+        kind: node_kind_from_input(input.node_kind),
+        role: input.role.map(role_from_input),
         description: input.description.clone(),
-        new_node,
+        completion_criteria: Some(input.completion_criteria.clone()),
+    }
+}
+
+fn node_kind_from_input(kind: crate::domain::types::workflow::WorkflowNodeKindInput) -> NodeKind {
+    match kind {
+        crate::domain::types::workflow::WorkflowNodeKindInput::Work => NodeKind::Work,
+        crate::domain::types::workflow::WorkflowNodeKindInput::Confirm => NodeKind::Confirm,
+        crate::domain::types::workflow::WorkflowNodeKindInput::Complete => NodeKind::Complete,
     }
 }
 
@@ -379,14 +389,55 @@ fn node_view_to_result(node: NodeViewData) -> WorkflowNodeViewResult {
         successors: node
             .successors
             .into_iter()
-            .map(|decision| WorkflowSuccessorInput {
-                node_id: decision.node_id.to_string(),
-                description: decision.description,
-                kind: None,
-                role: None,
-                completion_criteria: None,
-            })
+            .map(successor_to_result)
             .collect(),
+    }
+}
+
+/// 领域出口决定 → 协议视图（query / fetch 回显）。
+fn successor_to_result(decision: SuccessorDecision) -> WorkflowSuccessorInput {
+    match decision {
+        SuccessorDecision::Select { node_id, reason } => WorkflowSuccessorInput {
+            target: WorkflowSuccessorTargetInput::Select {
+                node_id: node_id.to_string(),
+            },
+            reason,
+        },
+        SuccessorDecision::Create {
+            node,
+            next_node_id,
+            reason,
+        } => WorkflowSuccessorInput {
+            target: WorkflowSuccessorTargetInput::Create {
+                node: WorkflowNewNodeInput {
+                    node_kind: node_kind_to_input(node.kind),
+                    role: node.role.map(role_to_input),
+                    description: node.description,
+                    completion_criteria: node.completion_criteria.unwrap_or_default(),
+                },
+                next_node_id: next_node_id.to_string(),
+            },
+            reason,
+        },
+    }
+}
+
+fn role_to_input(role: Role) -> WorkflowRoleInput {
+    match role {
+        Role::Planner => WorkflowRoleInput::Planner,
+        Role::Explorer => WorkflowRoleInput::Explorer,
+        Role::Architect => WorkflowRoleInput::Architect,
+        Role::Implementer => WorkflowRoleInput::Implementer,
+        Role::Verifier => WorkflowRoleInput::Verifier,
+        Role::Reviewer => WorkflowRoleInput::Reviewer,
+    }
+}
+
+fn node_kind_to_input(kind: NodeKind) -> crate::domain::types::workflow::WorkflowNodeKindInput {
+    match kind {
+        NodeKind::Work => crate::domain::types::workflow::WorkflowNodeKindInput::Work,
+        NodeKind::Confirm => crate::domain::types::workflow::WorkflowNodeKindInput::Confirm,
+        NodeKind::Complete => crate::domain::types::workflow::WorkflowNodeKindInput::Complete,
     }
 }
 
@@ -436,6 +487,7 @@ pub(super) fn update_result(data: LifecycleResultData) -> WorkflowUpdateResult {
     WorkflowUpdateResult {
         workflow_id: data.workflow_id,
         status: status_label(data.status).to_owned(),
+        objective_revision: data.objective_revision,
         active_mode: data.active_mode.map(|mode| mode_label(mode).to_owned()),
         pending_mode: data.pending_mode.map(|mode| mode_label(mode).to_owned()),
     }

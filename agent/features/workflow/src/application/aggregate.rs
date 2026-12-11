@@ -3,7 +3,7 @@
 //! 节点推进（node_update 的后继激活与 AND-join）由 #2086 承接；本文件
 //! 冻结生命周期迁移、complete 条件与 allowed_actions 计算。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::domain::tool_data::{AllowedAction, CreateWorkflowSpec, EvidenceRef, SuccessorDecision};
 use crate::domain::tool_error::WorkflowToolError;
@@ -27,6 +27,9 @@ pub struct WorkflowAggregate {
     pub workflow_id: String,
     pub name: String,
     pub objective: String,
+    objective_revisions: Vec<crate::domain::ObjectiveRevision>,
+    resolution: Option<crate::domain::ObjectiveResolution>,
+    superseded_by: Option<String>,
     pub root_node_id: NodeId,
     pub nodes: Vec<NodeDefinition>,
     pub edges: Vec<EdgeDefinition>,
@@ -88,6 +91,9 @@ impl WorkflowAggregate {
             workflow_id: workflow_id.into(),
             name: spec.name,
             objective: spec.objective,
+            objective_revisions: Vec::new(),
+            resolution: None,
+            superseded_by: None,
             root_node_id: spec.root_node_id,
             nodes: spec.nodes,
             edges: spec.edges,
@@ -296,6 +302,117 @@ impl WorkflowAggregate {
         Ok(stopped)
     }
 
+    /// 原子应用 select/create 出口集合。
+    ///
+    /// select 只能引用扩展前的静态直接后继；create 的新节点 id 必须不存在，
+    /// `next_node_id` 必须指向扩展前已存在节点。整图再次过 Kernel，失败不污染原图。
+    fn expand_successors(
+        &mut self,
+        node_id: &str,
+        successors: &[SuccessorDecision],
+    ) -> Result<(), WorkflowToolError> {
+        let invalid = |subject: String| WorkflowToolError::InvalidSuccessor { subject };
+        let existing: HashSet<String> = self
+            .nodes
+            .iter()
+            .map(|node| node.node_id.to_string())
+            .collect();
+        let direct: HashSet<String> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.from_node_id.as_str() == node_id)
+            .map(|edge| edge.to_node_id.to_string())
+            .collect();
+        let mut created = HashSet::new();
+        let mut targets = HashSet::new();
+        let mut has_create = false;
+        let mut expanded = self.clone();
+        for decision in successors {
+            if decision.reason().trim().is_empty() {
+                return Err(invalid(format!(
+                    "{node_id}; every successor requires a non-empty reason"
+                )));
+            }
+            let target = decision.target_node_id().to_string();
+            if !targets.insert(target.clone()) {
+                return Err(invalid(format!("{target}; duplicate successor target")));
+            }
+            match decision {
+                SuccessorDecision::Select {
+                    node_id: target, ..
+                } => {
+                    if !direct.contains(&target.to_string()) {
+                        return Err(invalid(format!(
+                            "{}; select requires an existing direct successor; valid: {}",
+                            target,
+                            direct.iter().cloned().collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                }
+                SuccessorDecision::Create {
+                    node, next_node_id, ..
+                } => {
+                    let key = node.node_id.to_string();
+                    if existing.contains(&key) || created.contains(&key) {
+                        return Err(invalid(format!("{key}; create node id already exists")));
+                    }
+                    if node.kind == crate::domain::NodeKind::Complete {
+                        return Err(invalid(format!(
+                            "{key}; create cannot create the unique CompleteNode"
+                        )));
+                    }
+                    if node
+                        .completion_criteria
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|criteria| !criteria.is_empty())
+                        .is_none()
+                    {
+                        return Err(invalid(format!(
+                            "{key}; create requires completion_criteria"
+                        )));
+                    }
+                    if !existing.contains(&next_node_id.to_string())
+                        || created.contains(&next_node_id.to_string())
+                    {
+                        return Err(invalid(format!(
+                            "{key}; next_node_id `{next_node_id}` must be an existing node, not another node created in this batch"
+                        )));
+                    }
+                    has_create = true;
+                    created.insert(key.clone());
+                    expanded
+                        .node_states
+                        .insert(key.clone(), NodeStatus::Pending);
+                    expanded.node_attempts.insert(key.clone(), 1);
+                    expanded.nodes.push(node.clone());
+                    expanded.edges.push(EdgeDefinition {
+                        from_node_id: NodeId::new(node_id),
+                        to_node_id: node.node_id.clone(),
+                    });
+                    expanded.edges.push(EdgeDefinition {
+                        from_node_id: node.node_id.clone(),
+                        to_node_id: next_node_id.clone(),
+                    });
+                }
+            }
+        }
+        if has_create {
+            let definition = crate::domain::WorkflowDefinition {
+                name: expanded.name.clone(),
+                objective: expanded.objective.clone(),
+                root_node_id: expanded.root_node_id.clone(),
+                nodes: expanded.nodes.clone(),
+                edges: expanded.edges.clone(),
+            };
+            crate::domain::Kernel::validate(&definition).map_err(|error| {
+                invalid(format!("create successor violates graph kernel: {error}"))
+            })?;
+        }
+        *self = expanded;
+        Ok(())
+    }
+
     /// 节点推进：complete / fail + 出口决定 + 隐式 AND-join 激活（#2086）。
     ///
     /// 校验顺序固定（测试依赖）：Replanning 拒 → 节点状态 → successors
@@ -319,7 +436,7 @@ impl WorkflowAggregate {
         match self.node_states.get(node_id) {
             Some(NodeStatus::Active) => {}
             // Stopped / Pending：无推进资格（非冻结历史语义）。
-            Some(NodeStatus::Pending | NodeStatus::Stopped) | None => {
+            Some(NodeStatus::Pending | NodeStatus::Stopped | NodeStatus::Skipped) | None => {
                 return Err(WorkflowToolError::NodeNotActive {
                     node_id: node_id.to_owned(),
                 })
@@ -331,98 +448,28 @@ impl WorkflowAggregate {
                 })
             }
         }
-        // 正常续接允许创建当前节点的直接后继。先在克隆图上完成全部结构校验，
-        // 任一违规都不污染原图；这与 fail→replan 的错误图重建是不同入口。
-        if successors
-            .iter()
-            .any(|decision| decision.new_node.is_some())
-        {
-            if action != crate::domain::tool_data::NodeAction::Complete {
-                return Err(WorkflowToolError::InvalidSuccessor {
-                    subject: node_id.to_owned(),
-                });
-            }
-            let mut expanded = self.clone();
-            let complete_node_id = self
-                .nodes
-                .iter()
-                .find(|node| node.kind == crate::domain::NodeKind::Complete)
-                .map(|node| node.node_id.clone())
-                .expect("kernel guarantees exactly one complete node");
-            // 当前节点经新后继续接时，移除当前→done 的旧捷径；否则 done 的
-            // AND-join 会永远等待当前节点选择一个已被替换掉的出口。
-            expanded.edges.retain(|edge| {
-                !(edge.from_node_id.as_str() == node_id && edge.to_node_id == complete_node_id)
-            });
-            for decision in &successors {
-                let Some(new_node) = &decision.new_node else {
-                    continue;
-                };
-                if new_node.node_id != decision.node_id
-                    || new_node.kind == crate::domain::NodeKind::Complete
-                    || self.node_status(decision.node_id.as_str()).is_some()
-                {
-                    return Err(WorkflowToolError::InvalidSuccessor {
-                        subject: decision.node_id.to_string(),
-                    });
-                }
-                expanded
-                    .node_states
-                    .insert(decision.node_id.to_string(), NodeStatus::Pending);
-                expanded.nodes.push(new_node.clone());
-                expanded.edges.push(crate::domain::EdgeDefinition {
-                    from_node_id: NodeId::new(node_id),
-                    to_node_id: decision.node_id.clone(),
-                });
-                // 每个新节点必须保留通往唯一 CompleteNode 的路径；done 仍需
-                // 后继节点完成时显式选择，不会因创建节点而提前激活。
-                expanded.edges.push(crate::domain::EdgeDefinition {
-                    from_node_id: decision.node_id.clone(),
-                    to_node_id: complete_node_id.clone(),
-                });
-            }
-            let definition = crate::domain::WorkflowDefinition {
-                name: expanded.name.clone(),
-                objective: expanded.objective.clone(),
-                root_node_id: expanded.root_node_id.clone(),
-                nodes: expanded.nodes.clone(),
-                edges: expanded.edges.clone(),
-            };
-            crate::domain::Kernel::validate(&definition).map_err(|error| {
-                WorkflowToolError::InvalidSuccessor {
-                    subject: format!("new successor violates graph kernel: {error}"),
-                }
-            })?;
-            *self = expanded;
-        }
+        let is_complete_action = matches!(
+            action,
+            crate::domain::tool_data::NodeAction::Complete
+                | crate::domain::tool_data::NodeAction::CompleteWorkflow
+        );
         let is_complete_node = self.nodes.iter().any(|node| {
             node.node_id.as_str() == node_id && node.kind == crate::domain::NodeKind::Complete
         });
-        let direct_successors: Vec<&str> = self
-            .edges
-            .iter()
-            .filter(|edge| edge.from_node_id.as_str() == node_id)
-            .map(|edge| edge.to_node_id.as_str())
-            .collect();
-
-        // successors 形状校验。
-        let mut seen: Vec<&str> = Vec::new();
-        for decision in &successors {
-            if !direct_successors.contains(&decision.node_id.as_str()) {
+        let rollback = self.clone();
+        if is_complete_action && !is_complete_node {
+            if successors.is_empty() {
                 return Err(WorkflowToolError::InvalidSuccessor {
                     subject: format!(
-                        "{}; valid direct successors: {}",
-                        decision.node_id,
-                        direct_successors.join(", ")
+                        "{node_id}; completion_scope=node requires at least one select/create successor"
                     ),
                 });
             }
-            if seen.contains(&decision.node_id.as_str()) {
-                return Err(WorkflowToolError::InvalidSuccessor {
-                    subject: decision.node_id.to_string(),
-                });
-            }
-            seen.push(decision.node_id.as_str());
+            self.expand_successors(node_id, &successors)?;
+        } else if !successors.is_empty() {
+            return Err(WorkflowToolError::InvalidSuccessor {
+                subject: format!("{node_id}; this action does not accept successors"),
+            });
         }
         // D4 采纳：main 提交时显式 conclusion 优先，空则回退 agent 草稿。
         let conclusion = self
@@ -437,11 +484,6 @@ impl WorkflowAggregate {
                 })
             }
             crate::domain::tool_data::NodeAction::Fail => {
-                if !successors.is_empty() {
-                    return Err(WorkflowToolError::InvalidSuccessor {
-                        subject: successors[0].node_id.to_string(),
-                    });
-                }
                 let stopped = self.fail_node(node_id, conclusion)?;
                 self.node_evidence.insert(node_id.to_owned(), evidence);
                 Ok(AdvanceOutcome {
@@ -452,17 +494,6 @@ impl WorkflowAggregate {
             }
             crate::domain::tool_data::NodeAction::Complete
             | crate::domain::tool_data::NodeAction::CompleteWorkflow => {
-                if is_complete_node {
-                    if !successors.is_empty() {
-                        return Err(WorkflowToolError::InvalidSuccessor {
-                            subject: successors[0].node_id.to_string(),
-                        });
-                    }
-                } else if successors.is_empty() {
-                    return Err(WorkflowToolError::InvalidSuccessor {
-                        subject: node_id.to_owned(),
-                    });
-                }
                 // 状态迁移 + 记录。
                 let next_seq = self
                     .node_context
@@ -481,15 +512,30 @@ impl WorkflowAggregate {
                 self.node_evidence.insert(node_id.to_owned(), evidence);
                 self.node_exits
                     .insert(node_id.to_owned(), successors.clone());
+                self.propagate_skipped();
+                let complete_node = self
+                    .nodes
+                    .iter()
+                    .find(|node| node.kind == crate::domain::NodeKind::Complete)
+                    .expect("kernel guarantees one CompleteNode");
+                if self.node_status(complete_node.node_id.as_str()) == Some(NodeStatus::Skipped) {
+                    *self = rollback;
+                    return Err(WorkflowToolError::InvalidSuccessor {
+                        subject: format!(
+                            "{node_id}; successor set leaves no live path to the CompleteNode"
+                        ),
+                    });
+                }
 
                 // 激活判定：对每个被选中的直接后继做 AND-join 检查。
                 let mut activated = Vec::new();
                 if !is_complete_node {
                     for decision in &successors {
-                        if self.and_join_satisfied(decision.node_id.as_str()) {
+                        let target = decision.target_node_id();
+                        if self.and_join_satisfied(target.as_str()) {
                             self.node_states
-                                .insert(decision.node_id.to_string(), NodeStatus::Active);
-                            activated.push(decision.node_id.clone());
+                                .insert(target.to_string(), NodeStatus::Active);
+                            activated.push(target.clone());
                         }
                     }
                 }
@@ -502,33 +548,72 @@ impl WorkflowAggregate {
         }
     }
 
-    /// 隐式 AND-join：目标的全部静态直接前驱都 Completed 且出口决定均
-    /// 选择了该目标。Failed / Stopped 前驱不满足条件（D9：不消耗 join）。
+    /// 一条边是否已在本次执行中被跳过。
+    fn edge_is_skipped(&self, from_node_id: &str, to_node_id: &str) -> bool {
+        match self.node_status(from_node_id) {
+            Some(NodeStatus::Completed) => !self
+                .node_exits
+                .get(&Self::key(from_node_id))
+                .is_some_and(|exits| {
+                    exits
+                        .iter()
+                        .any(|exit| exit.target_node_id().as_str() == to_node_id)
+                }),
+            Some(NodeStatus::Failed | NodeStatus::Stopped | NodeStatus::Skipped) => true,
+            Some(NodeStatus::Pending | NodeStatus::Active) | None => false,
+        }
+    }
+
+    /// 将所有入边都已跳过的 Pending 节点传播为 Skipped。
+    fn propagate_skipped(&mut self) {
+        loop {
+            let skipped: Vec<String> = self
+                .nodes
+                .iter()
+                .filter(|node| self.node_status(node.node_id.as_str()) == Some(NodeStatus::Pending))
+                .filter(|node| {
+                    let incoming: Vec<_> = self
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.to_node_id == node.node_id)
+                        .collect();
+                    !incoming.is_empty()
+                        && incoming.iter().all(|edge| {
+                            self.edge_is_skipped(edge.from_node_id.as_str(), node.node_id.as_str())
+                        })
+                })
+                .map(|node| node.node_id.to_string())
+                .collect();
+            if skipped.is_empty() {
+                return;
+            }
+            for node_id in skipped {
+                self.node_states.insert(node_id, NodeStatus::Skipped);
+            }
+        }
+    }
+
+    /// 隐式 AND-join：只等待仍可能到达目标的活动入边。
+    ///
+    /// Completed 前驱必须显式选择目标；未选择即 skipped。Failed / Stopped /
+    /// Skipped 前驱不消耗 join；Pending / Active 前驱仍可能到达，必须等待。
     fn and_join_satisfied(&self, target_node_id: &str) -> bool {
-        // 有效前驱：静态边中非 Failed / Stopped 的前驱（D9：冻结前驱被
-        // 忽略——不消耗 join，也不阻塞 Replan 后由有效前驱激活）。
-        let effective_predecessors: Vec<&str> = self
+        let incoming: Vec<_> = self
             .edges
             .iter()
             .filter(|edge| edge.to_node_id.as_str() == target_node_id)
-            .filter(|edge| {
-                !matches!(
-                    self.node_status(edge.from_node_id.as_str()),
-                    Some(NodeStatus::Failed | NodeStatus::Stopped)
-                )
-            })
-            .map(|edge| edge.from_node_id.as_str())
             .collect();
-        if effective_predecessors.is_empty() {
+        if incoming.is_empty() {
             return false;
         }
-        effective_predecessors.iter().all(|predecessor| {
-            self.node_states.get(*predecessor) == Some(&NodeStatus::Completed)
-                && self.node_exits.get(*predecessor).is_some_and(|exits| {
-                    exits
-                        .iter()
-                        .any(|decision| decision.node_id.as_str() == target_node_id)
-                })
+        incoming.iter().all(|edge| {
+            let source = edge.from_node_id.as_str();
+            match self.node_status(source) {
+                // Completed 源只有两种：显式选择了目标，或该边已 skipped；两者都不再等待。
+                Some(NodeStatus::Completed) => true,
+                Some(NodeStatus::Failed | NodeStatus::Stopped | NodeStatus::Skipped) => true,
+                Some(NodeStatus::Pending | NodeStatus::Active) | None => false,
+            }
         })
     }
 
@@ -943,6 +1028,9 @@ impl WorkflowAggregate {
             workflow_id: self.workflow_id.clone(),
             name: self.name.clone(),
             objective: self.objective.clone(),
+            objective_revisions: self.objective_revisions.clone(),
+            resolution: self.resolution.clone(),
+            superseded_by: self.superseded_by.clone(),
             root_node_id: self.root_node_id.clone(),
             selected_node_id: self.selected_node_id.clone(),
             node_context: self.node_context.clone(),
@@ -996,6 +1084,9 @@ impl WorkflowAggregate {
             workflow_id: snapshot.workflow_id,
             name: snapshot.name,
             objective: snapshot.objective,
+            objective_revisions: snapshot.objective_revisions,
+            resolution: snapshot.resolution,
+            superseded_by: snapshot.superseded_by,
             root_node_id: snapshot.root_node_id,
             nodes: snapshot.nodes,
             edges: snapshot.edges,
@@ -1140,7 +1231,11 @@ impl WorkflowAggregate {
     /// 前提由 [`Self::simple_exit_eligible`] 保证（最小图、未 replan、
     /// `Active(Executing)`）。CompleteNode 在最小图里没有实际工作，其结论
     /// 取 plan 节点提交的结论；不要求调用方再补一次显式 complete。
-    pub fn complete_via_simple_exit(&mut self, summary: &str) -> Result<(), WorkflowToolError> {
+    pub fn complete_via_simple_exit(
+        &mut self,
+        summary: &str,
+        resolved_revision: u64,
+    ) -> Result<(), WorkflowToolError> {
         if !self.simple_exit_eligible() {
             return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                 subject: "simple exit requires a minimal, never-replanned graph".to_owned(),
@@ -1159,7 +1254,7 @@ impl WorkflowAggregate {
         self.node_conclusions
             .entry(complete_node_id.to_string())
             .or_insert_with(|| summary.to_owned());
-        self.complete(summary)
+        self.complete_revision(summary, resolved_revision)
     }
 
     fn ensure_not_terminal(&self) -> Result<(), WorkflowToolError> {
@@ -1201,6 +1296,85 @@ impl WorkflowAggregate {
             (self.active_mode == Some(ActiveMode::Replanning)).then_some(ActiveMode::Replanning);
         self.status = WorkflowStatus::Inactive;
         self.active_mode = None;
+        Ok(())
+    }
+
+    pub fn objective_revisions(&self) -> &[crate::domain::ObjectiveRevision] {
+        &self.objective_revisions
+    }
+
+    pub fn resolution(&self) -> Option<&crate::domain::ObjectiveResolution> {
+        self.resolution.as_ref()
+    }
+
+    pub fn superseded_by(&self) -> Option<&str> {
+        self.superseded_by.as_deref()
+    }
+
+    pub fn objective_revision(&self) -> u64 {
+        self.objective_revisions.len() as u64
+    }
+
+    /// 追加目标修订：必须由用户答复 evidence 驱动，原始 objective 不覆盖。
+    pub fn revise_objective(
+        &mut self,
+        text: &str,
+        reason: &str,
+        evidence: &[EvidenceRef],
+        recorded_at: &str,
+    ) -> Result<u64, WorkflowToolError> {
+        self.ensure_not_terminal()?;
+        if text.trim().is_empty() || reason.trim().is_empty() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "revise requires non-empty objective and reason".to_owned(),
+            });
+        }
+        if text.trim() == self.objective.trim() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "revise objective must differ from the current objective".to_owned(),
+            });
+        }
+        if !evidence
+            .iter()
+            .any(|item| item.kind == crate::domain::tool_data::EvidenceKind::UserMessage)
+        {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "revise requires user-message evidence".to_owned(),
+            });
+        }
+        let revision = self.objective_revision() + 1;
+        self.objective_revisions
+            .push(crate::domain::ObjectiveRevision {
+                revision,
+                text: text.trim().to_owned(),
+                reason: reason.trim().to_owned(),
+                recorded_at: recorded_at.to_owned(),
+            });
+        self.objective = text.trim().to_owned();
+        self.updated_at = recorded_at.to_owned();
+        Ok(revision)
+    }
+
+    /// complete：仅 Active(Executing) 且 CompleteNode 已完成、无 Active Node，
+    /// 并绑定当前目标 revision。
+    pub fn complete_revision(
+        &mut self,
+        summary: &str,
+        resolved_revision: u64,
+    ) -> Result<(), WorkflowToolError> {
+        if resolved_revision != self.objective_revision() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: format!(
+                    "resolved objective revision {resolved_revision} is stale; current revision is {}",
+                    self.objective_revision()
+                ),
+            });
+        }
+        self.complete(summary)?;
+        self.resolution = Some(crate::domain::ObjectiveResolution {
+            revision: resolved_revision,
+            summary: summary.to_owned(),
+        });
         Ok(())
     }
 
@@ -1259,6 +1433,20 @@ impl WorkflowAggregate {
         Ok(())
     }
 
+    pub fn supersede(
+        &mut self,
+        reason: &str,
+        replacement_workflow_id: &str,
+    ) -> Result<(), WorkflowToolError> {
+        self.cancel(reason)?;
+        self.superseded_by = Some(replacement_workflow_id.to_owned());
+        Ok(())
+    }
+
+    pub fn mark_superseded_by(&mut self, replacement_workflow_id: &str) {
+        self.superseded_by = Some(replacement_workflow_id.to_owned());
+    }
+
     /// fail：仅 Active(Replanning)。
     pub fn fail(&mut self, reason: &str) -> Result<(), WorkflowToolError> {
         self.ensure_not_terminal()?;
@@ -1290,6 +1478,7 @@ impl WorkflowAggregate {
                 AllowedAction::Deactivate,
                 AllowedAction::Complete,
                 AllowedAction::Cancel,
+                AllowedAction::Revise,
                 AllowedAction::NodeComplete,
                 AllowedAction::NodeFail,
             ],
@@ -1299,7 +1488,11 @@ impl WorkflowAggregate {
                 AllowedAction::Cancel,
                 AllowedAction::Deactivate,
             ],
-            (WorkflowStatus::Inactive, _) => vec![AllowedAction::Activate, AllowedAction::Cancel],
+            (WorkflowStatus::Inactive, _) => vec![
+                AllowedAction::Activate,
+                AllowedAction::Cancel,
+                AllowedAction::Revise,
+            ],
             (WorkflowStatus::Completed | WorkflowStatus::Cancelled | WorkflowStatus::Failed, _) => {
                 Vec::new()
             }

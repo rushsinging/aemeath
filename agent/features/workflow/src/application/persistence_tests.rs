@@ -97,10 +97,9 @@ fn snapshot_carries_full_node_state() {
             locator: locator(1),
             kind: crate::domain::tool_data::EvidenceKind::ToolResult,
         }],
-        vec![crate::domain::tool_data::SuccessorDecision {
+        vec![crate::domain::tool_data::SuccessorDecision::Select {
             node_id: nid("done"),
-            description: "finish".to_owned(),
-            new_node: None,
+            reason: "finish".to_owned(),
         }],
     )
     .expect("root complete");
@@ -276,6 +275,9 @@ async fn mutations_persist_snapshot() {
             action: crate::domain::tool_data::LifecycleAction::Deactivate,
             summary: None,
             evidence_refs: vec![],
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
         })
         .await
         .expect("deactivate");

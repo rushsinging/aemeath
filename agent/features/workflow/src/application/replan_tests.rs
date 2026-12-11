@@ -84,10 +84,9 @@ fn replanning_aggregate() -> WorkflowAggregate {
 }
 
 fn decision(node_id: &str) -> crate::domain::tool_data::SuccessorDecision {
-    crate::domain::tool_data::SuccessorDecision {
+    crate::domain::tool_data::SuccessorDecision::Select {
         node_id: nid(node_id),
-        description: "go".to_owned(),
-        new_node: None,
+        reason: "go".to_owned(),
     }
 }
 
