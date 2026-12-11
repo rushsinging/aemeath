@@ -27,8 +27,8 @@ pub fn workflow_query(lang: &str) -> &'static str {
 /// `workflow_update` description。
 pub fn workflow_update(lang: &str) -> &'static str {
     match lang {
-        "zh" => "用单一 action 管理 Workflow 生命周期：activate、deactivate、complete、cancel、fail、revise。complete 必须携带 resolved_revision，且只能等于 workflow_query.objective_revision；旧 revision 收口会被拒绝。revise 追加可审计目标修订，必须携带新 objective、理由与 user_message evidence；原始目标不覆盖。目标被新任务取代时用 cancel（可填 superseded_by），不得用 complete 掩盖偏离。",
-        _ => "Manage the Workflow lifecycle with activate, deactivate, complete, cancel, fail or revise. complete must carry resolved_revision exactly equal to workflow_query.objective_revision; a stale revision is rejected. revise appends an auditable objective revision and requires the new objective, a reason and user_message evidence; the original objective is not overwritten. When a new task replaces the goal, use cancel (optionally superseded_by) instead of disguising the drift as complete.",
+        "zh" => "用单一 action 管理 Workflow 生命周期：activate、deactivate、complete、cancel、fail、revise。complete 必须携带 resolved_revision，且只能等于 workflow_query.objective_revision；旧 revision 收口会被拒绝。revise 追加可审计目标修订，必须携带新 objective 与理由；运行时会自动绑定当前用户答复 evidence，原始目标不覆盖。目标被新任务取代时用 cancel（可填 superseded_by），不得用 complete 掩盖偏离。",
+        _ => "Manage the Workflow lifecycle with activate, deactivate, complete, cancel, fail or revise. complete must carry resolved_revision exactly equal to workflow_query.objective_revision; a stale revision is rejected. revise appends an auditable objective revision and requires the new objective and a reason; the runtime binds the current user answer as evidence, and the original objective is not overwritten. When a new task replaces the goal, use cancel (optionally superseded_by) instead of disguising the drift as complete.",
     }
 }
 

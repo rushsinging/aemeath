@@ -336,7 +336,7 @@ impl TypedTool for WorkflowUpdateTool {
     async fn call(
         &self,
         input: Value,
-        _ctx: &ToolExecutionContext,
+        ctx: &ToolExecutionContext,
     ) -> TypedToolResult<Self::Output> {
         let parsed: WorkflowUpdateInput = match serde_json::from_value(input) {
             Ok(value) => value,
@@ -364,11 +364,36 @@ impl TypedTool for WorkflowUpdateTool {
                 workflow::LifecycleAction::Revise
             }
         };
+        let mut evidence_refs = mapping::evidence_refs_from_input(&parsed.evidence_refs);
+        if action == workflow::LifecycleAction::Revise
+            && !evidence_refs
+                .iter()
+                .any(|item| item.kind == workflow::EvidenceKind::UserMessage)
+        {
+            let locator = ctx
+                .parent_session_id()
+                .zip(ctx.run_step_id().map(str::to_owned))
+                .map(|(session_id, step_id)| workflow::EvidenceLocator {
+                    session_id: share::ids::SessionId::new(&session_id),
+                    run_id: share::ids::RunId::new(ctx.scope().run_id()),
+                    step_id: share::ids::RunStepId::new(&step_id),
+                    message_index: 0,
+                });
+            let Some(locator) = locator else {
+                return TypedToolResult::error(
+                    "workflow_update: revise requires user-answer evidence, but this call has no session/run-step locator; do not fabricate one",
+                );
+            };
+            evidence_refs.push(workflow::EvidenceRef {
+                locator,
+                kind: workflow::EvidenceKind::UserMessage,
+            });
+        }
         let command = UpdateWorkflowCommand {
             workflow_id: parsed.workflow_id,
             action,
             summary: parsed.summary,
-            evidence_refs: mapping::evidence_refs_from_input(&parsed.evidence_refs),
+            evidence_refs,
             objective: parsed.objective,
             resolved_revision: parsed.resolved_revision,
             superseded_by: parsed.superseded_by,

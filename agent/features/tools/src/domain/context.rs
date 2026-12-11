@@ -258,6 +258,8 @@ pub struct ToolExecutionContext {
     /// 本 context 后设置）；工具自声明 `background_log_direct` 且会话
     /// 启用后台化时由 runtime 提供，其余为 None（行为不变）。
     background_log_path: Option<std::path::PathBuf>,
+    /// 当前 ToolCall 所属 RunStep；per-call 注入，用于生成可解析证据 locator。
+    run_step_id: Option<String>,
 }
 impl ToolExecutionContext {
     pub fn new(scope: ExecutionScope, ports: ToolExecutionPorts) -> Self {
@@ -265,7 +267,22 @@ impl ToolExecutionContext {
             scope,
             ports,
             background_log_path: None,
+            run_step_id: None,
         }
+    }
+
+    pub fn with_run_step_id(mut self, step_id: impl Into<String>) -> Self {
+        self.run_step_id = Some(step_id.into());
+        self
+    }
+
+    pub fn with_parent_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.ports = self.ports.with_memory_context(Some(session_id.into()));
+        self
+    }
+
+    pub fn run_step_id(&self) -> Option<&str> {
+        self.run_step_id.as_deref()
     }
 
     /// 输出直绑路径注入（#1890）：per-call clone 后调用。

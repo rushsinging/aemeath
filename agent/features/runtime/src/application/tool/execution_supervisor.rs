@@ -329,11 +329,13 @@ impl ToolExecutionSupervisor {
                 .context
                 .clone()
                 .with_background_log_path(dd.path.clone())
-                .with_effective_timeout_secs(tool_timeout_secs),
+                .with_effective_timeout_secs(tool_timeout_secs)
+                .with_run_step_id(call.identity.step_id.to_string()),
             None => call
                 .context
                 .clone()
-                .with_effective_timeout_secs(tool_timeout_secs),
+                .with_effective_timeout_secs(tool_timeout_secs)
+                .with_run_step_id(call.identity.step_id.to_string()),
         };
         // spawn-first：执行体独立于前台等待，转后台时不 abort 继续运行。
         let mut join_handle = spawn_tool_execution(

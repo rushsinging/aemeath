@@ -481,6 +481,39 @@ async fn workflow_update_maps_objective_revision() {
     assert_eq!(command.evidence_refs[0].kind, EvidenceKind::UserMessage);
 }
 
+/// revise 未手填 evidence 时，由 per-call session/run/step 自动绑定当前用户消息。
+#[tokio::test]
+async fn workflow_update_revise_binds_current_user_message_evidence() {
+    let backend = Arc::new(MockBackend::default());
+    let tool = WorkflowUpdateTool {
+        backend: backend.clone(),
+    };
+    let ctx = context()
+        .with_parent_session_id("ses_current")
+        .with_run_step_id("stp_current");
+    let result = tool
+        .call(
+            json!({
+                "workflow_id": "wf_1",
+                "action": "revise",
+                "objective": "new goal",
+                "summary": "user changed goal"
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    let command = backend
+        .update_command
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("command");
+    assert_eq!(command.evidence_refs.len(), 1);
+    assert_eq!(command.evidence_refs[0].kind, EvidenceKind::UserMessage);
+    assert_eq!(command.evidence_refs[0].locator.message_index, 0);
+}
+
 /// node_update：conclusion / successors / evidence 全量映射。
 #[tokio::test]
 async fn workflow_update_node_maps_full_command() {
