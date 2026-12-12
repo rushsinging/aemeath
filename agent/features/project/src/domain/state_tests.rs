@@ -532,6 +532,82 @@ fn prepare_restore_workspace_id_mismatch_keeps_live_state() {
     assert_eq!(live.project_identity, before);
 }
 
+#[cfg(unix)]
+#[test]
+fn prepare_restore_accepts_legacy_id_from_symlinked_workspace_root() {
+    // 会话目录被外部改名并留下同名 symlink：旧快照的 workspace_id 按别名
+    // 字符串派生，恢复 MUST 按 canonical 真实位置接受，并在下一次快照迁移。
+    let target = unique_temp_dir("symlink_restore_target");
+    let link_parent = unique_temp_dir("symlink_restore_link_parent");
+    let link = link_parent.join("alias");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let sub = target.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let common = "/repo/.git";
+    let identity = ProjectIdentityData {
+        initial_cwd: target.display().to_string(),
+        git_common_dir: Some(common.to_string()),
+    };
+    let dto = PersistedWorkspaceContext {
+        // 旧写入侧未归一，按 symlink 别名字符串派生。
+        workspace_id: WorkspaceId::derive(&identity, &link.display().to_string()),
+        project_identity: identity.clone(),
+        path_base: sub.display().to_string(),
+        workspace_root: link.display().to_string(),
+        worktree_kind: WorktreeKind::Primary,
+        context_stack: vec![],
+    };
+    let git = git_ops_for(&target, common);
+
+    let mut live = st("/repo");
+    let prepared = WorkspaceState::prepare_restore(&live, &dto, &git)
+        .expect("symlink 别名的历史快照必须可恢复");
+    live.commit_restore(prepared);
+    assert_eq!(live.workspace_root, target);
+
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.workspace_root, target.display().to_string());
+    assert_eq!(
+        snapshot.workspace_id,
+        WorkspaceId::derive(&identity, &target.display().to_string())
+    );
+    assert_eq!(snapshot.path_base, sub.display().to_string());
+
+    let _ = std::fs::remove_dir_all(&link_parent);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_normalizes_symlinked_workspace_root() {
+    // 写入侧 MUST 与恢复侧同源归一：否则别名 root 派生出的 id 与恢复期分叉。
+    let target = unique_temp_dir("symlink_snapshot_target");
+    let link_parent = unique_temp_dir("symlink_snapshot_link_parent");
+    let link = link_parent.join("alias");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let state = WorkspaceState::from_verified(
+        ProjectIdentityData {
+            initial_cwd: target.display().to_string(),
+            git_common_dir: Some("/repo/.git".to_string()),
+        },
+        link.clone(),
+        link.clone(),
+        WorktreeKind::Primary,
+        link_parent.join(".worktrees"),
+    );
+
+    let snapshot = state.snapshot();
+    assert_eq!(snapshot.workspace_root, target.display().to_string());
+    assert_eq!(snapshot.path_base, target.display().to_string());
+    assert_eq!(
+        snapshot.workspace_id,
+        WorkspaceId::derive(&snapshot.project_identity, &target.display().to_string())
+    );
+
+    let _ = std::fs::remove_dir_all(&link_parent);
+    let _ = std::fs::remove_dir_all(&target);
+}
+
 #[test]
 fn prepare_restore_repo_mismatch_keeps_live_state() {
     // #894: root 实际归属另一 git common dir -> RepositoryMismatch，live state 不变。
