@@ -90,9 +90,14 @@ impl WorkspaceState {
     }
 
     pub fn workspace_id(&self) -> WorkspaceId {
+        // 与恢复侧同源：`prepare_restore` 一律 canonicalize 后再派生，这里也
+        // MUST 先归一，否则会话目录被外部改名并留下同名 symlink 时，运行期
+        // 派生值与恢复期派生值分叉（resume 报 WorkspaceIdMismatch）。
         WorkspaceId::derive(
             &self.project_identity,
-            &self.workspace_root.display().to_string(),
+            &canonicalize_existing(&self.workspace_root)
+                .display()
+                .to_string(),
         )
     }
     pub fn resolve(&self, rel: &Path) -> PathBuf {
@@ -389,19 +394,28 @@ impl WorkspaceState {
     }
 
     /// 会话持久化快照（Writer 面唯一出口）。
+    ///
+    /// 路径一律写文件系统归一形态：恢复侧 `restore_path` 会 canonicalize，
+    /// 若写入侧保留 `display()` 原始字符串，会话目录被外部改名并留下同名
+    /// symlink 后，`workspace_id` 会按别名派生、恢复按真实位置派生，
+    /// resume 必然以 `WorkspaceIdMismatch` 失败。
     pub fn snapshot(&self) -> PersistedWorkspaceContext {
         PersistedWorkspaceContext {
             workspace_id: self.workspace_id(),
             project_identity: self.project_identity.clone(),
-            path_base: self.path_base.display().to_string(),
-            workspace_root: self.workspace_root.display().to_string(),
+            path_base: canonicalize_existing(&self.path_base).display().to_string(),
+            workspace_root: canonicalize_existing(&self.workspace_root)
+                .display()
+                .to_string(),
             worktree_kind: self.worktree_kind,
             context_stack: self
                 .stack
                 .iter()
                 .map(|f| PersistedWorkspaceFrame {
-                    path_base: f.path_base.display().to_string(),
-                    workspace_root: f.workspace_root.display().to_string(),
+                    path_base: canonicalize_existing(&f.path_base).display().to_string(),
+                    workspace_root: canonicalize_existing(&f.workspace_root)
+                        .display()
+                        .to_string(),
                     worktree_kind: f.worktree_kind,
                 })
                 .collect(),
@@ -430,6 +444,15 @@ impl std::fmt::Debug for WorkspaceRestoreData {
         f.debug_struct("WorkspaceRestoreData")
             .finish_non_exhaustive()
     }
+}
+
+/// 归一为文件系统真实路径；路径已失效时保留原值。
+///
+/// 写入侧与恢复侧 MUST 共用同一路径形态（恢复一律 canonicalize）。
+/// 失效路径保留原值是 cwd 语义：目录被外部删除不改变会话身份，
+/// 恢复阶段的回退逻辑负责处理。
+fn canonicalize_existing(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn restore_path(raw: &str) -> Result<PathBuf, WorkspaceRestoreError> {
@@ -701,7 +724,20 @@ fn restore_candidate(
     let expected_id =
         WorkspaceId::derive(&canonical_identity, &paths.workspace_root.to_string_lossy());
     if dto.workspace_id != expected_id {
-        return Err(WorkspaceRestoreError::WorkspaceIdMismatch);
+        // 兼容历史快照：旧写入侧按未归一的 workspace_root 原始字符串派生 id。
+        // 典型场景是会话目录被外部改名并留下同名 symlink —— 原始字符串仍是
+        // 合法别名（canonical 位置已通过上面的 git 校验），恢复后按真实位置
+        // 重建状态，下一次快照自然迁移到 canonical id。
+        let legacy_id = WorkspaceId::derive(&dto.project_identity, &dto.workspace_root);
+        if dto.workspace_id != legacy_id {
+            return Err(WorkspaceRestoreError::WorkspaceIdMismatch);
+        }
+        log::warn!(
+            target: crate::LOG_TARGET,
+            "workspace restore: 旧快照 workspace_root={} 非 canonical（{}），按真实位置恢复",
+            dto.workspace_root,
+            paths.workspace_root.display()
+        );
     }
 
     Ok(WorkspaceRestoreData {
