@@ -33,6 +33,8 @@ pub struct NodeSummaryData {
     pub retired_step_ids: Vec<String>,
     /// 完成顺序（跨节点单调，0 表示未提供）。
     pub completion_seq: u64,
+    /// 节点完成时间；用于稳定的 provider reminder envelope，禁止窗口重建时取 now()。
+    pub completed_at: String,
     /// 被本节点取代的旧节点指针（如 `wnd_a#1`）。
     pub supersedes: Vec<String>,
 }
@@ -62,6 +64,10 @@ impl NodeSummaryData {
             body.push_str("\ncompletion_seq: ");
             body.push_str(&self.completion_seq.to_string());
         }
+        if !self.completed_at.is_empty() {
+            body.push_str("\nat: ");
+            body.push_str(&self.completed_at);
+        }
         if !self.supersedes.is_empty() {
             body.push_str("\nsupersedes: ");
             body.push_str(&self.supersedes.join(", "));
@@ -70,13 +76,31 @@ impl NodeSummaryData {
     }
 
     /// 构造窗口消息（一条独立的 Reminder 消息，序列化进 provider 出站 envelope）。
-    pub fn to_message(&self, at: impl Into<String>, seq: u64) -> Message {
+    /// 应用单条展示预算；canonical 与 evidence 回查能力不变。
+    pub fn bounded(mut self) -> Self {
+        self.conclusion = truncate_chars(
+            &self.conclusion,
+            super::constants::SUMMARY_CONCLUSION_CHAR_LIMIT,
+        );
+        self.evidence_ptrs
+            .truncate(super::constants::SUMMARY_EVIDENCE_LIMIT);
+        self.retired_step_ids
+            .truncate(super::constants::SUMMARY_RETIRED_STEP_LIMIT);
+        self
+    }
+
+    pub fn to_message(&self, seq: u64) -> Message {
+        let at = if self.completed_at.trim().is_empty() {
+            format!("completion-seq:{}", self.completion_seq)
+        } else {
+            self.completed_at.clone()
+        };
         Message {
             role: Role::User,
             content: vec![ContentBlock::Reminder {
                 kind: NODE_SUMMARY_KIND.to_owned(),
                 version: 1,
-                at: at.into(),
+                at,
                 seq,
                 body: self.body(),
             }],
@@ -102,6 +126,7 @@ impl NodeSummaryData {
         let mut evidence_ptrs = Vec::new();
         let mut retired_step_ids = Vec::new();
         let mut completion_seq = 0;
+        let mut completed_at = String::new();
         let mut supersedes = Vec::new();
         for line in body.lines() {
             let Some((key, value)) = line.split_once(':') else {
@@ -121,6 +146,7 @@ impl NodeSummaryData {
                 "retired_steps" => retired_step_ids = split_pointer_list(value),
                 "completion_seq" => completion_seq = value.parse::<u64>().unwrap_or(0),
                 "supersedes" => supersedes = split_pointer_list(value),
+                "at" => completed_at = value.trim().to_owned(),
                 _ => {}
             }
         }
@@ -133,10 +159,20 @@ impl NodeSummaryData {
             evidence_ptrs,
             retired_step_ids,
             completion_seq,
+            completed_at,
             supersedes,
         };
         summary.has_locator().then_some(summary)
     }
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut bounded: String = text.chars().take(limit.saturating_sub(1)).collect();
+    bounded.push('…');
+    bounded
 }
 
 /// 解析逗号分隔的指针列表（空项丢弃）。

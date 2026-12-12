@@ -567,6 +567,20 @@ system prompt（冻结，缓存命中）
   `(workflow_id, node_id, attempt)`。不带指针的 summary 只是文本，不能充当索引，因此
   **NEVER** 写入窗口；summary 是 canonical 过程的投影，canonical 中的原始 runsteps 不迁移、
   不删除（§15.9）；
+- **summary 前缀必须逐字节稳定**：完成顺序（`completion_seq`）与完成时间
+  （`completed_at`）在节点完成时持久化，窗口每次重建只读取该值，**NEVER** 取
+  `now()`；否则每个 RunStep 都会击穿 prompt cache；
+- **被取代摘要不注入**：新 summary 的 `supersedes` 使用稳定指针 `node_id#attempt`，
+  窗口组装时被引用者整体过滤，旧结论仍可在 canonical / trace 回查；
+- **退休 step 不进入 compact 输入**：compact LLM 源排除已完成节点的 finalized
+  outcome，只保留用户已接受输入与未退休（当前节点）段，从源头避免与 summaries 区
+  重复总结同一段历史；canonical 不变；
+- **summaries 区有独立预算**：单条 conclusion / evidence / retired 指针各有上限，
+  区域总字符预算超限时先合并、仍超则丢弃最旧整条并记 warn，**NEVER** 静默超预算注入；
+- **active summary 与节点摘要去重**：compact marker 记录覆盖的 step id；当其与节点
+  summary 的退休集合相交时，窗口丢弃 active summary，由节点摘要作为权威投影；
+- **超限与跳过必须可观测**：自动 compact 在超阈值、skipped_while_needed、committed
+  与 summaries 预算裁剪四处输出结构化日志，禁止只表现为"请求越来越大"；
 - **合并最旧摘要即前缀缓存重建点**：summaries 区「只 append」与「超阈值本地合并最旧 N 条」
   并存时，合并会改写前缀、导致该段 prompt cache 失效。合并操作**MUST**显式登记为前缀缓存
   重建点，Q14 的缓存命中率指标**MUST**区分 append 期与重建后，禁止把两者混算。

@@ -16,7 +16,7 @@ fn summary(node: &str, attempt: u32, conclusion: &str, evidence: &[&str]) -> Nod
 #[test]
 fn summary_message_roundtrip_keeps_locator() {
     let data = summary("wnd_a", 2, "shipped", &["ses_1/run_1/stp_1#0"]);
-    let message = data.to_message("2026-11-07T00:00:00Z", 3);
+    let message = data.to_message(3);
     assert!(is_node_summary(&message));
     let parsed = NodeSummaryData::from_message(&message).expect("parse");
     assert_eq!(parsed, data);
@@ -25,7 +25,7 @@ fn summary_message_roundtrip_keeps_locator() {
 #[test]
 fn multiline_conclusion_is_flattened() {
     let data = summary("wnd_a", 1, "line1\nline2", &[]);
-    let parsed = NodeSummaryData::from_message(&data.to_message("t", 0)).expect("parse");
+    let parsed = NodeSummaryData::from_message(&data.to_message(0)).expect("parse");
     assert_eq!(parsed.conclusion, "line1 line2");
 }
 
@@ -60,7 +60,7 @@ fn plain_text_message_is_not_a_summary() {
 #[test]
 fn merge_is_noop_below_threshold() {
     let messages: Vec<Message> = (0..3)
-        .map(|i| summary(&format!("wnd_{i}"), 1, "done", &[]).to_message("t", i))
+        .map(|i| summary(&format!("wnd_{i}"), 1, "done", &[]).to_message(i))
         .collect();
     assert_eq!(summary_region_len(&messages), 3);
     assert!(merge_oldest_summaries(&messages, 3).is_none());
@@ -70,9 +70,7 @@ fn merge_is_noop_below_threshold() {
 #[test]
 fn merge_oldest_replaces_only_prefix_region() {
     let mut messages: Vec<Message> = (0..5)
-        .map(|i| {
-            summary(&format!("wnd_{i}"), 1, &format!("c{i}"), &["p1", "p2"]).to_message("t", i)
-        })
+        .map(|i| summary(&format!("wnd_{i}"), 1, &format!("c{i}"), &["p1", "p2"]).to_message(i))
         .collect();
     // 尾部是当前节点段，不得被合并动到。
     messages.push(Message {
@@ -124,7 +122,7 @@ fn merge_oldest_replaces_only_prefix_region() {
 
 #[test]
 fn merge_does_not_touch_current_node_segment() {
-    let mut messages: Vec<Message> = vec![summary("wnd_a", 1, "done", &[]).to_message("t", 0)];
+    let mut messages: Vec<Message> = vec![summary("wnd_a", 1, "done", &[]).to_message(0)];
     messages.push(Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text {
@@ -157,7 +155,7 @@ fn window_prefix_is_placed_before_committed_and_pending() {
         vec![committed.into()],
         vec![ContextMessage::user("pending".to_owned())],
     );
-    let prefix = vec![summary("wnd_a", 1, "done", &[]).to_message("t", 0)];
+    let prefix = vec![summary("wnd_a", 1, "done", &[]).to_message(0)];
     let with_prefix = base.with_prefix(prefix.clone());
 
     assert_eq!(with_prefix.prefix_len(), 1);
@@ -192,10 +190,10 @@ fn summary_roundtrip_preserves_retired_seq_and_supersedes() {
         evidence_ptrs: vec!["ses_1/run_1/stp_1#0".to_owned()],
         retired_step_ids: vec!["stp_old".to_owned(), "stp_older".to_owned()],
         completion_seq: 7,
+        completed_at: String::new(),
         supersedes: vec!["wnd_a#1".to_owned()],
     };
-    let parsed =
-        NodeSummaryData::from_message(&data.to_message("2026-11-07T00:00:00Z", 3)).expect("parse");
+    let parsed = NodeSummaryData::from_message(&data.to_message(3)).expect("parse");
     assert_eq!(parsed, data);
 }
 
@@ -218,10 +216,10 @@ fn digest_merge_preserves_retired_and_supersedes_pointers() {
     second.retired_step_ids = vec!["stp_b".to_owned(), "stp_a".to_owned()];
     second.supersedes = vec!["wnd_a#1".to_owned()];
     let messages: Vec<Message> = vec![
-        first.to_message("t", 0),
-        second.to_message("t", 1),
-        summary("wnd_c", 1, "c done", &[]).to_message("t", 2),
-        summary("wnd_d", 1, "d done", &[]).to_message("t", 3),
+        first.to_message(0),
+        second.to_message(1),
+        summary("wnd_c", 1, "c done", &[]).to_message(2),
+        summary("wnd_d", 1, "d done", &[]).to_message(3),
     ];
 
     let merged = merge_oldest_summaries(&messages, 2).expect("merge");
@@ -238,4 +236,36 @@ fn digest_merge_preserves_retired_and_supersedes_pointers() {
     assert!(body.contains("wnd_prev#1"), "body: {body}");
     assert!(body.contains("wnd_a#1"), "body: {body}");
     assert_eq!(body.matches("stp_a").count(), 1, "body: {body}");
+}
+
+#[test]
+fn bounded_summary_enforces_item_budgets() {
+    let long = "结".repeat(5_000);
+    let mut data = summary("wnd_budget", 1, &long, &["p"; 20]);
+    data.retired_step_ids = (0..20).map(|i| format!("stp_{i}")).collect();
+    let bounded = data.bounded();
+    assert_eq!(
+        bounded.conclusion.chars().count(),
+        crate::domain::compact::constants::SUMMARY_CONCLUSION_CHAR_LIMIT
+    );
+    assert_eq!(
+        bounded.evidence_ptrs.len(),
+        crate::domain::compact::constants::SUMMARY_EVIDENCE_LIMIT
+    );
+    assert_eq!(
+        bounded.retired_step_ids.len(),
+        crate::domain::compact::constants::SUMMARY_RETIRED_STEP_LIMIT
+    );
+    assert!(bounded.conclusion.ends_with('…'));
+}
+
+#[test]
+fn summary_without_completed_at_falls_back_to_stable_sequence_timestamp() {
+    let data = summary("wnd_stable", 1, "done", &[]);
+    let first = data.to_message(4);
+    let second = data.to_message(4);
+    assert_eq!(
+        serde_json::to_vec(&first).unwrap(),
+        serde_json::to_vec(&second).unwrap()
+    );
 }

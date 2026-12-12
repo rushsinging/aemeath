@@ -106,31 +106,62 @@ impl ContextApplicationService {
         let Some(source) = self.workflow_summaries.as_ref() else {
             return Vec::new();
         };
-        let at = share::time::now_iso();
-        let summaries: Vec<_> = source
-            .head_summaries()
+        let all = source.head_summaries();
+        let superseded: std::collections::HashSet<String> = all
+            .iter()
+            .flat_map(|summary| summary.supersedes.iter().cloned())
+            .collect();
+        let pointer =
+            |summary: &crate::NodeSummaryData| format!("{}#{}", summary.node_id, summary.attempt);
+        let is_superseded = |summary: &crate::NodeSummaryData| {
+            superseded.contains(&summary.node_id) || superseded.contains(&pointer(summary))
+        };
+        let mut summaries: Vec<_> = all
+            .into_iter()
+            .filter(|summary| summary.has_locator() && !is_superseded(summary))
+            .map(crate::NodeSummaryData::bounded)
+            .collect();
+        summaries.sort_by(|left, right| {
+            (left.completion_seq, &left.workflow_id, &left.node_id).cmp(&(
+                right.completion_seq,
+                &right.workflow_id,
+                &right.node_id,
+            ))
+        });
+        let mut messages: Vec<_> = summaries
             .iter()
             .enumerate()
-            .filter(|(_, summary)| summary.has_locator())
-            .map(|(index, summary)| summary.to_message(&at, index as u64))
+            .map(|(index, summary)| summary.to_message(index as u64))
             .collect();
-        if summaries.len() <= crate::domain::compact::SUMMARIES_MERGE_THRESHOLD {
-            return summaries;
+        if messages.len() > crate::domain::compact::constants::SUMMARIES_MERGE_THRESHOLD {
+            if let Some(merged) = crate::merge_oldest_summaries(
+                &messages,
+                crate::domain::compact::constants::SUMMARIES_KEEP_RECENT,
+            ) {
+                log::info!(
+                    target: crate::LOG_TARGET,
+                    "workflow_summaries_prefix_rebuilt before={} after={} merged={}",
+                    messages.len(),
+                    merged.len(),
+                    messages.len() - merged.len() + 1
+                );
+                messages = merged;
+            }
         }
-        let Some(merged) = crate::merge_oldest_summaries(
-            &summaries,
-            crate::domain::compact::SUMMARIES_KEEP_RECENT,
-        ) else {
-            return summaries;
-        };
-        log::info!(
-            target: crate::LOG_TARGET,
-            "workflow_summaries_prefix_rebuilt before={} after={} merged={}",
-            summaries.len(),
-            merged.len(),
-            summaries.len() - merged.len() + 1
-        );
-        merged
+        while messages.len() > 1
+            && summary_region_chars(&messages)
+                > crate::domain::compact::constants::SUMMARIES_REGION_CHAR_LIMIT
+        {
+            let dropped = messages.remove(0);
+            let _ = dropped;
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "workflow_summaries_budget_trim remaining={} limit={}",
+                messages.len(),
+                crate::domain::compact::constants::SUMMARIES_REGION_CHAR_LIMIT
+            );
+        }
+        messages
     }
 
     /// 取本轮的注入内容：命中冻结则复用，否则检索并冻结。
@@ -308,52 +339,67 @@ impl ContextApplicationService {
         blocks.extend(memory.blocks);
         blocks.extend(reminder_injection.system_tail_blocks);
         if let Some(summary) = snapshot.active_summary {
-            let budget = crate::domain::token_budget::summary_budget(request.context_size);
-            let estimated_tokens = crate::domain::token_budget::estimate_tokens(&summary);
-            let summary = if estimated_tokens > budget {
-                let decoded = crate::domain::compact::CanonicalCompactSummary::decode(&summary)
-                    .map_err(|error| {
-                        ContextPortError::Compact(format!(
-                            "active_summary 超出预算且无法解析为 canonical checkpoint：{error}"
-                        ))
-                    })?;
-                let task_state_companion = decoded.task_state_companion().map(str::to_string);
-                let bounded_checkpoint = decoded
-                    .into_checkpoint()
-                    .degrade_to_budget(budget)
-                    .map_err(|error| {
-                        ContextPortError::Compact(format!(
-                            "active_summary 超出预算且无法安全降级：{error}"
-                        ))
-                    })?;
-                let bounded_summary = match task_state_companion {
-                    Some(companion) => format!(
-                        "{}{}{companion}",
-                        bounded_checkpoint.render(),
-                        crate::domain::compact::TASK_STATE_HEADING
-                    ),
-                    None => bounded_checkpoint.render(),
-                };
-                let bounded_tokens = crate::domain::token_budget::estimate_tokens(&bounded_summary);
-                if bounded_tokens > budget {
-                    return Err(ContextPortError::Compact(format!(
+            let retired = self.retired_step_ids();
+            let overlaps_workflow_summaries = !retired.is_empty()
+                && snapshot
+                    .active_summary_step_ids
+                    .iter()
+                    .any(|step_id| retired.contains(step_id));
+            if overlaps_workflow_summaries {
+                log::info!(
+                    target: crate::LOG_TARGET,
+                    "active_summary_shadowed_by_workflow_summaries covered={}",
+                    snapshot.active_summary_step_ids.len()
+                );
+            } else {
+                let budget = crate::domain::token_budget::summary_budget(request.context_size);
+                let estimated_tokens = crate::domain::token_budget::estimate_tokens(&summary);
+                let summary = if estimated_tokens > budget {
+                    let decoded = crate::domain::compact::CanonicalCompactSummary::decode(&summary)
+                        .map_err(|error| {
+                            ContextPortError::Compact(format!(
+                                "active_summary 超出预算且无法解析为 canonical checkpoint：{error}"
+                            ))
+                        })?;
+                    let task_state_companion = decoded.task_state_companion().map(str::to_string);
+                    let bounded_checkpoint = decoded
+                        .into_checkpoint()
+                        .degrade_to_budget(budget)
+                        .map_err(|error| {
+                            ContextPortError::Compact(format!(
+                                "active_summary 超出预算且无法安全降级：{error}"
+                            ))
+                        })?;
+                    let bounded_summary = match task_state_companion {
+                        Some(companion) => format!(
+                            "{}{}{companion}",
+                            bounded_checkpoint.render(),
+                            crate::domain::compact::TASK_STATE_HEADING
+                        ),
+                        None => bounded_checkpoint.render(),
+                    };
+                    let bounded_tokens =
+                        crate::domain::token_budget::estimate_tokens(&bounded_summary);
+                    if bounded_tokens > budget {
+                        return Err(ContextPortError::Compact(format!(
                         "active_summary 结构化降级后仍超出预算：{bounded_tokens} tokens > budget {budget}"
                     )));
-                }
-                log::warn!(
-                    target: crate::LOG_TARGET,
-                    "active_summary 超出预算，按 checkpoint 语义降级：{estimated_tokens} -> {bounded_tokens} tokens（预算 {budget}）",
-                );
-                bounded_summary
-            } else {
-                summary
-            };
-            blocks.push(SystemBlock {
-                kind: "active_summary".into(),
-                content: summary,
-                cacheable: true,
-                cache_break: false,
-            });
+                    }
+                    log::warn!(
+                        target: crate::LOG_TARGET,
+                        "active_summary 超出预算，按 checkpoint 语义降级：{estimated_tokens} -> {bounded_tokens} tokens（预算 {budget}）",
+                    );
+                    bounded_summary
+                } else {
+                    summary
+                };
+                blocks.push(SystemBlock {
+                    kind: "active_summary".into(),
+                    content: summary,
+                    cacheable: true,
+                    cache_break: false,
+                });
+            }
         }
         if let Some(last_cacheable) = blocks.last_mut() {
             last_cacheable.cache_break = true;
@@ -492,7 +538,9 @@ impl ContextCompactPort for ContextApplicationService {
         &self,
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError> {
-        let outcome = self.session.commit_compaction(request).await?;
+        let mut effective = request.clone();
+        effective.retired_step_ids = self.retired_step_ids();
+        let outcome = self.session.commit_compaction(&effective).await?;
         // 仅在真实提交后体检：Skipped 时会话状态未变，重建无意义。
         if matches!(outcome, CompactOutcome::Committed(_)) {
             // #1777：compact 重写了对话，冻结的注入内容随之过期。
@@ -746,6 +794,19 @@ impl ReminderControlPort for ContextApplicationService {
 }
 
 /// 为带用户输入时刻的 user 消息渲染 LLM 时间前缀 `[YYYY-MM-DD HH:MM ±ZZZZ] `，
+/// summaries 区当前字符规模（只统计 Reminder body，作为保守预算）。
+fn summary_region_chars(messages: &[crate::domain::ContextMessage]) -> usize {
+    messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .map(|block| match block {
+            share::message::ContentBlock::Reminder { body, .. } => body.chars().count(),
+            share::message::ContentBlock::Text { text } => text.chars().count(),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// 仅作用于 ContextWindow 视图（canonical message 与落盘 JSON 不变）。
 /// 返回 `None` 表示原样保留：非 user、无 `created_at`（系统生成 / tool result /
 /// reminder）或无 Text block 的消息都不加前缀。

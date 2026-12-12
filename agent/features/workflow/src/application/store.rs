@@ -295,7 +295,14 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
                     conclusion: conclusion.to_owned(),
                     evidence_ptrs,
                     completion_seq: context.completion_seq,
-                    supersedes: context.supersedes.iter().map(ToString::to_string).collect(),
+                    completed_at: context.completed_at,
+                    supersedes: context
+                        .supersedes
+                        .iter()
+                        .map(|previous| {
+                            format!("{}#{}", previous, aggregate.node_attempt(previous.as_str()))
+                        })
+                        .collect(),
                     retired_step_ids: context
                         .main_spans
                         .iter()

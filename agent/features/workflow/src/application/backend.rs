@@ -416,6 +416,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         )?;
         if outcome.node_status == NodeStatus::Completed {
             aggregate.record_supersedes(node_id.as_str(), command.supersedes);
+            aggregate.set_completion_time(node_id.as_str(), &(self.clock)());
         }
         // D2 简单出口：最小图且未分裂时，完成 plan 节点即原子完成整个 Workflow。
         // 一次领域提交内完成，不要求第二次显式 complete。

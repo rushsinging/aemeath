@@ -159,6 +159,13 @@ impl WorkflowAggregate {
         Ok(())
     }
 
+    pub(crate) fn set_completion_time(&mut self, node_id: &str, completed_at: &str) {
+        self.node_context
+            .entry(node_id.to_owned())
+            .or_default()
+            .completed_at = completed_at.to_owned();
+    }
+
     pub(crate) fn node_context(&self, node_id: &str) -> crate::domain::snapshot::NodeContextState {
         self.node_context.get(node_id).cloned().unwrap_or_default()
     }

@@ -499,6 +499,7 @@ pub(crate) async fn from_args_with_gateways(
                                         conclusion: summary.conclusion,
                                         evidence_ptrs: summary.evidence_ptrs,
                                         completion_seq: summary.completion_seq,
+                                        completed_at: summary.completed_at,
                                         supersedes: summary.supersedes,
                                         retired_step_ids: summary.retired_step_ids,
                                     })

@@ -47,3 +47,12 @@ pub const SUMMARIES_MERGE_THRESHOLD: usize = 8;
 
 /// 合并后保留的最近 summary 条数。
 pub const SUMMARIES_KEEP_RECENT: usize = 4;
+
+/// summaries 区总字符预算（保守，低于注入 token 预算）。
+pub const SUMMARIES_REGION_CHAR_LIMIT: usize = 8_000;
+/// 单条 summary 的 conclusion 字符上限。
+pub const SUMMARY_CONCLUSION_CHAR_LIMIT: usize = 600;
+/// 单条 summary 展示的 evidence 指针上限。
+pub const SUMMARY_EVIDENCE_LIMIT: usize = 8;
+/// 单条 summary 展示的退休 step 上限（其余仍在 canonical 可回查）。
+pub const SUMMARY_RETIRED_STEP_LIMIT: usize = 8;

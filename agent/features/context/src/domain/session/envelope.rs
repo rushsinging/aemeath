@@ -204,6 +204,9 @@ pub struct ActiveCompactMarker {
     /// First visible complete Step; `None` means compacted history has no visible tail yet.
     pub start_at: Option<RunStepCursor>,
     pub source_revision: u64,
+    /// 该 summary 覆盖的 step（窗口视图侧用于与 workflow node summaries 去重）。
+    #[serde(default)]
+    pub compacted_step_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -814,6 +817,51 @@ impl CanonicalSession {
         SessionHistory::from_slices(slices)
     }
 
+    /// compact 专用可见 steps：退休 step 只保留 accepted input，丢弃 finalized outcome。
+    pub(crate) fn compact_steps_from_marker(
+        &self,
+        retired_step_ids: &std::collections::HashSet<String>,
+    ) -> Vec<(RunStepCursor, Vec<Message>)> {
+        let start_at = self
+            .compact
+            .as_ref()
+            .and_then(|marker| marker.start_at.as_ref());
+        let mut visible = self.compact.is_none();
+        let mut out = Vec::new();
+        for slice in &self.run_slices {
+            for step in &slice.steps {
+                if !visible
+                    && start_at.is_some_and(|cursor| {
+                        cursor.run_id == slice.run_id && cursor.step_id == step.step_id
+                    })
+                {
+                    visible = true;
+                }
+                if !visible {
+                    continue;
+                }
+                let mut messages = Vec::new();
+                if let Some(accepted) = &step.accepted_input {
+                    messages.extend(accepted.messages.iter().cloned());
+                }
+                let retired = retired_step_ids.contains(&step.step_id);
+                if !retired {
+                    if let Some(outcome) = &step.outcome {
+                        messages.extend(outcome.messages.iter().cloned());
+                    }
+                }
+                out.push((
+                    RunStepCursor {
+                        run_id: slice.run_id.clone(),
+                        step_id: step.step_id.clone(),
+                    },
+                    messages,
+                ));
+            }
+        }
+        out
+    }
+
     pub fn visible_message_steps(&self) -> Vec<CommittedStepMessages> {
         self.visible_history()
             .iter()
@@ -1286,6 +1334,7 @@ impl SessionCodec {
             summary: compact.summary.clone().unwrap_or_default(),
             start_at,
             source_revision,
+            compacted_step_ids: Vec::new(),
         })
     }
 

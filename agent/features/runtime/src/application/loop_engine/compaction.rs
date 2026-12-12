@@ -62,6 +62,16 @@ impl CompactionCoordinator {
             .compaction_decision(request)
             .await
             .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
+        if decision.needed {
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "[compact] over_threshold tokens={} threshold={} effective_window={} reason={:?}",
+                decision.decision_token_count,
+                decision.threshold,
+                decision.effective_window,
+                decision.reason
+            );
+        }
         let status = self
             .published_state
             .update_context_budget(self.session_id.clone(), &decision);
@@ -113,6 +123,32 @@ impl CompactionCoordinator {
             )
             .await
             .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
+        match &outcome {
+            CompactOutcome::Skipped(reason) => {
+                let (tokens, threshold) = execution
+                    .context_window()
+                    .map(|window| {
+                        (
+                            window.compaction_decision.decision_token_count,
+                            window.compaction_decision.threshold,
+                        )
+                    })
+                    .unwrap_or_default();
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "[compact] skipped_while_needed reason={reason:?} tokens={tokens} threshold={threshold}"
+                );
+            }
+            CompactOutcome::Committed(result) => {
+                log::info!(
+                    target: crate::LOG_TARGET,
+                    "[compact] committed summary_chars={} recent_messages={} quality={:?}",
+                    result.summary.chars().count(),
+                    result.recent_messages.len(),
+                    result.quality
+                );
+            }
+        }
         apply_automatic_compact_outcome(&outcome, &self.usage, execution.context_window_mut());
         observer.on_compacted(&outcome, &discarded_messages).await
     }

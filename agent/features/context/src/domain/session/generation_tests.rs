@@ -219,6 +219,7 @@ fn compact_mutation_changes_state_member_without_reencoding_steps() {
             step_id: "step-b".to_string(),
         }),
         source_revision: 3,
+        compacted_step_ids: Vec::new(),
     });
 
     let changes = SessionCommitPlan::between(&before, &after).expect("change set");
@@ -751,4 +752,41 @@ fn rebuild_boundary_rejects_non_incremental_or_mismatched_revisions() {
         mismatch,
         SessionGenerationWireError::SessionIdentityMismatch { .. }
     ));
+}
+
+#[test]
+fn compact_steps_exclude_retired_outcomes_but_keep_user_inputs() {
+    let accepted = |step: &str, text: &str| {
+        AcceptedInputRecord::new(vec![Message::user(text)], format!("{step}:{text}"), 1)
+    };
+    let step = |id: &str, text: &str| CommittedRunStep {
+        step_id: id.to_owned(),
+        accepted_input: Some(accepted(id, text)),
+        outcome: Some(
+            crate::domain::session::FinalizedOutcomeRecord::compatibility(vec![Message::user(
+                format!("{id}-outcome"),
+            )]),
+        ),
+        tool_receipts: Vec::new(),
+    };
+    let mut session = CanonicalSession::fixture("compact-retired");
+    session.run_slices = vec![CommittedRunSlice::new(
+        "run-1",
+        vec![
+            step("stp_old", "old-request"),
+            step("stp_new", "new-request"),
+        ],
+    )]
+    .into();
+    let retired = std::collections::HashSet::from(["stp_old".to_owned()]);
+    let compact = session.compact_steps_from_marker(&retired);
+    assert_eq!(compact.len(), 2);
+    assert_eq!(compact[0].1.len(), 1, "退休 step 只保留 accepted input");
+    assert_eq!(compact[0].1[0].content.len(), 1);
+    assert_eq!(compact[1].1.len(), 2, "当前 step 保留完整材料");
+    assert_eq!(
+        session.flattened_steps_from_marker()[0].1.len(),
+        2,
+        "canonical 可见窗口不受 compact 过滤影响"
+    );
 }

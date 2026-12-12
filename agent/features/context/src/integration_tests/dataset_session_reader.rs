@@ -491,6 +491,7 @@ async fn dataset_reader_loads_only_steps_after_compact_marker_for_runtime_resume
             step_id: "step-2".to_string(),
         }),
         source_revision: 6,
+        compacted_step_ids: Vec::new(),
     });
     writer
         .save_initial(&session)
@@ -694,6 +695,7 @@ async fn continuation_checkpoint_control_lines_survive_dataset_resume() {
         summary: checkpoint.clone(),
         start_at: None,
         source_revision: 2,
+        compacted_step_ids: Vec::new(),
     });
     writer.save_initial(&session).await.unwrap();
 

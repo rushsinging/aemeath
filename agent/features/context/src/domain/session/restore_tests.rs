@@ -372,6 +372,7 @@ fn restore_reads_only_steps_from_active_marker() {
                 step_id: "step-2".to_string(),
             }),
             source_revision: 0,
+            compacted_step_ids: Vec::new(),
         }),
         cleared_after: None,
         run_slices: vec![

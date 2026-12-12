@@ -35,6 +35,8 @@ pub(crate) struct SessionItem {
     pub messages: ContextMessages,
     pub structured_history: Option<crate::domain::session::SessionHistory>,
     pub active_summary: Option<String>,
+    /// active_summary 覆盖的 step id（窗口侧与 workflow summaries 去重）。
+    pub active_summary_step_ids: Vec<String>,
 }
 
 #[async_trait]

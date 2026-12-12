@@ -131,6 +131,7 @@ pub struct CompletedNodeSummary {
     /// evidence 指针（`session/run/step#index`）。
     pub evidence_ptrs: Vec<String>,
     pub completion_seq: u64,
+    pub completed_at: String,
     pub supersedes: Vec<String>,
     pub retired_step_ids: Vec<String>,
 }

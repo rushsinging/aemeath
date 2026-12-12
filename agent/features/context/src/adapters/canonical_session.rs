@@ -420,7 +420,11 @@ impl CanonicalSessionRepository {
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError> {
         let source = self
-            .freeze_compact_source(&request.source.session_id, Some(request.source_revision))
+            .freeze_compact_source(
+                &request.source.session_id,
+                Some(request.source_revision),
+                &request.retired_step_ids,
+            )
             .await?;
         let generated = match self
             .generate_compact(
@@ -463,6 +467,7 @@ impl CanonicalSessionRepository {
         &self,
         session_id: &SessionId,
         expected_revision: Option<SessionRevision>,
+        retired_step_ids: &std::collections::HashSet<String>,
     ) -> Result<CompactSource, ContextPortError> {
         let _mutation = self.mutation_gate.lock().await;
         let current = self
@@ -485,11 +490,14 @@ impl CanonicalSessionRepository {
             }
         }
         let visible_steps = current.flattened_steps_from_marker();
-        let messages = visible_steps
+        // #2160 D5 区段感知：退休节点的 finalized outcome 不进入 compact 输入，
+        // 但已接受的用户输入永久保留；当前节点段与用户输入构成剩余压缩材料。
+        let compact_steps = current.compact_steps_from_marker(retired_step_ids);
+        let messages = compact_steps
             .iter()
             .flat_map(|(_, messages)| messages.iter().cloned())
             .collect();
-        let step_boundaries = visible_steps
+        let step_boundaries = compact_steps
             .iter()
             .scan(0usize, |offset, (_, step_messages)| {
                 let boundary = *offset;
@@ -613,6 +621,11 @@ impl CanonicalSessionRepository {
             summary: generated.summary.clone(),
             start_at,
             source_revision: source.revision.get(),
+            compacted_step_ids: source
+                .visible_steps
+                .iter()
+                .map(|(cursor, _)| cursor.step_id.clone())
+                .collect(),
         });
         // compact 以 summary 替代窗口后，skill 注入内容不再可见，去重前提
         // （内容仍在窗口）失效：必须随窗口一起失效记录，否则同 revision 的
@@ -770,6 +783,11 @@ impl SessionRepository for CanonicalSessionRepository {
             messages,
             structured_history: Some(structured_history),
             active_summary: session.active_summary().map(str::to_string),
+            active_summary_step_ids: session
+                .compact
+                .as_ref()
+                .map(|marker| marker.compacted_step_ids.clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -1044,7 +1062,7 @@ impl SessionRepository for CanonicalSessionRepository {
         // 手动压缩：跳过熔断（用户显式要求）与 revision 对齐（直接取当前）。
         if matches!(request.trigger, CompactTrigger::Manual) {
             let source = self
-                .freeze_compact_source(&request.source.session_id, None)
+                .freeze_compact_source(&request.source.session_id, None, &request.retired_step_ids)
                 .await?;
             if source.messages.len() <= 4 {
                 return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));

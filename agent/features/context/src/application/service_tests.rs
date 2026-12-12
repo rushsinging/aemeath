@@ -38,6 +38,7 @@ impl SessionRepository for BaselineSession {
             messages: self.messages.clone(),
             structured_history: None,
             active_summary: self.active_summary.clone(),
+            active_summary_step_ids: Vec::new(),
         })
     }
 
@@ -315,6 +316,7 @@ fn compact_request(source: ContextRequestData) -> crate::domain::CompactRequestD
         run_id: RunId::new("baseline-run"),
         source_revision: SessionRevision::new(42),
         source,
+        retired_step_ids: Default::default(),
         trigger: crate::domain::CompactTrigger::Automatic,
         progress: None,
         task_snapshot: None,

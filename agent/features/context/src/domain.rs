@@ -597,6 +597,9 @@ pub struct CompactRequestData {
     pub run_id: RunId,
     pub source_revision: SessionRevision,
     pub source: ContextRequestData,
+    /// 已完成 workflow 节点退休的 main step；compact LLM 输入丢弃其 finalized outcome，
+    /// 只保留用户输入。canonical 不变。
+    pub retired_step_ids: std::collections::HashSet<String>,
     pub trigger: CompactTrigger,
     /// 压缩进度回调（#1500）：Preparing/Summarizing/Finalizing 阶段与
     /// map-reduce chunk 计数实时上报；`None` 表示调用方不关心进度。

@@ -309,6 +309,7 @@ async fn active_resume_append_reuses_compact_history_members() {
             step_id: "step-active".to_string(),
         }),
         source_revision: 6,
+        compacted_step_ids: Vec::new(),
     });
     writer
         .save_initial(&complete)
@@ -383,6 +384,7 @@ async fn active_resume_finalize_reuses_compact_history_members() {
             step_id: "step-active".to_string(),
         }),
         source_revision: 6,
+        compacted_step_ids: Vec::new(),
     });
     writer
         .save_initial(&complete)

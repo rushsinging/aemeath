@@ -96,6 +96,7 @@ impl SessionRepository for InMemorySessionRepository {
             messages: state.messages.clone().into(),
             structured_history: Some(state.history.clone()),
             active_summary: state.active_summary.clone(),
+            active_summary_step_ids: Vec::new(),
         })
     }
 

@@ -30,6 +30,9 @@ pub struct NodeSnapshotEntry {
 pub struct NodeContextState {
     #[serde(default)]
     pub completion_seq: u64,
+    /// 节点完成时间；summary 前缀缓存依赖该值稳定。
+    #[serde(default)]
+    pub completed_at: String,
     #[serde(default)]
     pub supersedes: Vec<NodeId>,
     #[serde(default)]
