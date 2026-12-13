@@ -902,6 +902,13 @@ impl AgentClient for PreChatAgentClient {
     async fn chat(&self, input: sdk::ChatRequest) -> Result<sdk::ChatStream, SdkError> {
         self.runtime.chat(input).await
     }
+
+    async fn load_subrun_history(
+        &self,
+        sub_run_id: &str,
+    ) -> Result<sdk::SubRunHistoryView, SdkError> {
+        self.runtime.load_subrun_history(sub_run_id).await
+    }
 }
 
 pub fn agent_client_from_runtime(client: AgentClientImpl) -> AgentClientHandle {

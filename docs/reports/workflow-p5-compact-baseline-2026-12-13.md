@@ -47,7 +47,17 @@
 
 ## 4. 未测项与原因
 
-- **摘要回查率 = 0 不是通过**：24 个 compact 样本均早于 `workflow_locate_trace` / `workflow_fetch_trace` 上线，没有可回查工具调用；该指标需要 workflow 开启且发生 compact 的新会话才能测量。
+### 4.1 workflow 开启且 compact 的补充样本
+
+Session `01a26e2c-ce91-722d-b642-6be213bd2611`（workflow enabled，已 compact）：
+
+- compact 后新回合工具调用：6 次（`Glob` ×2、`ToolSearch` ×3、`workflow_query` ×1）
+- `workflow_locate_trace` / `workflow_fetch_trace`：0 次
+- 摘要回查率：**0 / 6 = 0.00%**
+
+该样本表明：摘要足够时模型不会主动回查；本次任务因主节点为 planner、无 Agent/Bash 工具而转入澄清，但仍未使用 trace 回查。它提供了 workflow-enabled compact 会话的可测量基线，不等同于“摘要不足场景一定为 0”。
+
+- **摘要回查率在 24 个历史样本中不可测**：这些 compact 会话均早于 trace 工具上线；补充样本已单独给出 0/6。
 - **重问/重复读取为基线而非目标值**：本报告不设通过阈值，只提供可复核基线。
 - **缓存分档**：已区分“首次重建点”和“后续 append”，但无法从历史日志中拆分 summaries 区本地合并导致的二次重建点。
 

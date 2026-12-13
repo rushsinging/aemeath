@@ -17,9 +17,9 @@ pub use crate::chat_event::{
 pub use crate::chat_result::{ChatInputImage, ChatResult, ChatStream, ToolResultImage};
 pub use crate::chat_view::{
     AgentProgressEventView, AgentProgressKindView, AgentToolCallProgressView, OptionItem,
-    SubRunActivityEventView, SubRunActivityKindView, SubRunIdentityView, SubRunStartedEventView,
-    SubRunTerminalOutcomeView, ToolProgressEventView, WorkspaceContextView,
-    WorkspaceStackEntryView,
+    SubRunActivityEventView, SubRunActivityKindView, SubRunHistoryMessageView, SubRunHistoryView,
+    SubRunIdentityView, SubRunStartedEventView, SubRunTerminalOutcomeView, ToolProgressEventView,
+    WorkspaceContextView, WorkspaceStackEntryView,
 };
 
 /// 用户发送给 Agent 的一次 Chat 输入。

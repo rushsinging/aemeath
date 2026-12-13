@@ -514,6 +514,7 @@ pub(crate) struct TuiSubRunIdentity {
     pub(crate) parent_chat_id: String,
     pub(crate) parent_run_id: UiRunId,
     pub(crate) spawned_by_tool_call_id: String,
+    pub(crate) sub_session_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

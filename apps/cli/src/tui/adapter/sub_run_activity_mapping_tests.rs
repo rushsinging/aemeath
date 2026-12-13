@@ -58,6 +58,7 @@ fn current_and_legacy_sub_run_started_inputs_normalize_to_canonical_tui_fact() {
         parent_chat_id: sdk::ChatId::from_legacy_or_new("parent-chat"),
         parent_run_id: sdk::RunId::from_legacy_or_new("run-main"),
         spawned_by_tool_call_id: sdk::ToolCallId::from_legacy_or_new("tool-agent-a"),
+        sub_session_id: String::new(),
     };
     let expected_agent_id = identity.agent_id.as_str().to_string();
     let expected_parent_chat_id = identity.parent_chat_id.as_str().to_string();
@@ -135,6 +136,7 @@ fn sub_run_tool_result_sdk_to_tui_preserves_tool_name() {
                 parent_chat_id: sdk::ChatId::from_legacy_or_new("parent-chat"),
                 parent_run_id: sdk::RunId::from_legacy_or_new("run-main"),
                 spawned_by_tool_call_id: sdk::ToolCallId::from_legacy_or_new("tool-agent-a"),
+                sub_session_id: String::new(),
             },
             sequence: 6,
             kind: sdk::SubRunActivityKindView::ToolResult {
@@ -177,6 +179,7 @@ fn sub_run_activity_sdk_to_tui_preserves_identity() {
                 parent_chat_id: expected_parent_chat_id.clone(),
                 parent_run_id: expected_parent_run_id.clone(),
                 spawned_by_tool_call_id: expected_tool_call_id.clone(),
+                sub_session_id: String::new(),
             },
             sequence: 5,
             kind: sdk::SubRunActivityKindView::Thinking {

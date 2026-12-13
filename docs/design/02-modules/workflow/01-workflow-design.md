@@ -1377,6 +1377,9 @@ Goal），最后 P13、P14。
   session 列表枚举**；父 session 统一清理时级联 GC；
 - sub 不是用户可 resume 的会话，续派（如未来支持）是 runtime 内部按 id 加载；
 - TUI 按 Agent 调用下钻只读查看 sub 完整消息流；main 界面保持只有编排与结论。
+  `SubRunIdentity` 携带 sub 独立 session id，经 SDK `SubRunIdentityView` 贯通到 TUI；
+  `Ctrl+O` 加载最近一次 Agent 调用的 sub canonical 消息流，`↑/↓` 滚动、`Enter/Esc` 关闭；
+  只读，不进入 resume 列表，也不改变 workflow 状态。
 
 ### 15.6 跨 workflow 记忆与失真框架
 

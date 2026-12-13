@@ -337,6 +337,7 @@ pub fn map_runtime_event(event: &TuiRuntimeEvent) -> AgentEventMapping {
                 tool_id: ToolCallId::new(&event.identity.spawned_by_tool_call_id),
                 role: event.role.clone(),
                 model: event.model.clone(),
+                sub_session_id: event.identity.sub_session_id.clone(),
             }))
         }
         TuiRuntimeEvent::SubRunActivity(event) => conversation(

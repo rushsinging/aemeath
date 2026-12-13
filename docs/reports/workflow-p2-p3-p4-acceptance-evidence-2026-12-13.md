@@ -14,6 +14,18 @@
 - 普通 session 枚举（`aemeath sessions --json`）只返回父 session，未返回 sub session。
 - sub 消息流包含 `Write`/`Bash` 工具调用，说明 canonical 落盘包含完整过程。
 
+### TUI 下钻实现（2026-12-13 补齐）
+
+- sub session id 已从 runtime 贯通到 `SubRunIdentityView` / `TuiSubRunIdentity` / `ToolCall`。
+- SDK 新增只读 `AgentClient::load_subrun_history`，runtime 通过
+  `SessionManagementPort::load_subrun_for_project` 读取 canonical subrun。
+- TUI 新增 `Ctrl+O`：打开最近一次 Agent 调用对应的 sub run 只读消息列表；
+  `↑/↓` 滚动，`Enter/Esc` 关闭。
+- L4 场景测试：
+  `apps/cli/src/tui/app/scenario_tests/agent_activity.rs::child_progress_attaches_to_parent_agent_block_without_leaking_into_main_timeline`
+  断言 `Ctrl+O` 产生 `LoadSubRunHistory { sub_run_id }`，加载后打开只读 dialog。
+- 仍需一次人工 TUI L5 目视验收（真实终端中按 Ctrl+O 查看完整消息流）。
+
 验证命令：
 
 ```bash

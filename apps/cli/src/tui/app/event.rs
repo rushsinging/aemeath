@@ -34,4 +34,10 @@ pub enum UiEvent {
         request: sdk::DisplayHistoryWindowRequest,
         message: String,
     },
+    SubRunHistoryLoaded {
+        history: sdk::SubRunHistoryView,
+    },
+    SubRunHistoryLoadFailed {
+        message: String,
+    },
 }

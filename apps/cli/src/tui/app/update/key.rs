@@ -105,6 +105,15 @@ impl App {
         let completion_visible = self.model.input.completion.visible;
 
         match (key.modifiers, key.code) {
+            (KeyModifiers::CONTROL, KeyCode::Char('o')) => {
+                if let Some(sub_run_id) = self.model.conversation.latest_sub_run_session_id() {
+                    return UpdateResult::one(Effect::LoadSubRunHistory { sub_run_id });
+                }
+                self.set_transient_notice(StatusNotice::warning(
+                    "No sub-agent run available for drill-down",
+                ));
+                return UpdateResult::none();
+            }
             (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
                 match ctrlc_action(
                     self.model.input.document.is_empty(),

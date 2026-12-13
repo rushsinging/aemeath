@@ -410,6 +410,7 @@ impl SubRunFactPublisher {
                     parent_chat_id: self.parent_context.chat_id.to_string(),
                     parent_run_id: self.parent_context.run_id.to_string(),
                     spawned_by_tool_call_id: self.parent_tool_call_id.to_string(),
+                    sub_session_id: source.sub_session_id.clone(),
                 });
             }
         }

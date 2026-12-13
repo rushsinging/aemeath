@@ -335,6 +335,7 @@ impl ConversationUpdate for UpdateAgentMeta {
             self.tool_id,
             self.role,
             self.model,
+            self.sub_session_id,
         )
     }
 }

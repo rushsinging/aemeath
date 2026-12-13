@@ -130,6 +130,9 @@ impl App {
             Effect::LoadDisplayHistoryWindow { request } => {
                 self.load_display_history_window_effect(request, ui_tx)
             }
+            Effect::LoadSubRunHistory { sub_run_id } => {
+                self.load_sub_run_history_effect(sub_run_id, ui_tx).await
+            }
             Effect::CancelCurrentRun => self.cancel_current_run_effect(),
             Effect::ReplyInteraction { request_id, reply } => {
                 self.execute_interaction_reply(request_id, reply)
@@ -352,6 +355,32 @@ impl App {
                 self.set_transient_notice(StatusNotice::warning("Current run already finished"));
             }
         }
+    }
+
+    async fn load_sub_run_history_effect(&self, sub_run_id: String, ui_tx: &mpsc::Sender<UiEvent>) {
+        let Some(client) = self.agent_client.clone() else {
+            let _ = ui_tx
+                .send(UiEvent::SubRunHistoryLoadFailed {
+                    message: "agent client 不可用".to_string(),
+                })
+                .await;
+            return;
+        };
+        let ui_tx = ui_tx.clone();
+        crate::tui::effect::spawn_guard::spawn_guarded("sub_run_history", async move {
+            match client.load_subrun_history(&sub_run_id).await {
+                Ok(history) => {
+                    let _ = ui_tx.send(UiEvent::SubRunHistoryLoaded { history }).await;
+                }
+                Err(error) => {
+                    let _ = ui_tx
+                        .send(UiEvent::SubRunHistoryLoadFailed {
+                            message: error.to_string(),
+                        })
+                        .await;
+                }
+            }
+        });
     }
 
     fn load_display_history_window_effect(

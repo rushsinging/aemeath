@@ -674,6 +674,7 @@ fn sub_run_identity_to_sdk(
         spawned_by_tool_call_id: sdk::ToolCallId::from_legacy_or_new(
             &identity.spawned_by_tool_call_id,
         ),
+        sub_session_id: identity.sub_session_id,
     }
 }
 

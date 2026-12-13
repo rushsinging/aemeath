@@ -79,6 +79,7 @@ fn sub_run_activity_preserves_identity() {
         parent_chat_id: "parent-chat".to_string(),
         parent_run_id: "run-main".to_string(),
         spawned_by_tool_call_id: "tool-agent-a".to_string(),
+        sub_session_id: String::new(),
     };
     let event = SubRunActivityEvent {
         identity: identity.clone(),

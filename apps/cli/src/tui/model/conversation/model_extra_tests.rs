@@ -284,6 +284,7 @@ fn test_update_agent_meta_writes_role_and_model() {
         tool_id: tool_id.clone(),
         role: Some("coder".to_string()),
         model: "Zhipu/glm-5.2".to_string(),
+        sub_session_id: String::new(),
     });
 
     // 应该触发 AgentMetaUpdated + OutputDirty
@@ -311,6 +312,7 @@ fn test_update_agent_meta_without_role() {
         tool_id: tool_id.clone(),
         role: None,
         model: "fallback-model".to_string(),
+        sub_session_id: String::new(),
     });
 
     let call = find_tool_call(&model, &chat_id, &run_id, &tool_id).expect("tool call should exist");
@@ -330,6 +332,7 @@ fn test_update_agent_meta_does_not_overwrite_existing() {
         tool_id: tool_id.clone(),
         role: Some("coder".to_string()),
         model: "Zhipu/glm-5.2".to_string(),
+        sub_session_id: String::new(),
     });
 
     // 第二次写入（不同值）——应该被忽略
@@ -339,6 +342,7 @@ fn test_update_agent_meta_does_not_overwrite_existing() {
         tool_id: tool_id.clone(),
         role: Some("reviewer".to_string()),
         model: "Other/model".to_string(),
+        sub_session_id: String::new(),
     });
 
     // 不应再触发 AgentMetaUpdated
@@ -367,6 +371,7 @@ fn test_update_agent_meta_unknown_tool_id_is_noop() {
         tool_id: unknown_tool_id,
         role: Some("coder".to_string()),
         model: "X".to_string(),
+        sub_session_id: String::new(),
     });
 
     // 不应触发任何 change

@@ -109,9 +109,18 @@ impl Dialog {
         let inner = block.inner(dialog_area);
         block.render(dialog_area, buf);
 
-        // Options
+        // Options（只渲染可视窗口；selected 始终保持在窗口内，供 sub-run
+        // 多消息只读下钻使用）。
+        let visible_rows = inner.height.saturating_sub(1).max(1) as usize;
+        let start = self.selected.saturating_sub(visible_rows.saturating_sub(1));
         let mut lines: Vec<Line> = Vec::new();
-        for (i, option) in self.options.iter().enumerate() {
+        for (i, option) in self
+            .options
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+        {
             if i == self.selected {
                 lines.push(Line::styled(
                     format!(" > {}", option),
@@ -137,7 +146,7 @@ impl Dialog {
 
         // Hint line
         lines.push(Line::styled(
-            " Enter=select  Esc=cancel",
+            " ↑/↓=move  Enter/Esc=close",
             Style::default().fg(theme::TEXT_DIM),
         ));
 

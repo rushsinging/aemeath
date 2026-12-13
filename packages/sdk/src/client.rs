@@ -127,6 +127,16 @@ pub trait AgentClient: Send + Sync + 'static {
     /// TUI 通过 `ChatRequest.ingress` 发送 `ChatInputEvent`，
     /// 通过 `ChatStream`（`ChatEvent` 流）接收结果。
     async fn chat(&self, input: ChatRequest) -> Result<ChatStream, super::SdkError>;
+
+    /// 只读加载 sub run 的完整 canonical 消息流（TUI 下钻）。
+    async fn load_subrun_history(
+        &self,
+        _sub_run_id: &str,
+    ) -> Result<super::SubRunHistoryView, super::SdkError> {
+        Err(super::SdkError::Internal(
+            "sub run history is unavailable for this client".to_string(),
+        ))
+    }
 }
 
 #[async_trait]

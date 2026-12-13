@@ -68,6 +68,9 @@ pub struct SubRunIdentityView {
     pub parent_chat_id: crate::ChatId,
     pub parent_run_id: crate::RunId,
     pub spawned_by_tool_call_id: crate::ToolCallId,
+    /// sub run 独立 canonical session id（只读下钻定位键）。
+    #[serde(default)]
+    pub sub_session_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -114,6 +117,21 @@ pub struct SubRunStartedEventView {
     pub sequence: u64,
     pub role: Option<String>,
     pub model: String,
+}
+
+/// 一条 sub run canonical 消息（TUI 只读下钻）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubRunHistoryMessageView {
+    pub role: String,
+    pub kind: String,
+    pub text: String,
+}
+
+/// sub run 完整消息流。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubRunHistoryView {
+    pub session_id: String,
+    pub messages: Vec<SubRunHistoryMessageView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

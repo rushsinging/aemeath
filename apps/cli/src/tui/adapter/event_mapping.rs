@@ -1112,6 +1112,7 @@ fn sub_run_identity(value: sdk::SubRunIdentityView) -> TuiSubRunIdentity {
         parent_chat_id: value.parent_chat_id.as_str().to_string(),
         parent_run_id: UiRunId::from(value.parent_run_id.as_str()),
         spawned_by_tool_call_id: value.spawned_by_tool_call_id.as_str().to_string(),
+        sub_session_id: value.sub_session_id,
     }
 }
 
@@ -1186,6 +1187,7 @@ fn legacy_agent_progress(
         parent_chat_id: attachment_context.chat_id,
         parent_run_id: UiRunId::from(attachment_context.run_id.as_str()),
         spawned_by_tool_call_id: tool_id.to_string(),
+        sub_session_id: String::new(),
     };
     let sequence = u64::try_from(event.sequence).unwrap_or(u64::MAX);
     match event.kind {

@@ -320,6 +320,7 @@ impl ConversationModel {
         tool_id: ToolCallId,
         role: Option<String>,
         model: String,
+        sub_session_id: String,
     ) -> Vec<ConversationChange> {
         let mut changes = Vec::new();
         if let Some(turn) = self.runtime_turn_mut(&chat_id, &run_id) {
@@ -329,6 +330,7 @@ impl ConversationModel {
             }) {
                 if call.agent_meta.is_none() {
                     call.agent_meta = Some(AgentMeta { role, model });
+                    call.sub_session_id = (!sub_session_id.is_empty()).then_some(sub_session_id);
                     changes.push(ConversationChange::AgentMetaUpdated {
                         chat_id: chat_id.to_string(),
                         run_id: run_id.to_string(),

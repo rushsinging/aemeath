@@ -122,6 +122,15 @@ impl ConversationModel {
         self.output_view_journal.changes_since(cursor)
     }
 
+    pub(crate) fn latest_sub_run_session_id(&self) -> Option<String> {
+        self.chats
+            .iter()
+            .rev()
+            .flat_map(|chat| chat.runs.iter().rev())
+            .flat_map(|run| run.tool_calls.iter().rev())
+            .find_map(|call| call.sub_session_id.clone())
+    }
+
     pub(crate) fn tool_call(
         &self,
         chat_id: &ChatId,

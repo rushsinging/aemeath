@@ -377,7 +377,8 @@ impl AgentRunner for CliAgentRunner {
             let source_context = AgentProgressSourceContext::new(
                 agent_name_for_log.clone(),
                 derived.instance.run().id().to_string(),
-            );
+            )
+            .with_sub_session_id(derived.session_id.clone());
             // Call SubagentStart hook — workspace root from derived workspace.
             let workspace_root = derived
                 .instance
