@@ -431,11 +431,20 @@ impl WorkspaceState {
 #[must_use]
 pub struct WorkspaceRestoreData {
     candidate: WorkspaceState,
+    downgraded_from: Option<String>,
 }
 
 impl WorkspaceRestoreData {
     pub fn project_identity(&self) -> &ProjectIdentityData {
         &self.candidate.project_identity
+    }
+
+    /// 本次恢复发生降级时返回原持久化 `workspace_root`。
+    ///
+    /// `Some(origin)` 表示该 worktree 根已不可用，会话已回退到 `initial_cwd`；
+    /// 调用方据此提示用户与模型，并由模型决定是否重建 worktree。
+    pub fn downgraded_from(&self) -> Option<&str> {
+        self.downgraded_from.as_deref()
     }
 }
 
@@ -523,6 +532,10 @@ struct RestoredPaths {
     /// 该资格只用于「path_base 在 containment 内但 git 位置校验失败」这一更模糊的
     /// 场景：仍要求 Primary + 空栈，避免掩盖 worktree 身份层面的真实损坏。
     path_base_fallback_eligible: bool,
+    /// `Some(原持久化 workspace_root)` 表示该路径在恢复时已不可用，本次恢复
+    /// 降级到 `initial_cwd`。worktree 是短期产物（会被 `git worktree remove`
+    /// 或清理脚本删除），它的消失不构成会话损坏。
+    downgraded_from: Option<String>,
 }
 
 /// 阶段一：恢复身份三路径并校验 containment（含 path_base 回退判定）。
@@ -533,41 +546,66 @@ fn restore_identity(
         return Err(WorkspaceRestoreError::InvalidProjectIdentity);
     }
 
-    let initial_cwd = restore_path(&dto.project_identity.initial_cwd)?;
-    let workspace_root = restore_path(&dto.workspace_root)?;
-    let path_base_fallback_eligible =
-        dto.worktree_kind == WorktreeKind::Primary && dto.context_stack.is_empty();
-    let path_base = match restore_path(&dto.path_base) {
-        Ok(path) => match validate_containment(&path, &workspace_root) {
-            Ok(()) => path,
-            // AllowAll 下 bash cd 出工作区的 path_base 被持久化后越界；
-            // restore 发生在会话边界（无逐调用授权上下文），回退 workspace_root。
-            // #2177：Linked 会话同样回退，否则启动即失败且无法自愈。
-            Err(WorkspaceRestoreError::PathOutsideWorkspaceRoot { path, .. }) => {
+    // initial_cwd 是项目身份的锚点、且是唯一的降级目标：它不存在说明项目
+    // 本身已被移除，报错退出而不是猜测其它目录。
+    let initial_cwd = restore_path(&dto.project_identity.initial_cwd).map_err(|_| {
+        WorkspaceRestoreError::ProjectRootMissing {
+            path: dto.project_identity.initial_cwd.clone(),
+        }
+    })?;
+    // workspace_root 失效（worktree 被删除 / 目录被替换）只触发降级，不报错。
+    let (workspace_root, downgraded_from) = match restore_path(&dto.workspace_root) {
+        Ok(path) => (path, None),
+        Err(error) => {
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "workspace restore downgrade: persisted workspace_root={} 不可用（{error}），回退 initial_cwd={}",
+                dto.workspace_root,
+                initial_cwd.display()
+            );
+            (initial_cwd.clone(), Some(dto.workspace_root.clone()))
+        }
+    };
+    let path_base_fallback_eligible = downgraded_from.is_none()
+        && dto.worktree_kind == WorktreeKind::Primary
+        && dto.context_stack.is_empty();
+    // 降级后 path_base 与 root 同源（严格等于 initial_cwd），不再做 cwd 回退推断。
+    let path_base = if downgraded_from.is_some() {
+        initial_cwd.clone()
+    } else {
+        match restore_path(&dto.path_base) {
+            Ok(path) => match validate_containment(&path, &workspace_root) {
+                Ok(()) => path,
+                // AllowAll 下 bash cd 出工作区的 path_base 被持久化后越界；
+                // restore 发生在会话边界（无逐调用授权上下文），回退 workspace_root。
+                // #2177：Linked 会话同样回退，否则启动即失败且无法自愈。
+                Err(WorkspaceRestoreError::PathOutsideWorkspaceRoot { path, .. }) => {
+                    log::warn!(
+                        target: crate::LOG_TARGET,
+                        "workspace restore path_base fallback: persisted path_base={path} 越出 workspace_root，回退 workspace_root={}",
+                        workspace_root.display()
+                    );
+                    workspace_root.clone()
+                }
+                Err(restore_error) => return Err(restore_error),
+            },
+            Err(WorkspaceRestoreError::PathNotFound { path }) => {
                 log::warn!(
                     target: crate::LOG_TARGET,
-                    "workspace restore path_base fallback: persisted path_base={path} 越出 workspace_root，回退 workspace_root={}",
+                    "workspace restore path_base fallback: persisted path_base={path} 不存在，回退 workspace_root={}",
                     workspace_root.display()
                 );
                 workspace_root.clone()
             }
             Err(restore_error) => return Err(restore_error),
-        },
-        Err(WorkspaceRestoreError::PathNotFound { path }) => {
-            log::warn!(
-                target: crate::LOG_TARGET,
-                "workspace restore path_base fallback: persisted path_base={path} 不存在，回退 workspace_root={}",
-                workspace_root.display()
-            );
-            workspace_root.clone()
         }
-        Err(restore_error) => return Err(restore_error),
     };
     Ok(RestoredPaths {
         initial_cwd,
         workspace_root,
         path_base,
         path_base_fallback_eligible,
+        downgraded_from,
     })
 }
 
@@ -613,14 +651,46 @@ fn restore_stack(
     Ok(stack)
 }
 
+/// 阶段三产物：canonical 身份 + 生效的 worktree 类型 + 降级来源。
+///
+/// `downgraded_from` 非空表示持久化 `workspace_root` 已不可用，本次恢复已
+/// 降级到 `initial_cwd`：此时 id 必须按新 root 重新派生，调用方也应把降级
+/// 事实告知用户与模型。
+struct RestoredGitLocation {
+    identity: ProjectIdentityData,
+    effective_kind: WorktreeKind,
+    downgraded_from: Option<String>,
+}
+
+/// 探测 `path` 确属 `expected_common` 仓库，并返回其 worktree 类型。
+fn probe_worktree_kind(
+    git: &dyn GitWorktreeOps,
+    path: &Path,
+    expected_common: &Path,
+) -> Result<WorktreeKind, WorkspaceRestoreError> {
+    match probe_restore(git, path)? {
+        RepositoryProbe::Git {
+            canonical_common_dir,
+            worktree_kind,
+            ..
+        } if canonical_common_dir == expected_common => Ok(worktree_kind),
+        _ => Err(WorkspaceRestoreError::RepositoryMismatch),
+    }
+}
+
 /// 阶段三：校验 git 位置（common dir / toplevel / kind 三向一致），
 /// 产出 canonical 身份；path_base 校验失败时按回退资格调整。
+///
+/// 持久化 `workspace_root` 已失效（worktree 被删除、目录被替换、类型变化）
+/// 时降级到 `initial_cwd`：root/path_base 严格等于 `initial_cwd`，清空
+/// worktree 上下文栈。worktree 属于短期产物，其消失不应让会话永久打不开；
+/// 重建与否交给恢复后的模型判断。
 fn restore_git_location(
     git: &dyn GitWorktreeOps,
     dto: &PersistedWorkspaceContext,
     paths: &mut RestoredPaths,
-    stack: &[WorkspaceData],
-) -> Result<ProjectIdentityData, WorkspaceRestoreError> {
+    stack: &mut Vec<WorkspaceData>,
+) -> Result<RestoredGitLocation, WorkspaceRestoreError> {
     match dto.project_identity.git_common_dir.as_deref() {
         Some(common) if !common.is_empty() => {
             let common = PathBuf::from(common);
@@ -635,57 +705,92 @@ fn restore_git_location(
                 return Err(WorkspaceRestoreError::InvalidStackShape);
             }
 
+            // initial_cwd 是项目身份锚点与唯一降级目标：必须仍属同一仓库。
+            // 不满足说明路径已被别的项目占用，属真实身份冲突，不降级。
             validate_git_location(git, &paths.initial_cwd, None, &common, None)?;
-            validate_git_location(
-                git,
-                &paths.workspace_root,
-                Some(&paths.workspace_root),
-                &common,
-                Some(dto.worktree_kind),
-            )?;
-            // path_base 是 cwd 语义（上次工作目录），不是会话身份：目录被外部
-            // 替换为嵌套仓库、删除或移动后，回退 workspace_root 与「shell cwd
-            // 被删回退 HOME」同语义，不丢任何会话数据。仅对无 worktree 历史
-            // 的普通会话（Primary + 空栈）放行回退；worktree 上下文损坏必须
-            // 走显式 exit 协议，保持 fail-closed。
-            if let Err(restore_error) = validate_git_location(
-                git,
-                &paths.path_base,
-                Some(&paths.workspace_root),
-                &common,
-                Some(dto.worktree_kind),
-            ) {
-                if paths.path_base_fallback_eligible {
-                    log::warn!(
-                        target: crate::LOG_TARGET,
-                        "workspace restore path_base fallback: persisted path_base={} 校验失败（{restore_error}），回退 workspace_root={}",
-                        paths.path_base.display(),
-                        paths.workspace_root.display()
-                    );
-                    paths.path_base = paths.workspace_root.clone();
-                } else {
-                    return Err(restore_error);
+
+            // 正常路径：持久化 workspace_root 仍是同一 worktree。
+            if paths.downgraded_from.is_none()
+                && validate_git_location(
+                    git,
+                    &paths.workspace_root,
+                    Some(&paths.workspace_root),
+                    &common,
+                    Some(dto.worktree_kind),
+                )
+                .is_ok()
+            {
+                // path_base 是 cwd 语义（上次工作目录），不是会话身份：目录被外部
+                // 替换为嵌套仓库、删除或移动后，回退 workspace_root 与「shell cwd
+                // 被删回退 HOME」同语义，不丢任何会话数据。仅对无 worktree 历史
+                // 的普通会话（Primary + 空栈）放行回退；worktree 上下文损坏必须
+                // 走显式 exit 协议，保持 fail-closed。
+                if let Err(restore_error) = validate_git_location(
+                    git,
+                    &paths.path_base,
+                    Some(&paths.workspace_root),
+                    &common,
+                    Some(dto.worktree_kind),
+                ) {
+                    if paths.path_base_fallback_eligible {
+                        log::warn!(
+                            target: crate::LOG_TARGET,
+                            "workspace restore path_base fallback: persisted path_base={} 校验失败（{restore_error}），回退 workspace_root={}",
+                            paths.path_base.display(),
+                            paths.workspace_root.display()
+                        );
+                        paths.path_base = paths.workspace_root.clone();
+                    } else {
+                        return Err(restore_error);
+                    }
                 }
+                for frame in stack.iter() {
+                    validate_git_location(
+                        git,
+                        &frame.workspace_root,
+                        Some(&frame.workspace_root),
+                        &common,
+                        Some(frame.worktree_kind),
+                    )?;
+                    validate_git_location(
+                        git,
+                        &frame.path_base,
+                        Some(&frame.workspace_root),
+                        &common,
+                        Some(frame.worktree_kind),
+                    )?;
+                }
+                return Ok(RestoredGitLocation {
+                    identity: ProjectIdentityData {
+                        initial_cwd: paths.initial_cwd.to_string_lossy().into_owned(),
+                        git_common_dir: Some(common.to_string_lossy().into_owned()),
+                    },
+                    effective_kind: dto.worktree_kind,
+                    downgraded_from: None,
+                });
             }
-            for frame in stack {
-                validate_git_location(
-                    git,
-                    &frame.workspace_root,
-                    Some(&frame.workspace_root),
-                    &common,
-                    Some(frame.worktree_kind),
-                )?;
-                validate_git_location(
-                    git,
-                    &frame.path_base,
-                    Some(&frame.workspace_root),
-                    &common,
-                    Some(frame.worktree_kind),
-                )?;
-            }
-            Ok(ProjectIdentityData {
-                initial_cwd: paths.initial_cwd.to_string_lossy().into_owned(),
-                git_common_dir: Some(common.to_string_lossy().into_owned()),
+
+            // 降级：workspace_root 已消失或被替换，严格回退到 initial_cwd。
+            let effective_kind = probe_worktree_kind(git, &paths.initial_cwd, &common)?;
+            let downgraded_from = paths
+                .downgraded_from
+                .clone()
+                .unwrap_or_else(|| paths.workspace_root.to_string_lossy().into_owned());
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "workspace restore downgrade: workspace_root 不可用，降级到 initial_cwd={}（原 root={downgraded_from}）",
+                paths.initial_cwd.display()
+            );
+            paths.workspace_root = paths.initial_cwd.clone();
+            paths.path_base = paths.initial_cwd.clone();
+            stack.clear();
+            Ok(RestoredGitLocation {
+                identity: ProjectIdentityData {
+                    initial_cwd: paths.initial_cwd.to_string_lossy().into_owned(),
+                    git_common_dir: Some(common.to_string_lossy().into_owned()),
+                },
+                effective_kind,
+                downgraded_from: Some(downgraded_from),
             })
         }
         Some(_) => Err(WorkspaceRestoreError::InvalidProjectIdentity),
@@ -705,9 +810,13 @@ fn restore_git_location(
             ) {
                 return Err(WorkspaceRestoreError::RepositoryMismatch);
             }
-            Ok(ProjectIdentityData {
-                initial_cwd: paths.initial_cwd.to_string_lossy().into_owned(),
-                git_common_dir: None,
+            Ok(RestoredGitLocation {
+                identity: ProjectIdentityData {
+                    initial_cwd: paths.initial_cwd.to_string_lossy().into_owned(),
+                    git_common_dir: None,
+                },
+                effective_kind: WorktreeKind::NonGit,
+                downgraded_from: paths.downgraded_from.clone(),
             })
         }
     }
@@ -719,11 +828,17 @@ fn restore_candidate(
     dto: &PersistedWorkspaceContext,
     paths: RestoredPaths,
     stack: Vec<WorkspaceData>,
-    canonical_identity: ProjectIdentityData,
+    location: RestoredGitLocation,
 ) -> Result<WorkspaceRestoreData, WorkspaceRestoreError> {
-    let expected_id =
-        WorkspaceId::derive(&canonical_identity, &paths.workspace_root.to_string_lossy());
-    if dto.workspace_id != expected_id {
+    let RestoredGitLocation {
+        identity,
+        effective_kind,
+        downgraded_from,
+    } = location;
+    let expected_id = WorkspaceId::derive(&identity, &paths.workspace_root.to_string_lossy());
+    // 降级会改变 workspace_root，id 必然与持久化值不同：这是身份重定，
+    // 按新 root 重派生并写回；未降级时仍严格比对，防止跨工作区串号。
+    if downgraded_from.is_none() && dto.workspace_id != expected_id {
         // 兼容历史快照：旧写入侧按未归一的 workspace_root 原始字符串派生 id。
         // 典型场景是会话目录被外部改名并留下同名 symlink —— 原始字符串仍是
         // 合法别名（canonical 位置已通过上面的 git 校验），恢复后按真实位置
@@ -742,14 +857,15 @@ fn restore_candidate(
 
     Ok(WorkspaceRestoreData {
         candidate: WorkspaceState {
-            project_identity: canonical_identity,
+            project_identity: identity,
             workspace_root: paths.workspace_root,
             path_base: paths.path_base,
-            worktree_kind: dto.worktree_kind,
+            worktree_kind: effective_kind,
             // 恢复不改变运行中进程的 worktree 目录配置：继承 live state。
             worktrees_root: live_state.worktrees_root.clone(),
             stack,
         },
+        downgraded_from,
     })
 }
 
@@ -761,9 +877,15 @@ impl WorkspaceState {
         git: &dyn GitWorktreeOps,
     ) -> Result<WorkspaceRestoreData, WorkspaceRestoreError> {
         let mut paths = restore_identity(dto)?;
-        let stack = restore_stack(dto)?;
-        let canonical_identity = restore_git_location(git, dto, &mut paths, &stack)?;
-        restore_candidate(live_state, dto, paths, stack, canonical_identity)
+        // 已判定降级时不再解析历史 worktree 栈：帧路径同样可能已失效，
+        // 且降级语义就是丢弃 worktree 上下文。
+        let mut stack = if paths.downgraded_from.is_some() {
+            Vec::new()
+        } else {
+            restore_stack(dto)?
+        };
+        let location = restore_git_location(git, dto, &mut paths, &mut stack)?;
+        restore_candidate(live_state, dto, paths, stack, location)
     }
 }
 
