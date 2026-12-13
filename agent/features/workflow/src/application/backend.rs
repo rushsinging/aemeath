@@ -231,7 +231,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             at: (self.clock)(),
             project_dir: self.project_dir.clone(),
         });
-        let snapshot = aggregate.to_snapshot();
+        let snapshot = aggregate.snapshot_for_commit();
         self.store.insert(aggregate)?;
         self.persist_snapshot(&snapshot)?;
         self.store.reconcile_context();
@@ -317,7 +317,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             active_mode: aggregate.active_mode(),
             pending_mode: aggregate.pending_mode(),
         };
-        let snapshot = aggregate.to_snapshot();
+        let snapshot = aggregate.snapshot_for_commit();
         drop(aggregate);
         self.persist_snapshot(&snapshot)?;
         self.store.reconcile_context();
@@ -363,7 +363,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 });
             }
             aggregate.select_serving_node(node_id.as_str())?;
-            let snapshot = aggregate.to_snapshot();
+            let snapshot = aggregate.snapshot_for_commit();
             drop(aggregate);
             self.persist_snapshot(&snapshot)?;
             return Ok(NodeUpdateResultData {
@@ -391,7 +391,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             let attempt = aggregate.redispatch_node(node_id.as_str())?;
             aggregate.set_attempt_opened_at(node_id.as_str(), attempt, &(self.clock)());
             aggregate.clear_node_evidence(node_id.as_str());
-            let snapshot = aggregate.to_snapshot();
+            let snapshot = aggregate.snapshot_for_commit();
             drop(aggregate);
             self.persist_snapshot(&snapshot)?;
             // 旧 attempt 的 main span 与证据先归档到旧 attempt 轨迹，再从当前
@@ -576,7 +576,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             let attempt = aggregate.node_attempt(activated.as_str());
             aggregate.set_attempt_opened_at(activated.as_str(), attempt, &(self.clock)());
         }
-        let snapshot = aggregate.to_snapshot();
+        let snapshot = aggregate.snapshot_for_commit();
         let workflow_id = aggregate.workflow_id.clone();
         drop(aggregate);
         self.persist_snapshot(&snapshot)?;
@@ -697,7 +697,10 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 aggregate.set_attempt_opened_at(node_id.as_str(), attempt, &(self.clock)());
             }
         }
-        let snapshot = result.as_ref().ok().map(|_| aggregate.to_snapshot());
+        let snapshot = result
+            .as_ref()
+            .ok()
+            .map(|_| aggregate.snapshot_for_commit());
         drop(aggregate);
         if snapshot.is_some() {
             self.store.reconcile_context();

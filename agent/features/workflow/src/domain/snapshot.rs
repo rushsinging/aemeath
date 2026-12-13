@@ -62,6 +62,9 @@ pub struct NodeContextState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowSnapshotData {
     pub workflow_id: String,
+    /// 单调提交版本；每次成功变更 +1，0 仅用于旧快照兼容。
+    #[serde(default)]
+    pub revision: u64,
     pub name: String,
     pub objective: String,
     #[serde(default)]

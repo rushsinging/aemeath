@@ -63,6 +63,9 @@ pub enum SessionWorkflowModeReason {
 pub struct SessionWorkflowContext {
     pub session_id: String,
     workflow_ids: BTreeSet<String>,
+    /// 每个 Workflow 的最后已提交 revision；旧索引缺字段时按未知兼容。
+    #[serde(default)]
+    workflow_revisions: std::collections::BTreeMap<String, u64>,
     active_workflow_id: Option<String>,
     #[serde(default)]
     mode: SessionWorkflowMode,
@@ -79,6 +82,7 @@ impl SessionWorkflowContext {
         Self {
             session_id: session_id.into(),
             workflow_ids: BTreeSet::new(),
+            workflow_revisions: std::collections::BTreeMap::new(),
             active_workflow_id: None,
             mode: SessionWorkflowMode::Executing,
             mode_reason: None,
@@ -129,6 +133,36 @@ impl SessionWorkflowContext {
     /// 登记一个 Workflow 及其当前状态（create / 生命周期变更后调用）。
     pub fn register(&mut self, workflow_id: impl Into<String>, status: WorkflowStatus) {
         let workflow_id = workflow_id.into();
+        self.register_visible(workflow_id.clone(), status);
+        self.workflow_revisions.entry(workflow_id).or_insert(0);
+    }
+
+    /// 注册可见集合并记录该 Workflow 的已提交 revision。
+    pub fn register_with_revision(
+        &mut self,
+        workflow_id: impl Into<String>,
+        status: WorkflowStatus,
+        revision: u64,
+    ) {
+        let workflow_id = workflow_id.into();
+        self.register_visible(workflow_id.clone(), status);
+        self.workflow_revisions.insert(workflow_id, revision);
+    }
+
+    /// 索引记录的已提交 revision；旧索引返回 None。
+    pub fn workflow_revision(&self, workflow_id: &str) -> Option<u64> {
+        self.workflow_revisions.get(workflow_id).copied()
+    }
+
+    /// 提交成功后推进索引 revision。
+    pub fn set_workflow_revision(&mut self, workflow_id: &str, revision: u64) {
+        if self.workflow_ids.contains(workflow_id) {
+            self.workflow_revisions
+                .insert(workflow_id.to_owned(), revision);
+        }
+    }
+
+    fn register_visible(&mut self, workflow_id: String, status: WorkflowStatus) {
         self.workflow_ids.insert(workflow_id.clone());
         match status {
             WorkflowStatus::Active => self.active_workflow_id = Some(workflow_id),
@@ -143,6 +177,7 @@ impl SessionWorkflowContext {
     /// 从可见集合移除（`/clear` 或统一清理后）。
     pub fn forget(&mut self, workflow_id: &str) {
         self.workflow_ids.remove(workflow_id);
+        self.workflow_revisions.remove(workflow_id);
         if self.active_workflow_id.as_deref() == Some(workflow_id) {
             self.active_workflow_id = None;
         }

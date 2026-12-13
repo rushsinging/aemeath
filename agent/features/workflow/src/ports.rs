@@ -66,6 +66,8 @@ pub enum PersistenceError {
     Io(String),
     #[error("persistence corrupt data at {0}")]
     Corrupt(String),
+    #[error("persistence conflict: {0}")]
+    Conflict(String),
 }
 
 /// Workflow 出站持久化端口（#2083）：Session 索引 + 实体快照。
@@ -85,6 +87,18 @@ pub trait WorkflowPersistence: Send + Sync {
         &self,
         session_id: &str,
     ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError>;
+
+    /// 读取单个 Workflow 的已提交快照。
+    fn load_one(
+        &self,
+        session_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError> {
+        Ok(self
+            .load_all(session_id)?
+            .into_iter()
+            .find(|snapshot| snapshot.workflow_id == workflow_id))
+    }
 
     /// 读取 Session 级 Workflow 上下文（#2160 D1 / Selecting）：可见集合 + active 指针 + mode。
     ///

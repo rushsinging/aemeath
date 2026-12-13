@@ -74,6 +74,17 @@ impl InMemoryWorkflowStore {
         let Some((session_id, persistence)) = &self.persistence else {
             return Ok(());
         };
+        let previous = persistence.load_one(session_id, &snapshot.workflow_id)?;
+        let expected = previous
+            .as_ref()
+            .map(|previous| previous.revision.saturating_add(1))
+            .unwrap_or(1);
+        if snapshot.revision != expected {
+            return Err(crate::ports::PersistenceError::Conflict(format!(
+                "workflow {} commit revision {} rejected; expected {}",
+                snapshot.workflow_id, snapshot.revision, expected
+            )));
+        }
         persistence.save(session_id, snapshot).map_err(|error| {
             log::error!(
                 target: crate::LOG_TARGET,
@@ -84,7 +95,11 @@ impl InMemoryWorkflowStore {
             // 内存已推进、重试却命中 NodeNotActive 等假状态。
             self.rollback_to_persisted(session_id, persistence.as_ref(), &snapshot.workflow_id);
             error
-        })
+        })?;
+        if let Ok(mut context) = self.context.lock() {
+            context.set_workflow_revision(&snapshot.workflow_id, snapshot.revision);
+        }
+        Ok(())
     }
 
     fn rollback_to_persisted(
@@ -272,7 +287,7 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
                 return;
             }
             aggregate.bind_main_span(binding.node_id.as_str(), span.clone());
-            aggregate.to_snapshot()
+            aggregate.snapshot_for_commit()
         };
         if let Err(error) = self.persist_snapshot(&snapshot) {
             log::error!(
@@ -406,7 +421,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
             let mut aggregate = aggregate.lock().expect("aggregate lock");
             aggregate.check_dispatch_binding(binding)?;
             aggregate.begin_dispatch_attempt(binding.node_id.as_str(), binding.attempt)?;
-            aggregate.to_snapshot()
+            aggregate.snapshot_for_commit()
         };
         self.persist_snapshot(&snapshot)?;
         Ok(())
@@ -433,7 +448,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
                 evidence,
                 terminal,
             )?;
-            aggregate.to_snapshot()
+            aggregate.snapshot_for_commit()
         };
         self.persist_snapshot(&snapshot)?;
         Ok(())
@@ -452,7 +467,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         let snapshot = {
             let mut aggregate = aggregate.lock().expect("aggregate lock");
             aggregate.set_node_draft(node_id.as_str(), draft);
-            aggregate.to_snapshot()
+            aggregate.snapshot_for_commit()
         };
         self.persist_snapshot(&snapshot)?;
         Ok(())
@@ -481,7 +496,7 @@ impl InMemoryWorkflowStore {
         let snapshot = {
             let mut aggregate = aggregate.lock().expect("aggregate lock");
             aggregate.open_node_attempt(node_id);
-            aggregate.to_snapshot()
+            aggregate.snapshot_for_commit()
         };
         self.persist_snapshot(&snapshot)?;
         Ok(())

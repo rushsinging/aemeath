@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::snapshot::WorkflowSnapshotData;
@@ -20,6 +21,8 @@ use crate::ports::{PersistenceError, WorkflowPersistence};
 pub struct FileWorkflowPersistence {
     root: PathBuf,
     index_lock: Mutex<()>,
+    #[cfg(test)]
+    fail_index_write: std::sync::atomic::AtomicBool,
 }
 
 impl FileWorkflowPersistence {
@@ -28,7 +31,16 @@ impl FileWorkflowPersistence {
         Self {
             root: root.into(),
             index_lock: Mutex::new(()),
+            #[cfg(test)]
+            fail_index_write: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// 故障注入：下一次索引写入失败。
+    #[cfg(test)]
+    pub fn fail_next_index_write(&self) {
+        self.fail_index_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn entity_path(&self, workflow_id: &str) -> PathBuf {
@@ -39,6 +51,33 @@ impl FileWorkflowPersistence {
 
     fn index_path(&self, session_id: &str) -> PathBuf {
         self.root.join("index").join(format!("{session_id}.json"))
+    }
+
+    fn previous_entity_path(&self, workflow_id: &str) -> PathBuf {
+        self.root
+            .join("entities")
+            .join(format!("{workflow_id}.prev.json"))
+    }
+
+    fn lock_path(&self, workflow_id: &str) -> PathBuf {
+        self.root.join("locks").join(format!("{workflow_id}.lock"))
+    }
+
+    /// 跨进程写锁：同一 Workflow 的 entity+index 提交在进程间串行。
+    fn lock_workflow(&self, workflow_id: &str) -> Result<fs::File, PersistenceError> {
+        let path = self.lock_path(workflow_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io(parent))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io(&path))?;
+        file.lock_exclusive().map_err(io(&path))?;
+        Ok(file)
     }
 
     /// 读取 Session 索引为 [`SessionWorkflowContext`]；旧文件缺 mode 字段时按
@@ -56,8 +95,52 @@ impl FileWorkflowPersistence {
     }
 
     fn store_index(&self, index: &SessionWorkflowContext) -> Result<(), PersistenceError> {
+        #[cfg(test)]
+        if self
+            .fail_index_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PersistenceError::Io(
+                "injected index write failure".to_owned(),
+            ));
+        }
         let path = self.index_path(&index.session_id);
         atomic_write(&path, serde_json::to_vec(index).expect("index serde")).map_err(io(&path))
+    }
+    /// 按索引 revision 读取实体；entity 领先 index 说明上次在两次 rename 之间退出，
+    /// 回退到 prev 代，绝不对外发布半提交状态。
+    fn load_entity(
+        &self,
+        index: &SessionWorkflowContext,
+        workflow_id: &str,
+    ) -> Result<WorkflowSnapshotData, PersistenceError> {
+        let path = self.entity_path(workflow_id);
+        if !path.exists() {
+            return Err(corrupt(&path));
+        }
+        let bytes = fs::read(&path).map_err(io(&path))?;
+        let snapshot: WorkflowSnapshotData =
+            serde_json::from_slice(&bytes).map_err(|_| corrupt(&path))?;
+        if snapshot.workflow_id != workflow_id {
+            return Err(corrupt(&path));
+        }
+        let Some(indexed_revision) = index.workflow_revision(workflow_id) else {
+            return Ok(snapshot);
+        };
+        if snapshot.revision == indexed_revision {
+            return Ok(snapshot);
+        }
+        let previous_path = self.previous_entity_path(workflow_id);
+        if !previous_path.exists() {
+            return Err(corrupt(&path));
+        }
+        let previous_bytes = fs::read(&previous_path).map_err(io(&previous_path))?;
+        let previous: WorkflowSnapshotData =
+            serde_json::from_slice(&previous_bytes).map_err(|_| corrupt(&previous_path))?;
+        if previous.workflow_id == workflow_id && previous.revision == indexed_revision {
+            return Ok(previous);
+        }
+        Err(corrupt(&path))
     }
 }
 
@@ -95,18 +178,51 @@ impl WorkflowPersistence for FileWorkflowPersistence {
     ) -> Result<(), PersistenceError> {
         // 整个 save 在进程内串行：entity 与 index 必须作为一次提交完成，
         // 且并行 sub 的候选快照不会倒序落盘。
-        let _guard = self.index_lock.lock().expect("index lock");
+        let _process_guard = self.index_lock.lock().expect("index lock");
+        let workflow_lock = self.lock_workflow(&snapshot.workflow_id)?;
+        // 先读索引：索引不可读时不做任何实体写入，避免需要回滚。
+        let mut index = self.load_index(session_id)?;
         let entity_path = self.entity_path(&snapshot.workflow_id);
+        let previous_path = self.previous_entity_path(&snapshot.workflow_id);
         let bytes = serde_json::to_vec(snapshot).map_err(|_| corrupt(&entity_path))?;
         let previous = if entity_path.exists() {
             Some(fs::read(&entity_path).map_err(io(&entity_path))?)
         } else {
             None
         };
+        if snapshot.revision > 0 {
+            let current = previous
+                .as_ref()
+                .map(|bytes| {
+                    serde_json::from_slice::<WorkflowSnapshotData>(bytes)
+                        .map_err(|_| corrupt(&entity_path))
+                })
+                .transpose()?;
+            let expected = current
+                .as_ref()
+                .map(|current| current.revision.saturating_add(1))
+                .unwrap_or(1);
+            if snapshot.revision != expected {
+                return Err(PersistenceError::Conflict(format!(
+                    "workflow {} commit revision {} rejected by file persistence; expected {}",
+                    snapshot.workflow_id, snapshot.revision, expected
+                )));
+            }
+        }
+        if snapshot.revision > 0 {
+            if let Some(bytes) = &previous {
+                // 保留上一代：进程在 entity 落盘后、index 落盘前退出时，
+                // 重启以 index 的 revision 为准回退到 prev。
+                atomic_write(&previous_path, bytes.clone()).map_err(io(&previous_path))?;
+            }
+        }
         atomic_write(&entity_path, bytes).map_err(io(&entity_path))?;
 
-        let mut index = self.load_index(session_id)?;
-        index.register(snapshot.workflow_id.clone(), snapshot.status);
+        index.register_with_revision(
+            snapshot.workflow_id.clone(),
+            snapshot.status,
+            snapshot.revision,
+        );
         if let Err(error) = self.store_index(&index) {
             // index 失败 → 回滚 entity 到上一代；新实体则移除，避免
             // load_all 读到未登记的新状态而无法重试。
@@ -127,6 +243,7 @@ impl WorkflowPersistence for FileWorkflowPersistence {
             }
             return Err(error);
         }
+        let _ = FileExt::unlock(&workflow_lock);
         Ok(())
     }
 
@@ -144,20 +261,21 @@ impl WorkflowPersistence for FileWorkflowPersistence {
         let index = self.load_index(session_id)?;
         let mut snapshots = Vec::new();
         for workflow_id in index.workflow_ids() {
-            let path = self.entity_path(workflow_id);
-            if !path.exists() {
-                // 实体缺失视为损坏（索引引用悬空），fail-closed。
-                return Err(corrupt(&path));
-            }
-            let bytes = fs::read(&path).map_err(io(&path))?;
-            let snapshot: WorkflowSnapshotData =
-                serde_json::from_slice(&bytes).map_err(|_| corrupt(&path))?;
-            if snapshot.workflow_id != *workflow_id {
-                return Err(corrupt(&path));
-            }
-            snapshots.push(snapshot);
+            snapshots.push(self.load_entity(&index, workflow_id)?);
         }
         Ok(snapshots)
+    }
+
+    fn load_one(
+        &self,
+        session_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowSnapshotData>, PersistenceError> {
+        let index = self.load_index(session_id)?;
+        if !index.workflow_ids().iter().any(|id| id == workflow_id) {
+            return Ok(None);
+        }
+        self.load_entity(&index, workflow_id).map(Some)
     }
 
     fn clear_index(&self, session_id: &str) -> Result<(), PersistenceError> {

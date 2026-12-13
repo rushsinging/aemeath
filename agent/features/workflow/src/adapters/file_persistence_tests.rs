@@ -270,7 +270,14 @@ fn session_reset_hides_workflows_but_keeps_entities() {
     .expect("aggregate");
     store.insert(aggregate).expect("insert");
     store
-        .persist_snapshot(&store.get("wf_reset").unwrap().lock().unwrap().to_snapshot())
+        .persist_snapshot(
+            &store
+                .get("wf_reset")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .snapshot_for_commit(),
+        )
         .expect("persist snapshot");
     assert_eq!(persistence.load_all("session_r").unwrap().len(), 1);
 
@@ -341,23 +348,26 @@ fn cleanup_refuses_when_index_corrupt() {
     );
 }
 
-/// R7：entity 成功而 index 失败时必须回滚 entity，重试可用。
+/// R7/S2：entity 成功而 index 失败时必须回滚 entity，查询读旧代，重试可用。
 #[test]
 fn index_failure_rolls_back_entity_and_is_retryable() {
     let dir = tempfile::tempdir().expect("dir");
     let persistence = FileWorkflowPersistence::new(dir.path());
     let original = snapshot("wf_atomic");
+    let mut revision_one = original.clone();
+    revision_one.revision = 1;
     persistence
-        .save("session_a", &original)
+        .save("session_a", &revision_one)
         .expect("initial save");
     let entity = dir.path().join("entities/wf_atomic.json");
     let before = fs::read(&entity).expect("entity before");
-    let index = dir.path().join("index/session_a.json");
-    fs::remove_file(&index).expect("remove index file");
-    fs::create_dir(&index).expect("index path as directory forces failure");
+    let mut revision_two = revision_one.clone();
+    revision_two.revision = 2;
+    revision_two.updated_at = "t2".to_owned();
+    persistence.fail_next_index_write();
 
     let error = persistence
-        .save("session_a", &original)
+        .save("session_a", &revision_two)
         .expect_err("index write must fail");
     assert!(matches!(error, PersistenceError::Io(_)), "{error:?}");
     assert_eq!(
@@ -365,7 +375,73 @@ fn index_failure_rolls_back_entity_and_is_retryable() {
         before,
         "entity 必须回到上一代"
     );
+    let loaded = persistence.load_all("session_a").expect("load old");
+    assert_eq!(loaded[0].revision, 1, "失败候选不可见");
 
-    fs::remove_dir(&index).expect("remove blocker");
-    persistence.save("session_a", &original).expect("retry");
+    persistence.save("session_a", &revision_two).expect("retry");
+    let loaded = persistence.load_all("session_a").expect("load retry");
+    assert_eq!(loaded[0].revision, 2);
+}
+
+/// S2：旧候选晚到不得覆盖新 revision。
+#[test]
+fn stale_candidate_cannot_overwrite_newer_revision() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = FileWorkflowPersistence::new(dir.path());
+    let mut revision_one = snapshot("wf_rev");
+    revision_one.revision = 1;
+    persistence.save("session_a", &revision_one).expect("rev1");
+    let mut revision_two = revision_one.clone();
+    revision_two.revision = 2;
+    revision_two.updated_at = "t2".to_owned();
+    revision_two.node_entries[0].draft = Some("newer draft".to_owned());
+    persistence.save("session_a", &revision_two).expect("rev2");
+
+    let error = persistence
+        .save("session_a", &revision_one)
+        .expect_err("stale candidate must fail");
+    assert!(matches!(error, PersistenceError::Conflict(_)), "{error:?}");
+    let loaded = persistence.load_all("session_a").expect("load");
+    assert_eq!(loaded[0].revision, 2);
+    assert_eq!(loaded[0].updated_at, "t2");
+    assert_eq!(
+        loaded[0].node_entries[0].draft.as_deref(),
+        Some("newer draft")
+    );
+}
+
+/// S2：同一 revision 重复提交是显式冲突，不静默成功。
+#[test]
+fn duplicate_revision_is_explicit_conflict() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = FileWorkflowPersistence::new(dir.path());
+    let mut revision_one = snapshot("wf_dup");
+    revision_one.revision = 1;
+    persistence.save("session_a", &revision_one).expect("rev1");
+    let error = persistence
+        .save("session_a", &revision_one)
+        .expect_err("duplicate must conflict");
+    assert!(matches!(error, PersistenceError::Conflict(_)), "{error:?}");
+}
+
+/// S2：进程在 entity rename 后、index rename 前退出，重启回退上一代。
+#[test]
+fn entity_ahead_of_index_falls_back_to_previous_generation() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = FileWorkflowPersistence::new(dir.path());
+    let mut revision_one = snapshot("wf_crash");
+    revision_one.revision = 1;
+    persistence.save("session_a", &revision_one).expect("rev1");
+
+    let entity = dir.path().join("entities/wf_crash.json");
+    let previous = dir.path().join("entities/wf_crash.prev.json");
+    fs::copy(&entity, &previous).expect("copy prev");
+    let mut revision_two = revision_one.clone();
+    revision_two.revision = 2;
+    revision_two.updated_at = "half-commit".to_owned();
+    fs::write(&entity, serde_json::to_vec(&revision_two).expect("bytes")).expect("write entity");
+
+    let loaded = persistence.load_all("session_a").expect("load fallback");
+    assert_eq!(loaded[0].revision, 1, "半提交状态不可见");
+    assert_eq!(loaded[0].updated_at, revision_one.updated_at);
 }

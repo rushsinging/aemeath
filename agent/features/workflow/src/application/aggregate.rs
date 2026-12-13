@@ -51,6 +51,8 @@ pub struct WorkflowAggregate {
     /// 是否发生过 Replan（D2 简单出口要求「图未分裂过」）。
     had_replan: bool,
     pub updated_at: String,
+    /// S2：单调提交版本；只在 `snapshot_for_commit` 中递增。
+    state_revision: u64,
 }
 
 impl WorkflowAggregate {
@@ -113,6 +115,7 @@ impl WorkflowAggregate {
             pending_mode: None,
             had_replan: false,
             updated_at: updated_at.into(),
+            state_revision: 0,
         })
     }
 
@@ -1065,6 +1068,12 @@ impl WorkflowAggregate {
     }
 
     /// 全量快照（#2083 持久化）。
+    /// 生成下一次提交的候选快照：先递增内部 revision，再投影。
+    pub fn snapshot_for_commit(&mut self) -> crate::domain::snapshot::WorkflowSnapshotData {
+        self.state_revision = self.state_revision.saturating_add(1);
+        self.to_snapshot()
+    }
+
     pub fn to_snapshot(&self) -> crate::domain::snapshot::WorkflowSnapshotData {
         use crate::domain::snapshot::{NodeSnapshotEntry, WorkflowSnapshotData};
         let node_entries = self
@@ -1097,6 +1106,7 @@ impl WorkflowAggregate {
             .collect();
         WorkflowSnapshotData {
             workflow_id: self.workflow_id.clone(),
+            revision: self.state_revision,
             name: self.name.clone(),
             objective: self.objective.clone(),
             objective_revisions: self.objective_revisions.clone(),
@@ -1231,6 +1241,7 @@ impl WorkflowAggregate {
             pending_mode: snapshot.pending_mode,
             had_replan: snapshot.had_replan,
             updated_at: snapshot.updated_at,
+            state_revision: snapshot.revision,
         })
     }
 
