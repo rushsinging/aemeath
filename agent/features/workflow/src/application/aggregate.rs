@@ -39,6 +39,8 @@ pub struct WorkflowAggregate {
     node_exits: HashMap<String, Vec<SuccessorDecision>>,
     /// 每个节点的当前 attempt 序号（D4：一次 agent 派发 = 一个 attempt）。
     node_attempts: HashMap<String, u32>,
+    /// S1：每个节点的执行记录；`(node, attempt)` 是草稿/证据/spans 的权威归属。
+    attempt_records: HashMap<String, std::collections::BTreeMap<u32, crate::domain::AttemptRecord>>,
     /// 每个节点的 agent 结论草稿（D4：单条当前有效值，重派即替换）。
     node_drafts: HashMap<String, String>,
     selected_node_id: Option<NodeId>,
@@ -98,6 +100,7 @@ impl WorkflowAggregate {
             nodes: spec.nodes,
             edges: spec.edges,
             node_attempts,
+            attempt_records: HashMap::new(),
             node_drafts: HashMap::new(),
             selected_node_id: None,
             node_context: HashMap::new(),
@@ -187,6 +190,15 @@ impl WorkflowAggregate {
 
     pub(crate) fn bind_main_span(&mut self, node_id: &str, span: crate::domain::StepSpan) {
         let attempt = self.node_attempt(node_id);
+        let record = self
+            .attempt_records
+            .entry(node_id.to_owned())
+            .or_default()
+            .entry(attempt)
+            .or_insert_with(|| crate::domain::AttemptRecord::new(attempt));
+        if !record.main_spans.iter().any(|existing| existing == &span) {
+            record.main_spans.push(span.clone());
+        }
         let state = self.node_context.entry(node_id.to_owned()).or_default();
         if !state.main_spans.iter().any(|existing| existing == &span) {
             state.main_spans.push(span.clone());
@@ -261,7 +273,17 @@ impl WorkflowAggregate {
     }
 
     pub fn node_evidence(&self, node_id: &str) -> Option<Vec<EvidenceRef>> {
-        self.node_evidence.get(&Self::key(node_id)).cloned()
+        let key = Self::key(node_id);
+        if let Some(record) = self
+            .attempt_records
+            .get(&key)
+            .and_then(|records| records.get(&self.node_attempt(&key)))
+        {
+            if !record.evidence_refs.is_empty() {
+                return Some(record.evidence_refs.clone());
+            }
+        }
+        self.node_evidence.get(&key).cloned()
     }
 
     /// 指定状态的节点 id（供查询视图与测试断言）。
@@ -1066,6 +1088,11 @@ impl WorkflowAggregate {
                     .copied()
                     .unwrap_or(1),
                 draft: self.node_drafts.get(node.node_id.as_str()).cloned(),
+                attempts: self
+                    .attempt_records
+                    .get(node.node_id.as_str())
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect();
         WorkflowSnapshotData {
@@ -1100,6 +1127,7 @@ impl WorkflowAggregate {
         let mut node_exits = std::collections::HashMap::new();
         let mut node_attempts = std::collections::HashMap::new();
         let mut node_drafts = std::collections::HashMap::new();
+        let mut attempt_records = std::collections::HashMap::new();
         for entry in &snapshot.node_entries {
             let known = snapshot
                 .nodes
@@ -1118,6 +1146,61 @@ impl WorkflowAggregate {
             if let Some(draft) = &entry.draft {
                 node_drafts.insert(entry.node_id.to_string(), draft.clone());
             }
+            let mut records = entry.attempts.clone();
+            if records.is_empty() {
+                let context = snapshot.node_context.get(entry.node_id.as_str());
+                let current = entry.attempt.max(1);
+                let state = match (&entry.draft, entry.status) {
+                    (Some(draft), _) if draft.is_empty() => {
+                        crate::domain::AttemptExecutionState::Running
+                    }
+                    (Some(_), _) => crate::domain::AttemptExecutionState::Returned,
+                    (_, NodeStatus::Completed) => crate::domain::AttemptExecutionState::Returned,
+                    (_, NodeStatus::Failed) => crate::domain::AttemptExecutionState::Failed,
+                    _ if !entry.evidence_refs.is_empty() => {
+                        crate::domain::AttemptExecutionState::Returned
+                    }
+                    _ => crate::domain::AttemptExecutionState::Reserved,
+                };
+                records.insert(
+                    current,
+                    crate::domain::AttemptRecord {
+                        attempt: current,
+                        state,
+                        draft: entry.draft.clone(),
+                        main_spans: context
+                            .and_then(|state| state.main_spans_by_attempt.get(&current).cloned())
+                            .unwrap_or_else(|| {
+                                context
+                                    .map(|state| state.main_spans.clone())
+                                    .unwrap_or_default()
+                            }),
+                        evidence_refs: entry.evidence_refs.clone(),
+                    },
+                );
+                if let Some(context) = context {
+                    for attempt in &context.abandoned_attempts {
+                        records
+                            .entry(*attempt)
+                            .or_insert_with(|| crate::domain::AttemptRecord {
+                                attempt: *attempt,
+                                state: crate::domain::AttemptExecutionState::Abandoned,
+                                draft: None,
+                                main_spans: context
+                                    .main_spans_by_attempt
+                                    .get(attempt)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                evidence_refs: context
+                                    .attempt_evidence
+                                    .get(attempt)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            });
+                    }
+                }
+            }
+            attempt_records.insert(entry.node_id.to_string(), records);
         }
         for node in &snapshot.nodes {
             node_states
@@ -1139,6 +1222,7 @@ impl WorkflowAggregate {
             node_evidence,
             node_exits,
             node_attempts,
+            attempt_records,
             node_drafts,
             selected_node_id: snapshot.selected_node_id,
             node_context: snapshot.node_context,
@@ -1150,8 +1234,16 @@ impl WorkflowAggregate {
         })
     }
 
-    /// agent 结论草稿（D4）：单条当前有效值。
+    /// agent 结论草稿（D4）：当前 attempt 的权威记录优先。
     pub fn node_draft(&self, node_id: &str) -> Option<&str> {
+        let current = self.node_attempt(node_id);
+        if let Some(record) = self
+            .attempt_records
+            .get(node_id)
+            .and_then(|records| records.get(&current))
+        {
+            return record.draft.as_deref();
+        }
         self.node_drafts.get(node_id).map(String::as_str)
     }
 
@@ -1177,22 +1269,109 @@ impl WorkflowAggregate {
         Ok(())
     }
 
-    /// 重派时清理当前节点证据，避免旧 attempt 的 SubRun 被绑定到新 attempt。
+    /// 重派时清理当前节点证据；旧 attempt 的副本已归档在自身 record。
     pub(crate) fn clear_node_evidence(&mut self, node_id: &str) {
+        let current = self.node_attempt(node_id);
+        if let Some(record) = self
+            .attempt_records
+            .get_mut(node_id)
+            .and_then(|records| records.get_mut(&current))
+        {
+            record.evidence_refs.clear();
+        }
         self.node_evidence.remove(node_id);
     }
 
-    pub(crate) fn merge_draft_evidence(&mut self, node_id: &str, evidence: &[EvidenceRef]) {
-        let stored = self.node_evidence.entry(node_id.to_owned()).or_default();
-        for item in evidence {
-            if !stored.contains(item) {
-                stored.push(item.clone());
-            }
-        }
+    pub fn set_node_draft(&mut self, node_id: &str, draft: impl Into<String>) {
+        let draft = draft.into();
+        let current = self.node_attempt(node_id);
+        let record = self
+            .attempt_records
+            .entry(node_id.to_owned())
+            .or_default()
+            .entry(current)
+            .or_insert_with(|| crate::domain::AttemptRecord::new(current));
+        record.draft = Some(draft.clone());
+        self.node_drafts.insert(node_id.to_owned(), draft);
     }
 
-    pub fn set_node_draft(&mut self, node_id: &str, draft: impl Into<String>) {
-        self.node_drafts.insert(node_id.to_owned(), draft.into());
+    /// 当前 attempt 的权威执行记录。
+    pub fn attempt_record(
+        &self,
+        node_id: &str,
+        attempt: u32,
+    ) -> Option<&crate::domain::AttemptRecord> {
+        self.attempt_records
+            .get(node_id)
+            .and_then(|records| records.get(&attempt))
+    }
+
+    /// 开始派发：仅允许把当前 `Reserved` attempt 推进到 `Running`。
+    pub(crate) fn begin_dispatch_attempt(
+        &mut self,
+        node_id: &str,
+        attempt: u32,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        if self.node_attempt(node_id) != attempt {
+            return Err(crate::ports::PersistenceError::Corrupt(format!(
+                "stale dispatch attempt: node {node_id} current={} requested={attempt}",
+                self.node_attempt(node_id)
+            )));
+        }
+        let record = self
+            .attempt_records
+            .entry(node_id.to_owned())
+            .or_default()
+            .entry(attempt)
+            .or_insert_with(|| crate::domain::AttemptRecord::new(attempt));
+        if record.state != crate::domain::AttemptExecutionState::Reserved {
+            return Err(crate::ports::PersistenceError::Corrupt(format!(
+                "attempt already occupied: node {node_id} attempt {attempt} state={:?}",
+                record.state
+            )));
+        }
+        record.state = crate::domain::AttemptExecutionState::Running;
+        Ok(())
+    }
+
+    /// 收口派发：Running → Returned/Failed/Cancelled；空结果由状态区分，不靠空草稿。
+    pub(crate) fn finish_dispatch_attempt(
+        &mut self,
+        node_id: &str,
+        attempt: u32,
+        draft: String,
+        evidence: &[EvidenceRef],
+        terminal: crate::domain::AttemptTerminal,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        if self.node_attempt(node_id) != attempt {
+            return Err(crate::ports::PersistenceError::Corrupt(format!(
+                "orphan/abandoned Agent result: node {node_id} current={} result={attempt}",
+                self.node_attempt(node_id)
+            )));
+        }
+        let record = self
+            .attempt_records
+            .entry(node_id.to_owned())
+            .or_default()
+            .entry(attempt)
+            .or_insert_with(|| crate::domain::AttemptRecord::new(attempt));
+        if record.state != crate::domain::AttemptExecutionState::Running {
+            return Err(crate::ports::PersistenceError::Corrupt(format!(
+                "attempt not running: node {node_id} attempt {attempt} state={:?}",
+                record.state
+            )));
+        }
+        record.state = terminal.state();
+        record.draft = Some(draft.clone());
+        for item in evidence {
+            if !record.evidence_refs.contains(item) {
+                record.evidence_refs.push(item.clone());
+            }
+        }
+        self.node_drafts.insert(node_id.to_owned(), draft);
+        self.node_evidence
+            .insert(node_id.to_owned(), record.evidence_refs.clone());
+        Ok(())
     }
 
     /// main 提交时的草稿采纳：显式 conclusion 优先，空则回退到草稿。
@@ -1215,29 +1394,45 @@ impl WorkflowAggregate {
     pub fn open_node_attempt(&mut self, node_id: &str) -> u32 {
         let key = node_id.to_owned();
         let next = self.node_attempts.get(&key).copied().unwrap_or(1) + 1;
-        self.node_attempts.insert(key, next);
+        self.node_attempts.insert(key.clone(), next);
+        self.attempt_records
+            .entry(key)
+            .or_default()
+            .insert(next, crate::domain::AttemptRecord::new(next));
         next
     }
 
-    /// 显式重派同一节点：要求当前有未提交草稿，推进 attempt 并清除旧草稿。
+    /// 显式重派同一节点：旧执行必须已交回/失败/取消/仅预留；Running 不得被覆盖。
     pub fn redispatch_node(&mut self, node_id: &str) -> Result<u32, WorkflowToolError> {
         if self.node_status(node_id) != Some(NodeStatus::Active) {
             return Err(WorkflowToolError::NodeNotActive {
                 node_id: node_id.to_owned(),
             });
         }
-        if self.node_draft(node_id).is_none() {
+        let previous_attempt = self.node_attempt(node_id);
+        let record = self
+            .attempt_records
+            .entry(node_id.to_owned())
+            .or_default()
+            .entry(previous_attempt)
+            .or_insert_with(|| crate::domain::AttemptRecord::new(previous_attempt));
+        if record.state == crate::domain::AttemptExecutionState::Running {
             return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
-                subject: "redispatch requires an unsubmitted Agent draft".to_owned(),
+                subject: "cannot redispatch an attempt that is still Running".to_owned(),
             });
         }
-        let previous_attempt = self.node_attempt(node_id);
-        let evidence = self.node_evidence.get(node_id).cloned().unwrap_or_default();
+        record.state = crate::domain::AttemptExecutionState::Abandoned;
+        let evidence = record.evidence_refs.clone();
+        let spans = record.main_spans.clone();
         let state = self.node_context.entry(node_id.to_owned()).or_default();
         state.attempt_evidence.insert(previous_attempt, evidence);
         if !state.abandoned_attempts.contains(&previous_attempt) {
             state.abandoned_attempts.push(previous_attempt);
         }
+        state
+            .main_spans_by_attempt
+            .entry(previous_attempt)
+            .or_insert(spans);
         self.node_evidence.remove(node_id);
         self.node_drafts.remove(node_id);
         Ok(self.open_node_attempt(node_id))

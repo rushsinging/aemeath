@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::attempt::AttemptRecord;
 use super::tool_data::{EvidenceRef, SuccessorDecision};
 use super::trace::StepSpan;
 use super::{ActiveMode, EdgeDefinition, NodeDefinition, NodeId, NodeStatus, WorkflowStatus};
@@ -23,6 +24,9 @@ pub struct NodeSnapshotEntry {
     pub draft: Option<String>,
     #[serde(default)]
     pub exits: Vec<SuccessorDecision>,
+    /// S1：执行记录权威；旧快照缺失时由 legacy 字段合成。
+    #[serde(default)]
+    pub attempts: std::collections::BTreeMap<u32, AttemptRecord>,
 }
 
 /// 节点窗口索引：保留完成次序、显式取代关系与 main step 归属，不改 canonical。

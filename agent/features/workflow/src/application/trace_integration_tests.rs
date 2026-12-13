@@ -91,7 +91,12 @@ async fn rebuild_preserves_abandoned_and_current_attempt_history() {
     let first = WorkflowStateProbe::serving_node(store.as_ref()).expect("attempt A");
     store.begin_dispatch(&first).unwrap();
     store
-        .finish_dispatch(&first, "A result", &[evidence("a")])
+        .finish_dispatch(
+            &first,
+            "A result",
+            &[evidence("a")],
+            crate::domain::AttemptTerminal::Returned,
+        )
         .unwrap();
     backend
         .node_update(UpdateNodeCommand {
@@ -111,7 +116,12 @@ async fn rebuild_preserves_abandoned_and_current_attempt_history() {
     let second = WorkflowStateProbe::serving_node(store.as_ref()).expect("attempt B");
     store.begin_dispatch(&second).unwrap();
     store
-        .finish_dispatch(&second, "B result", &[evidence("b")])
+        .finish_dispatch(
+            &second,
+            "B result",
+            &[evidence("b")],
+            crate::domain::AttemptTerminal::Returned,
+        )
         .unwrap();
     backend
         .node_update(UpdateNodeCommand {

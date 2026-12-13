@@ -268,6 +268,7 @@ pub trait WorkflowDraftSink: Send + Sync {
         binding: &ServingNodeHint,
         draft: &str,
         _evidence: &[crate::domain::tool_data::EvidenceRef],
+        _terminal: crate::domain::AttemptTerminal,
     ) -> Result<(), PersistenceError> {
         self.write_draft(&binding.workflow_id, &binding.node_id, draft)
     }

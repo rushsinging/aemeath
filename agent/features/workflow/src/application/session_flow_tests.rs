@@ -473,7 +473,12 @@ async fn dispatch_binding_is_atomic_and_evidence_is_kept() {
         kind: crate::domain::tool_data::EvidenceKind::SubAgentOutput,
     };
     store
-        .finish_dispatch(&binding, "agent result", std::slice::from_ref(&evidence))
+        .finish_dispatch(
+            &binding,
+            "agent result",
+            std::slice::from_ref(&evidence),
+            crate::domain::AttemptTerminal::Returned,
+        )
         .expect("finish");
     let aggregate = store.get(&workflow_id).expect("aggregate");
     assert_eq!(
@@ -498,7 +503,14 @@ async fn dispatch_binding_is_atomic_and_evidence_is_kept() {
         .await
         .expect("redispatch");
     assert!(
-        store.finish_dispatch(&binding, "late result", &[]).is_err(),
+        store
+            .finish_dispatch(
+                &binding,
+                "late result",
+                &[],
+                crate::domain::AttemptTerminal::Returned
+            )
+            .is_err(),
         "旧 attempt 晚到结果必须拒绝"
     );
     let current = WorkflowStateProbe::serving_node(store.as_ref()).expect("next attempt");

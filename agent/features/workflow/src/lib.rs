@@ -17,10 +17,11 @@ pub(crate) use constants::LOG_TARGET;
 pub use adapters::{CleanupReport, FileWorkflowPersistence, FileWorkflowTraceStore};
 pub use application::{InMemoryWorkflowBackend, InMemoryWorkflowStore, WorkflowAggregate};
 pub use domain::{
-    minimal_plan_spec, ActiveMode, AllowedAction, AttemptState, CreateWorkflowSpec, EdgeDefinition,
-    EvidenceKind, EvidenceLocator, EvidenceRef, FactSummaryData, GraphError, GraphInvariantReason,
-    Kernel, LifecycleAction, LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery,
-    NodeAction, NodeAttemptTrace, NodeDefinition, NodeId, NodeKind, NodeSnapshotEntry, NodeStatus,
+    minimal_plan_spec, ActiveMode, AllowedAction, AttemptExecutionState, AttemptRecord,
+    AttemptState, AttemptTerminal, CreateWorkflowSpec, EdgeDefinition, EvidenceKind,
+    EvidenceLocator, EvidenceRef, FactSummaryData, GraphError, GraphInvariantReason, Kernel,
+    LifecycleAction, LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction,
+    NodeAttemptTrace, NodeDefinition, NodeId, NodeKind, NodeSnapshotEntry, NodeStatus,
     NodeSummaryCounts, NodeUpdateResultData, NodeViewData, PendingNodeUpdate, PendingRewrites,
     QueryWorkflowQuery, RejoinEdge, ReplanBoundary, ReplanResultData, ReplanWorkflowCommand, Role,
     SessionWorkflowContext, SessionWorkflowMode, SessionWorkflowModeReason, StepSpan,

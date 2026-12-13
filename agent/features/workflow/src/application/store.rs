@@ -405,12 +405,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         let snapshot = {
             let mut aggregate = aggregate.lock().expect("aggregate lock");
             aggregate.check_dispatch_binding(binding)?;
-            if aggregate.node_draft(binding.node_id.as_str()).is_some() {
-                return Err(crate::ports::PersistenceError::Corrupt(
-                    "该 attempt 已派发，先提交结论或显式 redispatch".to_owned(),
-                ));
-            }
-            aggregate.set_node_draft(binding.node_id.as_str(), "");
+            aggregate.begin_dispatch_attempt(binding.node_id.as_str(), binding.attempt)?;
             aggregate.to_snapshot()
         };
         self.persist_snapshot(&snapshot)?;
@@ -422,6 +417,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         binding: &crate::ports::ServingNodeHint,
         draft: &str,
         evidence: &[crate::domain::tool_data::EvidenceRef],
+        terminal: crate::domain::AttemptTerminal,
     ) -> Result<(), crate::ports::PersistenceError> {
         let _commit = self.commit_guard();
         let aggregate = self
@@ -430,8 +426,13 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         let snapshot = {
             let mut aggregate = aggregate.lock().expect("aggregate lock");
             aggregate.check_dispatch_binding(binding)?;
-            aggregate.set_node_draft(binding.node_id.as_str(), draft);
-            aggregate.merge_draft_evidence(binding.node_id.as_str(), evidence);
+            aggregate.finish_dispatch_attempt(
+                binding.node_id.as_str(),
+                binding.attempt,
+                draft.to_owned(),
+                evidence,
+                terminal,
+            )?;
             aggregate.to_snapshot()
         };
         self.persist_snapshot(&snapshot)?;

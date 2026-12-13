@@ -1,4 +1,5 @@
 //! Workflow Graph 领域类型与 Kernel 校验（设计文档 §2、§3、§5.8）。
+pub mod attempt;
 pub mod kernel;
 pub mod minimal_graph;
 pub mod session_context;
@@ -7,6 +8,7 @@ pub mod tool_data;
 pub mod tool_error;
 pub mod trace;
 
+pub use attempt::{AttemptExecutionState, AttemptRecord, AttemptTerminal};
 pub use kernel::Kernel;
 pub use minimal_graph::minimal_plan_spec;
 pub use session_context::{SessionWorkflowContext, SessionWorkflowMode, SessionWorkflowModeReason};

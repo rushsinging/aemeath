@@ -616,19 +616,25 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             .find(|entry| entry.node_id == result.node_id)
         {
             let context = snapshot.node_context.get(result.node_id.as_str());
-            let spans = context
-                .map(|state| {
-                    if state.main_spans_by_attempt.is_empty() {
-                        state.main_spans.clone()
-                    } else {
-                        state
-                            .main_spans_by_attempt
-                            .get(&attempt)
-                            .cloned()
-                            .unwrap_or_default()
-                    }
-                })
-                .unwrap_or_default();
+            let spans = entry
+                .attempts
+                .get(&attempt)
+                .map(|record| record.main_spans.clone())
+                .unwrap_or_else(|| {
+                    context
+                        .map(|state| {
+                            if state.main_spans_by_attempt.is_empty() {
+                                state.main_spans.clone()
+                            } else {
+                                state
+                                    .main_spans_by_attempt
+                                    .get(&attempt)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            }
+                        })
+                        .unwrap_or_default()
+                });
             for span in spans {
                 self.record_trace(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: workflow_id_for_trace.clone(),
@@ -730,6 +736,7 @@ fn trace_events_from_snapshot(
     for entry in &snapshot.node_entries {
         let context = snapshot.node_context.get(entry.node_id.as_str());
         let mut attempts = std::collections::BTreeSet::new();
+        attempts.extend(entry.attempts.keys().copied());
         if let Some(state) = context {
             attempts.extend(state.main_spans_by_attempt.keys().copied());
             attempts.extend(state.attempt_evidence.keys().copied());
@@ -765,19 +772,24 @@ fn trace_events_from_snapshot(
                     .unwrap_or_else(|| closed_at.clone()),
                 project_dir: project_dir.map(str::to_owned),
             });
-            let spans = context
-                .map(|state| {
-                    if state.main_spans_by_attempt.is_empty() && is_current {
-                        state.main_spans.clone()
-                    } else {
-                        state
-                            .main_spans_by_attempt
-                            .get(&attempt)
-                            .cloned()
-                            .unwrap_or_default()
-                    }
-                })
-                .unwrap_or_default();
+            let record = entry.attempts.get(&attempt);
+            let spans = record
+                .map(|record| record.main_spans.clone())
+                .unwrap_or_else(|| {
+                    context
+                        .map(|state| {
+                            if state.main_spans_by_attempt.is_empty() && is_current {
+                                state.main_spans.clone()
+                            } else {
+                                state
+                                    .main_spans_by_attempt
+                                    .get(&attempt)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            }
+                        })
+                        .unwrap_or_default()
+                });
             for span in spans {
                 events.push(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: snapshot.workflow_id.clone(),
@@ -786,13 +798,17 @@ fn trace_events_from_snapshot(
                     span,
                 });
             }
-            let evidence = if is_current {
-                entry.evidence_refs.clone()
-            } else {
-                context
-                    .and_then(|state| state.attempt_evidence.get(&attempt).cloned())
-                    .unwrap_or_default()
-            };
+            let evidence = record
+                .map(|record| record.evidence_refs.clone())
+                .unwrap_or_else(|| {
+                    if is_current {
+                        entry.evidence_refs.clone()
+                    } else {
+                        context
+                            .and_then(|state| state.attempt_evidence.get(&attempt).cloned())
+                            .unwrap_or_default()
+                    }
+                });
             for evidence in evidence {
                 events.push(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: snapshot.workflow_id.clone(),
@@ -814,10 +830,14 @@ fn trace_events_from_snapshot(
                     });
                 }
             }
-            let abandoned = !is_current
-                && context
-                    .map(|state| state.abandoned_attempts.contains(&attempt))
-                    .unwrap_or(false);
+            let abandoned = record
+                .map(|record| record.state == crate::domain::AttemptExecutionState::Abandoned)
+                .unwrap_or_else(|| {
+                    !is_current
+                        && context
+                            .map(|state| state.abandoned_attempts.contains(&attempt))
+                            .unwrap_or(false)
+                });
             let state = if abandoned {
                 Some(crate::domain::AttemptState::Abandoned)
             } else if is_current {

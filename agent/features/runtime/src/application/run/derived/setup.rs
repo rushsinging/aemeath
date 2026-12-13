@@ -843,7 +843,19 @@ fn write_workflow_draft(
     let (Some(binding), Some(sink)) = (binding, sink) else {
         return;
     };
-    if let Err(error) = sink.finish_dispatch(binding, &terminal.output(), evidence) {
+    let terminal_state = match terminal {
+        tools::published::agent::AgentRunTerminal::Completed { .. } => {
+            workflow::AttemptTerminal::Returned
+        }
+        tools::published::agent::AgentRunTerminal::Failed { .. } => {
+            workflow::AttemptTerminal::Failed
+        }
+        tools::published::agent::AgentRunTerminal::Cancelled => {
+            workflow::AttemptTerminal::Cancelled
+        }
+    };
+    if let Err(error) = sink.finish_dispatch(binding, &terminal.output(), evidence, terminal_state)
+    {
         log::warn!(target: crate::LOG_TARGET,
             "workflow_orphan_result workflow_id={} node_id={} attempt={} error={error}",
             binding.workflow_id, binding.node_id, binding.attempt);
