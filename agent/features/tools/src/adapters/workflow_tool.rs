@@ -683,6 +683,7 @@ impl TypedTool for WorkflowFetchTraceTool {
         };
         // 预算判定：单条 8KB、单页 16KB；超出则标记并给出 next_page。
         let mut truncated = page.truncated;
+        let mut next_page = page.next_page;
         let mut kept = Vec::new();
         let mut used = 0usize;
         for mut message in page.messages {
@@ -697,6 +698,8 @@ impl TypedTool for WorkflowFetchTraceTool {
             let cost = message.text.len();
             if used + cost > TRACE_PAGE_LIMIT {
                 truncated = true;
+                // 从**未消费**的这条消息下标续读，而不是跳到固定 20 条的下一页。
+                next_page = Some(message.index);
                 break;
             }
             used += cost;
@@ -740,7 +743,7 @@ impl TypedTool for WorkflowFetchTraceTool {
                     .collect(),
                 total: page.total,
                 truncated,
-                next_page: page.next_page,
+                next_page,
             },
         )
     }

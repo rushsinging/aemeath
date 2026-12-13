@@ -111,6 +111,8 @@ pub enum TraceError {
     Io(String),
     #[error("trace corrupt data at {0}")]
     Corrupt(String),
+    #[error("trace operation unsupported: {0}")]
+    Unsupported(String),
 }
 
 /// Step 归属（反向索引：step → node attempt）。
@@ -180,6 +182,17 @@ pub trait WorkflowTracePort: Send + Sync {
 
     /// 反向：某 step 属于哪些节点 attempt。
     fn nodes_for_step(&self, step_id: &str) -> Result<Vec<StepOwner>, TraceError>;
+
+    /// 用完整事件集原子替换某 workflow 的索引（索引删除后的重建入口）。
+    fn replace(
+        &self,
+        _workflow_id: &str,
+        _events: &[crate::domain::TraceEvent],
+    ) -> Result<(), TraceError> {
+        Err(TraceError::Unsupported(
+            "trace replace is not implemented".to_owned(),
+        ))
+    }
 
     /// 跨 workflow 检索（#2160 D5）：按关键词在结论 / 产物路径上匹配。
     ///

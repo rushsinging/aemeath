@@ -56,4 +56,7 @@ pub enum WorkflowToolError {
     /// Workflow 已不在当前 Session 的引用集合中（如 `/clear` 之后）。
     #[error("workflow not visible: {workflow_id}")]
     WorkflowNotVisible { workflow_id: String },
+    /// 实体快照落盘失败；调用方必须把本次变更视为未成功。
+    #[error("workflow persistence failed: {subject}")]
+    PersistenceFailed { subject: String },
 }

@@ -110,6 +110,55 @@ async fn completing_node_writes_attempt_closed_with_conclusion() {
     assert!(latest.closed_at.is_some());
 }
 
+/// 删除 trace journal 后可从实体快照重建（R10）。
+#[tokio::test]
+async fn rebuild_trace_from_snapshot_restores_index() {
+    let (dir, backend, trace) = backend_with_trace();
+    backend.create(minimal_spec()).await.expect("create");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            conclusion: "rebuilt".to_owned(),
+            evidence_refs: vec![crate::domain::tool_data::EvidenceRef {
+                locator: crate::domain::EvidenceLocator {
+                    session_id: share::ids::SessionId::new("ses_sub"),
+                    run_id: share::ids::RunId::new("run_sub"),
+                    step_id: share::ids::RunStepId::new("stp_sub"),
+                    message_index: 0,
+                },
+                kind: crate::domain::tool_data::EvidenceKind::SubAgentOutput,
+            }],
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("complete");
+    std::fs::remove_file(dir.path().join("trace/wf_1.jsonl")).expect("drop index");
+    assert!(
+        trace.latest("wf_1", &nid("root")).unwrap().is_none(),
+        "索引已删除"
+    );
+    backend.rebuild_trace("wf_1").expect("rebuild");
+    let restored = trace
+        .latest("wf_1", &nid("root"))
+        .expect("latest")
+        .expect("restored");
+    assert_eq!(restored.state, AttemptState::Completed);
+    assert_eq!(restored.conclusion.as_deref(), Some("rebuilt"));
+    assert_eq!(
+        restored.sub_run_ids,
+        vec![share::ids::SessionId::new("ses_sub").to_string()],
+        "spans={:?}",
+        restored.spans
+    );
+}
+
 /// main Span 与 sub evidence 在节点完成时进入轨迹，locate_trace 可回查。
 #[tokio::test]
 async fn completing_node_indexes_main_span_and_sub_evidence() {

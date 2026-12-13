@@ -79,7 +79,7 @@ fn fetch_pages_and_reports_next_page() {
     )
     .expect("page 0");
     assert_eq!(page0.messages.len(), 20);
-    assert_eq!(page0.next_page, Some(1));
+    assert_eq!(page0.next_page, Some(20));
     assert!(page0.truncated);
 
     let page1 = fetch_from_session(
@@ -87,11 +87,12 @@ fn fetch_pages_and_reports_next_page() {
         &workflow::TraceContentQuery {
             locator: locator("stp_1"),
             index: None,
-            page: Some(1),
+            page: Some(20),
         },
     )
     .expect("page 1");
     assert_eq!(page1.messages.len(), 5);
+    assert_eq!(page1.messages[0].index, 20);
     assert_eq!(page1.next_page, None);
     assert!(!page1.truncated);
 }
@@ -153,4 +154,31 @@ fn tool_blocks_are_labelled_in_text() {
     )
     .expect("fetch");
     assert!(page.messages[0].text.contains("[tool_use] Bash"));
+}
+
+#[test]
+fn image_blocks_are_type_only_without_base64() {
+    let message = Message {
+        role: share::message::Role::User,
+        content: vec![ContentBlock::Image {
+            source: share::message::ImageSource::Base64 {
+                media_type: "image/png".to_owned(),
+                data: "BASE64_SECRET".to_owned(),
+            },
+            placeholder: None,
+        }],
+        metadata: None,
+    };
+    let session = session_with(vec![message]);
+    let page = fetch_from_session(
+        &session,
+        &workflow::TraceContentQuery {
+            locator: locator("stp_1"),
+            index: Some(0),
+            page: None,
+        },
+    )
+    .expect("fetch");
+    assert_eq!(page.messages[0].text, "[image]");
+    assert!(!page.messages[0].text.contains("BASE64_SECRET"));
 }

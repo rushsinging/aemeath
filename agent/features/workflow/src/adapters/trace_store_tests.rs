@@ -77,6 +77,106 @@ fn nodes_for_step_resolves_reverse_index() {
 }
 
 #[test]
+fn search_is_scoped_to_bound_project() {
+    let (_dir, all) = store();
+    let node_a = NodeId::new("n_a");
+    let node_b = NodeId::new("n_b");
+    for (workflow, node, project) in [("wfl_a", &node_a, "proj_a"), ("wfl_b", &node_b, "proj_b")] {
+        all.record(TraceEvent::SegmentOpened {
+            workflow_id: workflow.to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            run_id: None,
+            at: "t0".to_owned(),
+            project_dir: Some(project.to_owned()),
+        })
+        .expect("open");
+        all.record(TraceEvent::AttemptClosed {
+            workflow_id: workflow.to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            state: crate::domain::AttemptState::Completed,
+            at: "t1".to_owned(),
+            conclusion: Some("shared keyword".to_owned()),
+            artifact_paths: Vec::new(),
+        })
+        .expect("close");
+    }
+
+    let scoped = FileWorkflowTraceStore::new(_dir.path()).with_project_dir("proj_a");
+    let hits = scoped
+        .search(crate::ports::TraceSearchQuery {
+            keyword: "shared".to_owned(),
+            limit: 10,
+        })
+        .expect("search");
+    assert_eq!(hits.len(), 1, "hits: {hits:?}");
+    assert_eq!(hits[0].workflow_id, "wfl_a");
+}
+
+#[test]
+fn rebuild_journal_replaces_index_and_caps_line_length() {
+    let (_dir, store) = store();
+    let node = NodeId::new("n1");
+    store.record(opened(&node, 1)).expect("seed");
+    let long = "x".repeat(8_000);
+    store
+        .rebuild_journal(
+            "wfl_1",
+            &[
+                opened(&node, 1),
+                TraceEvent::AttemptClosed {
+                    workflow_id: "wfl_1".to_owned(),
+                    node_id: node.clone(),
+                    attempt: 1,
+                    state: crate::domain::AttemptState::Completed,
+                    at: "t1".to_owned(),
+                    conclusion: Some(long),
+                    artifact_paths: Vec::new(),
+                },
+            ],
+        )
+        .expect("rebuild");
+    let raw = std::fs::read_to_string(store.journal_path("wfl_1")).expect("journal");
+    assert!(raw.lines().all(|line| line.len() <= 4 * 1024));
+    let traces = store.attempts("wfl_1", &node).expect("attempts");
+    assert_eq!(traces.len(), 1, "重建以传入事件集为准");
+    assert_eq!(traces[0].state, crate::domain::AttemptState::Completed);
+    assert!(traces[0].conclusion.as_deref().unwrap().ends_with('…'));
+}
+
+#[test]
+fn concurrent_append_does_not_interleave_lines() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let root = dir.path().to_path_buf();
+    let mut handles = Vec::new();
+    for worker in 0..4 {
+        let root = root.clone();
+        handles.push(std::thread::spawn(move || {
+            let store = FileWorkflowTraceStore::new(root);
+            for index in 0..25 {
+                store
+                    .record(span_added(
+                        "wfl_conc",
+                        &NodeId::new("n_conc"),
+                        1,
+                        "ses",
+                        "run",
+                        &format!("stp_{worker}_{index}"),
+                    ))
+                    .expect("append");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("worker");
+    }
+    let store = FileWorkflowTraceStore::new(dir.path());
+    let events = store.read_events("wfl_conc").expect("read");
+    assert_eq!(events.len(), 100, "并发追加不得丢行");
+}
+
+#[test]
 fn missing_journal_reads_as_empty() {
     let (_dir, store) = store();
     let node = NodeId::new("n1");

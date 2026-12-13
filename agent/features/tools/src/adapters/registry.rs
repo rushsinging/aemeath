@@ -220,7 +220,7 @@ pub(crate) fn register_named_scope(
     );
     builtin!(
         "MemoryAdd",
-        Caps::Memory,
+        Caps::Memory | Caps::MemoryWrite,
         memory_tool::MemoryAddTool {
             source: memory_source.clone()
         }
@@ -241,14 +241,14 @@ pub(crate) fn register_named_scope(
     );
     builtin!(
         "MemoryUpdate",
-        Caps::Memory,
+        Caps::Memory | Caps::MemoryWrite,
         memory_tool::MemoryUpdateTool {
             source: memory_source.clone()
         }
     );
     builtin!(
         "MemoryDelete",
-        Caps::Memory,
+        Caps::Memory | Caps::MemoryWrite,
         memory_tool::MemoryDeleteTool {
             source: memory_source.clone()
         }

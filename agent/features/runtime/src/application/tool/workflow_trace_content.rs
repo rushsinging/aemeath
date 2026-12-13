@@ -72,10 +72,8 @@ fn message_text(message: &Message) -> String {
             ContentBlock::ToolResult { content, .. } => {
                 parts.push(format!("[tool_result] {content}"));
             }
-            other => {
-                // 图片等非文本块只标注类型，不展开二进制。
-                parts.push(format!("[{other_kind:?}]", other_kind = other));
-            }
+            ContentBlock::Image { .. } => parts.push("[image]".to_owned()),
+            ContentBlock::Reminder { body, .. } => parts.push(format!("[reminder] {body}")),
         }
     }
     parts.join("\n")
@@ -148,10 +146,10 @@ pub(crate) fn fetch_from_session(
             });
         }
 
-        // 分页模式：按固定条数切页（字节预算由 tools 侧裁剪）。
+        // 分页模式：`page` 实际是起始消息下标（不是页码）。tools 侧按字节
+        // 预算截断后可用真实消费位置续读，避免固定 20 条分页跳读漏内容。
         const PAGE_SIZE: u32 = 20;
-        let page = query.page.unwrap_or(0);
-        let start = page.saturating_mul(PAGE_SIZE);
+        let start = query.page.unwrap_or(0);
         let page_messages: Vec<TraceMessageData> = messages
             .into_iter()
             .skip(start as usize)
@@ -159,11 +157,11 @@ pub(crate) fn fetch_from_session(
             .collect();
         if page_messages.is_empty() {
             return Err(TraceContentError::Unavailable(format!(
-                "{session_id}/{run_id}/{step_id}: page {page} out of range (total {total})"
+                "{session_id}/{run_id}/{step_id}: page {start} out of range (total {total})"
             )));
         }
         let next_page = if start + (page_messages.len() as u32) < total {
-            Some(page + 1)
+            Some(start + page_messages.len() as u32)
         } else {
             None
         };
@@ -190,8 +188,11 @@ impl WorkflowTraceContentPort for CanonicalTraceContent {
                 .session_management
                 .load_subrun_for_project(&session_id, &self.project)
                 .await
-                .map_err(|error| {
-                    TraceContentError::Unavailable(format!("{session_id}: {error}"))
+                .map_err(|error| match error {
+                    context::SessionManagementError::NotFound(_) => TraceContentError::Cleaned(
+                        format!("{session_id}: canonical source was cleaned"),
+                    ),
+                    other => TraceContentError::Unavailable(format!("{session_id}: {other}")),
                 })?,
             Err(error) => {
                 return Err(TraceContentError::Unavailable(format!(

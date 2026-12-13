@@ -25,6 +25,7 @@ fn workflow_main_capabilities_match_d3_whitelist() {
         ToolCapabilities::Execute,
         ToolCapabilities::WorkspaceControl,
         ToolCapabilities::All,
+        ToolCapabilities::MemoryWrite,
     ] {
         assert!(!caps.contains(forbidden), "D3 白名单不得含 {forbidden:?}");
     }
@@ -56,6 +57,10 @@ fn sub_profile_keeps_write_and_execute_under_workflow_main_profile() {
     assert!(caps.contains(ToolCapabilities::Execute), "sub 必须能执行");
     assert!(caps.contains(ToolCapabilities::Read));
     assert!(caps.contains(ToolCapabilities::NetworkAccess));
+    assert!(
+        !caps.contains(ToolCapabilities::MemoryWrite),
+        "Memory 工具族仍为 main 专属，sub 不因拆分 Write 自动获得"
+    );
     // main 侧仍然是禁写的。
     assert!(!main_profile
         .allowed_capabilities()

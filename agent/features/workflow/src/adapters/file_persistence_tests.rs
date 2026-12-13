@@ -269,7 +269,9 @@ fn session_reset_hides_workflows_but_keeps_entities() {
     )
     .expect("aggregate");
     store.insert(aggregate).expect("insert");
-    store.persist_snapshot(&store.get("wf_reset").unwrap().lock().unwrap().to_snapshot());
+    store
+        .persist_snapshot(&store.get("wf_reset").unwrap().lock().unwrap().to_snapshot())
+        .expect("persist snapshot");
     assert_eq!(persistence.load_all("session_r").unwrap().len(), 1);
 
     store.reset_session("session_r").expect("reset");

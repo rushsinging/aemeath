@@ -59,16 +59,55 @@ impl InMemoryWorkflowStore {
     ///
     /// 接收已构造的快照而非 workflow_id：调用方通常已持有 aggregate
     /// mutex，内部再次加锁会自死锁（std Mutex 非重入）。
-    pub fn persist_snapshot(&self, snapshot: &crate::domain::snapshot::WorkflowSnapshotData) {
+    pub fn persist_snapshot(
+        &self,
+        snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+    ) -> Result<(), crate::ports::PersistenceError> {
         let Some((session_id, persistence)) = &self.persistence else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = persistence.save(session_id, snapshot) {
-            log::debug!(
+        persistence.save(session_id, snapshot).map_err(|error| {
+            log::error!(
                 target: crate::LOG_TARGET,
                 "workflow_persist_failed id={} error={error}",
                 snapshot.workflow_id
             );
+            // 落盘失败时把内存聚合回滚到磁盘上的最后成功版本，避免返回错误后
+            // 内存已推进、重试却命中 NodeNotActive 等假状态。
+            self.rollback_to_persisted(session_id, persistence.as_ref(), &snapshot.workflow_id);
+            error
+        })
+    }
+
+    fn rollback_to_persisted(
+        &self,
+        session_id: &str,
+        persistence: &dyn crate::ports::WorkflowPersistence,
+        workflow_id: &str,
+    ) {
+        let Ok(snapshots) = persistence.load_all(session_id) else {
+            log::error!(
+                target: crate::LOG_TARGET,
+                "workflow_persist_rollback_load_failed id={workflow_id}"
+            );
+            return;
+        };
+        let mut workflows = self.workflows.lock().expect("store lock");
+        match snapshots
+            .into_iter()
+            .find(|snapshot| snapshot.workflow_id == workflow_id)
+            .map(WorkflowAggregate::from_snapshot)
+        {
+            Some(Ok(aggregate)) => {
+                workflows.insert(workflow_id.to_owned(), Arc::new(Mutex::new(aggregate)));
+            }
+            Some(Err(error)) => log::error!(
+                target: crate::LOG_TARGET,
+                "workflow_persist_rollback_decode_failed id={workflow_id} error={error}"
+            ),
+            None => {
+                workflows.remove(workflow_id);
+            }
         }
     }
 
@@ -226,7 +265,12 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
             aggregate.bind_main_span(binding.node_id.as_str(), span.clone());
             aggregate.to_snapshot()
         };
-        self.persist_snapshot(&snapshot);
+        if let Err(error) = self.persist_snapshot(&snapshot) {
+            log::error!(
+                target: crate::LOG_TARGET,
+                "workflow_main_span_persist_failed error={error}"
+            );
+        }
     }
 
     fn finalization_advice(&self) -> Option<String> {
@@ -360,7 +404,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
             aggregate.set_node_draft(binding.node_id.as_str(), "");
             aggregate.to_snapshot()
         };
-        self.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         Ok(())
     }
 
@@ -380,7 +424,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
             aggregate.merge_draft_evidence(binding.node_id.as_str(), evidence);
             aggregate.to_snapshot()
         };
-        self.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         Ok(())
     }
 
@@ -398,7 +442,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
             aggregate.set_node_draft(node_id.as_str(), draft);
             aggregate.to_snapshot()
         };
-        self.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         Ok(())
     }
 
@@ -426,7 +470,7 @@ impl InMemoryWorkflowStore {
             aggregate.open_node_attempt(node_id);
             aggregate.to_snapshot()
         };
-        self.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         Ok(())
     }
 }

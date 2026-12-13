@@ -1712,6 +1712,7 @@
         "SessionResumeLoad",
         "SessionRevision",
         "SubAgentPromptData",
+        "SubAgentWorkflowOwnershipData",
         "SubRunContextFactory",
         "SubRunContextFactoryPort",
         "SubRunOriginData",

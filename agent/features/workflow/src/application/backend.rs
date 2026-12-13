@@ -28,6 +28,8 @@ pub struct InMemoryWorkflowBackend {
     trace: Option<Arc<dyn crate::ports::WorkflowTracePort>>,
     /// workflow 级完成的在途 Agent 防线；未装配时由 tests / 非生产装配显式承担。
     completion_guard: Option<Arc<dyn crate::ports::WorkflowCompletionGuard>>,
+    /// 当前项目稳定标识；轨迹写入与检索按项目隔离。
+    project_dir: Option<String>,
 }
 
 impl InMemoryWorkflowBackend {
@@ -42,7 +44,14 @@ impl InMemoryWorkflowBackend {
             clock,
             trace: None,
             completion_guard: None,
+            project_dir: None,
         }
+    }
+
+    /// 绑定当前项目目录，轨迹事件写入该稳定标识用于跨项目隔离。
+    pub fn with_project_dir(mut self, project_dir: impl Into<String>) -> Self {
+        self.project_dir = Some(project_dir.into());
+        self
     }
 
     /// 注入 workflow 级完成前的在途 Agent 检查。
@@ -71,6 +80,40 @@ impl InMemoryWorkflowBackend {
                 "workflow_trace_write_failed error={error}"
             );
         }
+    }
+
+    /// 从实体快照重建某 workflow 的轨迹索引（索引删除 / 损坏后的恢复入口）。
+    pub fn rebuild_trace(&self, workflow_id: &str) -> Result<(), WorkflowToolError> {
+        let trace = self
+            .trace
+            .as_ref()
+            .ok_or_else(|| WorkflowToolError::PersistenceFailed {
+                subject: "trace store is not wired".to_owned(),
+            })?;
+        let aggregate =
+            self.store
+                .get(workflow_id)
+                .map_err(|error| WorkflowToolError::WorkflowNotVisible {
+                    workflow_id: format!("{workflow_id}: {error}"),
+                })?;
+        let snapshot = aggregate.lock().expect("aggregate lock").to_snapshot();
+        let events = trace_events_from_snapshot(&snapshot, self.project_dir.as_deref());
+        trace
+            .replace(workflow_id, &events)
+            .map_err(|error| WorkflowToolError::PersistenceFailed {
+                subject: format!("trace rebuild failed: {error}"),
+            })
+    }
+
+    fn persist_snapshot(
+        &self,
+        snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+    ) -> Result<(), WorkflowToolError> {
+        self.store.persist_snapshot(snapshot).map_err(|error| {
+            WorkflowToolError::PersistenceFailed {
+                subject: error.to_string(),
+            }
+        })
     }
 
     fn summary_data(aggregate: &WorkflowAggregate) -> WorkflowSummaryData {
@@ -177,11 +220,11 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             attempt: 1,
             run_id: None,
             at: (self.clock)(),
-            project_dir: None,
+            project_dir: self.project_dir.clone(),
         });
         let snapshot = aggregate.to_snapshot();
         self.store.insert(aggregate)?;
-        self.store.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         self.store.reconcile_context();
         Ok(summary)
     }
@@ -266,7 +309,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         };
         let snapshot = aggregate.to_snapshot();
         drop(aggregate);
-        self.store.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         self.store.reconcile_context();
         Ok(result)
     }
@@ -293,7 +336,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             aggregate.select_serving_node(node_id.as_str())?;
             let snapshot = aggregate.to_snapshot();
             drop(aggregate);
-            self.store.persist_snapshot(&snapshot);
+            self.persist_snapshot(&snapshot)?;
             return Ok(NodeUpdateResultData {
                 workflow_id: command.workflow_id,
                 node_id,
@@ -312,10 +355,37 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 });
             }
             let previous_attempt = aggregate.node_attempt(node_id.as_str());
+            let abandoned_evidence = aggregate
+                .node_evidence(node_id.as_str())
+                .unwrap_or_default();
             let attempt = aggregate.redispatch_node(node_id.as_str())?;
+            aggregate.clear_node_evidence(node_id.as_str());
             let snapshot = aggregate.to_snapshot();
             drop(aggregate);
-            self.store.persist_snapshot(&snapshot);
+            self.persist_snapshot(&snapshot)?;
+            // 旧 attempt 的证据先写入旧 attempt 的轨迹，再从当前节点移除，
+            // 防止重派后的新 attempt 继承 A 的 SubRun。
+            for evidence in abandoned_evidence {
+                self.record_trace(crate::domain::TraceEvent::SpanAdded {
+                    workflow_id: command.workflow_id.clone(),
+                    node_id: node_id.clone(),
+                    attempt: previous_attempt,
+                    span: crate::domain::StepSpan {
+                        session_id: evidence.locator.session_id.to_string(),
+                        run_id: evidence.locator.run_id.to_string(),
+                        step_id: evidence.locator.step_id.to_string(),
+                        message_count: None,
+                    },
+                });
+                if evidence.kind == crate::domain::tool_data::EvidenceKind::SubAgentOutput {
+                    self.record_trace(crate::domain::TraceEvent::SubRunBound {
+                        workflow_id: command.workflow_id.clone(),
+                        node_id: node_id.clone(),
+                        attempt: previous_attempt,
+                        sub_run_id: evidence.locator.session_id.to_string(),
+                    });
+                }
+            }
             self.record_trace(crate::domain::TraceEvent::AttemptAbandoned {
                 workflow_id: command.workflow_id.clone(),
                 node_id: node_id.clone(),
@@ -328,7 +398,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 attempt,
                 run_id: None,
                 at: (self.clock)(),
-                project_dir: None,
+                project_dir: self.project_dir.clone(),
             });
             return Ok(NodeUpdateResultData {
                 workflow_id: command.workflow_id,
@@ -359,6 +429,15 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                 subject: "workflow completion requires a minimal, never-replanned graph; complete the node and use workflow_update instead".to_owned(),
             });
+        }
+        if workflow_completion && !command.successors.is_empty() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "completion_scope=workflow accepts no successors".to_owned(),
+            });
+        }
+        // 版本校验必须先于任何节点推进：stale 请求不得先改 plan/done 再报错。
+        if let Some(revision) = resolved_revision {
+            aggregate.validate_resolved_revision(revision)?;
         }
         if matches!(
             command.action,
@@ -421,7 +500,12 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         // D2 简单出口：最小图且未分裂时，完成 plan 节点即原子完成整个 Workflow。
         // 一次领域提交内完成，不要求第二次显式 complete。
         if workflow_completion && outcome.node_status == NodeStatus::Completed {
-            debug_assert!(aggregate.simple_exit_eligible());
+            if !aggregate.simple_exit_eligible() {
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: "workflow completion requires a minimal, never-replanned graph"
+                        .to_owned(),
+                });
+            }
             let summary = if conclusion.trim().is_empty() {
                 format!("{node_id} completed")
             } else {
@@ -452,7 +536,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let snapshot = aggregate.to_snapshot();
         let workflow_id = aggregate.workflow_id.clone();
         drop(aggregate);
-        self.store.persist_snapshot(&snapshot);
+        self.persist_snapshot(&snapshot)?;
         self.store.reconcile_context();
         // 轨迹索引（#2160 §15.9）：节点收口写 AttemptClosed（attempt 由聚合提供）。
         let attempt = snapshot
@@ -480,7 +564,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 attempt,
                 run_id: None,
                 at: (self.clock)(),
-                project_dir: None,
+                project_dir: self.project_dir.clone(),
             });
         }
         if let Some(entry) = snapshot
@@ -553,8 +637,79 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             self.store.reconcile_context();
         }
         if let Some(snapshot) = snapshot {
-            self.store.persist_snapshot(&snapshot);
+            self.persist_snapshot(&snapshot)?;
         }
         result
     }
+}
+
+/// 由实体快照重建轨迹事件集（索引可删除后恢复）。
+fn trace_events_from_snapshot(
+    snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+    project_dir: Option<&str>,
+) -> Vec<crate::domain::TraceEvent> {
+    let mut events = Vec::new();
+    for entry in &snapshot.node_entries {
+        let context = snapshot.node_context.get(entry.node_id.as_str());
+        let at = context
+            .map(|state| state.completed_at.clone())
+            .filter(|at| !at.is_empty())
+            .unwrap_or_else(|| snapshot.updated_at.clone());
+        events.push(crate::domain::TraceEvent::SegmentOpened {
+            workflow_id: snapshot.workflow_id.clone(),
+            node_id: entry.node_id.clone(),
+            attempt: entry.attempt,
+            run_id: None,
+            at: at.clone(),
+            project_dir: project_dir.map(str::to_owned),
+        });
+        if let Some(state) = context {
+            for span in &state.main_spans {
+                events.push(crate::domain::TraceEvent::SpanAdded {
+                    workflow_id: snapshot.workflow_id.clone(),
+                    node_id: entry.node_id.clone(),
+                    attempt: entry.attempt,
+                    span: span.clone(),
+                });
+            }
+        }
+        for evidence in &entry.evidence_refs {
+            events.push(crate::domain::TraceEvent::SpanAdded {
+                workflow_id: snapshot.workflow_id.clone(),
+                node_id: entry.node_id.clone(),
+                attempt: entry.attempt,
+                span: crate::domain::StepSpan {
+                    session_id: evidence.locator.session_id.to_string(),
+                    run_id: evidence.locator.run_id.to_string(),
+                    step_id: evidence.locator.step_id.to_string(),
+                    message_count: None,
+                },
+            });
+            if evidence.kind == crate::domain::tool_data::EvidenceKind::SubAgentOutput {
+                events.push(crate::domain::TraceEvent::SubRunBound {
+                    workflow_id: snapshot.workflow_id.clone(),
+                    node_id: entry.node_id.clone(),
+                    attempt: entry.attempt,
+                    sub_run_id: evidence.locator.session_id.to_string(),
+                });
+            }
+        }
+        let state = match entry.status {
+            crate::domain::NodeStatus::Completed => Some(crate::domain::AttemptState::Completed),
+            crate::domain::NodeStatus::Failed => Some(crate::domain::AttemptState::Failed),
+            _ => None,
+        };
+        if let Some(state) = state {
+            events.push(crate::domain::TraceEvent::AttemptClosed {
+                workflow_id: snapshot.workflow_id.clone(),
+                node_id: entry.node_id.clone(),
+                attempt: entry.attempt,
+                state,
+                at,
+                conclusion: entry.conclusion.clone(),
+                artifact_paths: Vec::new(),
+            });
+        }
+    }
+    events
 }

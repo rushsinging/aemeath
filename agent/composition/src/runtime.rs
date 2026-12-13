@@ -125,6 +125,7 @@ fn wire_runtime_tool_assembly(
     background_source: Arc<dyn tools::BackgroundProcessAccessSource>,
     snapshot: &share::config::domain::snapshot::ConfigSnapshot,
     agents_dir: &std::path::Path,
+    project_dir: &std::path::Path,
     session_id: &str,
     context_size: usize,
     workflow_runtime: WorkflowRuntimeWiring,
@@ -156,7 +157,8 @@ fn wire_runtime_tool_assembly(
         let _ = workflow_runtime.store_slot.set(store.clone());
         // 执行轨迹索引（#2160 §15.9）：与实体快照同根，trace/{workflow_id}.jsonl。
         let trace: std::sync::Arc<dyn workflow::WorkflowTracePort> = std::sync::Arc::new(
-            workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir()),
+            workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir())
+                .with_project_dir(project_dir.to_string_lossy().into_owned()),
         );
         let backend = std::sync::Arc::new(
             workflow::InMemoryWorkflowBackend::new(
@@ -167,6 +169,7 @@ fn wire_runtime_tool_assembly(
             .with_completion_guard(std::sync::Arc::new(AgentCompletionGuard {
                 background: background_source.clone(),
             }))
+            .with_project_dir(project_dir.to_string_lossy().into_owned())
             .with_trace(trace.clone()),
         ) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
         (backend, probe, reset, session_context, trace, draft_sink)
@@ -548,6 +551,7 @@ pub(crate) async fn from_args_with_gateways(
         }),
         &config.reader().committed_snapshot(),
         agents_dir,
+        &components_workspace_root,
         wiring.committed_session().id.as_str(),
         context_size,
         WorkflowRuntimeWiring {

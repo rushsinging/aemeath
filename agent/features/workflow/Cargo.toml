@@ -10,6 +10,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { version = "0.4", features = ["std"] }
 async-trait = { workspace = true }
+fs2 = "0.4"
 
 # 继承 workspace 零容忍 lint 基线（#1995）。
 [lints]

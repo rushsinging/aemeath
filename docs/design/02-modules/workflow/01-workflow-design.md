@@ -193,10 +193,14 @@ Run、Runtime Goal 或后台任务能力。
 **Selecting（D1 配套，#2160 Q3）**：全程激活要求任何时刻存在 Active Workflow。无 Active
 且存在 Inactive 候选时，系统进入 **Session 级协调状态** `SessionWorkflowMode = Executing |
 Selecting`（存 session 元数据，不是第六个 WorkflowStatus）：Selecting 下工具分发层只放行
-`workflow_create / workflow_update(activate) / workflow_list / workflow_query`，其余工具一律
-typed error（错误文本带候选列表）。activate / create 成功后回到 Executing。这是与
-Replanning 同构的状态硬约束，不是提示约束。无退出通道：用户说「先不做计划」也只能建
-最小图走 D2 简单出口。sub run 有独立 SessionState，不受该模式约束。
+`workflow_create / workflow_update(activate) / workflow_list / workflow_query` 以及只读历史
+检索 `workflow_locate_trace / workflow_fetch_trace`（已完成 workflow 的结论与过程仍须可
+回查），其余工具一律 typed error（错误文本带候选列表）。activate / create 成功后回到
+Executing。这是与 Replanning 同构的状态硬约束，不是提示约束。无退出通道：用户说「先不做
+计划」也只能建最小图走 D2 简单出口。`SessionWorkflowMode` 由独立
+`SessionWorkflowContext` 持有并经 `WorkflowPersistence::save_context` 持久化：resume 时按
+索引恢复 active 指针与 mode，`/clear` 时随 session 上下文重置，不写入 WorkflowStatus。
+sub run 有独立 SessionState，不受该模式约束。
 
 **简单出口（D2，#2160）**：图自创建后未分裂、仍为 `plan→done` 最小结构时，
 `workflow_update_node(complete, completion_scope=workflow)` 显式确认整个用户目标已交付后，
@@ -1197,8 +1201,9 @@ Profile、Policy、Hook 与用户审批决定；八个 `workflow_*` 工具始终
 
 **#2160 D3 提前落地（覆盖本段 MVP 口径）**：全程激活后 main run 采用**全局固定 Profile**
 （非 Node Role 驱动）：白名单 = 读 / WebSearch / WebFetch / Task / workflow_* / Agent /
-AskUserQuestion，永久禁写、无退出通道，一切写操作经 agent 派发（§15.3）。下表 P1–P7 的
-Role 级精细裁剪仍为暂缓项，D3 不依赖其实现。
+AskUserQuestion / Memory 只读（MemorySearch、MemoryList）/ ToolSearch；永久禁写、无退出通道，
+一切写操作经 agent 派发（§15.3）。Memory 新增/修改/删除需要独立 `MemoryWrite` 能力位，
+不在 main 固定 Profile 内。
 
 | 编号 | 暂缓内容 |
 |---|---|
@@ -1336,7 +1341,8 @@ Goal），最后 P13、P14。
 ### 15.3 D3 main run 禁写
 
 - 白名单：读 / WebSearch / WebFetch / Task / workflow_* / Agent / AskUserQuestion
-  （Ask 是交互不是写）；复用 `ToolProfile::derive_restricted` 实现；
+  （Ask 是交互不是写）/ Memory 只读 / ToolSearch；复用 `ToolProfile::derive_restricted` 实现；
+  Memory 写入工具要求 `MemoryWrite`，固定 Profile 不含该位，因此 main 不能修改持久记忆；
 - 设计判断（已拍板）：「需要写时已经是一个复杂工作，值得完整 workflow 做」，不做按
   任务规模的轻量写豁免——裁量规则会让 LLM 每次判断「这算轻量吗」，行为不可预测；
 - 交互边界：sub 维持禁 `AskUserQuestion`；澄清 = main 派发前问清 + sub 返回澄清需求时

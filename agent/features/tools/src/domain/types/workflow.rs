@@ -486,7 +486,7 @@ pub struct WorkflowFetchTraceInput {
     pub locator: WorkflowEvidenceLocatorInput,
     /// 单条消息模式：取该 index（单条上限 8KB）。
     pub index: Option<u32>,
-    /// 分页模式：取该 step 的第 page 页（每页上限 16KB，从 0 计）。
+    /// 分页模式：从该**消息下标**开始（不是页码；单页上限 16KB）。
     pub page: Option<u32>,
 }
 

@@ -286,21 +286,6 @@ impl AgentRunner for CliAgentRunner {
             }
         }
 
-        // #2160 D4：派发开始即占住当前 attempt。空草稿是「在途/未提交」标记，
-        // 终态时由真实结论覆盖；这样运行中重派与空结果重派都经过同一门禁。
-        if let Some(binding) = workflow_binding.as_ref() {
-            let Some(sink) = self.workflow_draft_sink.as_ref() else {
-                return tools::published::agent::AgentRunTerminal::Failed {
-                    error: "workflow 草稿写入口未装配，拒绝无归属派发".to_owned(),
-                };
-            };
-            if let Err(error) = sink.begin_dispatch(binding) {
-                return tools::published::agent::AgentRunTerminal::Failed {
-                    error: error.to_string(),
-                };
-            }
-        }
-
         let sub_request = SubRunRequest {
             agent_name: agent_name.to_string(),
             timeout,
@@ -693,6 +678,14 @@ impl AgentRunner for CliAgentRunner {
                             role: resolved_agent.role_name.clone(),
                             timeout_secs: timeout.as_secs(),
                             system_suffix: resolved_agent.system_suffix.clone(),
+                            workflow: workflow_binding.as_ref().map(|binding| {
+                                context::SubAgentWorkflowOwnershipData {
+                                    workflow_id: binding.workflow_id.clone(),
+                                    node_id: binding.node_id.to_string(),
+                                    attempt: binding.attempt,
+                                    node_role: format!("{:?}", binding.role),
+                                }
+                            }),
                         }),
                     },
                     None,
@@ -756,6 +749,20 @@ impl AgentRunner for CliAgentRunner {
                 progress_sink,
                 source_context,
             };
+            // #2160 D4：所有可失败准备完成、真正启动前才占用 attempt。
+            // 启动准备失败不得留下空草稿占位。
+            if let Some(binding) = workflow_binding.as_ref() {
+                let Some(sink) = self.workflow_draft_sink.as_ref() else {
+                    return tools::published::agent::AgentRunTerminal::Failed {
+                        error: "workflow 草稿写入口未装配，拒绝无归属派发".to_owned(),
+                    };
+                };
+                if let Err(error) = sink.begin_dispatch(binding) {
+                    return tools::published::agent::AgentRunTerminal::Failed {
+                        error: error.to_string(),
+                    };
+                }
+            }
             let sub_run_terminal = super::loop_run::launch_sub_run(
                 &mut derived.instance,
                 self.active_run.clone(),

@@ -1140,6 +1140,11 @@ impl WorkflowAggregate {
         Ok(())
     }
 
+    /// 重派时清理当前节点证据，避免旧 attempt 的 SubRun 被绑定到新 attempt。
+    pub(crate) fn clear_node_evidence(&mut self, node_id: &str) {
+        self.node_evidence.remove(node_id);
+    }
+
     pub(crate) fn merge_draft_evidence(&mut self, node_id: &str, evidence: &[EvidenceRef]) {
         let stored = self.node_evidence.entry(node_id.to_owned()).or_default();
         for item in evidence {
@@ -1248,6 +1253,7 @@ impl WorkflowAggregate {
                 subject: "simple exit requires a minimal, never-replanned graph".to_owned(),
             });
         }
+        self.validate_resolved_revision(resolved_revision)?;
         let complete_node_id = self
             .nodes
             .iter()
@@ -1369,6 +1375,20 @@ impl WorkflowAggregate {
         summary: &str,
         resolved_revision: u64,
     ) -> Result<(), WorkflowToolError> {
+        self.validate_resolved_revision(resolved_revision)?;
+        self.complete(summary)?;
+        self.resolution = Some(crate::domain::ObjectiveResolution {
+            revision: resolved_revision,
+            summary: summary.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// stale 目标版本校验（不修改状态）。
+    pub fn validate_resolved_revision(
+        &self,
+        resolved_revision: u64,
+    ) -> Result<(), WorkflowToolError> {
         if resolved_revision != self.objective_revision() {
             return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                 subject: format!(
@@ -1377,11 +1397,6 @@ impl WorkflowAggregate {
                 ),
             });
         }
-        self.complete(summary)?;
-        self.resolution = Some(crate::domain::ObjectiveResolution {
-            revision: resolved_revision,
-            summary: summary.to_owned(),
-        });
         Ok(())
     }
 

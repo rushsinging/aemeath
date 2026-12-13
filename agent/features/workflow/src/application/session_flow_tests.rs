@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::domain::tool_data::{
     LifecycleAction, ListWorkflowsQuery, NodeAction, UpdateNodeCommand, UpdateWorkflowCommand,
 };
-use crate::domain::{minimal_plan_spec, SessionWorkflowMode, WorkflowStatus};
+use crate::domain::tool_error::WorkflowToolError;
+use crate::domain::{minimal_plan_spec, NodeKind, Role, SessionWorkflowMode, WorkflowStatus};
 use crate::ports::{
     WorkflowDraftSink, WorkflowSessionContextPort, WorkflowStateProbe, WorkflowToolBackend,
 };
@@ -189,6 +190,76 @@ async fn d2_simple_exit_completes_workflow_in_one_call() {
         .all(|node| node.status == crate::domain::NodeStatus::Completed));
 }
 
+/// R1/R2：stale revision 与 completion_scope=workflow + successors 互斥参数
+/// 都必须在推进节点前拒绝；失败后可用正确请求重试。
+#[tokio::test]
+async fn stale_or_mutually_exclusive_completion_does_not_advance_graph() {
+    let (backend, _store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    let command = |rev: u64, with_successor: bool| UpdateNodeCommand {
+        workflow_id: workflow_id.clone(),
+        node_id: nid("plan"),
+        action: NodeAction::CompleteWorkflow,
+        conclusion: "done".to_owned(),
+        evidence_refs: Vec::new(),
+        successors: if with_successor {
+            vec![crate::domain::tool_data::SuccessorDecision::Create {
+                node: crate::domain::NodeDefinition {
+                    node_id: nid("extra"),
+                    kind: NodeKind::Work,
+                    role: Some(Role::Implementer),
+                    description: "extra".to_owned(),
+                    completion_criteria: None,
+                },
+                next_node_id: nid("done"),
+                reason: "branch".to_owned(),
+            }]
+        } else {
+            Vec::new()
+        },
+        supersedes: Vec::new(),
+        resolved_revision: Some(rev),
+    };
+    let error = backend
+        .node_update(command(1, false))
+        .await
+        .expect_err("stale revision");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+    let error = backend
+        .node_update(command(0, true))
+        .await
+        .expect_err("successors not allowed with workflow completion");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id: workflow_id.clone(),
+            include_facts: false,
+        })
+        .await
+        .expect("query unchanged");
+    assert_eq!(detail.status, WorkflowStatus::Active);
+    assert_eq!(detail.nodes.len(), 2, "失败请求不得扩图");
+
+    backend
+        .node_update(command(0, false))
+        .await
+        .expect("correct request retry");
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id,
+            include_facts: false,
+        })
+        .await
+        .expect("query completed");
+    assert_eq!(detail.status, WorkflowStatus::Completed);
+}
+
 /// D2 不适用：非最小图完成 plan 后仍需显式 complete。
 #[tokio::test]
 async fn d2_does_not_fire_for_non_minimal_graph() {
@@ -365,7 +436,7 @@ async fn dispatch_binding_is_atomic_and_evidence_is_kept() {
 
     backend
         .node_update(UpdateNodeCommand {
-            workflow_id,
+            workflow_id: workflow_id.clone(),
             node_id: binding.node_id.clone(),
             action: NodeAction::Redispatch,
             conclusion: String::new(),
@@ -382,6 +453,16 @@ async fn dispatch_binding_is_atomic_and_evidence_is_kept() {
     );
     let current = WorkflowStateProbe::serving_node(store.as_ref()).expect("next attempt");
     assert_eq!(current.attempt, 2);
+    assert!(
+        store
+            .get(&workflow_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .node_evidence(binding.node_id.as_str())
+            .is_none(),
+        "旧 attempt 证据不得挂到新 attempt"
+    );
     assert!(store.begin_dispatch(&current).is_ok());
 }
 

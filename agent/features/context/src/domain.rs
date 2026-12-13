@@ -288,6 +288,17 @@ pub struct SubAgentPromptData {
     pub timeout_secs: u64,
     /// `agents.names.<name>.system_suffix`，追加在 sub static prompt 最末。
     pub system_suffix: Option<String>,
+    /// Workflow 归属（#2160 D4）：派发时捕获，sub system prompt 显式声明。
+    pub workflow: Option<SubAgentWorkflowOwnershipData>,
+}
+
+/// sub run 的 workflow 归属快照（只读提示，不参与协议写入）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubAgentWorkflowOwnershipData {
+    pub workflow_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub node_role: String,
 }
 
 /// 构建 window 的不可变输入；历史由 Context backing 独占。

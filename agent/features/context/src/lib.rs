@@ -93,10 +93,10 @@ pub use domain::{
     CompactRequestData, CompactTrigger, CompactionDecisionData, ContextAppendError,
     ContextPortError, ContextRequestData, ContextWindowData, DecisionReason, FinalizeCause,
     InvocationReminderData, Language, MemoryRecallEntryData, RunStepReceiptData,
-    SessionAppendReceiptData, SubAgentPromptData, TaskProgressReminderData,
-    TaskProgressReminderItemData, TaskProgressStatus, ToolCallIdentityData, ToolOutcomeKindData,
-    ToolReceiptMutationData, ToolReceiptMutationError, ToolReceiptMutationReceiptData,
-    ToolTerminalReceiptData, WorkflowStateModeData,
+    SessionAppendReceiptData, SubAgentPromptData, SubAgentWorkflowOwnershipData,
+    TaskProgressReminderData, TaskProgressReminderItemData, TaskProgressStatus,
+    ToolCallIdentityData, ToolOutcomeKindData, ToolReceiptMutationData, ToolReceiptMutationError,
+    ToolReceiptMutationReceiptData, ToolTerminalReceiptData, WorkflowStateModeData,
 };
 pub use ports::{
     ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,

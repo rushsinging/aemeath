@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::domain::tool_data::{CreateWorkflowSpec, NodeAction};
 use crate::domain::{ActiveMode, NodeKind, NodeStatus, Role, WorkflowStatus};
-use crate::ports::{PersistenceError, WorkflowPersistence, WorkflowToolBackend};
+use crate::ports::{
+    PersistenceError, WorkflowPersistence, WorkflowSessionContextPort, WorkflowToolBackend,
+};
 
 /// 测试用 typed node id：把语义名 pad 成合法 `wnd_` + 11 base62。
 fn nid(name: &str) -> crate::domain::NodeId {
@@ -120,6 +122,7 @@ struct FakePersistence {
     saved: Mutex<Vec<crate::domain::snapshot::WorkflowSnapshotData>>,
     cleared: Mutex<Vec<String>>,
     contexts: Mutex<std::collections::HashMap<String, crate::domain::SessionWorkflowContext>>,
+    fail_save: std::sync::atomic::AtomicBool,
 }
 
 impl WorkflowPersistence for FakePersistence {
@@ -128,6 +131,9 @@ impl WorkflowPersistence for FakePersistence {
         session_id: &str,
         snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
     ) -> Result<(), PersistenceError> {
+        if self.fail_save.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PersistenceError::Io("injected save failure".to_owned()));
+        }
         *self.session_id.lock().unwrap() = session_id.to_owned();
         self.saved.lock().unwrap().push(snapshot.clone());
         Ok(())
@@ -188,6 +194,31 @@ fn backend_with_persistence() -> (InMemoryWorkflowBackend, Arc<FakePersistence>)
         Box::new(|| "t".to_owned()),
     );
     (backend, persistence)
+}
+
+/// R17：Selecting 模式随 SessionWorkflowContext 持久化，resume 后仍可恢复。
+#[tokio::test]
+async fn selecting_mode_survives_reload_from_context_store() {
+    let (backend, persistence) = backend_with_persistence();
+    let workflow_id = backend.create(spec()).await.expect("create").workflow_id;
+    backend
+        .update(crate::domain::tool_data::UpdateWorkflowCommand {
+            workflow_id: workflow_id.clone(),
+            action: crate::domain::tool_data::LifecycleAction::Deactivate,
+            summary: None,
+            evidence_refs: vec![],
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
+        })
+        .await
+        .expect("deactivate");
+    let reloaded = InMemoryWorkflowStore::with_persistence(persistence, "session_1".to_owned());
+    assert_eq!(
+        reloaded.session_context().mode(),
+        crate::domain::SessionWorkflowMode::Selecting
+    );
+    assert_eq!(reloaded.selecting_candidates(), vec![workflow_id]);
 }
 
 /// write-through：create 成功即落盘，重载后 list/query 可见。
@@ -290,4 +321,56 @@ async fn mutations_persist_snapshot() {
     // Inactive(pending_mode=None) 快照重载仍 Inactive。
     let last = persistence.saved.lock().unwrap().last().unwrap().clone();
     assert_eq!(last.status, WorkflowStatus::Inactive);
+}
+
+/// R7：落盘失败必须报错并回滚内存聚合；修复后可原请求重试。
+#[tokio::test]
+async fn save_failure_rolls_back_in_memory_and_is_retryable() {
+    let (backend, persistence) = backend_with_persistence();
+    let workflow_id = backend.create(spec()).await.expect("create").workflow_id;
+    persistence
+        .fail_save
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let command = || crate::domain::tool_data::UpdateWorkflowCommand {
+        workflow_id: workflow_id.clone(),
+        action: crate::domain::tool_data::LifecycleAction::Deactivate,
+        summary: None,
+        evidence_refs: vec![],
+        objective: None,
+        resolved_revision: None,
+        superseded_by: None,
+    };
+    let error = backend.update(command()).await.expect_err("save must fail");
+    assert!(
+        matches!(
+            error,
+            crate::domain::tool_error::WorkflowToolError::PersistenceFailed { .. }
+        ),
+        "{error:?}"
+    );
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id: workflow_id.clone(),
+            include_facts: false,
+        })
+        .await
+        .expect("query after rollback");
+    assert_eq!(
+        detail.status,
+        WorkflowStatus::Active,
+        "内存必须回到落盘版本"
+    );
+
+    persistence
+        .fail_save
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    backend.update(command()).await.expect("retry succeeds");
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id,
+            include_facts: false,
+        })
+        .await
+        .expect("query after retry");
+    assert_eq!(detail.status, WorkflowStatus::Inactive);
 }

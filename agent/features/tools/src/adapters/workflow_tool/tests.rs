@@ -1204,6 +1204,33 @@ async fn workflow_fetch_trace_returns_text_and_flags_truncation() {
     assert!(data.messages[0].text.len() <= TRACE_SINGLE_MESSAGE_LIMIT);
 }
 
+/// R5/R6：页面按字节截断后，next_page 必须是**未消费消息下标**，不能沿用
+/// 固定 20 条分页导致 4..19 被跳过。
+#[tokio::test]
+async fn workflow_fetch_trace_resumes_from_unconsumed_message_index() {
+    let messages = (0..25)
+        .map(|index| workflow::TraceMessageData {
+            index,
+            role: "assistant".to_owned(),
+            text: "x".repeat(4 * 1024),
+        })
+        .collect();
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages,
+            error: None,
+        }),
+    };
+    let mut input = fetch_input();
+    input["page"] = json!(0);
+    let result = tool.call(input, &context()).await;
+    let data = result.data.expect("typed data");
+    assert!(data.truncated);
+    assert_eq!(data.messages.len(), 4, "16KB / 4KB = 4 条");
+    assert_eq!(data.next_page, Some(4), "必须从未消费的 index 4 续读");
+    assert_eq!(data.messages.last().map(|message| message.index), Some(3));
+}
+
 /// fetch trace：内容已清理 / 不可用走错误通道，不返回空成功。
 #[tokio::test]
 async fn workflow_fetch_trace_surfaces_cleaned_content() {

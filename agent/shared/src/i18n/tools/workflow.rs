@@ -59,7 +59,7 @@ pub fn workflow_locate_trace(lang: &str) -> &'static str {
 /// `workflow_fetch_trace` description。
 pub fn workflow_fetch_trace(lang: &str) -> &'static str {
     match lang {
-        "zh" => "按定位器取回执行轨迹里的原文消息：传 index 取单条（上限 8KB），传 page 分页取该 step（每页上限 16KB）。原文来自 canonical 会话存档，只读、不导出明文；超出预算时 truncated=true 并给出 next_page，绝不静默截断。只读。",
-        _ => "Fetch the original messages behind an execution trace: pass index for a single message (8KB cap) or page for a paged step view (16KB per page). Text comes straight from the canonical session archive, read-only and never exported as plaintext; when the budget is exceeded truncated=true and next_page is returned — never silently cut. Read-only.",
+        "zh" => "按定位器取回执行轨迹里的原文消息：传 index 取单条（上限 8KB），传 page 从指定消息下标开始读取（单页上限 16KB；page 是消息下标，不是页码）。原文来自 canonical 会话存档，只读、不导出明文；超出预算时 truncated=true 并给出 next_page（下一个未消费消息下标），绝不静默截断。只读。",
+        _ => "Fetch the original messages behind an execution trace: pass index for a single message (8KB cap) or page to start reading at that message index (16KB per page; page is a message index, not a page number). Text comes straight from the canonical session archive, read-only and never exported as plaintext; when the budget is exceeded truncated=true and next_page (the next unconsumed message index) is returned — never silently cut. Read-only.",
     }
 }

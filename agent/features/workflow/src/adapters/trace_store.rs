@@ -11,18 +11,29 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
+use crate::constants::MAX_JOURNAL_LINE_BYTES;
 use crate::domain::{NodeAttemptTrace, NodeId, StepSpan, TraceEvent};
 use crate::ports::{StepOwner, TraceError, WorkflowTracePort};
 
 /// 文件系统轨迹索引；同一 root 可多实例共享。
 pub struct FileWorkflowTraceStore {
     root: PathBuf,
+    project_dir: Option<String>,
 }
 
 impl FileWorkflowTraceStore {
     /// root 通常为 `~/.aemeath/state/workflows`（内部再拼 `trace/`）。
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            project_dir: None,
+        }
+    }
+
+    /// 绑定当前项目目录：检索只返回该项目的 attempt。
+    pub fn with_project_dir(mut self, project_dir: impl Into<String>) -> Self {
+        self.project_dir = Some(project_dir.into());
+        self
     }
 
     fn trace_dir(&self) -> PathBuf {
@@ -33,6 +44,37 @@ impl FileWorkflowTraceStore {
         self.trace_dir().join(format!("{workflow_id}.jsonl"))
     }
 
+    /// 从已重建的事件集原子重写 journal（删除索引后的重建入口）。
+    ///
+    /// canonical → 事件的语义重建由调用方承担；本方法只负责索引写入的
+    /// 原子替换、行长校验与跨进程锁。
+    pub fn rebuild_journal(
+        &self,
+        workflow_id: &str,
+        events: &[TraceEvent],
+    ) -> Result<(), TraceError> {
+        let dir = self.trace_dir();
+        fs::create_dir_all(&dir)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", dir.display())))?;
+        let path = self.journal_path(workflow_id);
+        let temp = path.with_extension("jsonl.tmp");
+        let mut file = fs::File::create(&temp)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
+        fs2::FileExt::lock_exclusive(&file)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
+        for event in events {
+            let line = encode_event_line(event.clone(), &temp)?;
+            file.write_all(&line)
+                .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
+        }
+        file.sync_all()
+            .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
+        fs2::FileExt::unlock(&file).ok();
+        fs::rename(&temp, &path)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
+        Ok(())
+    }
+
     /// 读取全部事件（损坏行跳过并 warn）。
     pub fn read_events(&self, workflow_id: &str) -> Result<Vec<TraceEvent>, TraceError> {
         let path = self.journal_path(workflow_id);
@@ -41,8 +83,10 @@ impl FileWorkflowTraceStore {
         }
         let file = fs::File::open(&path)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
+        fs2::FileExt::lock_shared(&file)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
         let mut events = Vec::new();
-        for (index, line) in BufReader::new(file).lines().enumerate() {
+        for (index, line) in BufReader::new(&file).lines().enumerate() {
             let line =
                 line.map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
             if line.trim().is_empty() {
@@ -58,6 +102,7 @@ impl FileWorkflowTraceStore {
                 }
             }
         }
+        fs2::FileExt::unlock(&file).ok();
         Ok(events)
     }
 
@@ -86,22 +131,66 @@ impl FileWorkflowTraceStore {
     }
 }
 
+fn encode_event_line(event: TraceEvent, path: &std::path::Path) -> Result<Vec<u8>, TraceError> {
+    let mut line = serde_json::to_vec(&event)
+        .map_err(|error| TraceError::Corrupt(format!("{}: {error}", path.display())))?;
+    if line.len() >= MAX_JOURNAL_LINE_BYTES {
+        if let TraceEvent::AttemptClosed {
+            conclusion: Some(text),
+            ..
+        } = &event
+        {
+            let total = text.chars().count();
+            let mut fitted = None;
+            for keep in (0..total).rev() {
+                let mut candidate = event.clone();
+                if let TraceEvent::AttemptClosed { conclusion, .. } = &mut candidate {
+                    *conclusion = Some(format!("{}…", text.chars().take(keep).collect::<String>()));
+                }
+                let encoded = serde_json::to_vec(&candidate)
+                    .map_err(|error| TraceError::Corrupt(format!("{}: {error}", path.display())))?;
+                if encoded.len() < MAX_JOURNAL_LINE_BYTES {
+                    fitted = Some(encoded);
+                    break;
+                }
+            }
+            if let Some(encoded) = fitted {
+                line = encoded;
+            }
+        }
+    }
+    if line.len() >= MAX_JOURNAL_LINE_BYTES {
+        return Err(TraceError::Corrupt(format!(
+            "{}: trace event exceeds {MAX_JOURNAL_LINE_BYTES}B line budget",
+            path.display()
+        )));
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
 impl WorkflowTracePort for FileWorkflowTraceStore {
     fn record(&self, event: TraceEvent) -> Result<(), TraceError> {
         let dir = self.trace_dir();
         fs::create_dir_all(&dir)
             .map_err(|error| TraceError::Io(format!("{}: {error}", dir.display())))?;
         let path = self.journal_path(event.workflow_id());
-        let mut line = serde_json::to_vec(&event)
-            .map_err(|error| TraceError::Corrupt(format!("{}: {error}", path.display())))?;
-        line.push(b'\n');
+        let line = encode_event_line(event, &path)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
-        file.write_all(&line)
+        // 跨进程串行：同一用户可能在多个进程写同一 workflow journal。
+        fs2::FileExt::lock_exclusive(&file)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
+        let write_result = file
+            .write_all(&line)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())));
+        let unlock_result = fs2::FileExt::unlock(&file)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())));
+        write_result?;
+        unlock_result?;
         Ok(())
     }
 
@@ -138,6 +227,11 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
         let grams = keyword_grams(&keyword);
         let mut hits: Vec<crate::ports::TraceSearchHit> = Vec::new();
         for trace in self.all_attempts()? {
+            if let Some(project_dir) = self.project_dir.as_deref() {
+                if trace.project_dir.as_deref() != Some(project_dir) {
+                    continue;
+                }
+            }
             let haystack = format!(
                 "{}\n{}",
                 trace.conclusion.clone().unwrap_or_default(),
@@ -204,6 +298,10 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
             }
         }
         Ok(owners)
+    }
+
+    fn replace(&self, workflow_id: &str, events: &[TraceEvent]) -> Result<(), TraceError> {
+        self.rebuild_journal(workflow_id, events)
     }
 }
 
