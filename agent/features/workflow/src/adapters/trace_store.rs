@@ -44,6 +44,22 @@ impl FileWorkflowTraceStore {
         self.trace_dir().join(format!("{workflow_id}.jsonl"))
     }
 
+    fn lock_path(&self, workflow_id: &str) -> PathBuf {
+        self.trace_dir().join(format!(".{workflow_id}.lock"))
+    }
+
+    fn lock_workflow(&self, workflow_id: &str) -> Result<fs::File, TraceError> {
+        let path = self.lock_path(workflow_id);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
+        fs2::FileExt::lock_exclusive(&file)
+            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
+        Ok(file)
+    }
+
     /// 从已重建的事件集原子重写 journal（删除索引后的重建入口）。
     ///
     /// canonical → 事件的语义重建由调用方承担；本方法只负责索引写入的
@@ -56,11 +72,18 @@ impl FileWorkflowTraceStore {
         let dir = self.trace_dir();
         fs::create_dir_all(&dir)
             .map_err(|error| TraceError::Io(format!("{}: {error}", dir.display())))?;
+        // 重建与追加共用同一 workflow 锁，避免 rename 覆盖并发追加。
+        let _workflow_lock = self.lock_workflow(workflow_id)?;
         let path = self.journal_path(workflow_id);
-        let temp = path.with_extension("jsonl.tmp");
+        let temp = dir.join(format!(
+            ".{workflow_id}.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
         let mut file = fs::File::create(&temp)
-            .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
-        fs2::FileExt::lock_exclusive(&file)
             .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
         for event in events {
             let line = encode_event_line(event.clone(), &temp)?;
@@ -69,7 +92,6 @@ impl FileWorkflowTraceStore {
         }
         file.sync_all()
             .map_err(|error| TraceError::Io(format!("{}: {error}", temp.display())))?;
-        fs2::FileExt::unlock(&file).ok();
         fs::rename(&temp, &path)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
         Ok(())
@@ -81,9 +103,8 @@ impl FileWorkflowTraceStore {
         if !path.exists() {
             return Ok(Vec::new());
         }
+        let _workflow_lock = self.lock_workflow(workflow_id)?;
         let file = fs::File::open(&path)
-            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
-        fs2::FileExt::lock_shared(&file)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
         let mut events = Vec::new();
         for (index, line) in BufReader::new(&file).lines().enumerate() {
@@ -102,7 +123,6 @@ impl FileWorkflowTraceStore {
                 }
             }
         }
-        fs2::FileExt::unlock(&file).ok();
         Ok(events)
     }
 
@@ -141,8 +161,10 @@ fn encode_event_line(event: TraceEvent, path: &std::path::Path) -> Result<Vec<u8
         } = &event
         {
             let total = text.chars().count();
-            let mut fitted = None;
-            for keep in (0..total).rev() {
+            let mut best = None;
+            let (mut low, mut high) = (0usize, total);
+            while low <= high {
+                let keep = low + (high - low) / 2;
                 let mut candidate = event.clone();
                 if let TraceEvent::AttemptClosed { conclusion, .. } = &mut candidate {
                     *conclusion = Some(format!("{}…", text.chars().take(keep).collect::<String>()));
@@ -150,11 +172,16 @@ fn encode_event_line(event: TraceEvent, path: &std::path::Path) -> Result<Vec<u8
                 let encoded = serde_json::to_vec(&candidate)
                     .map_err(|error| TraceError::Corrupt(format!("{}: {error}", path.display())))?;
                 if encoded.len() < MAX_JOURNAL_LINE_BYTES {
-                    fitted = Some(encoded);
-                    break;
+                    best = Some(encoded);
+                    low = keep.saturating_add(1);
+                } else {
+                    if keep == 0 {
+                        break;
+                    }
+                    high = keep - 1;
                 }
             }
-            if let Some(encoded) = fitted {
+            if let Some(encoded) = best {
                 line = encoded;
             }
         }
@@ -174,23 +201,18 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
         let dir = self.trace_dir();
         fs::create_dir_all(&dir)
             .map_err(|error| TraceError::Io(format!("{}: {error}", dir.display())))?;
-        let path = self.journal_path(event.workflow_id());
+        let workflow_id = event.workflow_id().to_owned();
+        let path = self.journal_path(&workflow_id);
         let line = encode_event_line(event, &path)?;
+        // 与 rebuild 共用 workflow 锁；写正式 journal。
+        let _workflow_lock = self.lock_workflow(&workflow_id)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
-        // 跨进程串行：同一用户可能在多个进程写同一 workflow journal。
-        fs2::FileExt::lock_exclusive(&file)
+        file.write_all(&line)
             .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())))?;
-        let write_result = file
-            .write_all(&line)
-            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())));
-        let unlock_result = fs2::FileExt::unlock(&file)
-            .map_err(|error| TraceError::Io(format!("{}: {error}", path.display())));
-        write_result?;
-        unlock_result?;
         Ok(())
     }
 
@@ -204,6 +226,9 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
                 .into_iter()
                 .filter(|event| event.node_id() == node_id),
         );
+        if let Some(project_dir) = self.project_dir.as_deref() {
+            traces.retain(|trace| trace.project_dir.as_deref() == Some(project_dir));
+        }
         traces.sort_by_key(|trace| trace.attempt);
         Ok(traces)
     }
@@ -279,21 +304,18 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
             let Some(workflow_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
-            for event in self.read_events(workflow_id)? {
-                if let TraceEvent::SpanAdded {
-                    workflow_id,
-                    node_id,
-                    attempt,
-                    span,
-                } = &event
-                {
-                    if span.step_id == step_id {
-                        owners.push(StepOwner {
-                            workflow_id: workflow_id.clone(),
-                            node_id: node_id.clone(),
-                            attempt: *attempt,
-                        });
+            for trace in crate::domain::trace::replay(self.read_events(workflow_id)?) {
+                if let Some(project_dir) = self.project_dir.as_deref() {
+                    if trace.project_dir.as_deref() != Some(project_dir) {
+                        continue;
                     }
+                }
+                if trace.spans.iter().any(|span| span.step_id == step_id) {
+                    owners.push(StepOwner {
+                        workflow_id: trace.workflow_id,
+                        node_id: trace.node_id,
+                        attempt: trace.attempt,
+                    });
                 }
             }
         }

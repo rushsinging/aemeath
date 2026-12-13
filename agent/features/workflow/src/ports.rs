@@ -240,6 +240,8 @@ pub enum TraceContentError {
     Unavailable(String),
     #[error("content cleaned: {0}")]
     Cleaned(String),
+    #[error("locator not found: {0}")]
+    LocatorNotFound(String),
 }
 
 /// canonical 原文只读访问端口（#2160 §15.9 / 路线 1：跨 dataset 只读引用）。

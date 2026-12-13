@@ -97,7 +97,7 @@ pub(crate) fn fetch_from_session(
         let run_id = query.locator.run_id.to_string();
         let step_id = query.locator.step_id.to_string();
         let Some(step) = CanonicalTraceContent::resolve_step(session, &run_id, &step_id) else {
-            return Err(TraceContentError::Cleaned(format!(
+            return Err(TraceContentError::LocatorNotFound(format!(
                 "{session_id}/{run_id}/{step_id}"
             )));
         };
@@ -126,7 +126,7 @@ pub(crate) fn fetch_from_session(
         }
         let total = messages.len() as u32;
         if messages.is_empty() {
-            return Err(TraceContentError::Cleaned(format!(
+            return Err(TraceContentError::LocatorNotFound(format!(
                 "{session_id}/{run_id}/{step_id}: no committed messages"
             )));
         }
@@ -134,7 +134,7 @@ pub(crate) fn fetch_from_session(
         // 单条模式：取该 index 一条。
         if let Some(wanted) = query.index {
             let Some(message) = messages.into_iter().find(|item| item.index == wanted) else {
-                return Err(TraceContentError::Unavailable(format!(
+                return Err(TraceContentError::LocatorNotFound(format!(
                     "{session_id}/{run_id}/{step_id}: message index {wanted} out of range (total {total})"
                 )));
             };
@@ -156,7 +156,7 @@ pub(crate) fn fetch_from_session(
             .take(PAGE_SIZE as usize)
             .collect();
         if page_messages.is_empty() {
-            return Err(TraceContentError::Unavailable(format!(
+            return Err(TraceContentError::LocatorNotFound(format!(
                 "{session_id}/{run_id}/{step_id}: page {start} out of range (total {total})"
             )));
         }

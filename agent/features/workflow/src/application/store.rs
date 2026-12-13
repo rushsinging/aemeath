@@ -13,6 +13,8 @@ pub struct InMemoryWorkflowStore {
     workflows: Mutex<HashMap<String, Arc<Mutex<WorkflowAggregate>>>>,
     context: Mutex<SessionWorkflowContext>,
     persistence: Option<(String, Arc<dyn crate::ports::WorkflowPersistence>)>,
+    /// 串行化「生成候选快照 → 持久化提交」；防止并行派发倒序落盘。
+    commit_lock: Mutex<()>,
 }
 
 impl InMemoryWorkflowStore {
@@ -41,6 +43,7 @@ impl InMemoryWorkflowStore {
             workflows: Mutex::new(HashMap::new()),
             context: Mutex::new(context),
             persistence: Some((session_id.clone(), persistence.clone())),
+            commit_lock: Mutex::new(()),
         };
         if let Ok(snapshots) = persistence.load_all(&session_id) {
             if let Ok(mut workflows) = store.workflows.lock() {
@@ -53,6 +56,11 @@ impl InMemoryWorkflowStore {
             }
         }
         store
+    }
+
+    /// 串行化一次状态变更从读取到落盘的全过程。
+    pub(crate) fn commit_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit_lock.lock().expect("workflow commit lock")
     }
 
     /// write-through 单个聚合快照（backend 成功路径调用）。
@@ -249,6 +257,7 @@ impl InMemoryWorkflowStore {
 
 impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
     fn bind_main_step(&self, span: &crate::domain::StepSpan) {
+        let _commit = self.commit_guard();
         let Some(binding) = <Self as crate::ports::WorkflowStateProbe>::serving_node(self) else {
             return;
         };
@@ -414,6 +423,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         draft: &str,
         evidence: &[crate::domain::tool_data::EvidenceRef],
     ) -> Result<(), crate::ports::PersistenceError> {
+        let _commit = self.commit_guard();
         let aggregate = self
             .get(&binding.workflow_id)
             .map_err(|error| crate::ports::PersistenceError::Corrupt(error.to_string()))?;
@@ -434,6 +444,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         node_id: &crate::domain::NodeId,
         draft: &str,
     ) -> Result<(), crate::ports::PersistenceError> {
+        let _commit = self.commit_guard();
         let aggregate = self.get(workflow_id).map_err(|_| {
             crate::ports::PersistenceError::Corrupt(format!("unknown workflow {workflow_id}"))
         })?;
@@ -462,6 +473,7 @@ impl InMemoryWorkflowStore {
         workflow_id: &str,
         node_id: &str,
     ) -> Result<(), crate::ports::PersistenceError> {
+        let _commit = self.commit_guard();
         let aggregate = self.get(workflow_id).map_err(|_| {
             crate::ports::PersistenceError::Corrupt(format!("unknown workflow {workflow_id}"))
         })?;

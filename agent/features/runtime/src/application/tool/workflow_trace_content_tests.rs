@@ -109,11 +109,14 @@ fn missing_step_reports_cleaned() {
         },
     )
     .expect_err("missing step");
-    assert!(matches!(error, workflow::TraceContentError::Cleaned(_)));
+    assert!(matches!(
+        error,
+        workflow::TraceContentError::LocatorNotFound(_)
+    ));
 }
 
 #[test]
-fn out_of_range_index_reports_unavailable() {
+fn out_of_range_index_reports_locator_not_found() {
     let session = session_with(vec![message("a")]);
     let error = fetch_from_session(
         &session,
@@ -124,7 +127,10 @@ fn out_of_range_index_reports_unavailable() {
         },
     )
     .expect_err("out of range");
-    assert!(matches!(error, workflow::TraceContentError::Unavailable(_)));
+    assert!(matches!(
+        error,
+        workflow::TraceContentError::LocatorNotFound(_)
+    ));
 }
 
 #[test]

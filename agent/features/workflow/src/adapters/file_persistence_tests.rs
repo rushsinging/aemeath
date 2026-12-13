@@ -340,3 +340,32 @@ fn cleanup_refuses_when_index_corrupt() {
         "不得删除"
     );
 }
+
+/// R7：entity 成功而 index 失败时必须回滚 entity，重试可用。
+#[test]
+fn index_failure_rolls_back_entity_and_is_retryable() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = FileWorkflowPersistence::new(dir.path());
+    let original = snapshot("wf_atomic");
+    persistence
+        .save("session_a", &original)
+        .expect("initial save");
+    let entity = dir.path().join("entities/wf_atomic.json");
+    let before = fs::read(&entity).expect("entity before");
+    let index = dir.path().join("index/session_a.json");
+    fs::remove_file(&index).expect("remove index file");
+    fs::create_dir(&index).expect("index path as directory forces failure");
+
+    let error = persistence
+        .save("session_a", &original)
+        .expect_err("index write must fail");
+    assert!(matches!(error, PersistenceError::Io(_)), "{error:?}");
+    assert_eq!(
+        fs::read(&entity).expect("entity after rollback"),
+        before,
+        "entity 必须回到上一代"
+    );
+
+    fs::remove_dir(&index).expect("remove blocker");
+    persistence.save("session_a", &original).expect("retry");
+}

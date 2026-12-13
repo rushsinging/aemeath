@@ -70,6 +70,12 @@ impl InMemoryWorkflowBackend {
     }
 
     /// 写一条轨迹事件；索引失败只 warn，NEVER 阻断业务流程。
+    /// 测试访问底层 store（生产不暴露）。
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<InMemoryWorkflowStore> {
+        &self.store
+    }
+
     fn record_trace(&self, event: crate::domain::TraceEvent) {
         let Some(trace) = &self.trace else {
             return;
@@ -208,11 +214,14 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         &self,
         spec: CreateWorkflowSpec,
     ) -> Result<WorkflowSummaryData, WorkflowToolError> {
+        let _commit = self.store.commit_guard();
         if let Some(active) = self.store.active_workflow_id() {
             let _ = active;
             return Err(WorkflowToolError::ActiveWorkflowAlreadyExists);
         }
-        let aggregate = WorkflowAggregate::new(spec, (self.id_generator)(), (self.clock)())?;
+        let mut aggregate = WorkflowAggregate::new(spec, (self.id_generator)(), (self.clock)())?;
+        let root_id = aggregate.root_node_id.clone();
+        aggregate.set_attempt_opened_at(root_id.as_str(), 1, &(self.clock)());
         let summary = Self::summary_data(&aggregate);
         self.record_trace(crate::domain::TraceEvent::SegmentOpened {
             workflow_id: summary.workflow_id.clone(),
@@ -263,6 +272,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         &self,
         command: UpdateWorkflowCommand,
     ) -> Result<LifecycleResultData, WorkflowToolError> {
+        let _commit = self.store.commit_guard();
         let aggregate = self.store.get(&command.workflow_id)?;
         let mut aggregate = aggregate.lock().expect("aggregate lock");
         match command.action {
@@ -318,6 +328,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         &self,
         command: UpdateNodeCommand,
     ) -> Result<NodeUpdateResultData, WorkflowToolError> {
+        let _commit = self.store.commit_guard();
         let aggregate = self.store.get(&command.workflow_id)?;
         let mut aggregate = aggregate.lock().expect("aggregate lock");
         // Replanning 拒绝是真实语义（D1）；complete 的推进由 #2086 实现。
@@ -358,13 +369,23 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             let abandoned_evidence = aggregate
                 .node_evidence(node_id.as_str())
                 .unwrap_or_default();
+            let abandoned_spans = aggregate.archived_main_spans(node_id.as_str(), previous_attempt);
             let attempt = aggregate.redispatch_node(node_id.as_str())?;
+            aggregate.set_attempt_opened_at(node_id.as_str(), attempt, &(self.clock)());
             aggregate.clear_node_evidence(node_id.as_str());
             let snapshot = aggregate.to_snapshot();
             drop(aggregate);
             self.persist_snapshot(&snapshot)?;
-            // 旧 attempt 的证据先写入旧 attempt 的轨迹，再从当前节点移除，
-            // 防止重派后的新 attempt 继承 A 的 SubRun。
+            // 旧 attempt 的 main span 与证据先归档到旧 attempt 轨迹，再从当前
+            // 节点移除，防止重派后的新 attempt 继承 A 的步骤与 SubRun。
+            for (attempt, span) in abandoned_spans {
+                self.record_trace(crate::domain::TraceEvent::SpanAdded {
+                    workflow_id: command.workflow_id.clone(),
+                    node_id: node_id.clone(),
+                    attempt,
+                    span,
+                });
+            }
             for evidence in abandoned_evidence {
                 self.record_trace(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: command.workflow_id.clone(),
@@ -533,6 +554,10 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             stopped_node_ids: outcome.stopped_node_ids,
             replan_boundary,
         };
+        for activated in &result.activated_node_ids {
+            let attempt = aggregate.node_attempt(activated.as_str());
+            aggregate.set_attempt_opened_at(activated.as_str(), attempt, &(self.clock)());
+        }
         let snapshot = aggregate.to_snapshot();
         let workflow_id = aggregate.workflow_id.clone();
         drop(aggregate);
@@ -573,10 +598,20 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             .find(|entry| entry.node_id == result.node_id)
         {
             let context = snapshot.node_context.get(result.node_id.as_str());
-            for span in context
-                .into_iter()
-                .flat_map(|state| state.main_spans.iter())
-            {
+            let spans = context
+                .map(|state| {
+                    if state.main_spans_by_attempt.is_empty() {
+                        state.main_spans.clone()
+                    } else {
+                        state
+                            .main_spans_by_attempt
+                            .get(&attempt)
+                            .cloned()
+                            .unwrap_or_default()
+                    }
+                })
+                .unwrap_or_default();
+            for span in spans {
                 self.record_trace(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: workflow_id_for_trace.clone(),
                     node_id: result.node_id.clone(),
@@ -628,9 +663,16 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         &self,
         command: ReplanWorkflowCommand,
     ) -> Result<ReplanResultData, WorkflowToolError> {
+        let _commit = self.store.commit_guard();
         let aggregate = self.store.get(&command.workflow_id)?;
         let mut aggregate = aggregate.lock().expect("aggregate lock");
         let result = aggregate.replan(command);
+        if let Ok(outcome) = &result {
+            for node_id in &outcome.activated_node_ids {
+                let attempt = aggregate.node_attempt(node_id.as_str());
+                aggregate.set_attempt_opened_at(node_id.as_str(), attempt, &(self.clock)());
+            }
+        }
         let snapshot = result.as_ref().ok().map(|_| aggregate.to_snapshot());
         drop(aggregate);
         if snapshot.is_some() {
@@ -638,6 +680,24 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         }
         if let Some(snapshot) = snapshot {
             self.persist_snapshot(&snapshot)?;
+            if let Ok(result) = &result {
+                for node_id in &result.activated_node_ids {
+                    let attempt = snapshot
+                        .node_entries
+                        .iter()
+                        .find(|entry| &entry.node_id == node_id)
+                        .map(|entry| entry.attempt)
+                        .unwrap_or(1);
+                    self.record_trace(crate::domain::TraceEvent::SegmentOpened {
+                        workflow_id: snapshot.workflow_id.clone(),
+                        node_id: node_id.clone(),
+                        attempt,
+                        run_id: None,
+                        at: (self.clock)(),
+                        project_dir: self.project_dir.clone(),
+                    });
+                }
+            }
         }
         result
     }
@@ -651,64 +711,119 @@ fn trace_events_from_snapshot(
     let mut events = Vec::new();
     for entry in &snapshot.node_entries {
         let context = snapshot.node_context.get(entry.node_id.as_str());
-        let at = context
-            .map(|state| state.completed_at.clone())
-            .filter(|at| !at.is_empty())
-            .unwrap_or_else(|| snapshot.updated_at.clone());
-        events.push(crate::domain::TraceEvent::SegmentOpened {
-            workflow_id: snapshot.workflow_id.clone(),
-            node_id: entry.node_id.clone(),
-            attempt: entry.attempt,
-            run_id: None,
-            at: at.clone(),
-            project_dir: project_dir.map(str::to_owned),
-        });
+        let mut attempts = std::collections::BTreeSet::new();
         if let Some(state) = context {
-            for span in &state.main_spans {
+            attempts.extend(state.main_spans_by_attempt.keys().copied());
+            attempts.extend(state.attempt_evidence.keys().copied());
+            attempts.extend(state.abandoned_attempts.iter().copied());
+        }
+        let has_current_history = context
+            .map(|state| !state.main_spans.is_empty())
+            .unwrap_or(false)
+            || !entry.evidence_refs.is_empty();
+        // Pending / Stopped 且从未激活的节点不得伪造 attempt。
+        if matches!(
+            entry.status,
+            crate::domain::NodeStatus::Active
+                | crate::domain::NodeStatus::Completed
+                | crate::domain::NodeStatus::Failed
+        ) || has_current_history
+        {
+            attempts.insert(entry.attempt);
+        }
+        for attempt in attempts {
+            let is_current = attempt == entry.attempt;
+            let closed_at = context
+                .map(|state| state.completed_at.clone())
+                .filter(|at| !at.is_empty())
+                .unwrap_or_else(|| snapshot.updated_at.clone());
+            events.push(crate::domain::TraceEvent::SegmentOpened {
+                workflow_id: snapshot.workflow_id.clone(),
+                node_id: entry.node_id.clone(),
+                attempt,
+                run_id: None,
+                at: context
+                    .and_then(|state| state.attempt_opened_at.get(&attempt).cloned())
+                    .unwrap_or_else(|| closed_at.clone()),
+                project_dir: project_dir.map(str::to_owned),
+            });
+            let spans = context
+                .map(|state| {
+                    if state.main_spans_by_attempt.is_empty() && is_current {
+                        state.main_spans.clone()
+                    } else {
+                        state
+                            .main_spans_by_attempt
+                            .get(&attempt)
+                            .cloned()
+                            .unwrap_or_default()
+                    }
+                })
+                .unwrap_or_default();
+            for span in spans {
                 events.push(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: snapshot.workflow_id.clone(),
                     node_id: entry.node_id.clone(),
-                    attempt: entry.attempt,
-                    span: span.clone(),
+                    attempt,
+                    span,
                 });
             }
-        }
-        for evidence in &entry.evidence_refs {
-            events.push(crate::domain::TraceEvent::SpanAdded {
-                workflow_id: snapshot.workflow_id.clone(),
-                node_id: entry.node_id.clone(),
-                attempt: entry.attempt,
-                span: crate::domain::StepSpan {
-                    session_id: evidence.locator.session_id.to_string(),
-                    run_id: evidence.locator.run_id.to_string(),
-                    step_id: evidence.locator.step_id.to_string(),
-                    message_count: None,
-                },
-            });
-            if evidence.kind == crate::domain::tool_data::EvidenceKind::SubAgentOutput {
-                events.push(crate::domain::TraceEvent::SubRunBound {
+            let evidence = if is_current {
+                entry.evidence_refs.clone()
+            } else {
+                context
+                    .and_then(|state| state.attempt_evidence.get(&attempt).cloned())
+                    .unwrap_or_default()
+            };
+            for evidence in evidence {
+                events.push(crate::domain::TraceEvent::SpanAdded {
                     workflow_id: snapshot.workflow_id.clone(),
                     node_id: entry.node_id.clone(),
-                    attempt: entry.attempt,
-                    sub_run_id: evidence.locator.session_id.to_string(),
+                    attempt,
+                    span: crate::domain::StepSpan {
+                        session_id: evidence.locator.session_id.to_string(),
+                        run_id: evidence.locator.run_id.to_string(),
+                        step_id: evidence.locator.step_id.to_string(),
+                        message_count: None,
+                    },
+                });
+                if evidence.kind == crate::domain::tool_data::EvidenceKind::SubAgentOutput {
+                    events.push(crate::domain::TraceEvent::SubRunBound {
+                        workflow_id: snapshot.workflow_id.clone(),
+                        node_id: entry.node_id.clone(),
+                        attempt,
+                        sub_run_id: evidence.locator.session_id.to_string(),
+                    });
+                }
+            }
+            let abandoned = !is_current
+                && context
+                    .map(|state| state.abandoned_attempts.contains(&attempt))
+                    .unwrap_or(false);
+            let state = if abandoned {
+                Some(crate::domain::AttemptState::Abandoned)
+            } else if is_current {
+                match entry.status {
+                    crate::domain::NodeStatus::Completed => {
+                        Some(crate::domain::AttemptState::Completed)
+                    }
+                    crate::domain::NodeStatus::Failed => Some(crate::domain::AttemptState::Failed),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(state) = state {
+                events.push(crate::domain::TraceEvent::AttemptClosed {
+                    workflow_id: snapshot.workflow_id.clone(),
+                    node_id: entry.node_id.clone(),
+                    attempt,
+                    state,
+                    at: closed_at.clone(),
+                    conclusion: is_current.then(|| entry.conclusion.clone()).flatten(),
+                    artifact_paths: Vec::new(),
                 });
             }
-        }
-        let state = match entry.status {
-            crate::domain::NodeStatus::Completed => Some(crate::domain::AttemptState::Completed),
-            crate::domain::NodeStatus::Failed => Some(crate::domain::AttemptState::Failed),
-            _ => None,
-        };
-        if let Some(state) = state {
-            events.push(crate::domain::TraceEvent::AttemptClosed {
-                workflow_id: snapshot.workflow_id.clone(),
-                node_id: entry.node_id.clone(),
-                attempt: entry.attempt,
-                state,
-                at,
-                conclusion: entry.conclusion.clone(),
-                artifact_paths: Vec::new(),
-            });
         }
     }
     events

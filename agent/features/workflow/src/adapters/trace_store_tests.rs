@@ -112,6 +112,40 @@ fn search_is_scoped_to_bound_project() {
         .expect("search");
     assert_eq!(hits.len(), 1, "hits: {hits:?}");
     assert_eq!(hits[0].workflow_id, "wfl_a");
+
+    assert!(
+        scoped.latest("wfl_b", &node_b).unwrap().is_none(),
+        "直接按 ID/latest 也不得跨项目"
+    );
+    assert!(scoped.attempts("wfl_b", &node_b).unwrap().is_empty());
+}
+
+#[test]
+fn reverse_step_lookup_is_scoped_to_project() {
+    let dir = tempfile::tempdir().expect("temp root");
+    let store = FileWorkflowTraceStore::new(dir.path());
+    for (workflow, node, project) in [
+        ("wfl_a", NodeId::new("n_a"), "proj_a"),
+        ("wfl_b", NodeId::new("n_b"), "proj_b"),
+    ] {
+        store
+            .record(TraceEvent::SegmentOpened {
+                workflow_id: workflow.to_owned(),
+                node_id: node.clone(),
+                attempt: 1,
+                run_id: None,
+                at: "t0".to_owned(),
+                project_dir: Some(project.to_owned()),
+            })
+            .unwrap();
+        store
+            .record(span_added(workflow, &node, 1, "ses", "run", "stp_shared"))
+            .unwrap();
+    }
+    let scoped = FileWorkflowTraceStore::new(dir.path()).with_project_dir("proj_a");
+    let owners = scoped.nodes_for_step("stp_shared").unwrap();
+    assert_eq!(owners.len(), 1, "owners: {owners:?}");
+    assert_eq!(owners[0].workflow_id, "wfl_a");
 }
 
 #[test]
@@ -119,7 +153,7 @@ fn rebuild_journal_replaces_index_and_caps_line_length() {
     let (_dir, store) = store();
     let node = NodeId::new("n1");
     store.record(opened(&node, 1)).expect("seed");
-    let long = "x".repeat(8_000);
+    let long = format!("{}\"引号\"\n换行", "长结论".repeat(3_000));
     store
         .rebuild_journal(
             "wfl_1",

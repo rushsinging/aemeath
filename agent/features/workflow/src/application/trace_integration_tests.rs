@@ -8,10 +8,11 @@ use std::sync::Arc;
 use super::*;
 use crate::adapters::FileWorkflowTraceStore;
 use crate::domain::tool_data::{
-    CreateWorkflowSpec, NodeAction, QueryWorkflowQuery, UpdateNodeCommand,
+    CreateWorkflowSpec, NodeAction, QueryWorkflowQuery, RejoinEdge, ReplanBoundary,
+    ReplanWorkflowCommand, UpdateNodeCommand,
 };
 use crate::domain::{AttemptState, NodeKind, Role, TraceEvent};
-use crate::ports::{WorkflowStateProbe, WorkflowToolBackend, WorkflowTracePort};
+use crate::ports::{WorkflowDraftSink, WorkflowStateProbe, WorkflowToolBackend, WorkflowTracePort};
 
 fn nid(name: &str) -> crate::domain::NodeId {
     crate::domain::NodeId::new(name)
@@ -63,6 +64,183 @@ fn backend_with_trace() -> (
     (dir, backend, trace)
 }
 
+/// R4/R10：A 被重派废弃、B 完成后重建，两个 attempt 的 main span 与 sub
+/// 证据必须各自保留，不能全部记到 B。
+#[tokio::test]
+async fn rebuild_preserves_abandoned_and_current_attempt_history() {
+    let (dir, backend, trace) = backend_with_trace();
+    backend.create(minimal_spec()).await.expect("create");
+    let store = backend.store().clone();
+    let evidence = |suffix: &str| crate::domain::tool_data::EvidenceRef {
+        locator: crate::domain::EvidenceLocator {
+            session_id: share::ids::SessionId::new(format!("ses_{suffix}")),
+            run_id: share::ids::RunId::new(format!("run_{suffix}")),
+            step_id: share::ids::RunStepId::new(format!("stp_{suffix}")),
+            message_index: 0,
+        },
+        kind: crate::domain::tool_data::EvidenceKind::SubAgentOutput,
+    };
+    let span = |suffix: &str| crate::domain::StepSpan {
+        session_id: "ses_main".to_owned(),
+        run_id: "run_main".to_owned(),
+        step_id: format!("stp_main_{suffix}"),
+        message_count: None,
+    };
+
+    store.bind_main_step(&span("a"));
+    let first = WorkflowStateProbe::serving_node(store.as_ref()).expect("attempt A");
+    store.begin_dispatch(&first).unwrap();
+    store
+        .finish_dispatch(&first, "A result", &[evidence("a")])
+        .unwrap();
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: first.node_id.clone(),
+            action: NodeAction::Redispatch,
+            conclusion: String::new(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("redispatch");
+
+    store.bind_main_step(&span("b"));
+    let second = WorkflowStateProbe::serving_node(store.as_ref()).expect("attempt B");
+    store.begin_dispatch(&second).unwrap();
+    store
+        .finish_dispatch(&second, "B result", &[evidence("b")])
+        .unwrap();
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: second.node_id.clone(),
+            action: NodeAction::Complete,
+            conclusion: "B done".to_owned(),
+            evidence_refs: vec![evidence("b")],
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("complete B");
+
+    std::fs::remove_file(dir.path().join("trace/wf_1.jsonl")).unwrap();
+    backend.rebuild_trace("wf_1").expect("rebuild");
+    let attempts = trace.attempts("wf_1", &nid("root")).expect("attempts");
+    assert_eq!(attempts.len(), 2, "attempts: {attempts:?}");
+    assert_eq!(attempts[0].attempt, 1);
+    assert_eq!(attempts[0].state, AttemptState::Abandoned);
+    assert!(attempts[0]
+        .spans
+        .iter()
+        .any(|span| span.step_id == "stp_main_a"));
+    assert_eq!(
+        attempts[0].sub_run_ids,
+        vec![share::ids::SessionId::new("ses_a").to_string()]
+    );
+    assert_eq!(attempts[1].attempt, 2);
+    assert_eq!(attempts[1].state, AttemptState::Completed);
+    assert!(attempts[1]
+        .spans
+        .iter()
+        .any(|span| span.step_id == "stp_main_b"));
+    assert_eq!(
+        attempts[1].sub_run_ids,
+        vec![share::ids::SessionId::new("ses_b").to_string()]
+    );
+}
+
+/// R18：replan 激活的新入口必须立即登记 SegmentOpened，后续完成可回查。
+#[tokio::test]
+async fn replan_entry_writes_segment_opened() {
+    let (_dir, backend, trace) = backend_with_trace();
+    let edge = |from: &str, to: &str| crate::domain::EdgeDefinition {
+        from_node_id: nid(from),
+        to_node_id: nid(to),
+    };
+    let spec = CreateWorkflowSpec {
+        name: "replan".to_owned(),
+        objective: "o".to_owned(),
+        root_node_id: nid("root"),
+        nodes: vec![
+            node("root", NodeKind::Work),
+            node("left", NodeKind::Work),
+            node("right", NodeKind::Work),
+            node("join", NodeKind::Work),
+            node("done", NodeKind::Complete),
+        ],
+        edges: vec![
+            edge("root", "left"),
+            edge("root", "right"),
+            edge("left", "join"),
+            edge("right", "join"),
+            edge("join", "done"),
+        ],
+    };
+    backend.create(spec).await.expect("create");
+    let select = |id: &str| crate::domain::tool_data::SuccessorDecision::Select {
+        node_id: nid(id),
+        reason: "go".to_owned(),
+    };
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: NodeAction::Complete,
+            conclusion: "fork".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![select("left"), select("right")],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("left"),
+            action: NodeAction::Fail,
+            conclusion: "broken".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .replan(ReplanWorkflowCommand {
+            workflow_id: "wf_1".to_owned(),
+            boundary: ReplanBoundary {
+                trigger_node_id: nid("left"),
+                stopped_node_ids: vec![nid("right")],
+                frozen_fact_refs: Vec::new(),
+            },
+            new_nodes: vec![node("fix", NodeKind::Work)],
+            new_edges: Vec::new(),
+            entry_node_ids: vec![nid("fix")],
+            rejoin_edges: vec![RejoinEdge {
+                from_node_id: nid("fix"),
+                target_node_id: nid("join"),
+            }],
+            pending_rewrites: None,
+        })
+        .await
+        .expect("replan");
+    let latest = trace
+        .latest("wf_1", &nid("fix"))
+        .expect("latest")
+        .expect("replan entry indexed");
+    assert_eq!(latest.attempt, 1);
+    assert_eq!(latest.state, AttemptState::Opened);
+}
+
 #[tokio::test]
 async fn create_writes_segment_opened() {
     let (_dir, backend, trace) = backend_with_trace();
@@ -78,6 +256,13 @@ async fn create_writes_segment_opened() {
         }
         other => panic!("expected SegmentOpened, got {other:?}"),
     }
+    // 从未激活的 Pending CompleteNode 不得在重建时产生虚假 attempt。
+    std::fs::remove_file(_dir.path().join("trace/wf_1.jsonl")).unwrap();
+    backend.rebuild_trace("wf_1").expect("rebuild");
+    assert!(
+        trace.latest("wf_1", &nid("done")).unwrap().is_none(),
+        "pending node must not be fabricated"
+    );
 }
 
 #[tokio::test]

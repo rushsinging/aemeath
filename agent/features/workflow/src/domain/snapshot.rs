@@ -37,6 +37,18 @@ pub struct NodeContextState {
     pub supersedes: Vec<NodeId>,
     #[serde(default)]
     pub main_spans: Vec<StepSpan>,
+    /// main span 按 attempt 分区；旧快照缺失时由 `main_spans` 兼容。
+    #[serde(default)]
+    pub main_spans_by_attempt: std::collections::BTreeMap<u32, Vec<StepSpan>>,
+    /// 已废弃 attempt 的证据（重派归档，重建轨迹用）。
+    #[serde(default)]
+    pub attempt_evidence: std::collections::BTreeMap<u32, Vec<EvidenceRef>>,
+    /// 已废弃 attempt 序号。
+    #[serde(default)]
+    pub abandoned_attempts: Vec<u32>,
+    /// 各 attempt 开始时间（重建 SegmentOpened 用）。
+    #[serde(default)]
+    pub attempt_opened_at: std::collections::BTreeMap<u32, String>,
     /// 旧快照兼容：只有 step id、无 session/run，无法进入轨迹索引但仍可撤离窗口。
     #[serde(default)]
     pub main_step_ids: Vec<String>,

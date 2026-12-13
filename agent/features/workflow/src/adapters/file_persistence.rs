@@ -93,14 +93,41 @@ impl WorkflowPersistence for FileWorkflowPersistence {
         session_id: &str,
         snapshot: &WorkflowSnapshotData,
     ) -> Result<(), PersistenceError> {
+        // 整个 save 在进程内串行：entity 与 index 必须作为一次提交完成，
+        // 且并行 sub 的候选快照不会倒序落盘。
+        let _guard = self.index_lock.lock().expect("index lock");
         let entity_path = self.entity_path(&snapshot.workflow_id);
         let bytes = serde_json::to_vec(snapshot).map_err(|_| corrupt(&entity_path))?;
+        let previous = if entity_path.exists() {
+            Some(fs::read(&entity_path).map_err(io(&entity_path))?)
+        } else {
+            None
+        };
         atomic_write(&entity_path, bytes).map_err(io(&entity_path))?;
 
-        let _guard = self.index_lock.lock().expect("index lock");
         let mut index = self.load_index(session_id)?;
         index.register(snapshot.workflow_id.clone(), snapshot.status);
-        self.store_index(&index)
+        if let Err(error) = self.store_index(&index) {
+            // index 失败 → 回滚 entity 到上一代；新实体则移除，避免
+            // load_all 读到未登记的新状态而无法重试。
+            match previous {
+                Some(bytes) => {
+                    let restore = atomic_write(&entity_path, bytes);
+                    if let Err(restore) = restore {
+                        log::error!(
+                            target: crate::LOG_TARGET,
+                            "workflow_entity_rollback_failed id={} error={restore}",
+                            snapshot.workflow_id
+                        );
+                    }
+                }
+                None => {
+                    let _ = fs::remove_file(&entity_path);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn load_context(&self, session_id: &str) -> Result<SessionWorkflowContext, PersistenceError> {

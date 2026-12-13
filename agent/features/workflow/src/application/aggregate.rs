@@ -166,15 +166,45 @@ impl WorkflowAggregate {
             .completed_at = completed_at.to_owned();
     }
 
+    pub(crate) fn set_attempt_opened_at(&mut self, node_id: &str, attempt: u32, at: &str) {
+        self.node_context
+            .entry(node_id.to_owned())
+            .or_default()
+            .attempt_opened_at
+            .insert(attempt, at.to_owned());
+    }
+
     pub(crate) fn node_context(&self, node_id: &str) -> crate::domain::snapshot::NodeContextState {
         self.node_context.get(node_id).cloned().unwrap_or_default()
     }
 
     pub(crate) fn bind_main_span(&mut self, node_id: &str, span: crate::domain::StepSpan) {
+        let attempt = self.node_attempt(node_id);
         let state = self.node_context.entry(node_id.to_owned()).or_default();
         if !state.main_spans.iter().any(|existing| existing == &span) {
-            state.main_spans.push(span);
+            state.main_spans.push(span.clone());
         }
+        let spans = state.main_spans_by_attempt.entry(attempt).or_default();
+        if !spans.iter().any(|existing| existing == &span) {
+            spans.push(span);
+        }
+    }
+
+    /// 已废弃 attempt 的 main spans（重派时归档到轨迹）。
+    pub(crate) fn archived_main_spans(
+        &self,
+        node_id: &str,
+        before_attempt: u32,
+    ) -> Vec<(u32, crate::domain::StepSpan)> {
+        let Some(state) = self.node_context.get(node_id) else {
+            return Vec::new();
+        };
+        state
+            .main_spans_by_attempt
+            .iter()
+            .filter(|(attempt, _)| **attempt <= before_attempt)
+            .flat_map(|(attempt, spans)| spans.iter().cloned().map(move |span| (*attempt, span)))
+            .collect()
     }
 
     pub(crate) fn validate_supersedes(
@@ -1194,6 +1224,14 @@ impl WorkflowAggregate {
                 subject: "redispatch requires an unsubmitted Agent draft".to_owned(),
             });
         }
+        let previous_attempt = self.node_attempt(node_id);
+        let evidence = self.node_evidence.get(node_id).cloned().unwrap_or_default();
+        let state = self.node_context.entry(node_id.to_owned()).or_default();
+        state.attempt_evidence.insert(previous_attempt, evidence);
+        if !state.abandoned_attempts.contains(&previous_attempt) {
+            state.abandoned_attempts.push(previous_attempt);
+        }
+        self.node_evidence.remove(node_id);
         self.node_drafts.remove(node_id);
         Ok(self.open_node_attempt(node_id))
     }
