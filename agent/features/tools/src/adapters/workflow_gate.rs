@@ -18,7 +18,7 @@ use crate::domain::published_language::{ToolCall, ToolErrorKind, ToolInvocation,
 use crate::domain::{ToolExecutionContext, ToolExecutionPort};
 
 use crate::constants::{
-    WORKFLOW_SELECTING_ACTION_GATED_TOOL, WORKFLOW_SELECTING_ALLOWED_ACTION,
+    LOG_TARGET, WORKFLOW_SELECTING_ACTION_GATED_TOOL, WORKFLOW_SELECTING_ALLOWED_ACTION,
     WORKFLOW_SELECTING_ALLOWED_TOOLS,
 };
 
@@ -114,7 +114,7 @@ impl ToolExecutionPort for WorkflowGateExecution {
             &self.context.selecting_candidates(),
         ) {
             log::debug!(
-                target: "tools.workflow_gate",
+                target: LOG_TARGET,
                 "selecting_gate_blocked tool={} mode={}",
                 invocation.tool_name.as_str(),
                 session.mode().as_str(),
