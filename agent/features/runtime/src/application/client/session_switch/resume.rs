@@ -91,28 +91,23 @@ impl SessionSwitchCoordinator {
 
         // ── 1. Project prepare ──
         // workspace 快照经提取方法取得；缺失（Missing/CapturedEmpty）无安全
-        // 默认值，直接拒绝。
+        // 默认值，直接拒绝。worktree 根失效由 domain 侧降级到 initial_cwd
+        // 并清空 worktree 栈，不再按错误文案做特判兜底。
         let workspace_dto = match session.workspace_snapshot() {
             Some(dto) => dto.clone(),
             None => return Err(MainSessionError::WorkspaceMissing),
         };
         let prepared_workspace: WorkspaceRestoreData =
-            match self.workspace_persist.prepare_restore(&workspace_dto) {
-                Ok(prepared) => prepared,
-                Err(error) if error.message().contains("路径不存在") => {
-                    let live_identity = self.workspace_read.project_identity();
-                    if !same_project_identity(&live_identity, &workspace_dto.project_identity) {
-                        return Err(MainSessionError::ProjectMismatch);
-                    }
-                    let live_workspace = self.workspace_persist.snapshot();
-                    log::warn!(
-                        target: LOG_TARGET,
-                        "会话工作区已不存在，继续使用当前工作区"
-                    );
-                    self.workspace_persist.prepare_restore(&live_workspace)?
-                }
-                Err(error) => return Err(error.into()),
-            };
+            self.workspace_persist.prepare_restore(&workspace_dto)?;
+        if let Some(origin) = prepared_workspace.downgraded_from() {
+            // 降级事实落在日志与（后续会话保存时的）workspace 快照上：会话
+            // 可从 initial_cwd 继续，是否重建 worktree 交给模型按需判断。
+            log::warn!(
+                target: LOG_TARGET,
+                "workspace restore downgraded: session_id={} 原 workspace_root={origin} 已不可用，已回退 initial_cwd；重建 worktree 由模型判断",
+                session.id
+            );
+        }
 
         let prepared_identity = prepared_workspace.project_identity().clone();
         let live_identity = self.workspace_read.project_identity();

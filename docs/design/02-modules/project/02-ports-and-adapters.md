@@ -137,10 +137,14 @@ pub struct PreparedWorkspaceRestore { /* private: 完整 WorkspaceState */ }
 impl PreparedWorkspaceRestore {
     /// prepare 已 canonicalize / probe / 校验的 identity；供后续 Memory / Config prepare 使用
     pub fn project_identity(&self) -> &ProjectIdentity;
+    /// 本次恢复发生降级时返回原持久化 `workspace_root`（worktree 根已不可用）
+    pub fn downgraded_from(&self) -> Option<&str>;
 }
 
 pub enum WorkspaceRestoreError {
     InvalidProjectIdentity,
+    /// `initial_cwd` 已不存在：项目本身已移除，无可回退的降级目标
+    ProjectRootMissing { path: String },
     PathNotFound { path: String },
     PathOutsideWorkspaceRoot { path: String, root: String },
     InvalidStackShape,
@@ -149,6 +153,24 @@ pub enum WorkspaceRestoreError {
     GitProbeFailed(GitProbeError),
 }
 ```
+
+### 3.1 降级恢复（worktree 根失效）
+
+worktree 属短期产物（`git worktree remove`、清理脚本、重建都会让它消失），其消失
+**MUST NOT** 让会话永久不可恢复。prepare 对 `workspace_root` 的失效（路径不存在 /
+probe 为 NonGit / toplevel 或 kind 不符）统一走降级：
+
+- `workspace_root` 与 `path_base` **MUST** 严格等于 canonical `initial_cwd`（不推断
+  git top-level；`initial_cwd` 可能是仓库子目录或非 git 目录）
+- `worktree_kind` 取 `initial_cwd` 的 probe 结果，`git_common_dir` 随之更新
+- `context_stack` **MUST** 清空（历史 worktree 帧同样可能已失效）
+- `workspace_id` **MUST** 按新 root 重派生；降级场景允许与持久化值不同（未降级时
+  仍严格比对，防跨工作区串号）
+- 降级**NEVER**在恢复期自动重建 worktree：是否重建由恢复后的模型按需判断
+
+`initial_cwd` 本身不存在时 **MUST** 返回 `ProjectRootMissing` 并中止 resume——项目
+已移除，不做任何猜测性回退。降级后的新身份随下一次 Session 保存写入
+`PersistedWorkspaceContext`，后续启动不再重复降级。
 
 token 的类型名因 `WorkspacePersist` 跨 crate 消费而公开，但字段与构造器 **MUST** 保持 Project-private；唯一只读 accessor `project_identity()` 返回 Project 已验证的 canonical identity，**NEVER** 暴露 candidate state 的其他字段。token 不实现 `Clone`、`Serialize` 或 `Deserialize`，只允许 `commit_restore` 按值消费一次，因此不是 Session DTO。`WorkspaceRestoreError` **MUST** 保留结构化类别，路径展示 **MUST** 经过安全化，**NEVER** 用任意字符串替代协议语义。
 

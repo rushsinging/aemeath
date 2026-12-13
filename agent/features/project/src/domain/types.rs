@@ -191,8 +191,17 @@ impl std::error::Error for WorkspaceError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkspaceRestoreError {
     InvalidProjectIdentity,
-    PathNotFound { path: String },
-    PathOutsideWorkspaceRoot { path: String, root: String },
+    /// 会话的初始入口目录已不存在：项目本身已消失，无可回退的降级目标。
+    ProjectRootMissing {
+        path: String,
+    },
+    PathNotFound {
+        path: String,
+    },
+    PathOutsideWorkspaceRoot {
+        path: String,
+        root: String,
+    },
     InvalidStackShape,
     RepositoryMismatch,
     WorkspaceIdMismatch,
@@ -203,6 +212,9 @@ impl std::fmt::Display for WorkspaceRestoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidProjectIdentity => write!(f, "恢复工作区失败：项目身份无效"),
+            Self::ProjectRootMissing { path } => {
+                write!(f, "恢复工作区失败：项目入口目录已不存在 {path}，项目已移除")
+            }
             Self::PathNotFound { path } => write!(f, "恢复工作区失败：路径不存在 {path}"),
             Self::PathOutsideWorkspaceRoot { path, root } => {
                 write!(f, "恢复工作区失败：路径 {path} 位于工作区根 {root} 之外")

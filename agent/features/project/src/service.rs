@@ -652,26 +652,22 @@ mod tests {
     }
 
     #[test]
-    fn prepare_restore_via_port_rejects_missing_path_and_keeps_live_state() {
-        // 身份路径（workspace_root）缺失保持 PathNotFound；path_base 缺失已按
-        // cwd 语义回退 workspace_root（见 state_tests 的 fallback 用例）。
+    fn prepare_restore_via_port_downgrades_missing_root() {
+        // worktree 根缺失不再整体失败：降级到 initial_cwd 并按新 root 写回身份。
         let root = unique_temp_dir("port_missing_root");
         let common = "/repo/.git";
         let service = git_service_at(&root, common);
         let mut dto = valid_dto_with_subdir(&root, common).0;
-        dto.workspace_root = root.join("nope_missing").display().to_string();
-        dto.path_base = valid_dto_with_subdir(&root, common).1.display().to_string();
+        let missing = root.join("nope_missing");
+        dto.workspace_root = missing.display().to_string();
 
-        let before = service.current_path_base();
-        let result = service.prepare_restore(&dto);
-
-        assert!(
-            result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.message().contains("路径不存在")),
-            "expected PathNotFound, got {result:?}"
+        let prepared = service.prepare_restore(&dto).expect("worktree 缺失应降级");
+        assert_eq!(
+            prepared.downgraded_from(),
+            Some(missing.display().to_string().as_str())
         );
-        assert_eq!(service.current_path_base(), before);
+        service.commit_restore(prepared);
+        assert_eq!(service.current_workspace_root(), root);
+        assert_eq!(service.current_path_base(), root);
     }
 }
