@@ -1188,6 +1188,18 @@ fn local_chunk_fallback_fact_batch(
 /// 一轮归并时确认，reduce 侧必须按对应 kind 的权威来源等价保留，否则每轮
 /// compact 都会把已确立事实降级——约束落进 scope unverified、已提交事实被标
 /// unverified、objective 与 resume cursor 被静默丢弃。
+fn log_fact_consolidation(stats: &crate::domain::compact::ConsolidationStats) {
+    log::info!(
+        target: crate::LOG_TARGET,
+        "[compact] fact consolidation input={} output={} ephemeral={} collapsed={} conflicts={}",
+        stats.input,
+        stats.output,
+        stats.dropped_ephemeral,
+        stats.collapsed_by_identity,
+        stats.conflicts,
+    );
+}
+
 fn checkpoint_to_fact_batch(
     checkpoint: crate::domain::compact::ContinuationCheckpoint,
 ) -> crate::domain::compact::CompactFactBatch {
@@ -1551,6 +1563,10 @@ async fn compact_messages_map_reduce(
             .into_iter()
             .next()
             .unwrap_or_else(|| crate::domain::compact::CompactFactBatch::new(Vec::new()));
+        let (facts, consolidation) = crate::domain::compact::consolidate_facts(facts.into_facts());
+        log_fact_consolidation(&consolidation);
+        let facts_for_invariants = facts.clone();
+        let facts = crate::domain::compact::CompactFactBatch::new(facts);
         log::debug!(
             target: crate::LOG_TARGET,
             "[compact] reduce 跳过（单块）：elapsed_ms={}",
@@ -1558,15 +1574,21 @@ async fn compact_messages_map_reduce(
         );
         return reduce_facts_with_objective_fallback(facts, early_messages, task_snapshot)
             .and_then(|checkpoint| checkpoint.normalize_to_budget(budgets.summary_budget()))
-            .map(|checkpoint| MapReduceCompactOutput {
-                summary: checkpoint.render(),
-                degraded_chunks,
-                degradation_failure,
-                locally_degraded_to_budget: false,
-                metrics: crate::domain::compact::CompactMetricsData {
-                    reduce_ms: reduce_started.elapsed().as_millis() as u64,
-                    ..metrics
-                },
+            .map(|checkpoint| {
+                let checkpoint = crate::domain::compact::apply_summary_invariants(
+                    checkpoint,
+                    &facts_for_invariants,
+                );
+                MapReduceCompactOutput {
+                    summary: checkpoint.render(),
+                    degraded_chunks,
+                    degradation_failure,
+                    locally_degraded_to_budget: false,
+                    metrics: crate::domain::compact::CompactMetricsData {
+                        reduce_ms: reduce_started.elapsed().as_millis() as u64,
+                        ..metrics
+                    },
+                }
             })
             .map_err(|error| {
                 CompactLlmError::InvalidSummary(format!("map compact facts 无法归并：{error}"))
@@ -1590,6 +1612,9 @@ async fn compact_messages_map_reduce(
             combined_facts.push(fact.with_sequence(next_sequence));
         }
     }
+    let (combined_facts, consolidation) = crate::domain::compact::consolidate_facts(combined_facts);
+    log_fact_consolidation(&consolidation);
+    let facts_for_invariants = combined_facts.clone();
     let combined_fact_count = combined_facts.len();
     let mut final_checkpoint = reduce_facts_with_objective_fallback(
         crate::domain::compact::CompactFactBatch::new(combined_facts),
@@ -1599,6 +1624,8 @@ async fn compact_messages_map_reduce(
     .map_err(|error| {
         CompactLlmError::InvalidSummary(format!("reduce compact facts 无法归并：{error}"))
     })?;
+    final_checkpoint =
+        crate::domain::compact::apply_summary_invariants(final_checkpoint, &facts_for_invariants);
     let mut final_summary = final_checkpoint.render();
     log::info!(
         target: crate::LOG_TARGET,

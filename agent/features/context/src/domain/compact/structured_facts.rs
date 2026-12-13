@@ -195,6 +195,11 @@ impl CompactFactIdentity {
     pub const fn lifecycle(&self) -> CompactFactLifecycle {
         self.lifecycle
     }
+
+    /// #2213：收敛分组键（entity + key + dimension）；lifecycle 不参与分组。
+    pub(crate) fn group_key(&self) -> (CompactFactEntity, &str, CompactFactDimension) {
+        (self.entity, &self.key, self.dimension)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

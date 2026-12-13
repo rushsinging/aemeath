@@ -158,6 +158,10 @@ pub enum InvocationReminderData {
         workflow_id: String,
         mode: WorkflowStateModeData,
     },
+    /// StuckGuard 重复行为提醒：只携带诊断原因，纠偏指令由渲染模板统一给出。
+    StuckGuard {
+        reason: String,
+    },
 }
 
 /// Workflow 活跃模式（渲染语义枚举归 Context，runtime 侧映射）。
@@ -227,6 +231,13 @@ impl InvocationReminderData {
         Self::BackgroundProcessCompleted { items }
     }
 
+    /// StuckGuard 重复行为提醒载荷。
+    pub fn stuck_guard(reason: impl Into<String>) -> Self {
+        Self::StuckGuard {
+            reason: reason.into(),
+        }
+    }
+
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::TaskProgress(_) => "task_progress",
@@ -237,6 +248,7 @@ impl InvocationReminderData {
             Self::MemoryRecall { .. } => "memory_recall",
             Self::BackgroundProcessCompleted { .. } => "background_process",
             Self::WorkflowState { .. } => "workflow_state",
+            Self::StuckGuard { .. } => "stuck_guard",
         }
     }
 }

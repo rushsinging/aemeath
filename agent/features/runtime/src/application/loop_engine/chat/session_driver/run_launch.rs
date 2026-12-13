@@ -871,6 +871,9 @@ where
                 let mut allowed_kinds: Vec<context::ReminderKind> = vec![
                     context::ReminderKind::task_progress(),
                     context::ReminderKind::background_process(),
+                    // StuckGuard 重复行为提醒：AllowAll 下 fuse 不拦截，
+                    // 提醒是模型获知「自己在重复」的唯一通道。
+                    context::ReminderKind::stuck_guard(),
                 ];
                 let mut startup_facts: Vec<context::ReminderFactData> = Vec::new();
                 // 无任务 = 无内容：显式失效上一 Run 的进度快照（否则 Rebuild
@@ -1177,7 +1180,11 @@ where
                             active_run.as_ref(),
                         ),
                     );
-                let mut stuck = crate::application::loop_engine::run_ports::NoopStuckObserver;
+                let mut stuck =
+                    crate::application::loop_engine::run_ports::StuckReminderObserver::new(
+                        std::sync::Arc::clone(&runtime_context.context().reminders),
+                        run_id.clone(),
+                    );
                 let mut manual_compaction = main_run_port::ChatManualCompaction {
                     runtime_context: runtime_context.clone(),
                     session_id: session_id.clone(),

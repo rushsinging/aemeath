@@ -56,3 +56,24 @@ pub const SUMMARY_CONCLUSION_CHAR_LIMIT: usize = 600;
 pub const SUMMARY_EVIDENCE_LIMIT: usize = 8;
 /// 单条 summary 展示的退休 step 上限（其余仍在 canonical 可回查）。
 pub const SUMMARY_RETIRED_STEP_LIMIT: usize = 8;
+
+/// #2213：Resume Cursor 与 Current Objective 对齐判断时忽略的高频词。
+pub(crate) const RESUME_ALIGNMENT_STOP_WORDS: [&str; 17] = [
+    "the",
+    "and",
+    "with",
+    "from",
+    "that",
+    "this",
+    "then",
+    "into",
+    "only",
+    "have",
+    "were",
+    "will",
+    "must",
+    "next",
+    "action",
+    "current",
+    "objective",
+];

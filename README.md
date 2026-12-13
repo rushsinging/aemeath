@@ -1,66 +1,121 @@
-# aemeath
+<p align="center">
+  <img src="docs/visual/aemeath-icon-circle.png" alt="aemeath" width="160" />
+</p>
+<h1 align="center">aemeath</h1>
+<p align="center">A Rust-native CLI agent for observable, controllable, and extensible coding in your terminal.</p>
+<p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
-基于 Rust 的 AI 编程助手，带 TUI 界面。支持多 provider、多模型、子代理（sub-agent）和技能（skill）系统。
+## ✨ Introduction
 
-## 设计导航
+aemeath is an AI coding assistant built in Rust. It combines an interactive TUI with an agent runtime that reasons, calls tools, observes results, and keeps you in control of the work.
 
-设计真相按系统级、模块级与工程守则三层组织，完整索引见 [`docs/design/README.md`](docs/design/README.md)。
+- 🦀 **Rust-native:** delivered as a single `aemeath` CLI binary.
+- 🪶 **Lightweight by design:** one local binary with on-demand components; the optional scoring engine runs as a separate daemon, so there is no heavy always-on service stack.
+- 🖥️ **Terminal-first TUI:** follow conversations, tool calls, and runtime state in an interactive interface.
+- 🌐 **Multiple providers and models:** a unified invocation layer adapts Anthropic, OpenAI-compatible APIs, Ollama, and more.
+- 🔌 **Extensible capabilities:** built-in tools, skills, slash commands, MCP, and sub-agents.
+- 🛡️ **Controlled tool execution:** a shared policy enforces workspace boundaries, read-before-write, and command safety checks.
+- 🧠 **Memory and context management:** cross-session memory, reflection, layered context compaction, and token budgets.
+- 🧩 **Sub-agents and workflows:** delegate work to sub-agents and opt into DAG-based session workflows.
 
-| 层级 | 入口 | 角色 |
-|---|---|---|
-| **01 · 系统级** | [系统级设计索引](docs/design/01-system/README.md) | 产品与领域、统一语言、上下文地图、系统架构、依赖规则与代码组织 |
-| **02 · 模块级** | [模块设计索引](docs/design/02-modules/README.md) | 各能力的战术模型、公开 façade 与真实外部 seam |
-| **03 · 工程守则** | [工程守则索引](docs/design/03-engineering/README.md) | 架构守卫、Agent 编排设计、测试架构与覆盖率治理、迁移治理 |
+## 🚀 Installation & Usage
 
-## 项目结构
+### Using with magpie
 
-```text
-aemeath/
-├── apps/
-│   └── cli/                # CLI 二进制、TUI 与旧版 REPL
-├── agent/
-│   ├── features/           # runtime / tools / provider / project 等业务能力
-│   ├── shared/             # 横切基础设施与最小共享内核
-│   └── composition/        # 唯一生产装配入口
-├── packages/
-│   ├── sdk/                # CLI ↔ Runtime 公共契约
-│   └── global/
-│       ├── logging/        # 日志 projection 适配
-│       └── utils/          # 通用无业务语义 helper
-├── docs/
-│   ├── design/             # 三层设计真相源
-│   ├── snapshot/           # 历史 spec 快照
-│   ├── superpowers/        # 设计与实施工作流产物
-│   ├── mockups/            # UI 草图
-│   └── visual/             # 可视化资产
-├── specs/                  # 按路径 / 场景加载的开发约束
-├── AGENTS.md               # 仓库级 agent 工作约束
-└── README.md               # 仓库入口
+[magpie](https://usemagpie.ai) is a local LLM gateway (default: `http://127.0.0.1:3425/v1`). Install the plugin from this repository, then select aemeath and a model on magpie's Agents page—no manual configuration is needed. The plugin writes `models.default` and `models.providers.Magpie` to `~/.agents/aemeath.json`, allowing aemeath to call the selected model through the magpie gateway. Turning off the switch restores the configuration from before the plugin wrote it. The plugin updates with this repository and has not been published to the community marketplace. If it becomes available there, `@magpie-community/agent-aemeath` may also be used (not yet published).
+
+1. Run `magpie plugin add github:rushsinging/aemeath`.
+2. On magpie's Agents page, select aemeath and choose the model you want to use.
+3. To roll back, turn off the switch in magpie; the plugin restores your previous configuration.
+
+For field mappings and constraints—including why `models[]` must be explicit, why zero-valued `contextWindow`/`max_tokens` fields are omitted, how unsupported `reasoning_effort` values are filtered, and why UA attribution does not change the global `api.user_agent`—see the [plugin README](https://github.com/magpie-community/plugins/tree/main/packages/aemeath). For background, see [issue #2211](https://github.com/rushsinging/aemeath/issues/2211).
+
+<details>
+<summary>Manual configuration without the plugin</summary>
+
+Edit `~/.agents/aemeath.json` (strict JSON: no comments or trailing commas):
+
+```json
+{
+  "models": {
+    "default": "Magpie/<model-name>",
+    "providers": {
+      "Magpie": {
+        "baseUrl": "http://127.0.0.1:3425/v1",
+        "apiKey": "<magpie gateway key>",
+        "driver": "openai",
+        "userAgent": "aemeath",
+        "models": [
+          { "name": "<model-name>", "contextWindow": 1000000, "max_tokens": 64000 }
+        ]
+      }
+    }
+  }
+}
 ```
 
-## 本地构建
+Note: aemeath does not dynamically discover models through `/v1/models`, so `models[]` must explicitly list every model you intend to use. If `models.default` points to a model that does not exist, the entire configuration fails to load. Omit `contextWindow` / `max_tokens` when their values are unknown; do not set them to 0.
+
+</details>
+
+### Install script
 
 ```bash
-./build_cli.sh        # 构建并安装到 ~/.local/bin/aemeath
+curl -fsSL https://raw.githubusercontent.com/rushsinging/aemeath/main/install.sh | bash
 ```
 
-构建脚本默认仅在 **macOS arm64** 启用 `composition/systemone-daemon` feature（编译 llama.cpp 原生评分引擎，支持 `systemone serve`）；其他平台 embedded 引擎不支持，默认关闭以免徒增编译时间与体积。
+Detects your platform (macOS / Linux, arm64 / x86_64), downloads the matching prebuilt binary from GitHub Releases, verifies its sha256 against `checksums.txt`, and installs it to `~/.local/bin`.
 
-- **macOS**：Xcode Command Line Tools 自带 clang，开箱可用。
-- **Ubuntu/Debian**：如需显式开启该 feature（`AEMEATH_CLI_FEATURES="composition/systemone-daemon" ./build_cli.sh`），需先安装 clang 内置 C 标准头，否则构建报 `'stdbool.h' file not found`：
+To pin a version or change the install directory, download the script and pass options:
 
-  ```bash
-  sudo apt install libclang-common-18-dev   # Ubuntu 24.04；其他版本按系统 clang 版本选择
-  ```
+```bash
+curl -fsSL https://raw.githubusercontent.com/rushsinging/aemeath/main/install.sh -o install.sh
+bash install.sh --version v0.1.1 --to "$HOME/.local/bin"
+```
 
-- 瘦身安装：`AEMEATH_CLI_FEATURES= ./build_cli.sh`（空串关闭默认 feature）。
+For unsupported platforms, use the source build below.
 
-## 文档入口
+### Build from source
 
-- 设计真相源：[`docs/design/README.md`](docs/design/README.md)
-- Bug / Feature 追踪：[GitHub Issues](https://github.com/rushsinging/aemeath/issues)
-- Agent 工作约束：[`AGENTS.md`](AGENTS.md)
+```bash
+./build_cli.sh
+```
 
-## License
+The script builds the release CLI and installs it as `~/.local/bin/aemeath` (override the directory with `INSTALL_DIR`). Optional native SystemOne scoring is disabled by default. To enable it explicitly:
 
-本项目使用 [MIT License](LICENSE) 开源。
+```bash
+AEMEATH_CLI_FEATURES="composition/systemone-daemon" ./build_cli.sh
+```
+
+The native engine is supported only on macOS arm64. On macOS, Xcode Command Line Tools provide clang. On Ubuntu/Debian, explicitly enabling this feature also requires clang's C standard headers; for example, on Ubuntu 24.04:
+
+```bash
+sudo apt install libclang-common-18-dev
+```
+
+For other Ubuntu/Debian releases, select the package matching the system clang version. `AEMEATH_CLI_FEATURES= ./build_cli.sh` explicitly requests a build without optional features.
+
+After installation, run `aemeath` to open the interactive TUI. On builds with the SystemOne daemon feature, `aemeath systemone serve` starts the local scoring service.
+
+## 📚 Design Docs
+
+The current design sources live under [`docs/design/`](docs/design/README.md):
+
+- [Product and domain](docs/design/01-system/01-product-and-domain.md) — product goals, core problems, and bounded contexts.
+- [System architecture](docs/design/01-system/04-system-architecture.md) — the capability-first modular architecture and composition root.
+- [Harness](docs/design/02-modules/harness/README.md) — component governance, hot reload, and the RSI daemon.
+- [Memory](docs/design/02-modules/memory/README.md) — persistent memory, retrieval, and reflection.
+- [Context management](docs/design/02-modules/context-management/README.md) — sessions, prompts, token budgets, compaction, and memory injection.
+- [Context compaction](docs/design/02-modules/context-management/02-compact.md) — the layered compaction pipeline and its persistence semantics.
+- [Agent runtime](docs/design/02-modules/runtime/README.md) — the reasoning/tool/observation loop, Run state machine, and sub-agents.
+- [Providers](docs/design/02-modules/provider/README.md) — provider adapters and the unified model invocation boundary.
+- [Sessions](docs/design/02-modules/context-management/01-session.md) — conversation history, persistence, and restore semantics.
+- [Policy](docs/design/02-modules/policy/README.md) — tool authorization and permission modes.
+- [Tools, skills, and commands](docs/design/02-modules/tools/README.md) — tool discovery and execution, skills, slash commands, and MCP boundaries.
+- [Workflow](docs/design/02-modules/workflow/01-workflow-design.md) — DAG orchestration, lifecycle, and replanning.
+- [SystemOne scoring daemon](docs/design/02-modules/systemone/04-scoring-daemon.md) — the optional local scoring service and its lazy lifecycle.
+- [TUI](docs/design/02-modules/tui/README.md) — terminal UI architecture, data flow, and testing.
+- [Project and workspace](docs/design/02-modules/project/README.md) — working directories, worktrees, and Git context.
+- [Repository conventions](AGENTS.md) — repository-level workflow and engineering rules for agents.
+
+Released under the [MIT License](LICENSE).
