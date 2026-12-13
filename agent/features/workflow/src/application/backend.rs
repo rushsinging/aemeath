@@ -337,6 +337,24 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                 workflow_id: command.workflow_id.clone(),
             });
         }
+        if command.action == crate::domain::tool_data::NodeAction::Complete {
+            if aggregate.is_complete_node(&command.node_id) {
+                if !command.successors.is_empty() {
+                    return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                        subject: "CompleteNode completion forbids successors".to_owned(),
+                    });
+                }
+            } else if command.successors.is_empty() {
+                let subject = if aggregate.simple_exit_eligible() {
+                    "minimal plan→done graph with the whole goal delivered must use completion_scope=workflow (resolved_revision from workflow_query) in ONE call; node-scope complete requires an explicit successor set"
+                } else {
+                    "completion_scope=node requires the complete successors exit set; use select/create"
+                };
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: subject.to_owned(),
+                });
+            }
+        }
         let node_id = command.node_id.clone();
         if command.action == crate::domain::tool_data::NodeAction::Serve {
             if !command.successors.is_empty() || !command.conclusion.trim().is_empty() {

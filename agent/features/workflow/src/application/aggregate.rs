@@ -174,6 +174,13 @@ impl WorkflowAggregate {
             .insert(attempt, at.to_owned());
     }
 
+    /// 是否为唯一 CompleteNode（其 complete 不允许提交 successors）。
+    pub(crate) fn is_complete_node(&self, node_id: &crate::domain::NodeId) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.node_id == *node_id && node.kind == crate::domain::NodeKind::Complete)
+    }
+
     pub(crate) fn node_context(&self, node_id: &str) -> crate::domain::snapshot::NodeContextState {
         self.node_context.get(node_id).cloned().unwrap_or_default()
     }

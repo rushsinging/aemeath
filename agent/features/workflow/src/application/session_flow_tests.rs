@@ -190,7 +190,57 @@ async fn d2_simple_exit_completes_workflow_in_one_call() {
         .all(|node| node.status == crate::domain::NodeStatus::Completed));
 }
 
-/// R1/R2：stale revision 与 completion_scope=workflow + successors 互斥参数
+/// CompleteNode 完成时禁止 successors，但必须允许无出口完成；随后用
+/// workflow_update(complete) 收口。
+#[tokio::test]
+async fn complete_node_accepts_empty_successors_then_workflow_completes() {
+    let (backend, _store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.clone(),
+            node_id: nid("plan"),
+            action: NodeAction::Complete,
+            conclusion: "plan".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("plan complete");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.clone(),
+            node_id: nid("done"),
+            action: NodeAction::Complete,
+            conclusion: "done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("CompleteNode complete");
+    let result = backend
+        .update(UpdateWorkflowCommand {
+            workflow_id,
+            action: LifecycleAction::Complete,
+            summary: Some("delivered".to_owned()),
+            evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: Some(0),
+            superseded_by: None,
+        })
+        .await
+        .expect("workflow complete");
+    assert_eq!(result.status, WorkflowStatus::Completed);
+}
+
+/// stale revision 与 completion_scope=workflow + successors 互斥参数
 /// 都必须在推进节点前拒绝；失败后可用正确请求重试。
 #[tokio::test]
 async fn stale_or_mutually_exclusive_completion_does_not_advance_graph() {

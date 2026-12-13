@@ -199,7 +199,10 @@ async fn b2_backend_missing_successors_rejected() {
         .node_update(node_update("wf_1", "root", NodeAction::Complete, vec![]))
         .await
         .expect_err("must reject");
-    assert!(matches!(error, WorkflowToolError::InvalidSuccessor { .. }));
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
     let detail = backend
         .query(crate::domain::tool_data::QueryWorkflowQuery {
             workflow_id: "wf_1".to_owned(),
