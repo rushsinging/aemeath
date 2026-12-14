@@ -459,13 +459,18 @@ impl TypedTool for WorkflowUpdateTool {
 /// 只返回索引元数据；索引缺失返回 `TraceUnavailable`，**NEVER** 用空结果冒充成功。
 pub struct WorkflowLocateTraceTool {
     pub trace: Arc<dyn workflow::WorkflowTracePort>,
+    /// RR6：项目内可见性与执行历史判定；None 仅用于旧单测兼容。
+    pub backend: Option<Arc<dyn WorkflowToolBackend>>,
 }
 
 /// 索引缺失 / 读取失败的统一报错。
 fn trace_unavailable<T: serde::Serialize + Send + 'static>(detail: &str) -> TypedToolResult<T> {
-    TypedToolResult::error(format!(
-        "workflow_locate_trace: trace unavailable ({detail}); the index can be rebuilt, and the canonical session archive remains the source of truth"
-    ))
+    TypedToolResult::error_with_kind(
+        format!(
+            "workflow_locate_trace: trace unavailable ({detail}); the index can be rebuilt, and the canonical session archive remains the source of truth"
+        ),
+        crate::domain::ToolErrorKind::ResourceUnavailable,
+    )
 }
 
 fn attempt_state_label(state: workflow::AttemptState) -> &'static str {
@@ -604,10 +609,33 @@ impl TypedTool for WorkflowLocateTraceTool {
             .trim()
             .to_owned();
         if !workflow_id_raw.is_empty() && node_id_raw.is_empty() {
+            let expects_trace = if let Some(backend) = &self.backend {
+                match backend.trace_overview_access(&workflow_id_raw) {
+                    workflow::ports::TraceOverviewAccess::NotFound => {
+                        return TypedToolResult::error_with_kind(
+                            "workflow_locate_trace: workflow not found or not visible",
+                            crate::domain::ToolErrorKind::ResourceUnavailable,
+                        );
+                    }
+                    workflow::ports::TraceOverviewAccess::Unavailable => {
+                        return trace_unavailable("workflow metadata unavailable");
+                    }
+                    workflow::ports::TraceOverviewAccess::Visible { expects_trace } => {
+                        expects_trace
+                    }
+                }
+            } else {
+                false
+            };
             let traces = match self.trace.overview(&workflow_id_raw) {
                 Ok(traces) => traces,
                 Err(error) => return trace_unavailable(&error.to_string()),
             };
+            if traces.is_empty() && expects_trace {
+                return trace_unavailable(
+                    "visible workflow has execution history but trace index is missing",
+                );
+            }
             let total = traces.len() as u32;
             let offset = parsed.offset.unwrap_or(0) as usize;
             if offset > traces.len() {

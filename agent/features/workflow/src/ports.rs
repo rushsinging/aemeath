@@ -21,6 +21,14 @@ pub trait WorkflowCompletionGuard: Send + Sync {
     fn running_agent_task_ids(&self) -> Vec<String>;
 }
 
+/// 概览可见性判定（RR6）：区分真实可见空图、未知/跨项目与索引应存在但缺失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceOverviewAccess {
+    Visible { expects_trace: bool },
+    NotFound,
+    Unavailable,
+}
+
 /// 六个 Workflow Tool 的共享执行端口。
 #[async_trait]
 pub trait WorkflowToolBackend: Send + Sync {
@@ -33,6 +41,11 @@ pub trait WorkflowToolBackend: Send + Sync {
     /// 当前唯一 Active Workflow；用于省略 workflow_id 时由系统推断身份。
     fn active_workflow_id(&self) -> Option<String> {
         None
+    }
+
+    /// RR6：概览前确认 Workflow 是否在当前项目/会话可见，以及是否应有轨迹。
+    fn trace_overview_access(&self, _workflow_id: &str) -> TraceOverviewAccess {
+        TraceOverviewAccess::Unavailable
     }
 
     /// 当前唯一服务节点；用于省略 node_id 时由系统推断。

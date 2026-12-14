@@ -1357,6 +1357,34 @@ impl WorkflowAggregate {
             .and_then(|records| records.get(&attempt))
     }
 
+    /// 是否已有执行历史（用于区分“从未执行的真实空图”和“索引缺失”）。
+    pub fn has_execution_history(&self) -> bool {
+        self.attempt_records.values().any(|records| {
+            records.values().any(|record| {
+                record.state != crate::domain::AttemptExecutionState::Reserved
+                    || record.draft.is_some()
+                    || !record.main_spans.is_empty()
+                    || !record.evidence_refs.is_empty()
+            })
+        }) || !self.node_evidence.is_empty()
+            || self.node_context.values().any(|state| {
+                state.completion_seq > 0
+                    || !state.main_spans.is_empty()
+                    || !state.attempt_evidence.is_empty()
+            })
+            || self.nodes.iter().any(|node| {
+                matches!(
+                    self.node_status(node.node_id.as_str()),
+                    Some(
+                        crate::domain::NodeStatus::Completed
+                            | crate::domain::NodeStatus::Failed
+                            | crate::domain::NodeStatus::Stopped
+                            | crate::domain::NodeStatus::Skipped
+                    )
+                )
+            })
+    }
+
     /// 指定节点仍在执行的 attempt 序号（含历史 attempt）；用于节点完成准入。
     pub fn running_attempt_ids(&self, node_id: &str) -> Vec<u32> {
         self.attempt_records

@@ -1551,7 +1551,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|
 | 关键词（优先级最高） | 非空 `keyword`（`workflow_id`/`node_id` 可为空，当前不按它们过滤） | 跨 Workflow 的命中元数据与分数，默认上限 10、范围 1–50 |
 | 精确节点 | `workflow_id` + `node_id`（`attempt` 可选） | 该 attempt 的 spans / sub run / artifacts / 结论终稿 |
-| 仅 overview | 仅 `workflow_id` | 节点 attempt 列表：`node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`；按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset`；空图为成功空列表 |
+| 仅 overview | 仅 `workflow_id` | 先确认项目内可见性与执行历史：真实可见且从未执行的空图 → 成功空列表；未知/跨项目 → 统一资源不可用（不泄露存在性）；可见且已有执行历史但索引缺失 → `TraceUnavailable`。正常条目为 `node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`，按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset` |
 | 输入不足 | 三者均为空 | 显式错误，不扫描全库 |
 
 - `workflow_locate_trace` **NEVER** 返回过程正文；只返回定位元数据与结论终稿。
@@ -1606,6 +1606,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | C3 概览可见性：仅 workflow_id 概览区分真实空图、未知/跨项目、已有执行历史但索引缺失与元数据不可用（RR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C2 评测统计：回查率改用 tool_use 分母、重问率加权总比、全程读取按 Run 归属、无观测条件输出 null 原因（RR2–RR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C1 节点并发：节点完成按本节点 Running attempt 隔离，仅 workflow 级完成检查全部在途 Agent；补并行节点生产守卫测试 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | B4 评测：补齐六项指标的数据源、窗口、分母、不可测条件、对照与 ±5% 判定，新增 A/B/C 复算样例与零分母/退化样例（R3、R4、R10） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |

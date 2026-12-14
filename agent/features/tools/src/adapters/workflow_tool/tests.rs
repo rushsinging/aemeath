@@ -35,6 +35,8 @@ struct MockBackend {
     active_workflow_id: Option<String>,
     /// S6：系统可推断的当前唯一服务节点。
     serving_node_id: Option<String>,
+    /// RR6：概览可见性判定。
+    trace_overview_access: Option<workflow::ports::TraceOverviewAccess>,
 }
 
 fn summary() -> WorkflowSummaryData {
@@ -55,6 +57,11 @@ fn summary() -> WorkflowSummaryData {
 
 #[async_trait]
 impl WorkflowToolBackend for MockBackend {
+    fn trace_overview_access(&self, _workflow_id: &str) -> workflow::ports::TraceOverviewAccess {
+        self.trace_overview_access
+            .unwrap_or(workflow::ports::TraceOverviewAccess::Unavailable)
+    }
+
     fn active_workflow_id(&self) -> Option<String> {
         self.active_workflow_id.clone()
     }
@@ -1225,7 +1232,15 @@ async fn workflow_locate_trace_overview_lists_node_attempts() {
             })
             .expect("close");
     }
-    let tool = WorkflowLocateTraceTool { trace: store };
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: Some(Arc::new(MockBackend {
+            trace_overview_access: Some(workflow::ports::TraceOverviewAccess::Visible {
+                expects_trace: true,
+            }),
+            ..Default::default()
+        })),
+    };
     let result = tool
         .call(json!({ "workflow_id": "wf_overview" }), &context())
         .await;
@@ -1268,12 +1283,93 @@ async fn workflow_locate_trace_overview_lists_node_attempts() {
     assert_eq!(page.next_offset, Some(2));
 }
 
+/// RR6：概览区分真实空图、未知/跨项目、索引缺失与元数据不可用。
+#[tokio::test]
+async fn workflow_locate_trace_overview_distinguishes_visibility_and_missing_index() {
+    use crate::domain::ToolErrorKind;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    let tool_for = |access| WorkflowLocateTraceTool {
+        trace: store.clone(),
+        backend: Some(Arc::new(MockBackend {
+            trace_overview_access: Some(access),
+            ..Default::default()
+        })),
+    };
+
+    // 正对照：可见、从未执行的真实空图 → 成功空列表。
+    let empty = tool_for(workflow::ports::TraceOverviewAccess::Visible {
+        expects_trace: false,
+    })
+    .call(json!({ "workflow_id": "wf_real_empty" }), &context())
+    .await;
+    assert!(!empty.is_error, "{}", empty.text);
+    let data = empty.data.expect("empty data");
+    assert!(data.entries.is_empty());
+    assert_eq!(data.total, 0);
+
+    // 未知 ID 与其他项目不可见图：外部反馈一致，不泄露存在性。
+    let unknown = tool_for(workflow::ports::TraceOverviewAccess::NotFound)
+        .call(json!({ "workflow_id": "wf_unknown" }), &context())
+        .await;
+    let other_project = tool_for(workflow::ports::TraceOverviewAccess::NotFound)
+        .call(json!({ "workflow_id": "wf_other_project" }), &context())
+        .await;
+    assert!(unknown.is_error);
+    assert_eq!(unknown.error_kind, Some(ToolErrorKind::ResourceUnavailable));
+    assert_eq!(unknown.text, other_project.text);
+
+    // 可见且有执行历史但索引缺失：明确 TraceUnavailable，不返回空成功。
+    let missing = tool_for(workflow::ports::TraceOverviewAccess::Visible {
+        expects_trace: true,
+    })
+    .call(json!({ "workflow_id": "wf_missing_index" }), &context())
+    .await;
+    assert!(missing.is_error);
+    assert_eq!(missing.error_kind, Some(ToolErrorKind::ResourceUnavailable));
+    assert!(
+        missing.text.contains("trace index is missing"),
+        "{}",
+        missing.text
+    );
+
+    // 元数据存储不可用。
+    let unavailable = tool_for(workflow::ports::TraceOverviewAccess::Unavailable)
+        .call(json!({ "workflow_id": "wf_storage_down" }), &context())
+        .await;
+    assert!(unavailable.is_error);
+    assert_eq!(
+        unavailable.error_kind,
+        Some(ToolErrorKind::ResourceUnavailable)
+    );
+    assert!(
+        unavailable.text.contains("metadata unavailable"),
+        "{}",
+        unavailable.text
+    );
+
+    // 空白关键词与无 ID 不触发无范围扫描。
+    let no_scope = tool_for(workflow::ports::TraceOverviewAccess::Visible {
+        expects_trace: false,
+    })
+    .call(json!({ "keyword": "   " }), &context())
+    .await;
+    assert!(no_scope.is_error);
+    assert!(
+        no_scope.text.contains("workflow_id, node_id, or keyword"),
+        "{}",
+        no_scope.text
+    );
+}
 /// R2：空概览是成功空列表；offset 越界显式报错。
 #[tokio::test]
 async fn workflow_locate_trace_overview_distinguishes_empty_and_bad_offset() {
     let dir = tempfile::tempdir().expect("temp dir");
     let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
-    let tool = WorkflowLocateTraceTool { trace: store };
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: None,
+    };
     let empty = tool
         .call(json!({ "workflow_id": "wf_empty" }), &context())
         .await;
@@ -1320,7 +1416,10 @@ async fn workflow_locate_trace_reads_index_and_errors_when_missing() {
             artifact_paths: vec![],
         })
         .expect("close");
-    let tool = WorkflowLocateTraceTool { trace: store };
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: None,
+    };
 
     let hit = tool
         .call(
@@ -1765,7 +1864,10 @@ async fn workflow_locate_trace_searches_by_keyword() {
             })
             .expect("close");
     }
-    let tool = WorkflowLocateTraceTool { trace: store };
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: None,
+    };
     let result = tool.call(json!({ "keyword": "登录" }), &context()).await;
     assert!(!result.is_error, "search must succeed: {}", result.text);
     let data = result.data.expect("typed data");
@@ -1780,7 +1882,10 @@ async fn workflow_locate_trace_searches_by_keyword() {
 async fn workflow_locate_trace_reports_empty_search() {
     let dir = tempfile::tempdir().expect("temp dir");
     let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
-    let tool = WorkflowLocateTraceTool { trace: store };
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: None,
+    };
     let result = tool.call(json!({ "keyword": "nope" }), &context()).await;
     assert!(result.is_error, "empty search must be an error");
     assert!(

@@ -335,6 +335,18 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         Ok(summary)
     }
 
+    fn trace_overview_access(&self, workflow_id: &str) -> crate::ports::TraceOverviewAccess {
+        match self.store.get(workflow_id) {
+            Ok(aggregate) => {
+                let aggregate = aggregate.lock().expect("aggregate lock");
+                crate::ports::TraceOverviewAccess::Visible {
+                    expects_trace: aggregate.has_execution_history(),
+                }
+            }
+            Err(_) => crate::ports::TraceOverviewAccess::NotFound,
+        }
+    }
+
     fn active_workflow_id(&self) -> Option<String> {
         self.store.active_workflow_id()
     }

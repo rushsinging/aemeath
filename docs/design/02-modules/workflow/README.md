@@ -55,6 +55,7 @@ Workflow **不**创建、调度、暂停或终止 Run；**不**调用 LLM；**�
 | 2026-10-26 | 目录级说明同步六 Tool、五状态生命周期与 Replanning continuation 口径 | [#2090](https://github.com/rushsinging/aemeath/issues/2090) |
 | 2026-10-29 | 按已落地实现（#2082–#2089）重写：DAG 禁回边自环、六 Tool、五状态、Stopped、continuation、Node Role MVP 不启用 | [#2091](https://github.com/rushsinging/aemeath/issues/2091) |
 | 2026-11-02 | #2160 底层化定稿：真相源新增 §15 与 §4.4 等配套修订，索引同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
+| 2026-12-14 | C3 概览可见性：空图/未知/索引缺失/存储不可用分层（#2242 RR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C2 评测统计：tool_use 分母、加权重问率、按 Run 读取统计、null 不可测原因（#2242 RR2–RR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C1 节点并发：本节点 Running attempt 隔离、workflow 级全局在途检查（#2242 RR1） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | B5 证据收口：修正 tools 入站锚点、重写 S7 报告 R1–R12 证据表（#2233 R11/R12） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |

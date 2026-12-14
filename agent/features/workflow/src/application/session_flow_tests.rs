@@ -986,3 +986,28 @@ async fn node_completion_isolated_from_sibling_running_agent() {
         .await
         .expect("CompleteNode not blocked by unrelated agent");
 }
+
+/// RR6：生产 backend 以“可见 + 是否已有执行历史”区分空图与缺失索引。
+#[tokio::test]
+async fn trace_overview_access_uses_execution_history() {
+    let (backend, store) = backend();
+    let workflow_id = create_minimal(&backend).await;
+    assert_eq!(
+        backend.trace_overview_access(&workflow_id),
+        crate::ports::TraceOverviewAccess::Visible {
+            expects_trace: false
+        }
+    );
+    let binding = WorkflowStateProbe::serving_node(store.as_ref()).expect("serving");
+    store.begin_dispatch(&binding).expect("begin");
+    assert_eq!(
+        backend.trace_overview_access(&workflow_id),
+        crate::ports::TraceOverviewAccess::Visible {
+            expects_trace: true
+        }
+    );
+    assert_eq!(
+        backend.trace_overview_access("wfl_unknown"),
+        crate::ports::TraceOverviewAccess::NotFound
+    );
+}

@@ -319,7 +319,10 @@ pub(crate) fn register_named_scope(
             builtin!(
                 "workflow_locate_trace",
                 Caps::Read | Caps::Workflow,
-                workflow_tool::WorkflowLocateTraceTool { trace }
+                workflow_tool::WorkflowLocateTraceTool {
+                    trace,
+                    backend: Some(backend.clone()),
+                }
             );
         }
         if let Some(content) = workflow_trace_content.clone() {
