@@ -300,35 +300,33 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             None
         };
 
+        self.store.insert(aggregate)?;
+        if let Some(old_snapshot) = old_snapshot {
+            if let Err(error) = self.store.persist_superseding(&old_snapshot, &new_snapshot) {
+                if !self.store.supports_supersede_transaction() {
+                    self.store.remove(&new_id);
+                    if let Some((_, snapshot_before, _, _)) = replaced.as_ref() {
+                        if let Ok(old) = WorkflowAggregate::from_snapshot(snapshot_before.clone()) {
+                            self.store.replace(old);
+                        }
+                    }
+                }
+                return Err(WorkflowToolError::PersistenceFailed {
+                    subject: error.to_string(),
+                });
+            }
+        } else if let Err(error) = self.persist_snapshot(&new_snapshot) {
+            self.store.remove(&new_id);
+            return Err(error);
+        }
         self.record_trace(crate::domain::TraceEvent::SegmentOpened {
             workflow_id: summary.workflow_id.clone(),
-            node_id: aggregate.root_node_id.clone(),
+            node_id: root_id,
             attempt: 1,
             run_id: None,
             at: (self.clock)(),
             project_dir: self.project_dir.clone(),
         });
-        self.store.insert(aggregate)?;
-        if let Some(old_snapshot) = old_snapshot {
-            if let Err(error) = self.persist_snapshot(&old_snapshot) {
-                self.store.remove(&new_id);
-                if let Some((_, snapshot_before, _, _)) = replaced {
-                    if let Ok(old) = WorkflowAggregate::from_snapshot(snapshot_before) {
-                        self.store.replace(old);
-                    }
-                }
-                return Err(error);
-            }
-        }
-        if let Err(error) = self.persist_snapshot(&new_snapshot) {
-            self.store.remove(&new_id);
-            if let Some((_, snapshot_before, _, _)) = replaced {
-                if let Ok(old) = WorkflowAggregate::from_snapshot(snapshot_before) {
-                    self.store.replace(old);
-                }
-            }
-            return Err(error);
-        }
         self.store.reconcile_context();
         if let Some(old_id) = supersedes_workflow_id {
             log::info!(

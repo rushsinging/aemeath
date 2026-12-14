@@ -121,6 +121,27 @@ pub trait WorkflowPersistence: Send + Sync {
         session_id: &str,
     ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError>;
 
+    /// 跨图 supersede 的原子提交；默认顺序保存（非事务实现），文件实现用 intent 日志。
+    fn commit_superseding(
+        &self,
+        session_id: &str,
+        old_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+        new_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+    ) -> Result<(), PersistenceError> {
+        self.save(session_id, old_snapshot)?;
+        self.save(session_id, new_snapshot)
+    }
+
+    /// 是否有持久化事务恢复能力。
+    fn supports_supersede_transaction(&self) -> bool {
+        false
+    }
+
+    /// RR1：启动/读取前完成未决跨图提交或保持可重试状态。
+    fn recover_supersessions(&self, _session_id: &str) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
     /// 读取单个 Workflow 的已提交快照。
     fn load_one(
         &self,

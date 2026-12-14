@@ -10,6 +10,34 @@ use crate::domain::tool_data::CreateWorkflowSpec;
 use crate::domain::{NodeKind, Role};
 use crate::ports::{PersistenceError, WorkflowPersistence, WorkflowToolBackend};
 
+fn minimal_spec() -> CreateWorkflowSpec {
+    CreateWorkflowSpec {
+        name: "n".to_owned(),
+        objective: "o".to_owned(),
+        root_node_id: nid("root"),
+        nodes: vec![
+            crate::domain::NodeDefinition {
+                node_id: nid("root"),
+                kind: NodeKind::Work,
+                role: Some(Role::Planner),
+                description: "r".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: nid("done"),
+                kind: NodeKind::Complete,
+                role: None,
+                description: "d".to_owned(),
+                completion_criteria: None,
+            },
+        ],
+        edges: vec![crate::domain::EdgeDefinition {
+            from_node_id: nid("root"),
+            to_node_id: nid("done"),
+        }],
+    }
+}
+
 fn snapshot(workflow_id: &str) -> WorkflowSnapshotData {
     let spec = CreateWorkflowSpec {
         name: "n".to_owned(),
@@ -444,4 +472,110 @@ fn entity_ahead_of_index_falls_back_to_previous_generation() {
     let loaded = persistence.load_all("session_a").expect("load fallback");
     assert_eq!(loaded[0].revision, 1, "半提交状态不可见");
     assert_eq!(loaded[0].updated_at, revision_one.updated_at);
+}
+
+/// RRR1：跨图 supersede 任一写入失败都留下 intent；冷启动/二次恢复收敛到双图提交，
+/// 且恢复后可继续合法写入。
+#[tokio::test]
+async fn supersede_failure_recovers_both_graphs_idempotently() {
+    for mode in 0..3 {
+        let dir = tempfile::tempdir().expect("dir");
+        let persistence = Arc::new(FileWorkflowPersistence::new(dir.path()));
+        let store = Arc::new(InMemoryWorkflowStore::with_persistence(
+            persistence.clone(),
+            "session_tx",
+        ));
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let backend = crate::application::InMemoryWorkflowBackend::new(
+            store.clone(),
+            Box::new(move || {
+                format!(
+                    "wf_{}",
+                    next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                )
+            }),
+            Box::new(|| "t".to_owned()),
+        );
+        backend.create(minimal_spec()).await.expect("create old");
+        backend
+            .node_update(crate::domain::tool_data::UpdateNodeCommand {
+                workflow_id: "wf_1".to_owned(),
+                node_id: nid("root"),
+                action: crate::domain::tool_data::NodeAction::Fail,
+                conclusion: "tail failed".to_owned(),
+                evidence_refs: Vec::new(),
+                successors: Vec::new(),
+                supersedes: Vec::new(),
+                resolved_revision: None,
+            })
+            .await
+            .expect("fail root");
+        match mode {
+            0 => persistence.fail_entity_write_for_next("wf_1"),
+            1 => persistence.fail_entity_write_for_next("wf_2"),
+            _ => persistence.fail_index_write_after(1),
+        }
+        let error = backend
+            .create_superseding(minimal_spec(), Some("wf_1".to_owned()))
+            .await
+            .expect_err("injected persistence failure");
+        assert!(
+            matches!(
+                error,
+                crate::domain::WorkflowToolError::PersistenceFailed { .. }
+            ),
+            "mode={mode}: {error:?}"
+        );
+        let tx_dir = dir.path().join("transactions");
+        assert!(
+            fs::read_dir(&tx_dir).expect("tx dir").next().is_some(),
+            "mode={mode}: unresolved intent must remain"
+        );
+
+        // 第一次恢复再次失败（仅 mode=1 注入第二次新图写失败），第二次成功。
+        if mode == 1 {
+            persistence.fail_entity_write_for_next("wf_2");
+            assert!(persistence.recover_supersessions("session_tx").is_err());
+            assert!(fs::read_dir(&tx_dir).expect("tx dir").next().is_some());
+        }
+
+        let recovered = Arc::new(InMemoryWorkflowStore::with_persistence(
+            persistence.clone(),
+            "session_tx",
+        ));
+        let old_arc = recovered.get("wf_1").expect("old");
+        let old = old_arc.lock().unwrap();
+        assert_eq!(old.status(), crate::domain::WorkflowStatus::Cancelled);
+        assert_eq!(old.superseded_by(), Some("wf_2"));
+        drop(old);
+        let new_arc = recovered.get("wf_2").expect("new");
+        let new = new_arc.lock().unwrap();
+        assert_eq!(new.status(), crate::domain::WorkflowStatus::Active);
+        assert_eq!(new.supersedes(), Some("wf_1"));
+        drop(new);
+        assert!(
+            fs::read_dir(&tx_dir).expect("tx dir").next().is_none(),
+            "mode={mode}: intent must be removed after recovery"
+        );
+
+        // 恢复后继续合法写入（deactivate 新图），revision 正常推进。
+        let backend2 = crate::application::InMemoryWorkflowBackend::new(
+            recovered.clone(),
+            Box::new(|| "wf_unused".to_owned()),
+            Box::new(|| "t2".to_owned()),
+        );
+        let result = backend2
+            .update(crate::domain::tool_data::UpdateWorkflowCommand {
+                workflow_id: "wf_2".to_owned(),
+                action: crate::domain::tool_data::LifecycleAction::Deactivate,
+                summary: None,
+                evidence_refs: Vec::new(),
+                objective: None,
+                resolved_revision: None,
+                superseded_by: None,
+            })
+            .await
+            .expect("subsequent write after recovery");
+        assert_eq!(result.status, crate::domain::WorkflowStatus::Inactive);
+    }
 }

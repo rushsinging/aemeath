@@ -475,7 +475,7 @@ ContinuationSubgraph
 | 场景 | 原图状态要求 | 动作 | 结果 |
 |---|---|---|---|
 | 图内仍有合法汇入点 | Active(Replanning) | `workflow_replan` | 新 Plan Graph 生效，原模式回 Executing |
-| 无合法汇入点且目标继续 | 旧图仍 Active(Replanning)，含 Failed 节点，且领域实时判定 `legal_rejoin_targets()` 为空 | `workflow_create(supersedes_workflow_id=旧图)` | 同一提交内旧图 Cancelled + superseded_by，新图 Active 并继承当前目标；若仍存在合法 rejoin target → `SupersedeBlockedByRejoin`，必须先 replan |
+| 无合法汇入点且目标继续（提交经 intent 事务） | 旧图仍 Active(Replanning)，含 Failed 节点，且领域实时判定 `legal_rejoin_targets()` 为空 | `workflow_create(supersedes_workflow_id=旧图)` | 同一提交内旧图 Cancelled + superseded_by，新图 Active 并继承当前目标；若仍存在合法 rejoin target → `SupersedeBlockedByRejoin`，必须先 replan |
 | 无合法汇入点且决定放弃 | Active(Replanning) | `workflow_update(fail)` | 原图进入终态 Failed；之后不能再 supersede |
 | 旧图已终态（Completed/Failed/Cancelled） | 非 Active | 传入 `supersedes_workflow_id` | 拒绝，不创建新图 |
 | 重复取代同一旧图 | 已 Cancelled | 再次传入 | 拒绝 |
@@ -1533,9 +1533,10 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|
 | 单个实体快照文件 | temp + rename 原子替换 | fail-closed：继承快照是真相源，写失败返回 typed error 并回滚内存 |
 | 实体 + Session 索引的一次提交 | 单调 `revision`；只接受 `previous + 1`；保留 `entities/{id}.prev.json`；跨进程 workflow 文件锁 | 旧候选/重复 revision → `PersistenceError::Conflict`；索引失败回滚实体；进程在两次 rename 间退出时按索引 revision 回退上一代 |
+| 跨图 supersede 两次写入 | 先原子写 `transactions/{old}__{new}.json` intent（含旧/新候选快照与 session），再写旧图与新图并更新索引；两个文件都落盘后删除 intent | intent 写入前失败 → 原图不变、取代未生效；intent 写入后任一写失败 → 返回 `PersistenceFailed` 且保留 intent；启动/读取前 `recover_supersessions` 幂等重放两图与索引，再开放读写；禁止出现双 Active、无可继续图或孤立新图 |
 | trace journal | append-only、单行 <4KB、跨进程 `flock`、可重建 | fail-open：只记 warn，不阻断 Run；索引损坏可 rebuild |
 
-跨进程并发写**明确不支持**，以文件锁与 revision 冲突表达，不提供分布式事务；不同 Workflow 实体之间的跨文件原子性不在保证范围内。
+跨进程并发写**明确不支持**，以文件锁与 revision 冲突表达；普通多图写不提供分布式事务，但显式 `supersede` 由 intent 日志提供**业务级可恢复提交**：读者在 intent 完成前看不到两图同时切换，崩溃后恢复把同一 intent 幂等完成，而不是依赖两次独立保存的恰好成功。
 
 ### 17.3 节点完成规则表
 
@@ -1623,6 +1624,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | D1 跨图提交恢复：supersede 引入持久化 intent 日志，写失败/崩溃/二次恢复均收敛到旧图 Cancelled + 新图 Active，补故障注入与恢复后写入测试（RRR1） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | C5 文档证据：§5.9 只保留形状与引用，新增原定位预算迁移表（8 节点/20 span/locator 逐项去向），补 21 span 临界测试与报告分层证据（RR8、RR9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C4 跨图准入：supersede 前实时校验旧图不存在合法 rejoin target，有则返回 `SupersedeBlockedByRejoin` 并保持旧图不变（RR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C3 概览可见性：仅 workflow_id 概览区分真实空图、未知/跨项目、已有执行历史但索引缺失与元数据不可用（RR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |

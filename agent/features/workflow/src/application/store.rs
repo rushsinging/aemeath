@@ -137,6 +137,47 @@ impl InMemoryWorkflowStore {
         Ok(())
     }
 
+    /// RR1：一次提交旧图取消 + 新图创建；文件实现用 intent 日志保证可恢复。
+    pub fn persist_superseding(
+        &self,
+        old_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+        new_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
+    ) -> Result<(), crate::ports::PersistenceError> {
+        let Some((session_id, persistence)) = &self.persistence else {
+            return Ok(());
+        };
+        let previous_old = persistence.load_one(session_id, &old_snapshot.workflow_id)?;
+        let expected_old = previous_old
+            .as_ref()
+            .map(|snapshot| snapshot.revision.saturating_add(1))
+            .unwrap_or(1);
+        if old_snapshot.revision != expected_old {
+            return Err(crate::ports::PersistenceError::Conflict(format!(
+                "workflow {} supersede revision {} rejected; expected {}",
+                old_snapshot.workflow_id, old_snapshot.revision, expected_old
+            )));
+        }
+        let previous_new = persistence.load_one(session_id, &new_snapshot.workflow_id)?;
+        if previous_new.is_some() {
+            return Err(crate::ports::PersistenceError::Conflict(format!(
+                "workflow {} already exists for supersede",
+                new_snapshot.workflow_id
+            )));
+        }
+        persistence.commit_superseding(session_id, old_snapshot, new_snapshot)?;
+        if let Ok(mut context) = self.context.lock() {
+            context.set_workflow_revision(&old_snapshot.workflow_id, old_snapshot.revision);
+            context.set_workflow_revision(&new_snapshot.workflow_id, new_snapshot.revision);
+        }
+        Ok(())
+    }
+
+    pub fn supports_supersede_transaction(&self) -> bool {
+        self.persistence
+            .as_ref()
+            .is_some_and(|(_, persistence)| persistence.supports_supersede_transaction())
+    }
+
     fn rollback_to_persisted(
         &self,
         session_id: &str,
