@@ -109,6 +109,7 @@ pub(crate) fn tui_msg_name(msg: &TuiMsg) -> &'static str {
         TuiMsg::Paste(_) => "Paste",
         TuiMsg::Resize { .. } => "Resize",
         TuiMsg::SpinnerTick => "SpinnerTick",
+        TuiMsg::MermaidFinished(_) => "MermaidFinished",
         TuiMsg::Ui(_) => "Ui",
         TuiMsg::RuntimeBatch(_) => "RuntimeBatch",
     }
@@ -149,6 +150,7 @@ impl App {
         self.spawn_update_check(ui_tx.clone());
 
         let mut event_stream = EventStream::new();
+        let mut diagram_worker = tokio::task::JoinSet::new();
         let mut spinner_ticker = tokio::time::interval(std::time::Duration::from_millis(90));
         spinner_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 独立 resize 轮询（500ms）：覆盖 Ghostty cmux / tmux 不发 SIGWINCH 的场景。
@@ -222,9 +224,19 @@ impl App {
                 agent_client: self.agent_client.clone(),
             };
 
+            // 布局只占用一个 blocking worker，绘制和按键处理均不等待图表。
+            if diagram_worker.is_empty() {
+                if let Some(job) = self.output_document_renderer.next_mermaid_job() {
+                    diagram_worker.spawn_blocking(move || job.render());
+                }
+            }
+
             // --- TEA event collection: produce a TuiMsg ---
             let msg: Option<TuiMsg> = tokio::select! {
                 biased;
+                Some(result) = diagram_worker.join_next(), if !diagram_worker.is_empty() => {
+                    Some(TuiMsg::MermaidFinished(result.ok().flatten()))
+                }
                 ev = runtime_rx.recv() => {
                     ev.map(|first| TuiMsg::RuntimeBatch(collect_runtime_batch(first, &mut runtime_rx)))
                 }

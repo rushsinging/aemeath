@@ -7,6 +7,11 @@ pub(crate) struct MarkdownBlock<'a> {
     pub lines: Vec<&'a str>,
     pub source_gap_before: bool,
     pub fence_language: Option<String>,
+    pub fence_closed: bool,
+}
+
+pub(super) fn is_mermaid(language: Option<&str>) -> bool {
+    language.is_some_and(|name| name.eq_ignore_ascii_case("mermaid"))
 }
 
 pub(crate) fn parse_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
@@ -23,13 +28,21 @@ pub(crate) fn parse_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
         }
 
         let start = index;
+        let mut fence_closed = false;
         let (kind, end, fence_language) = if is_fence_marker(source[index].trim_start()) {
-            let language = fence_language(source[index].trim_start());
+            let opening = source[index].trim_start();
+            let language = fence_language(opening);
+            let mermaid = is_mermaid(language.as_deref());
+            let ticks = opening.len() - opening.trim_start_matches('`').len();
             index += 1;
             while index < source.len() {
-                let closing = is_fence_marker(source[index].trim_start());
+                let line = source[index].trim();
                 index += 1;
-                if closing {
+                // 流式图表必须等到足够长的纯反引号行，避免吞掉仍在输入的源码。
+                if is_fence_marker(line)
+                    && (!mermaid || (line.len() >= ticks && line.trim_matches('`').is_empty()))
+                {
+                    fence_closed = true;
                     break;
                 }
             }
@@ -59,6 +72,7 @@ pub(crate) fn parse_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
             lines: source[start..end].to_vec(), // allow unsafe_text_op: Vec slice
             source_gap_before: !blocks.is_empty() && pending_gap,
             fence_language,
+            fence_closed,
         });
         pending_gap = false;
     }

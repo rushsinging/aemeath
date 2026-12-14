@@ -105,6 +105,14 @@ impl App {
         let completion_visible = self.model.input.completion.visible;
 
         match (key.modifiers, key.code) {
+            (KeyModifiers::CONTROL, KeyCode::Char('o'))
+                if self.model.conversation.ask_user_snapshot().is_none() =>
+            {
+                self.output_document_renderer.toggle_mermaid_source();
+                self.view_state.output.clear_selection();
+                self.mark_output_dirty();
+                return UpdateResult::one(Effect::RequestRender);
+            }
             (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
                 match ctrlc_action(
                     self.model.input.document.is_empty(),

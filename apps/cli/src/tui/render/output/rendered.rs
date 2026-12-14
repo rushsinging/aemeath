@@ -13,7 +13,7 @@ use crate::tui::view_model::display_text::normalize_display_control_chars;
 
 /// 渲染管线的渲染上下文。
 ///
-/// 当前主题是编译期 `render::theme` 常量，无运行时 Theme，故只持宽度。
+/// 携带文本列宽、Markdown 间距和可选的文档图表布局缓存。
 /// TODO(theme): 引入运行时主题后加 `theme` 字段并把 theme_version 纳入 CacheKey。
 ///
 /// 渲染上下文（按 block 传递）。
@@ -25,17 +25,19 @@ use crate::tui::view_model::display_text::normalize_display_control_chars;
 ///
 /// `gutter_cols` 仅做尾部空白填充，已在 `apply_gutter_with_frame` 阶段处理，
 /// 不影响 wrap 宽度。
-#[derive(Clone, Copy, Debug)]
-pub struct RenderCtx {
+#[derive(Clone, Copy)]
+pub struct RenderCtx<'a> {
     pub text_width: u16,
     pub markdown_spacing: crate::tui::render::output::spacing::MarkdownSpacingPolicy,
+    pub(super) diagrams: Option<&'a std::cell::RefCell<super::mermaid::MermaidLayouts>>,
 }
 
-impl RenderCtx {
+impl RenderCtx<'_> {
     #[cfg(test)]
     pub const fn for_width(text_width: u16) -> Self {
         Self {
             text_width,
+            diagrams: None,
             markdown_spacing: crate::tui::render::output::spacing::MarkdownSpacingPolicy::normal(),
         }
     }
@@ -102,6 +104,8 @@ pub struct RenderedLine {
     pub animation: Option<LineAnimation>,
     /// 表格数据行归属；非表格数据行（含分隔行）为 None。
     pub table_row: Option<TableRowRef>,
+    /// 当前行是上一源码行的软折行，跨行复制时无须插入换行符。
+    pub source_continuation: bool,
 }
 
 /// 把 spans 中的控制字符归一化（issue #1670）；含控制字符的 span 被替换为归一化副本，
@@ -137,6 +141,7 @@ impl RenderedLine {
             links: Vec::new(),
             animation: None,
             table_row: None,
+            source_continuation: false,
         }
     }
 
@@ -158,6 +163,7 @@ impl RenderedLine {
             links: Vec::new(),
             animation: None,
             table_row: None,
+            source_continuation: false,
         }
     }
 
@@ -174,6 +180,7 @@ impl RenderedLine {
             links: Vec::new(),
             animation: None,
             table_row: None,
+            source_continuation: false,
         }
     }
 
@@ -194,6 +201,7 @@ impl RenderedLine {
             links,
             animation: None,
             table_row: None,
+            source_continuation: false,
         }
     }
 

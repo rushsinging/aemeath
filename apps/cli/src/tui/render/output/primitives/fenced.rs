@@ -1,14 +1,16 @@
 //! fenced markdown block orchestration.
 
 use crate::tui::render::output::primitives::{
-    blocks::{parse_blocks, MarkdownBlock},
+    blocks::{is_mermaid, parse_blocks, MarkdownBlock},
     markdown::markdown,
     table::table,
     unified_diff::render_unified_diff,
     wrap::wrap_spans_to_rendered_lines,
 };
-use crate::tui::render::output::rendered::RenderedLine;
-use crate::tui::render::output::spacing::{MarkdownElement, MarkdownSpacingPolicy};
+use crate::tui::render::output::rendered::{RenderCtx, RenderedLine};
+use crate::tui::render::output::spacing::MarkdownElement;
+#[cfg(test)]
+use crate::tui::render::output::spacing::MarkdownSpacingPolicy;
 use crate::tui::render::{syntax, theme};
 use ratatui::style::Style;
 use ratatui::text::Span;
@@ -16,14 +18,18 @@ use ratatui::text::Span;
 pub fn render_fenced_markdown(
     text: &str,
     base_style: Style,
-    width: u16,
-    policy: &MarkdownSpacingPolicy,
+    block_id: &str,
+    ctx: &RenderCtx,
 ) -> Vec<RenderedLine> {
+    let policy = &ctx.markdown_spacing;
     let blocks = parse_blocks(text);
     let mut output = Vec::new();
 
     // 同一消息可含多个表格：序号只在本块内递增，供选区按表格实例分组。
     let mut table_index = 0usize;
+    // 每块最多提交一队图表。避免一条长消息的图表互相逐出，完成后又无限排队。
+    let mut diagram_slots = crate::tui::render::output::constants::MERMAID_QUEUE_CAPACITY;
+    let mut ctx = *ctx;
     for (index, block) in blocks.iter().enumerate() {
         let gap = if index == 0 {
             policy.leading_gap(block.kind)
@@ -31,7 +37,13 @@ pub fn render_fenced_markdown(
             policy.boundary_gap(blocks[index - 1].kind, block.kind, block.source_gap_before)
         };
         output.extend(std::iter::repeat_with(RenderedLine::default).take(gap as usize));
-        output.extend(render_block(block, base_style, width, table_index));
+        output.extend(render_block(block, base_style, block_id, &ctx, table_index));
+        if is_mermaid(block.fence_language.as_deref()) && diagram_slots > 0 {
+            diagram_slots -= 1;
+            if diagram_slots == 0 {
+                ctx.diagrams = None;
+            }
+        }
         if matches!(block.kind, MarkdownElement::Table) {
             table_index += 1;
         }
@@ -49,16 +61,18 @@ pub fn render_fenced_markdown(
 fn render_block(
     block: &MarkdownBlock<'_>,
     base_style: Style,
-    width: u16,
+    block_id: &str,
+    ctx: &RenderCtx,
     table_index: usize,
 ) -> Vec<RenderedLine> {
+    let width = ctx.text_width;
     match block.kind {
         MarkdownElement::Table
             if width >= crate::tui::render::output::constants::NARROW_DISABLE_TABLE_THRESHOLD =>
         {
             table(&block.lines, base_style, width, table_index)
         }
-        MarkdownElement::CodeBlock => render_code_block(block, base_style, width),
+        MarkdownElement::CodeBlock => render_code_block(block, base_style, block_id, ctx),
         _ => markdown(&block.lines.join("\n"), base_style, width),
     }
 }
@@ -66,18 +80,43 @@ fn render_block(
 fn render_code_block(
     block: &MarkdownBlock<'_>,
     base_style: Style,
-    width: u16,
+    block_id: &str,
+    ctx: &RenderCtx,
 ) -> Vec<RenderedLine> {
+    let width = ctx.text_width;
     let language = block.fence_language.as_deref();
     let hide_markers = language == Some("text");
-    let has_closing = block.lines.len() > 1
-        && block
-            .lines
-            .last()
-            .is_some_and(|line| line.trim_start().starts_with("```"));
+    let has_closing = block.fence_closed;
     let content_end = block.lines.len().saturating_sub(usize::from(has_closing));
     let content = &block.lines[1.min(block.lines.len())..content_end];
     let mut output = Vec::new();
+    let mermaid = is_mermaid(language);
+    if has_closing && mermaid {
+        if let Some(diagram) = ctx
+            .diagrams
+            .and_then(|layouts| layouts.borrow_mut().lookup(block_id, content, width))
+        {
+            if let Some(hint) = ["Mermaid · Ctrl+O 源码", "Ctrl+O"]
+                .into_iter()
+                .find(|text| {
+                    crate::tui::render::display::safe_text::str_display_width(text)
+                        <= usize::from(width)
+                })
+            {
+                output.push(RenderedLine::new(vec![Span::styled(
+                    hint,
+                    Style::default().fg(theme::TEXT_DIM),
+                )]));
+            }
+            // 图中空格和连线共同决定坐标，不再逐行解析 Markdown 或自动折行。
+            output.extend(
+                diagram
+                    .lines()
+                    .map(|line| RenderedLine::new(vec![Span::styled(line.to_owned(), base_style)])),
+            );
+            return output;
+        }
+    }
 
     if !hide_markers {
         if let Some(opening) = block.lines.first() {
@@ -95,20 +134,20 @@ fn render_code_block(
             output.extend(render_unified_diff(line, None, width));
         } else {
             let syntax_ref = language.and_then(syntax::language_by_fence_info);
-            if let Some(parts) = syntax::highlight_line(line, syntax_ref.as_ref()) {
-                output.extend(wrap_spans_to_rendered_lines(
-                    crate::tui::render::output::primitives::spanparts_to_spans(&parts),
-                    width as usize,
-                ));
-            } else {
-                output.extend(wrap_spans_to_rendered_lines(
-                    vec![Span::styled(
-                        (*line).to_string(),
-                        Style::default().fg(theme::CODE),
-                    )],
-                    width as usize,
-                ));
+            let spans = match syntax::highlight_line(line, syntax_ref.as_ref()) {
+                Some(parts) => crate::tui::render::output::primitives::spanparts_to_spans(&parts),
+                None => vec![Span::styled(
+                    (*line).to_string(),
+                    Style::default().fg(theme::CODE),
+                )],
+            };
+            let mut wrapped = wrap_spans_to_rendered_lines(spans, usize::from(width));
+            if mermaid {
+                for continuation in wrapped.iter_mut().skip(1) {
+                    continuation.source_continuation = true;
+                }
             }
+            output.extend(wrapped);
         }
     }
 

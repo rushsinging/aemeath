@@ -9,6 +9,7 @@ pub enum TuiMsg {
     Paste(String),
     Resize { width: u16, height: u16 },
     SpinnerTick,
+    MermaidFinished(Option<String>),
     Ui(UiEvent),
     RuntimeBatch(Vec<TuiRuntimeEvent>),
 }

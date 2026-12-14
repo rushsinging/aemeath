@@ -59,6 +59,21 @@ impl Default for OutputDocumentRenderer {
 }
 
 impl OutputDocumentRenderer {
+    pub(crate) fn toggle_mermaid_source(&mut self) {
+        self.cache.toggle_mermaid_source();
+        self.gutted.retain(|_, _| false);
+    }
+
+    pub(crate) fn next_mermaid_job(&self) -> Option<super::mermaid::MermaidJob> {
+        self.cache.diagrams.borrow().next_job()
+    }
+
+    pub(crate) fn finish_mermaid(&mut self, diagram: Option<String>) {
+        let blocks = self.cache.diagrams.get_mut().finish(diagram);
+        self.cache.invalidate(&blocks);
+        self.gutted.retain(|id, _| !blocks.contains(id));
+    }
+
     fn with_render_cache_capacity(capacity: usize) -> Self {
         Self {
             cache: BlockCache::with_capacity(capacity),

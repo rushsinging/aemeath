@@ -164,27 +164,21 @@ pub fn apply_gutter_with_frame(
             // 字符数 == 显示列数 == gutter_width(depth)；宽字符 marker（💭）字符数更少，但其
             // 显示宽仍占满 marker 槽，续行等宽对齐与内容起列不受影响。
             let gutter_cols = gutter_text.chars().count();
-            let mut spans = vec![Span::styled(gutter_text, Style::default().fg(color))];
-            spans.extend(line.spans);
-            let mut gutted = RenderedLine::with_plain(spans, line.plain);
-            gutted.style = line.style;
+            // 只给原行加显示前缀，保留表格归属、源码软折行和选区坐标。
+            let mut gutted = line;
+            gutted
+                .spans
+                .insert(0, Span::styled(gutter_text, Style::default().fg(color)));
             gutted.gutter_cols = gutter_cols;
-            gutted.fill_style = line.fill_style;
-            gutted.links = line.links;
-            gutted.animation = if i == 0
+            if i == 0
                 && matches!(
                     kind,
                     OutputBlockKind::ToolCall(tool)
                         if tool.semantic_status == ToolSemanticStatus::Running
-                ) {
-                Some(LineAnimation::RunningToolMarker)
-            } else {
-                line.animation
-            };
-            // gutter 是纯显示层包装，必须原样保留行的语义元数据（表格单元格归属），
-            // 否则真实渲染链（document_renderer → apply_gutter）会丢失 table_row，
-            // 表现为表格内无法按单元格吸附。
-            gutted.table_row = line.table_row.clone();
+                )
+            {
+                gutted.animation = Some(LineAnimation::RunningToolMarker);
+            }
             gutted
         })
         .collect()

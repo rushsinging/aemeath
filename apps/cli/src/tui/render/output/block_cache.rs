@@ -20,6 +20,8 @@ struct CachedBlock {
 
 pub struct BlockCache {
     map: BoundedLruMap<String, CachedBlock>,
+    pub(super) diagrams: std::cell::RefCell<super::mermaid::MermaidLayouts>,
+    show_mermaid_source: bool,
 }
 
 impl Default for BlockCache {
@@ -32,7 +34,18 @@ impl BlockCache {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             map: BoundedLruMap::with_capacity(capacity),
+            diagrams: Default::default(),
+            show_mermaid_source: false,
         }
+    }
+
+    pub(super) fn toggle_mermaid_source(&mut self) {
+        self.show_mermaid_source = !self.show_mermaid_source;
+        self.map.retain(|_, _| false);
+    }
+
+    pub(super) fn invalidate(&mut self, blocks: &std::collections::HashSet<String>) {
+        self.map.retain(|id, _| !blocks.contains(id));
     }
 
     /// 命中(key 一致)直接返回缓存 clone；否则调用 `render` 重渲染并缓存。
@@ -68,6 +81,7 @@ impl BlockCache {
         #[cfg(test)]
         crate::tui::render::performance::record_block_cache_miss();
         let ctx = RenderCtx {
+            diagrams: (!self.show_mermaid_source).then_some(&self.diagrams),
             text_width: key.text_width,
             markdown_spacing: key.markdown_spacing,
         };

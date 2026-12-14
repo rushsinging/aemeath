@@ -260,6 +260,11 @@ impl App {
                 self.handle_resize(width, height);
                 UpdateResult::none()
             }
+            TuiMsg::MermaidFinished(diagram) => {
+                self.output_document_renderer.finish_mermaid(diagram);
+                self.mark_output_dirty();
+                UpdateResult::one(Effect::RequestRender)
+            }
             TuiMsg::SpinnerTick => {
                 // 动画帧真相归 view_state；spinner 是否可见由 Model 决定，
                 // 镜像写回统一在每帧渲染前的 refresh_live_status_from_model。
