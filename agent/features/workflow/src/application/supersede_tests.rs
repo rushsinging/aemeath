@@ -255,3 +255,53 @@ async fn new_graph_can_reference_old_graph_evidence_locator() {
     let old = store.get("wf_1").unwrap();
     assert_eq!(old.lock().unwrap().status(), WorkflowStatus::Cancelled);
 }
+
+/// R5：跨图取代只接受仍 Active(Replanning) 的旧图；原图 fail 与 supersede 是互斥路径。
+#[tokio::test]
+async fn supersede_rejects_terminal_and_duplicate_old_graphs() {
+    let (_store1, backend1) = backend();
+    backend1.create(spec("old", "o")).await.expect("create");
+    fail_root(&backend1, "wf_1").await;
+    // 在原图上显式 fail 后进入终态，不能再 supersede。
+    backend1
+        .update(crate::domain::tool_data::UpdateWorkflowCommand {
+            workflow_id: "wf_1".to_owned(),
+            action: crate::domain::tool_data::LifecycleAction::Fail,
+            summary: Some("abandoned".to_owned()),
+            evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
+        })
+        .await
+        .expect("fail old");
+    let error = backend1
+        .create_superseding(spec("new", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect_err("terminal old graph cannot be superseded");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+
+    // 正常 supersede 成功后，同一旧图再次取代被拒绝（旧图已 Cancelled）。
+    let (store2, backend2) = backend();
+    backend2.create(spec("old", "o")).await.expect("create2");
+    fail_root(&backend2, "wf_1").await;
+    backend2
+        .create_superseding(spec("new", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect("first supersede");
+    let error = backend2
+        .create_superseding(spec("dup", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect_err("duplicate supersede must fail");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+    assert_eq!(
+        store2.get("wf_1").unwrap().lock().unwrap().status(),
+        WorkflowStatus::Cancelled
+    );
+}

@@ -574,6 +574,43 @@ fn node_update_schema_only_requires_action() {
     }
 }
 
+/// R6：身份省略只在可唯一推断时生效；显式 ID 优先，历史图必须显式 ID。
+#[tokio::test]
+async fn workflow_identity_inference_and_ambiguity_errors() {
+    let no_active: Arc<dyn WorkflowToolBackend> = Arc::new(MockBackend::default());
+    let error = super::resolve_workflow_id(&no_active, "").expect_err("no active");
+    assert!(error.contains("Active Workflow"), "{error}");
+    assert_eq!(
+        super::resolve_workflow_id(&no_active, "wf_old").expect("explicit historical id"),
+        "wf_old"
+    );
+
+    let active_without_node: Arc<dyn WorkflowToolBackend> = Arc::new(MockBackend {
+        active_workflow_id: Some("wf_active".to_owned()),
+        serving_node_id: None,
+        ..Default::default()
+    });
+    assert_eq!(
+        super::resolve_workflow_id(&active_without_node, "").expect("auto active"),
+        "wf_active"
+    );
+    let error = super::resolve_node_id(&active_without_node, "wf_active", "")
+        .expect_err("no unique serving node");
+    assert!(error.contains("node_id 省略时"), "{error}");
+
+    // 历史图：即使当前没有 Active，显式 workflow_id 仍可查询。
+    let tool = WorkflowQueryTool {
+        backend: no_active.clone(),
+    };
+    let result = tool
+        .call(json!({ "workflow_id": "wf_historical" }), &context())
+        .await;
+    assert!(
+        !result.is_error,
+        "explicit historical id must work: {}",
+        result.text
+    );
+}
 /// S6：其余工具 schema 也不再把 workflow_id 强制给模型抄写。
 #[test]
 fn workflow_identity_is_optional_in_generated_schemas() {

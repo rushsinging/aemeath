@@ -469,8 +469,21 @@ ContinuationSubgraph
 - 禁止创建、替换或修改 CompleteNode，也禁止 continuation 直接连接 CompleteNode；
 - `pending_rewrites` 可修改、删除尚未生效的 Pending Node 与未发生 Edge；作用于非 Pending
   节点即返回 `NodeHistoryFrozen`；
-- 若不存在合法 rejoin target，返回 `WorkflowCannotContinue`；LLM 应显式
-  `workflow_update(fail)`，不得通过新建普通「收口节点」再直连 CompleteNode 绕过；
+- 若不存在合法 rejoin target，返回 `WorkflowCannotContinue`；不得通过新建普通「收口节点」
+  再直连 CompleteNode 绕过。此时两条业务路径**互斥**，不能写成必然成功的连续步骤：
+
+| 场景 | 原图状态要求 | 动作 | 结果 |
+|---|---|---|---|
+| 图内仍有合法汇入点 | Active(Replanning) | `workflow_replan` | 新 Plan Graph 生效，原模式回 Executing |
+| 无合法汇入点且目标继续 | 旧图仍 Active(Replanning)，且含 Failed 节点 | `workflow_create(supersedes_workflow_id=旧图)` | 同一提交内旧图 Cancelled + superseded_by，新图 Active 并继承当前目标 |
+| 无合法汇入点且决定放弃 | Active(Replanning) | `workflow_update(fail)` | 原图进入终态 Failed；之后不能再 supersede |
+| 旧图已终态（Completed/Failed/Cancelled） | 非 Active | 传入 `supersedes_workflow_id` | 拒绝，不创建新图 |
+| 重复取代同一旧图 | 已 Cancelled | 再次传入 | 拒绝 |
+| 越权修改冻结历史/CompleteNode | 任意 | replan 改写冻结节点 | `NodeHistoryFrozen` / Kernel 拒绝 |
+
+跨图取代只解除“旧图无法继续”的死路，不修改旧图目标、不复制旧图结论，也不放宽 CompleteNode
+唯一性与图不变量；节点级 `supersedes`（替代同图已完成节点结论）与跨图 `supersedes_workflow_id`
+是两套独立字段，不可互相替代。
 - Runtime 执行可以跨多个 Node 或服务整个 Workflow；Replan 不要求逐项给 Stopped Node 或旧
   执行指定处置，也不等待它们 settled；
 - 旧执行晚到的结果、错误与副作用信息保留为 facts，可供后续 LLM 引用，但不得自动推进旧
@@ -621,15 +634,17 @@ Tool Call 不等于状态已修改：只有 Runtime 通用链路和 Workflow App
 ### 5.1 `workflow_create`
 
 一次提交完整 Graph；成功即 `Active(Executing)`；失败不留下半成品；已有 Active 时返回
-`ActiveWorkflowAlreadyExists`；不承担后续 Replan。
+`ActiveWorkflowAlreadyExists`（显式 `supersedes_workflow_id` 的原子取代例外，见 §3.6）；
+不承担后续 Replan。
 
 ```text
 Input
 ├─ name: string                       必填，简短名称
 ├─ objective: string                  必填，完成目标
 ├─ root_index: int                    必填，root 在 nodes 中的下标
-├─ nodes: [NodeInput]                 必填，≥1；LLM 不填 node id
-└─ edges: [{ from_index, to_index }]  必填；下标引用 nodes；单 Node Graph 允许空数组
+├─ nodes: [NodeInput]                 必填，≥1；LLM 不填节点 id
+├─ edges: [{ from_index, to_index }]  必填；下标引用 nodes；单 Node Graph 允许空数组
+└─ supersedes_workflow_id?: string    可选；仅用于原子取代旧图（状态前提见 §3.6）
 
 node id 由系统自动生成（`wnd_<下标+1>`，图内唯一）；create 结果返回真实
 id，后续 node_update / rejoin 引用真实 id。replan 新节点同理用 `wrn_<序号>`。
@@ -911,6 +926,23 @@ TraceUnavailable
 
 反向链（用户输入 → 节点）**不暴露为 Tool**：LLM 拿不到 `step_id`，无法可靠构造。它由
 Runtime 写入 trace 并可在 Reminder 中提示归属，供 TUI 与诊断使用（§15.9）。
+
+### 5.10 身份字段与推断契约（R6）
+
+参数可省略只在系统能唯一确定身份时成立；显式值始终优先。无法唯一确定时返回可操作错误，
+不得猜测。
+
+| 工具 | 字段 | schema 必填 | 业务必需 | 省略时推断 |
+|---|---|---|---|---|
+| `workflow_query` / `workflow_update` / `workflow_replan` | `workflow_id` | 否 | 是 | 当前 Session 唯一 Active Workflow；历史/Inactive 图必须显式传 id |
+| `workflow_update_node` | `workflow_id` | 否 | 是 | 同上 |
+| `workflow_update_node` | `node_id` | 否 | 是 | 该图当前唯一 Active work 服务节点；多 Active 时必须先 `serve` 或显式传 id |
+| `workflow_create` | name/objective/root_index/nodes/edges | 是（按输入） | 是 | 不推断；`supersedes_workflow_id` 可选 |
+| `workflow_locate_trace` | `workflow_id`/`node_id`/`keyword` | 否 | 按模式 | keyword 优先；仅 workflow_id 走概览；node 定位需双 ID；全空报错 |
+| `workflow_fetch_trace` | `locator` | 是 | 是 | 不推断；cursor 必须与显式 locator 匹配 |
+
+歧义错误文案必须包含失败字段与修复动作（如“要求当前 Session 恰有一个 Active Workflow”“多
+Active 时先 serve”），不得静默回退到任意候选。
 
 ## 6. Runtime 与 Workflow 的交互边界
 
@@ -1553,6 +1585,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 | 提交、冲突与恢复 | §17.2 | §2.4 说明落盘布局，§9 说明动机，§12 只引用 |
 | 节点完成及例外 | §17.3 | §3 保留图不变量，§5.5 保留输入输出形状 |
 | 轨迹模式、预算、错误 | §17.4 | §5.8/§5.9 保留输入输出与判据，§15.9 说明索引背景 |
+| Replan 与跨图接续 | §3.6 | §5.1 保留 create 输入形状，§17.3 只列完成矩阵 |
 | 上下文成本和统计判定 | §17.5 | §4.4 解释机制，§15.7 只列分期引用 |
 
 同一规则只在本章或对应单一章节规范定义；其他章节引用编号，不再复述参数表、状态表或阈值。
@@ -1562,6 +1595,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | B3 身份和恢复：补 §3.6 跨图接续/原图终态互斥状态表，§5.1 补 supersedes 输入，新增 §5.10 逐工具身份推断契约（R5、R6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B2 轨迹与节点：实现仅 workflow_id 概览、统一续读游标与 R7 完成矩阵回归；§17.3/§17.4 与工具描述同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B1 规范归位：删除 §5/§12 否定内部 revision 的过时断言，§9 收敛为动机引用，新增 §17.6 规范归属表（R1、R9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | S7 真相源收敛：新增 §17 唯一规范定义（写入口/trace 边界、持久化分层、节点完成规则表、轨迹检索、指标判定）；§1.1、§2.2、§2.4、§5.5、§5.9、§9、§15.7、§15.9 改为引用；修正并发口径为 S2 revision + prev + 跨进程锁；修正轨迹 `page` 为消息下标与 `next_page` 语义；指标补齐对照条件、统计口径与成功判定 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2222](https://github.com/rushsinging/aemeath/issues/2222) |
