@@ -78,6 +78,7 @@ fn unfinished_tool_session_with_outcome(
                     .into(),
                     receipts: Vec::new(),
                     api_input_tokens: None,
+                    trace_tools_available: None,
                     fingerprint: "fp".to_string(),
                     committed_revision: 1,
                 }),

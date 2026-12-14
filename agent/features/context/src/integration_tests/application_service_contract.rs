@@ -99,6 +99,7 @@ fn structured_fake_session() -> FakeSession {
                     }]),
                     receipts: vec![],
                     api_input_tokens: None,
+                    trace_tools_available: None,
                     committed_revision: 2,
                 }),
                 tool_receipts: vec![ToolCallReceiptData {
@@ -766,6 +767,7 @@ async fn append_delegates_finalized_step_to_session_backing() {
         messages: vec![Message::user("partial")],
         receipts: vec![],
         api_input_tokens: None,
+        trace_tools_available: None,
     };
     let receipt = service().append_and_persist(&append).await.unwrap();
     assert_eq!(receipt.committed_revision, SessionRevision::new(3));
@@ -975,6 +977,7 @@ async fn build_window_retires_completed_steps_listed_in_summaries() {
             }]),
             receipts: Vec::new(),
             api_input_tokens: None,
+            trace_tools_available: None,
             committed_revision: 2,
         }),
         tool_receipts: Vec::new(),

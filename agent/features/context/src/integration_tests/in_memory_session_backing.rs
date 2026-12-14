@@ -23,6 +23,7 @@ fn append() -> ContextAppendData {
         messages: vec![Message::user("fact")],
         receipts: vec![],
         api_input_tokens: None,
+        trace_tools_available: None,
     }
 }
 
@@ -117,6 +118,7 @@ async fn commit_tool_step(
             messages: vec![tool_message(call_id, tool_name, path, text)],
             receipts: vec![],
             api_input_tokens: None,
+            trace_tools_available: None,
         })
         .await
         .unwrap();

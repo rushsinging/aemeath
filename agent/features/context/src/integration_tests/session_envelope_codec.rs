@@ -250,6 +250,7 @@ fn finalized_outcome_round_trips_receipts_without_repeating_accepted_input() {
                     unfinished_call_ids: Vec::new(),
                 }],
                 api_input_tokens: Some(42),
+                trace_tools_available: None,
                 committed_revision: 2,
             }),
             tool_receipts: Vec::new(),

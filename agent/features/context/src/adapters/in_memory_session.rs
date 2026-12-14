@@ -302,6 +302,7 @@ impl SessionRepository for InMemorySessionRepository {
             messages: append.messages.clone().into(),
             receipts: append.receipts.clone(),
             api_input_tokens: append.api_input_tokens,
+            trace_tools_available: append.trace_tools_available,
             committed_revision: committed_revision.get(),
             fingerprint: fingerprint.as_str().to_string(),
         };

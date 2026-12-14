@@ -1588,12 +1588,12 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|---|
 | 压缩后重问率 | 命中相似请求数 / 合格候选数（比例） | 仅 compact 后最近 5 个实质 user turn（≥8 字符，剔除系统注入），与 compact 前任一 ≥8 字符 user 消息按 CJK/字符 bigram Jaccard ≥0.8 匹配；数据源 session messages | 无 compact、候选数为 0、无早期实质请求 → `null` |
 | 重复读取率 | 分三值：全程重复率 = 所有非首次读取 / 全部读取；压缩后历史重读率 = tail 中命中 early 路径集合的读取 / tail 全部读取；每路径平均额外次数 = Σ(max(count-1,0)) / 去重路径数 | tail 读取路径按去重后的 `file_path/path/glob` 计数；路径、区间、内容变更均以 tool_use 参数为准；跨 Run 不合并（同一 Run 内计算） | 无 compact、tail 无读取、去重路径数为 0 → `null` |
-| 摘要回查率 | tail 窗口 `workflow_*_trace` 调用数 / 同一窗口全部 `tool_use` 数（不是 `tool_result`；结果缺失不能超过 100%）；或发生回查的 compact 节点数 / compact 节点数（节点口径） | 两种单位不得混用；当前 `eval feedback` 可算调用口径，节点口径需 workflow trace 关联键 `(workflow_id,node_id,attempt)` | tail 无 tool_use、Trace 工具明确不可用或能力未知、节点未 compact → `null` 并给原因；只有能力已知可用且无命中才是 0% |
+| 摘要回查率 | tail 窗口 `workflow_*_trace` 调用数 / 同一窗口全部 `tool_use` 数（不是 `tool_result`；结果缺失不能超过 100%）；或发生回查的 compact 节点数 / compact 节点数（节点口径） | 两种单位不得混用；当前 `eval feedback` 可算调用口径，节点口径需 workflow trace 关联键 `(workflow_id,node_id,attempt)` | tail 无 tool_use、Trace 工具明确不可用或能力未知、节点未 compact → `null` 并给原因；只有能力已知可用且无命中才是 0%。能力证据来自每 RunStep outcome 的 `trace_tools_available` 最小标记（由 Runtime 从该 step 冻结的 `tool_schemas` 计算，缺席旧会话保持 unknown）；跨 Session 汇总只纳入可测会话，报告 `valid/excluded sessions` 与覆盖率 |
 | 总 Token | Main Run + 该 Run 全部 sub run 的 input + output token 之和（token） | provider usage 审计按 run_id 前缀聚合；不遗漏 sub；分 early/tail 时段 | 无 usage 记录 → `null` |
 | 缓存命中率 | `cache_read_tokens / input_tokens`，必须分“正常追加段”与“摘要前缀重建段” | usage 审计；重建点为 compact 后首个 step，其余为 append 段 | 无 cache 字段 → `null` |
 | 延迟 | 每 step `duration_ms` 的均值与 p50/p95，分 early/tail（毫秒） | step 元数据 | 无 duration → `null` |
 
-**聚合方式**：session 内先按上式求比例；跨 session 用加权总比（分子和 / 分母和），不能只对每 session 比例求平均。失败样本单列，不混入成功均值。缺失值用 `null`，不以 0 代替。
+**聚合方式**：session 内先按上式求比例；跨 session 用**有效集合**的加权总比（仅 `requery_rate.is_some()` / `summary_trace_rate.is_some()` 的会话纳入分子分母，排除数与原因单列），不能只对每 session 比例求平均，也不能让 `null` 会话的候选数进入分母。失败样本单列，不混入成功均值。缺失值用 `null`，不以 0 代替。
 
 **成功判定**（同一题集、同一模型、≥3 次采样）：
 - 复杂编码质量不得低于既有验收样例；任何任务级质量回退先判失败，不被总体均值掩盖；
@@ -1624,6 +1624,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | D2 评测样本偏差：加权汇总只纳入有效会话；RunStep outcome 记录最小 `trace_tools_available` 能力标记并由真实 loader/CLI 贯通，报告有效/排除会话覆盖（RRR2、RRR3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D1 跨图提交恢复：supersede 引入持久化 intent 日志，写失败/崩溃/二次恢复均收敛到旧图 Cancelled + 新图 Active，补故障注入与恢复后写入测试（RRR1） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | C5 文档证据：§5.9 只保留形状与引用，新增原定位预算迁移表（8 节点/20 span/locator 逐项去向），补 21 span 临界测试与报告分层证据（RR8、RR9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C4 跨图准入：supersede 前实时校验旧图不存在合法 rejoin target，有则返回 `SupersedeBlockedByRejoin` 并保持旧图不变（RR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |

@@ -114,7 +114,7 @@ eval/compact/
 | 延迟 / 触发时机比 | step duration p50/p95；early_tokens / 阈值 | step meta / context.log |
 
 约束（V2）：全部标注「趋势/代理」，不做单点因果断言；不做 CI 硬门禁，只做周报/版本对比。
-聚合按跨 session 加权总比（`requery_rate_weighted`），旧 `requery_rate_mean` 仅作辅助；缺失/零分母/无早期参考/Trace 能力未知输出 `null` 并给原因；单任务退化必须在报告中单列，不能被总体改善掩盖。
+聚合按跨 session 有效集合加权总比（`requery_rate_weighted` / `summary_trace_rate`），只纳入可测会话，报告 `valid_sessions/excluded_sessions` 与排除原因；旧 `requery_rate_mean` 仅作辅助。缺失/零分母/无早期参考/Trace 能力未知输出 `null` 并给原因；能力证据来自 step outcome 的 `trace_tools_available` 最小标记（旧会话缺省 unknown）。单任务退化必须在报告中单列，不能被总体改善掩盖。
 实现细节：重问只比较 ≥8 字符的实质请求（短指令不参与），观察压缩后最近 5 个 user turn，
 字符 bigram Jaccard ≥0.8 记命中；`<system-reminder>` / `<hook-feedback>` 等注入块不计入用户输入。
 

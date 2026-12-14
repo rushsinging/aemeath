@@ -249,6 +249,7 @@ impl ContextCoordinator {
         messages: Vec<Message>,
         receipts: Vec<RunStepReceiptData>,
         api_input_tokens: Option<u64>,
+        trace_tools_available: Option<bool>,
     ) -> Result<SessionAppendReceiptData, ContextAppendError> {
         self.ports
             .append
@@ -263,6 +264,7 @@ impl ContextCoordinator {
                 messages,
                 receipts,
                 api_input_tokens,
+                trace_tools_available,
             })
             .await
     }

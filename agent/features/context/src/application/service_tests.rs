@@ -885,6 +885,7 @@ async fn append_and_persist_prepends_pending_reminder_before_step_messages() {
         messages: vec![Message::placeholder(share::message::Role::Assistant)],
         receipts: vec![],
         api_input_tokens: Some(120),
+        trace_tools_available: None,
     };
     crate::ports::ContextAppendPort::append_and_persist(&service, &recorded)
         .await

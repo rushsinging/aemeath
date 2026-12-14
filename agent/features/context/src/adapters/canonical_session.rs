@@ -1035,6 +1035,7 @@ impl SessionRepository for CanonicalSessionRepository {
                 messages: append.messages.clone().into(),
                 receipts: append.receipts.clone(),
                 api_input_tokens: append.api_input_tokens,
+                trace_tools_available: append.trace_tools_available,
                 fingerprint: fingerprint.as_str().to_string(),
                 committed_revision: candidate.revision,
             },

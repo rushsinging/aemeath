@@ -28,6 +28,7 @@ fn finalized_outcome(text: &str) -> FinalizedOutcomeRecord {
         messages: vec![Message::user(text)].into(),
         receipts: Vec::new(),
         api_input_tokens: Some(5),
+        trace_tools_available: None,
         fingerprint: text.to_string(),
         committed_revision: 2,
     }

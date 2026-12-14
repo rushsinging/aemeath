@@ -458,12 +458,16 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
     let early_calls = total_errors(|item| item.tool_calls_early);
     let tail_errors = total_errors(|item| item.tool_errors_tail);
     let tail_calls = total_errors(|item| item.tool_calls_tail);
-    let requery_hits_total: usize = total_errors(|item| item.requery_hits);
-    let requery_candidates_total: usize = total_errors(|item| item.requery_candidates);
-    let requery_valid_sessions = sessions
+    let valid_requery: Vec<&SessionFeedback> = sessions
         .iter()
         .filter(|item| item.requery_rate.is_some())
-        .count();
+        .collect();
+    let requery_hits_total: usize = valid_requery.iter().map(|item| item.requery_hits).sum();
+    let requery_candidates_total: usize = valid_requery
+        .iter()
+        .map(|item| item.requery_candidates)
+        .sum();
+    let requery_valid_sessions = valid_requery.len();
     let trace_sessions: Vec<&SessionFeedback> = sessions
         .iter()
         .filter(|item| item.summary_trace_rate.is_some())

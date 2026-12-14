@@ -35,7 +35,10 @@ fn build_dataset(root: &Path) -> PathBuf {
             "session-state.json",
             serde_json::json!({
                 "id": "sess-1",
-                "compact": { "summary": "之前的摘要" },
+                "compact": {
+                    "summary": "之前的摘要",
+                    "start_at": { "run_id": "run_abc", "step_id": "stp_def" }
+                },
                 "committed_steps": [
                     { "run_id": "run_abc", "step_id": "stp_def" },
                     { "run_id": "run_missing", "step_id": "stp_missing" }
@@ -134,4 +137,50 @@ fn iter_datasets_finds_only_directories_with_manifest() {
     assert_eq!(datasets.len(), 1);
     assert!(datasets[0].ends_with("sess-1.dataset"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// RRR3：真实 dataset 文本格式 → load_session → evaluate → summarize → JSON 贯通能力证据。
+#[test]
+fn loader_capability_marker_flows_to_feedback_report() {
+    use crate::subcommand::eval::feedback::{evaluate, summarize};
+    for (flag, expect_rate, expect_reason) in [
+        (Some(true), Some(0.0), None),
+        (Some(false), None, Some("trace tools unavailable")),
+        (None, None, Some("trace tool capability unknown")),
+    ] {
+        let root = temp_root(&format!("cap-{flag:?}"));
+        let dataset = build_dataset(&root);
+        let step_path = dataset.join("members/step");
+        let mut step: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&step_path).unwrap()).unwrap();
+        match flag {
+            Some(value) => {
+                step["step"]["outcome"]["trace_tools_available"] = serde_json::json!(value)
+            }
+            None => {
+                step["step"]["outcome"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("trace_tools_available");
+            }
+        }
+        write_json(&step_path, &step);
+        let session = load_session(&dataset).expect("load");
+        assert_eq!(session.trace_tools_available, flag, "loader capability");
+        let feedback = evaluate(&session).expect("compacted feedback");
+        let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
+        assert_eq!(
+            feedback_json["summary_trace_unmeasurable_reason"],
+            serde_json::json!(expect_reason),
+            "flag={flag:?}"
+        );
+        let report = summarize(&[feedback], 1);
+        let report_json = serde_json::to_value(&report).expect("report json");
+        assert_eq!(
+            report_json["summary_trace_rate"],
+            serde_json::json!(expect_rate),
+            "flag={flag:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

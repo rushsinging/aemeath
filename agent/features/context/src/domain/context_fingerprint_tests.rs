@@ -74,6 +74,7 @@ fn append_fingerprint_matches_legacy_runtime_algorithm_byte_for_byte() {
         messages: vec![ContextMessage::placeholder(share::message::Role::Assistant)],
         receipts: vec![],
         api_input_tokens: Some(88),
+        trace_tools_available: None,
     };
     assert_eq!(
         append.fingerprint().unwrap().as_str(),

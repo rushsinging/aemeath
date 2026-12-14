@@ -792,6 +792,8 @@ pub struct ContextAppendData {
     pub messages: Vec<ContextMessage>,
     pub receipts: Vec<RunStepReceiptData>,
     pub api_input_tokens: Option<u64>,
+    /// RRR3：本 step 工具清单是否包含 Trace 查询工具（辅助采集元数据，不计入内容指纹）。
+    pub trace_tools_available: Option<bool>,
 }
 
 /// 会话追加（finalized step / accepted input）durable commit 的统一确定性回执。

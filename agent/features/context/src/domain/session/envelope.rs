@@ -217,6 +217,8 @@ pub struct FinalizedOutcomeRecord {
     pub messages: CommittedStepMessages,
     pub receipts: Vec<RunStepReceiptData>,
     pub api_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_tools_available: Option<bool>,
     pub fingerprint: String,
     pub committed_revision: u64,
 }
@@ -229,6 +231,7 @@ impl FinalizedOutcomeRecord {
             messages: messages.into(),
             receipts: Vec::new(),
             api_input_tokens: None,
+            trace_tools_available: None,
             fingerprint: String::new(),
             committed_revision: 0,
         }

@@ -97,6 +97,7 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
 
     let mut messages = Vec::new();
     let mut steps = Vec::new();
+    let mut trace_capability_flags: Vec<Option<bool>> = Vec::new();
     for reference in &committed {
         let (Some(run_id), Some(step_id)) = (
             reference.get("run_id").and_then(Value::as_str),
@@ -128,6 +129,11 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
                 .unwrap_or_default(),
         );
         messages.extend(step_messages.iter().cloned());
+        trace_capability_flags.push(
+            outcome
+                .get("trace_tools_available")
+                .and_then(Value::as_bool),
+        );
         steps.push(SessionStepMeta {
             run_id: run_id.to_string(),
             step_id: step_id.to_string(),
@@ -186,7 +192,20 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
         messages,
         compact_start,
         steps,
-        trace_tools_available: None,
+        trace_tools_available: if trace_capability_flags
+            .iter()
+            .any(|flag| *flag == Some(true))
+        {
+            Some(true)
+        } else if !trace_capability_flags.is_empty()
+            && trace_capability_flags
+                .iter()
+                .all(|flag| *flag == Some(false))
+        {
+            Some(false)
+        } else {
+            None
+        },
     })
 }
 

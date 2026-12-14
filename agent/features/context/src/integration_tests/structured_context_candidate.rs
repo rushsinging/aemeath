@@ -25,6 +25,7 @@ fn finalized(messages: Vec<Message>) -> FinalizedOutcomeRecord {
         messages: messages.into(),
         receipts: Vec::new(),
         api_input_tokens: None,
+        trace_tools_available: None,
         committed_revision: 1,
     }
 }

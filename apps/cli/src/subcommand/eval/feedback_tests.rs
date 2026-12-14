@@ -385,3 +385,62 @@ fn requery_is_null_without_comparison_objects() {
         Some("no qualified tail requests")
     );
 }
+
+/// RRR2：不可测会话不能进入加权分子/分母，但原始诊断数仍在单会话记录中。
+#[test]
+fn weighted_requery_excludes_unmeasurable_sessions() {
+    let valid_a = SessionFeedback {
+        requery_hits: 1,
+        requery_candidates: 1,
+        requery_rate: Some(1.0),
+        ..Default::default()
+    };
+    let invalid_b = SessionFeedback {
+        requery_hits: 0,
+        requery_candidates: 5,
+        requery_rate: None,
+        requery_unmeasurable_reason: Some("no early reference requests".to_owned()),
+        ..Default::default()
+    };
+    let report = summarize(&[valid_a.clone(), invalid_b.clone()], 2);
+    assert_eq!(report.requery_rate_weighted, Some(1.0), "只纳入有效会话");
+    assert_eq!(report.requery_candidates_total, 1);
+    assert_eq!(report.requery_valid_sessions, 1);
+    assert_eq!(report.requery_excluded_sessions, 1);
+    // 单会话原始诊断仍保留。
+    assert_eq!(invalid_b.requery_candidates, 5);
+
+    let only_invalid = summarize(&[invalid_b], 1);
+    assert_eq!(only_invalid.requery_rate_weighted, None);
+    assert_eq!(only_invalid.requery_valid_sessions, 0);
+}
+
+/// RRR3：10 会话 5/1000 有效覆盖；9 份能力证据缺失时显式报告覆盖下降。
+#[test]
+fn capability_coverage_is_reported_for_weighted_summary() {
+    let mut sessions: Vec<SessionFeedback> = (0..10)
+        .map(|index| SessionFeedback {
+            summary_trace_calls: usize::from(index < 5),
+            summary_trace_tool_uses: 100,
+            summary_trace_rate: Some(if index < 5 { 0.01 } else { 0.0 }),
+            ..Default::default()
+        })
+        .collect();
+    let report = summarize(&sessions, 10);
+    assert_eq!(report.summary_trace_calls_total, 5);
+    assert_eq!(report.summary_trace_tool_uses_total, 1000);
+    assert_eq!(report.summary_trace_rate, Some(5.0 / 1000.0));
+    assert_eq!(report.summary_trace_valid_sessions, 10);
+    assert_eq!(report.summary_trace_excluded_sessions, 0);
+
+    for session in sessions.iter_mut().skip(1) {
+        session.summary_trace_rate = None;
+        session.summary_trace_unmeasurable_reason =
+            Some("trace tool capability unknown".to_owned());
+    }
+    let partial = summarize(&sessions, 10);
+    assert_eq!(partial.summary_trace_valid_sessions, 1);
+    assert_eq!(partial.summary_trace_excluded_sessions, 9);
+    assert_eq!(partial.summary_trace_tool_uses_total, 100);
+    assert_eq!(partial.summary_trace_rate, Some(1.0 / 100.0));
+}
