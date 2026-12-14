@@ -710,3 +710,81 @@ fn scoring_volcengine_patch_overrides_set_fields_only() {
         "未设置的字段保留低层值"
     );
 }
+
+#[test]
+fn hook_events_append_lower_layer_before_upper_layer_by_default() {
+    let global: ConfigPatch = serde_json::from_str(
+        r#"{"hooks": {
+                "Stop": [{ "matcher": "", "command": "global-stop" }],
+                "PreToolUse": [{ "matcher": "Edit", "command": "global-edit" }]
+            }}"#,
+    )
+    .unwrap();
+    let project: ConfigPatch = serde_json::from_str(
+        r#"{"hooks": {
+                "Stop": [{ "matcher": "", "command": "project-stop" }]
+            }}"#,
+    )
+    .unwrap();
+
+    let config = apply_patch(apply_patch(Config::default(), global), project);
+
+    let stop = config
+        .hooks
+        .events
+        .get(&crate::config::hooks::HookEvent::Stop)
+        .unwrap();
+    assert_eq!(
+        stop.iter()
+            .map(|entry| entry.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["global-stop", "project-stop"],
+        "默认叠加：全局在前、项目在后"
+    );
+
+    // 未被上层声明的事件保留全局定义
+    let pre = config
+        .hooks
+        .events
+        .get(&crate::config::hooks::HookEvent::PreToolUse)
+        .unwrap();
+    assert_eq!(pre.len(), 1);
+    assert_eq!(pre[0].command, "global-edit");
+    assert!(config.hooks.replace_events.is_empty());
+}
+
+#[test]
+fn hook_replace_events_switches_matching_event_to_override() {
+    let global: ConfigPatch = serde_json::from_str(
+        r#"{"hooks": {
+                "Stop": [{ "matcher": "", "command": "global-stop" }]
+            }}"#,
+    )
+    .unwrap();
+    let project: ConfigPatch = serde_json::from_str(
+        r#"{"hooks": {
+                "replace_events": ["Stop"],
+                "Stop": [{ "matcher": "", "command": "project-stop" }]
+            }}"#,
+    )
+    .unwrap();
+
+    let config = apply_patch(apply_patch(Config::default(), global), project);
+
+    let stop = config
+        .hooks
+        .events
+        .get(&crate::config::hooks::HookEvent::Stop)
+        .unwrap();
+    assert_eq!(
+        stop.iter()
+            .map(|entry| entry.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["project-stop"],
+        "replace_events 命中的事件整体覆盖"
+    );
+    assert_eq!(
+        config.hooks.replace_events,
+        vec![crate::config::hooks::HookEvent::Stop]
+    );
+}

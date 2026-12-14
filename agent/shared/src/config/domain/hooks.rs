@@ -175,6 +175,18 @@ pub struct HooksConfig {
     #[serde(default, alias = "envPassthrough")]
     pub env_passthrough: Vec<String>,
 
+    /// 需要以「上层整体替换」而非追加处理的事件集合。
+    ///
+    /// 默认（空）= 叠加：下层（全局）entries 在前，上层（项目/环境/CLI）entries 追加在后。
+    /// 列出的事件改为覆盖语义：上层列表完整替换下层列表。
+    #[serde(
+        default,
+        rename = "replace_events",
+        alias = "replaceEvents",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub replace_events: Vec<HookEvent>,
+
     /// 按事件类型分组的 hook 列表
     #[serde(flatten)]
     pub events: HashMap<HookEvent, Vec<HookEntry>>,

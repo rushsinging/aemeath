@@ -209,3 +209,23 @@ fn test_hooks_env_passthrough_defaults_empty_and_accepts_snake_and_camel() {
         serde_json::from_str(r#"{ "envPassthrough": ["CMUX_*"] }"#).unwrap();
     assert_eq!(camel_config.env_passthrough, vec!["CMUX_*".to_string()]);
 }
+
+#[test]
+fn hooks_replace_events_is_not_parsed_as_event_and_survives_roundtrip() {
+    let config: HooksConfig = serde_json::from_str(
+        r#"{
+            "replace_events": ["Stop"],
+            "Stop": [{ "matcher": "", "command": "project-stop" }]
+        }"#,
+    )
+    .unwrap();
+
+    // replace_events 不能被 flatten 的 events map 当成事件键吞掉
+    assert_eq!(config.replace_events, vec![HookEvent::Stop]);
+    assert_eq!(config.events.len(), 1);
+    assert!(config.events.contains_key(&HookEvent::Stop));
+
+    // 空 replace_events 不参与序列化，避免配置回写产生噪音
+    let serialized = serde_json::to_string(&HooksConfig::default()).unwrap();
+    assert!(!serialized.contains("replace_events"), "{serialized}");
+}
