@@ -336,6 +336,14 @@ impl App {
                 let _ = self.refresh_output_document_from_model();
             }
             let live_status = self.live_status_view_model();
+            // 从极小窗口恢复时，prepare_frame 仍读到上一帧的零高度。
+            // 按实际分区同步可见范围，避免空闲时首帧无内容且再无事件唤醒。
+            if self.layout.output_area_rect.height != output_rect.height {
+                let visible = update::output_visible_height(output_rect.height, &live_status);
+                self.view_state
+                    .output
+                    .sync_document_metrics(self.output_area.document().total_lines(), visible);
+            }
             let mut status_view = self.status_view_model();
             let buf = f.buffer_mut();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

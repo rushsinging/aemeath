@@ -66,6 +66,8 @@ impl TuiScenarioHarness {
         self.drain(32);
     }
     pub fn resize(&mut self, width: u16, height: u16) {
+        // draw 会按 backend 的真实尺寸自动调整，两个尺寸必须同步。
+        self.terminal.backend_mut().resize(width, height);
         self.terminal
             .resize(ratatui::layout::Rect::new(0, 0, width, height))
             .expect("resize test terminal");
@@ -76,6 +78,18 @@ impl TuiScenarioHarness {
         self.messages.push_back(TuiMsg::Paste(text.into()));
         self.drain(32);
     }
+    pub fn finish_mermaid(&mut self) {
+        let job = self
+            .app
+            .output_document_renderer
+            .next_mermaid_job()
+            .expect("待渲染图表");
+        self.messages
+            .push_back(TuiMsg::MermaidFinished(job.render()));
+        self.drain(32);
+        self.render();
+    }
+
     pub fn tick(&mut self) {
         self.ticks += 1;
         self.messages.push_back(TuiMsg::SpinnerTick);

@@ -239,8 +239,13 @@ impl super::OutputArea {
             let Some(content) = self.get_line_content(logic_idx, live_status) else {
                 continue;
             };
-            // 不同逻辑行之间加换行
-            if logic_idx > start_logic {
+            // 只恢复源文件已有的换行，软折行前后仍属同一行源码。
+            if logic_idx > start_logic
+                && !self
+                    .document
+                    .line_at(logic_idx)
+                    .is_some_and(|line| line.source_continuation)
+            {
                 result.push('\n');
             }
 

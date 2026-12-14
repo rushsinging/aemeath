@@ -15,6 +15,7 @@ mod input;
 mod interaction;
 mod links;
 mod markdown_spacing;
+mod mermaid;
 mod p1;
 mod resume_sdk_delivery;
 mod snapshot;

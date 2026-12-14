@@ -17,7 +17,18 @@ fn resize_and_tiny_terminal_reflow_without_panicking() {
     harness.resize(8, 4);
     harness.render();
     assert_eq!(harness.app.layout.last_terminal_size.unwrap().height, 4);
-    assert!(!harness.screen().is_empty());
+    // App::draw 在小于 20×8 时跳过绘制，恢复可显示尺寸后应重新可读。
+    assert!(harness.screen().is_empty());
+    harness.resize(100, 30);
+    harness.render();
+    assert_eq!(harness.app.layout.output_area_rect.width, 100);
+    assert!(
+        harness
+            .screen()
+            .contains("a deliberately long status message"),
+        "{}",
+        harness.screen()
+    );
     harness.assert_idle();
 }
 
