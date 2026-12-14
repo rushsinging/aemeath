@@ -30,6 +30,8 @@ pub struct WorkflowAggregate {
     objective_revisions: Vec<crate::domain::ObjectiveRevision>,
     resolution: Option<crate::domain::ObjectiveResolution>,
     superseded_by: Option<String>,
+    supersedes: Option<String>,
+    inherited_objective: Option<crate::domain::InheritedObjective>,
     pub root_node_id: NodeId,
     pub nodes: Vec<NodeDefinition>,
     pub edges: Vec<EdgeDefinition>,
@@ -98,6 +100,8 @@ impl WorkflowAggregate {
             objective_revisions: Vec::new(),
             resolution: None,
             superseded_by: None,
+            supersedes: None,
+            inherited_objective: None,
             root_node_id: spec.root_node_id,
             nodes: spec.nodes,
             edges: spec.edges,
@@ -703,10 +707,35 @@ impl WorkflowAggregate {
     ) -> Result<crate::domain::tool_data::ReplanResultData, WorkflowToolError> {
         use crate::domain::tool_data::ReplanResultData;
 
+        let pending_nodes: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                self.node_status(node.node_id.as_str()) == Some(NodeStatus::Pending)
+                    && node.kind != crate::domain::NodeKind::Complete
+            })
+            .map(|node| node.node_id.to_string())
+            .collect();
+        let blocking_reason = if pending_nodes.is_empty() {
+            "no pending non-complete node can serve as a rejoin target; only the complete node remains".to_owned()
+        } else {
+            format!(
+                "pending nodes {pending_nodes:?} are not valid rejoin targets (new continuation must rejoin an existing pending non-complete node)"
+            )
+        };
         let cannot = |subject: &str| {
             let _ = subject;
             WorkflowToolError::WorkflowCannotContinue {
                 workflow_id: self.workflow_id.clone(),
+                pending_nodes: pending_nodes.clone(),
+                blocking_reason: blocking_reason.clone(),
+                suggested_actions: vec![
+                    "workflow_create with supersedes_workflow_id to continue in a linked workflow"
+                        .to_owned(),
+                    "workflow_update(cancel, superseded_by=...) if the goal is abandoned"
+                        .to_owned(),
+                    "workflow_update(fail, summary=...) to stop explicitly".to_owned(),
+                ],
             }
         };
 
@@ -1117,6 +1146,8 @@ impl WorkflowAggregate {
             objective_revisions: self.objective_revisions.clone(),
             resolution: self.resolution.clone(),
             superseded_by: self.superseded_by.clone(),
+            supersedes: self.supersedes.clone(),
+            inherited_objective: self.inherited_objective.clone(),
             root_node_id: self.root_node_id.clone(),
             selected_node_id: self.selected_node_id.clone(),
             node_context: self.node_context.clone(),
@@ -1231,6 +1262,8 @@ impl WorkflowAggregate {
             objective_revisions: snapshot.objective_revisions,
             resolution: snapshot.resolution,
             superseded_by: snapshot.superseded_by,
+            supersedes: snapshot.supersedes,
+            inherited_objective: snapshot.inherited_objective,
             root_node_id: snapshot.root_node_id,
             nodes: snapshot.nodes,
             edges: snapshot.edges,
@@ -1617,6 +1650,33 @@ impl WorkflowAggregate {
 
     pub fn superseded_by(&self) -> Option<&str> {
         self.superseded_by.as_deref()
+    }
+
+    pub fn supersedes(&self) -> Option<&str> {
+        self.supersedes.as_deref()
+    }
+
+    pub fn inherited_objective(&self) -> Option<&crate::domain::InheritedObjective> {
+        self.inherited_objective.as_ref()
+    }
+
+    pub(crate) fn set_supersedes(
+        &mut self,
+        supersedes: Option<String>,
+        inherited: Option<crate::domain::InheritedObjective>,
+    ) {
+        self.supersedes = supersedes;
+        self.inherited_objective = inherited;
+    }
+
+    pub fn current_objective(&self) -> (&str, u64) {
+        (&self.objective, self.objective_revision())
+    }
+
+    pub fn has_failed_node(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            self.node_status(node.node_id.as_str()) == Some(crate::domain::NodeStatus::Failed)
+        })
     }
 
     pub fn objective_revision(&self) -> u64 {

@@ -368,6 +368,10 @@ pub struct WorkflowDetailData {
     pub resolution: Option<crate::domain::ObjectiveResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_objective: Option<crate::domain::InheritedObjective>,
     pub status: WorkflowStatus,
     pub active_mode: Option<ActiveMode>,
     pub pending_mode: Option<ActiveMode>,

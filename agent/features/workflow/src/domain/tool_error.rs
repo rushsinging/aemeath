@@ -28,8 +28,13 @@ pub enum WorkflowToolError {
     #[error("workflow is not replanning: {workflow_id}")]
     WorkflowNotReplanning { workflow_id: String },
     /// 不存在合法 rejoin target，无法通过 Replan 继续。
-    #[error("workflow cannot continue: {workflow_id}")]
-    WorkflowCannotContinue { workflow_id: String },
+    #[error("workflow cannot continue: {workflow_id}: {blocking_reason}")]
+    WorkflowCannotContinue {
+        workflow_id: String,
+        pending_nodes: Vec<String>,
+        blocking_reason: String,
+        suggested_actions: Vec<String>,
+    },
     /// 目标 Node 不是当前 Active Node。
     #[error("node not active: {node_id}")]
     NodeNotActive { node_id: String },
@@ -59,4 +64,10 @@ pub enum WorkflowToolError {
     /// 实体快照落盘失败；调用方必须把本次变更视为未成功。
     #[error("workflow persistence failed: {subject}")]
     PersistenceFailed { subject: String },
+    /// S5：取代旧图缺少失败证据。
+    #[error("supersede requires failed-node evidence: {workflow_id}")]
+    SupersedeWithoutEvidence { workflow_id: String },
+    /// S5：连续 supersede 链过长，要求用户确认或显式 fail。
+    #[error("supersede chain too long: {workflow_id} depth={depth}")]
+    SupersedeChainTooLong { workflow_id: String, depth: usize },
 }

@@ -59,6 +59,13 @@ pub struct NodeContextState {
 }
 
 /// 聚合全量快照：Graph 定义 + 节点状态 + 生命周期 + 结论 / 证据 / 出口。
+/// S5：新图继承旧图当前有效目标的记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InheritedObjective {
+    pub from_workflow_id: String,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowSnapshotData {
     pub workflow_id: String,
@@ -73,6 +80,12 @@ pub struct WorkflowSnapshotData {
     pub resolution: Option<super::ObjectiveResolution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// S5：本图取代的旧图（新图 -> 旧图）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    /// S5：从旧图继承的目标及 revision。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_objective: Option<InheritedObjective>,
     pub root_node_id: NodeId,
     /// 多 Active work 时由 main 显式 serve；旧快照缺省无选择。
     #[serde(default, skip_serializing_if = "Option::is_none")]

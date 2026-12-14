@@ -3,8 +3,8 @@
 /// `workflow_create` description。
 pub fn workflow_create(lang: &str) -> &'static str {
     match lang {
-        "zh" => "一次创建 Workflow Graph：提交完整 DAG（名称、目标、root 节点、节点集合、边集合）。成功后 Workflow 变为 Active，root 成为唯一初始 Active 节点。当前会话已有 Active Workflow 时会被拒绝，需先 deactivate。",
-        _ => "Create a Workflow Graph in one call: submit the complete DAG (name, objective, root node, nodes, edges). On success the workflow becomes Active and the root node becomes the only initial Active node. Rejected when this session already has an Active workflow; deactivate it first.",
+        "zh" => "一次创建 Workflow Graph：提交完整 DAG（名称、目标、root 节点、节点集合、边集合）。成功后 Workflow 变为 Active，root 成为唯一初始 Active 节点。当前会话已有 Active Workflow 时会被拒绝，需先 deactivate；若 replan 返回无合法汇入点，可传 supersedes_workflow_id 原子取代旧图并继承其当前目标（旧图必须有失败节点）。",
+        _ => "Create a Workflow Graph in one call: submit the complete DAG (name, objective, root node, nodes, edges). On success the workflow becomes Active and the root node becomes the only initial Active node. Rejected when this session already has an Active workflow; deactivate it first. When replan reports no legal rejoin target, pass supersedes_workflow_id to atomically replace the old workflow and inherit its current objective (the old graph must contain a failed node).",
     }
 }
 
@@ -43,8 +43,8 @@ pub fn workflow_update_node(lang: &str) -> &'static str {
 /// `workflow_replan` description。
 pub fn workflow_replan(lang: &str) -> &'static str {
     match lang {
-        "zh" => "仅可在 Active(Replanning) 中调用：提交 continuation subgraph。给出 boundary（触发节点、被停止节点、冻结事实）、可选的新节点与边、至少一个 entry 节点，以及至少一条 rejoin 边（target 必须是既有 Pending 非 Complete 节点）。新 Plan Graph 合法且可立即推进时，Workflow 返回 Executing。",
-        _ => "Only inside Active(Replanning): submit a continuation subgraph. Provide the boundary (trigger node, stopped nodes, frozen facts), optional new nodes and edges, at least one entry node, and at least one rejoin edge whose target is an existing Pending non-Complete node. The workflow returns to Executing when the new Plan Graph is valid and immediately advanceable.",
+        "zh" => "仅可在 Active(Replanning) 中调用：提交 continuation subgraph。给出 boundary（触发节点、被停止节点、冻结事实）、可选的新节点与边、至少一个 entry 节点，以及至少一条 rejoin 边（target 必须是既有 Pending 非 Complete 节点）。新 Plan Graph 合法且可立即推进时，Workflow 返回 Executing。返回 WorkflowCannotContinue（无合法汇入点）时，若目标仍需继续，改用 workflow_create(supersedes_workflow_id=旧图)；明确放弃才 workflow_update(fail)。",
+        _ => "Only inside Active(Replanning): submit a continuation subgraph. Provide the boundary (trigger node, stopped nodes, frozen facts), optional new nodes and edges, at least one entry node, and at least one rejoin edge whose target is an existing Pending non-Complete node. The workflow returns to Executing when the new Plan Graph is valid and immediately advanceable. If it returns WorkflowCannotContinue (no legal rejoin target) and the goal still matters, continue in a linked graph via workflow_create(supersedes_workflow_id=<old>); use workflow_update(fail) only when abandoning it.",
     }
 }
 

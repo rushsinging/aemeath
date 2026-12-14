@@ -162,10 +162,28 @@ fn d4_no_valid_rejoin_target() {
             vec!["fix"],
         ))
         .expect_err("must reject");
-    assert!(matches!(
-        error,
-        WorkflowToolError::WorkflowCannotContinue { .. }
-    ));
+    match error {
+        WorkflowToolError::WorkflowCannotContinue {
+            pending_nodes,
+            blocking_reason,
+            suggested_actions,
+            ..
+        } => {
+            assert!(
+                blocking_reason.contains("rejoin target"),
+                "{blocking_reason}"
+            );
+            assert!(!suggested_actions.is_empty());
+            assert!(
+                suggested_actions
+                    .iter()
+                    .any(|action| action.contains("supersedes_workflow_id")),
+                "{suggested_actions:?}"
+            );
+            let _ = pending_nodes;
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
     assert_eq!(
         agg.active_mode(),
         Some(ActiveMode::Replanning),

@@ -30,6 +30,16 @@ pub trait WorkflowToolBackend: Send + Sync {
         spec: CreateWorkflowSpec,
     ) -> Result<WorkflowSummaryData, WorkflowToolError>;
 
+    /// S5：原子取代旧 Workflow 并创建新图；默认忽略 supersede，仅创建新图。
+    async fn create_superseding(
+        &self,
+        spec: CreateWorkflowSpec,
+        supersedes_workflow_id: Option<String>,
+    ) -> Result<WorkflowSummaryData, WorkflowToolError> {
+        let _ = supersedes_workflow_id;
+        self.create(spec).await
+    }
+
     /// 只读列举当前 Session 可见的 Workflow 摘要。
     async fn list(&self, query: ListWorkflowsQuery)
         -> Result<ListWorkflowsData, WorkflowToolError>;

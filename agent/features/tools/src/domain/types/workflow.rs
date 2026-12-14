@@ -232,6 +232,9 @@ pub struct WorkflowCreateInput {
     pub nodes: Vec<WorkflowNodeInput>,
     /// 完整 DAG 的边集合。
     pub edges: Vec<WorkflowEdgeInput>,
+    /// S5：原子取代旧 Workflow；旧图必须已有失败证据且处于 Replanning。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_workflow_id: Option<String>,
 }
 
 /// `workflow_list` 输入。

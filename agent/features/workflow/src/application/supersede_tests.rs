@@ -1,0 +1,257 @@
+//! S5：无可汇入点的跨图延续（#2221）。
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::application::{InMemoryWorkflowBackend, InMemoryWorkflowStore};
+use crate::domain::tool_data::{
+    CreateWorkflowSpec, EvidenceKind, EvidenceLocator, EvidenceRef, NodeAction, SuccessorDecision,
+    UpdateNodeCommand,
+};
+use crate::domain::{ActiveMode, NodeId, NodeKind, Role, SessionWorkflowMode, WorkflowStatus};
+use crate::ports::WorkflowToolBackend;
+
+fn spec(name: &str, objective: &str) -> CreateWorkflowSpec {
+    CreateWorkflowSpec {
+        name: name.to_owned(),
+        objective: objective.to_owned(),
+        root_node_id: NodeId::new("plan"),
+        nodes: vec![
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("plan"),
+                kind: NodeKind::Work,
+                role: Some(Role::Planner),
+                description: "plan".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("done"),
+                kind: NodeKind::Complete,
+                role: None,
+                description: "done".to_owned(),
+                completion_criteria: None,
+            },
+        ],
+        edges: vec![crate::domain::EdgeDefinition {
+            from_node_id: NodeId::new("plan"),
+            to_node_id: NodeId::new("done"),
+        }],
+    }
+}
+
+fn backend() -> (Arc<InMemoryWorkflowStore>, InMemoryWorkflowBackend) {
+    let store = Arc::new(InMemoryWorkflowStore::new());
+    let next = Arc::new(AtomicUsize::new(1));
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(move || format!("wf_{}", next.fetch_add(1, Ordering::SeqCst))),
+        Box::new(|| "t".to_owned()),
+    );
+    (store, backend)
+}
+
+async fn fail_root(backend: &InMemoryWorkflowBackend, workflow_id: &str) {
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.to_owned(),
+            node_id: NodeId::new("plan"),
+            action: NodeAction::Fail,
+            conclusion: "implement failed".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("fail root");
+}
+
+#[tokio::test]
+async fn supersede_atomically_cancels_old_and_inherits_current_objective() {
+    let (store, backend) = backend();
+    backend
+        .create(spec("old", "original"))
+        .await
+        .expect("create old");
+    backend
+        .update(crate::domain::tool_data::UpdateWorkflowCommand {
+            workflow_id: "wf_1".to_owned(),
+            action: crate::domain::tool_data::LifecycleAction::Revise,
+            summary: Some("goal refined".to_owned()),
+            evidence_refs: vec![EvidenceRef {
+                locator: EvidenceLocator {
+                    session_id: share::ids::SessionId::new("ses_main"),
+                    run_id: share::ids::RunId::new("run_main"),
+                    step_id: share::ids::RunStepId::new("stp_main"),
+                    message_index: 0,
+                },
+                kind: EvidenceKind::UserMessage,
+            }],
+            objective: Some("refined".to_owned()),
+            resolved_revision: None,
+            superseded_by: None,
+        })
+        .await
+        .expect("revise");
+    fail_root(&backend, "wf_1").await;
+
+    let summary = backend
+        .create_superseding(spec("new", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect("supersede");
+
+    assert_eq!(summary.workflow_id, "wf_2");
+    {
+        let old = store.get("wf_1").unwrap();
+        let old = old.lock().unwrap();
+        assert_eq!(old.status(), WorkflowStatus::Cancelled);
+        assert_eq!(old.superseded_by(), Some("wf_2"));
+        assert_eq!(old.objective, "refined", "旧图目标不被改写");
+    }
+
+    {
+        let new = store.get("wf_2").unwrap();
+        let new = new.lock().unwrap();
+        assert_eq!(new.status(), WorkflowStatus::Active);
+        assert_eq!(new.active_mode(), Some(ActiveMode::Executing));
+        assert_eq!(new.supersedes(), Some("wf_1"));
+        let inherited = new.inherited_objective().expect("inherited");
+        assert_eq!(inherited.from_workflow_id, "wf_1");
+        assert_eq!(inherited.revision, 1, "继承当前 revision 而非原始目标");
+        assert_eq!(new.objective, "refined");
+        assert!(new.objective_revisions().is_empty(), "新图版本线从空开始");
+    }
+
+    assert_eq!(
+        store.context().mode(),
+        SessionWorkflowMode::Executing,
+        "不得出现 Selecting 中间态"
+    );
+    assert_eq!(store.active_workflow_id().as_deref(), Some("wf_2"));
+
+    let old_detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id: "wf_1".to_owned(),
+            include_facts: false,
+        })
+        .await
+        .expect("old still queryable");
+    assert_eq!(old_detail.status, WorkflowStatus::Cancelled);
+    assert_eq!(old_detail.superseded_by.as_deref(), Some("wf_2"));
+    let new_detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id: "wf_2".to_owned(),
+            include_facts: false,
+        })
+        .await
+        .expect("new queryable");
+    assert_eq!(new_detail.supersedes.as_deref(), Some("wf_1"));
+    assert_eq!(
+        new_detail
+            .inherited_objective
+            .as_ref()
+            .map(|inherited| inherited.revision),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn supersede_requires_failed_evidence() {
+    let (store, backend) = backend();
+    backend.create(spec("old", "o")).await.expect("create old");
+    store
+        .get("wf_1")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .enter_replanning();
+    let error = backend
+        .create_superseding(spec("new", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect_err("no failed node");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::SupersedeWithoutEvidence { .. }
+    ));
+}
+
+#[tokio::test]
+async fn supersede_chain_over_three_is_rejected() {
+    let (_store, backend) = backend();
+    let mut current = backend
+        .create(spec("w1", "o"))
+        .await
+        .expect("create")
+        .workflow_id;
+    for index in 2..=4 {
+        fail_root(&backend, &current).await;
+        current = backend
+            .create_superseding(spec(&format!("w{index}"), "ignored"), Some(current))
+            .await
+            .expect("supersede")
+            .workflow_id;
+    }
+    fail_root(&backend, &current).await;
+    let error = backend
+        .create_superseding(spec("w5", "ignored"), Some(current))
+        .await
+        .expect_err("chain too long");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::SupersedeChainTooLong { depth: 4, .. }
+    ));
+}
+
+#[tokio::test]
+async fn new_graph_can_reference_old_graph_evidence_locator() {
+    let (store, backend) = backend();
+    backend.create(spec("old", "o")).await.expect("create old");
+    fail_root(&backend, "wf_1").await;
+    let new_id = backend
+        .create_superseding(spec("new", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect("supersede")
+        .workflow_id;
+    let locator = EvidenceLocator {
+        session_id: share::ids::SessionId::new("ses_old"),
+        run_id: share::ids::RunId::new("run_old"),
+        step_id: share::ids::RunStepId::new("stp_old"),
+        message_index: 7,
+    };
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: new_id.clone(),
+            node_id: NodeId::new("plan"),
+            action: NodeAction::Complete,
+            conclusion: "reused old evidence".to_owned(),
+            evidence_refs: vec![EvidenceRef {
+                locator: locator.clone(),
+                kind: EvidenceKind::SubAgentOutput,
+            }],
+            successors: vec![SuccessorDecision::Select {
+                node_id: NodeId::new("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("complete");
+
+    let detail = backend
+        .query(crate::domain::tool_data::QueryWorkflowQuery {
+            workflow_id: new_id,
+            include_facts: false,
+        })
+        .await
+        .expect("query");
+    let evidence = &detail
+        .nodes
+        .iter()
+        .find(|node| node.node_id == NodeId::new("plan"))
+        .expect("plan")
+        .evidence_refs;
+    assert_eq!(evidence[0].locator, locator);
+    let old = store.get("wf_1").unwrap();
+    assert_eq!(old.lock().unwrap().status(), WorkflowStatus::Cancelled);
+}

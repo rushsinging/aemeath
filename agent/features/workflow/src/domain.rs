@@ -167,7 +167,7 @@ pub struct GraphError {
     pub subject: Option<String>,
 }
 
-pub use snapshot::{NodeSnapshotEntry, WorkflowSnapshotData};
+pub use snapshot::{InheritedObjective, NodeSnapshotEntry, WorkflowSnapshotData};
 pub use tool_data::{
     AllowedAction, CreateWorkflowSpec, EvidenceKind, EvidenceLocator, EvidenceRef, FactSummaryData,
     LifecycleAction, LifecycleResultData, ListWorkflowsData, ListWorkflowsQuery, NodeAction,

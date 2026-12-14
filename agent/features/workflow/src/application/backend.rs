@@ -175,6 +175,8 @@ impl InMemoryWorkflowBackend {
             objective_revisions: aggregate.objective_revisions().to_vec(),
             resolution: aggregate.resolution().cloned(),
             superseded_by: aggregate.superseded_by().map(str::to_owned),
+            supersedes: aggregate.supersedes().map(str::to_owned),
+            inherited_objective: aggregate.inherited_objective().cloned(),
             status: aggregate.status(),
             active_mode: aggregate.active_mode(),
             pending_mode: aggregate.pending_mode(),
@@ -214,15 +216,83 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         &self,
         spec: CreateWorkflowSpec,
     ) -> Result<WorkflowSummaryData, WorkflowToolError> {
+        self.create_superseding(spec, None).await
+    }
+
+    async fn create_superseding(
+        &self,
+        mut spec: CreateWorkflowSpec,
+        supersedes_workflow_id: Option<String>,
+    ) -> Result<WorkflowSummaryData, WorkflowToolError> {
         let _commit = self.store.commit_guard();
-        if let Some(active) = self.store.active_workflow_id() {
-            let _ = active;
+        if supersedes_workflow_id.is_none() && self.store.active_workflow_id().is_some() {
             return Err(WorkflowToolError::ActiveWorkflowAlreadyExists);
         }
-        let mut aggregate = WorkflowAggregate::new(spec, (self.id_generator)(), (self.clock)())?;
+
+        let mut replaced = None;
+        if let Some(old_id) = supersedes_workflow_id.as_deref() {
+            let old = self.store.get(old_id)?;
+            let (snapshot_before, objective, revision) = {
+                let old = old.lock().expect("aggregate lock");
+                if old.status() != crate::domain::WorkflowStatus::Active
+                    || old.active_mode() != Some(crate::domain::ActiveMode::Replanning)
+                {
+                    return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                        subject: format!(
+                            "supersede requires old workflow Active(Replanning), got {:?}/{:?}",
+                            old.status(),
+                            old.active_mode()
+                        ),
+                    });
+                }
+                if !old.has_failed_node() {
+                    return Err(WorkflowToolError::SupersedeWithoutEvidence {
+                        workflow_id: old_id.to_owned(),
+                    });
+                }
+                let (objective, revision) = old.current_objective();
+                (old.to_snapshot(), objective.to_owned(), revision)
+            };
+            // 锁外读取链深，避免 workflows -> aggregate 与当前 aggregate 锁重入死锁。
+            let depth = self.store.supersede_depth(old_id);
+            if depth >= 3 {
+                return Err(WorkflowToolError::SupersedeChainTooLong {
+                    workflow_id: old_id.to_owned(),
+                    depth: depth + 1,
+                });
+            }
+            spec.objective = objective.clone();
+            replaced = Some((old, snapshot_before, objective, revision));
+        }
+
+        let new_id = (self.id_generator)();
+        let mut aggregate = WorkflowAggregate::new(spec, new_id.clone(), (self.clock)())?;
+        if let Some((_, _, objective, revision)) = replaced.as_ref() {
+            let old_id = supersedes_workflow_id
+                .clone()
+                .expect("replaced workflow present");
+            aggregate.set_supersedes(
+                Some(old_id.clone()),
+                Some(crate::domain::InheritedObjective {
+                    from_workflow_id: old_id,
+                    revision: *revision,
+                }),
+            );
+            let _ = objective;
+        }
         let root_id = aggregate.root_node_id.clone();
         aggregate.set_attempt_opened_at(root_id.as_str(), 1, &(self.clock)());
         let summary = Self::summary_data(&aggregate);
+        let new_snapshot = aggregate.snapshot_for_commit();
+
+        let old_snapshot = if let Some((old, _, _, _)) = replaced.as_ref() {
+            let mut old = old.lock().expect("aggregate lock");
+            old.supersede(&format!("superseded by {new_id}"), new_id.as_str())?;
+            Some(old.snapshot_for_commit())
+        } else {
+            None
+        };
+
         self.record_trace(crate::domain::TraceEvent::SegmentOpened {
             workflow_id: summary.workflow_id.clone(),
             node_id: aggregate.root_node_id.clone(),
@@ -231,10 +301,37 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             at: (self.clock)(),
             project_dir: self.project_dir.clone(),
         });
-        let snapshot = aggregate.snapshot_for_commit();
         self.store.insert(aggregate)?;
-        self.persist_snapshot(&snapshot)?;
+        if let Some(old_snapshot) = old_snapshot {
+            if let Err(error) = self.persist_snapshot(&old_snapshot) {
+                self.store.remove(&new_id);
+                if let Some((_, snapshot_before, _, _)) = replaced {
+                    if let Ok(old) = WorkflowAggregate::from_snapshot(snapshot_before) {
+                        self.store.replace(old);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        if let Err(error) = self.persist_snapshot(&new_snapshot) {
+            self.store.remove(&new_id);
+            if let Some((_, snapshot_before, _, _)) = replaced {
+                if let Ok(old) = WorkflowAggregate::from_snapshot(snapshot_before) {
+                    self.store.replace(old);
+                }
+            }
+            return Err(error);
+        }
         self.store.reconcile_context();
+        if let Some(old_id) = supersedes_workflow_id {
+            log::info!(
+                target: crate::LOG_TARGET,
+                "workflow_superseded old_workflow_id={} new_workflow_id={} depth={}",
+                old_id,
+                summary.workflow_id,
+                self.store.supersede_depth(&summary.workflow_id)
+            );
+        }
         Ok(summary)
     }
 

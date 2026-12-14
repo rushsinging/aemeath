@@ -89,6 +89,8 @@ impl WorkflowToolBackend for MockBackend {
             objective_revisions: Vec::new(),
             resolution: None,
             superseded_by: None,
+            supersedes: None,
+            inherited_objective: None,
             status: WorkflowStatus::Active,
             active_mode: Some(ActiveMode::Executing),
             pending_mode: None,
@@ -1034,6 +1036,9 @@ fn all_business_errors_round_trip() {
         },
         WorkflowToolError::WorkflowCannotContinue {
             workflow_id: "wf".to_owned(),
+            pending_nodes: Vec::new(),
+            blocking_reason: "only complete remains".to_owned(),
+            suggested_actions: vec!["supersede".to_owned()],
         },
         WorkflowToolError::NodeNotActive {
             node_id: "n1".to_owned(),

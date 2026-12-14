@@ -108,7 +108,11 @@ impl TypedTool for WorkflowCreateTool {
             nodes: definitions,
             edges,
         };
-        match self.backend.create(spec).await {
+        match self
+            .backend
+            .create_superseding(spec, parsed.supersedes_workflow_id)
+            .await
+        {
             Ok(summary) => {
                 let workflow_id = summary.workflow_id.clone();
                 let text = format!("workflow_create: {workflow_id} created (active/executing)");

@@ -229,6 +229,36 @@ impl InMemoryWorkflowStore {
         }
     }
 
+    /// S5：旧图 -> 新图的取代链深度（不含自身，最多走到 10 跳防脏环）。
+    pub(crate) fn supersede_depth(&self, workflow_id: &str) -> usize {
+        let workflows = self.workflows.lock().expect("store lock");
+        let mut current = workflow_id.to_owned();
+        let mut depth = 0;
+        for _ in 0..10 {
+            let Some(aggregate) = workflows.get(&current) else {
+                break;
+            };
+            let aggregate = aggregate.lock().expect("aggregate lock");
+            let Some(previous) = aggregate.supersedes() else {
+                break;
+            };
+            depth += 1;
+            current = previous.to_owned();
+        }
+        depth
+    }
+
+    pub(crate) fn replace(&self, aggregate: WorkflowAggregate) {
+        let id = aggregate.workflow_id.clone();
+        let mut workflows = self.workflows.lock().expect("store lock");
+        workflows.insert(id, Arc::new(Mutex::new(aggregate)));
+    }
+
+    pub(crate) fn remove(&self, workflow_id: &str) {
+        let mut workflows = self.workflows.lock().expect("store lock");
+        workflows.remove(workflow_id);
+    }
+
     /// 插入新聚合；若已存在同 id 或已有 Active 则拒绝。
     pub fn insert(&self, aggregate: WorkflowAggregate) -> Result<(), WorkflowToolError> {
         let mut workflows = self.workflows.lock().expect("store lock");
