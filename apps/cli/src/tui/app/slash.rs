@@ -72,8 +72,13 @@ impl App {
                     input.len(),
                     input.chars().take(120).collect::<String>()
                 );
+                // skill 请求与普通用户消息同属「用户消息」语义：提交即建排队占位，
+                // 由 runtime 的 UserMessagesAdopted 按同一 input_id 清除（NEVER 走
+                // 控制命令队列——那里不显示 skill 请求，界面会静默）。
+                let input_id = sdk::InputId::new_v7();
+                self.enqueue_submission_echo(&input_id, input.to_string());
                 let event = sdk::ChatInputEvent::SkillRequest(sdk::SkillRequest {
-                    input_id: sdk::InputId::new_v7(),
+                    input_id,
                     skill: request.skill,
                     arguments: args,
                     raw_input: input.to_string(),

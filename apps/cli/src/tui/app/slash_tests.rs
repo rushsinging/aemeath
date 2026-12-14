@@ -118,11 +118,24 @@ fn skill_request_routes_to_send_event_effect() {
 
     let result = app.handle_slash_command("/archify runtime flow");
 
+    let queued = app.model.conversation.queued_submissions.clone();
+    assert_eq!(
+        queued.len(),
+        1,
+        "skill 请求提交即建排队占位（与普通消息一致）"
+    );
+    assert_eq!(queued[0].text, "/archify runtime flow", "占位显示原始输入");
+
     match sent_chat_event(&result) {
         Some(sdk::ChatInputEvent::SkillRequest(request)) => {
             assert_eq!(request.skill, "archify");
             assert_eq!(request.arguments, "runtime flow");
             assert_eq!(request.raw_input, "/archify runtime flow");
+            assert_eq!(
+                queued[0].input_id,
+                request.input_id.as_str(),
+                "占位 id 必须与事件 input_id 相同，UserMessagesAdopted 才能按 id 清除"
+            );
         }
         other => panic!(
             "/archify 应产出 SkillRequest 事件 effect，实际: {:?}（effects: {:?}）",

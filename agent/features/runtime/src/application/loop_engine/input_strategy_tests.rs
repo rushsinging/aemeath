@@ -192,6 +192,67 @@ async fn drain_window_list_models_dispatches_immediately_without_queueing() {
     );
 }
 
+/// busy 期间的 skill 请求属于「用户消息」语义：进 Run 输入缓冲并发布
+/// `UserMessagesQueued`（显示文本 = raw_input），NEVER 归入控制命令队列——
+/// 后者用 `queue_display_text()` 过滤，SkillRequest 返回 None，界面会静默。
+#[tokio::test]
+async fn drain_window_skill_request_is_queued_as_user_message_not_control_command() {
+    let request = sdk::SkillRequest {
+        input_id: sdk::InputId::new_v7(),
+        skill: "archify".to_string(),
+        arguments: "runtime flow".to_string(),
+        raw_input: "/archify runtime flow".to_string(),
+    };
+    let scripted_input = ScriptedInput::new(vec![ChatInputEvent::SkillRequest(request.clone())]);
+    let recording_sink = RecordingSink::default();
+    let mut adapter = BufferedInputAdapter {
+        input_events: scripted_input,
+        sink: ChatEventSinkHandle::new(recording_sink.clone()),
+        pending_input: PendingInputBuffer::default(),
+        run_input_buffer: crate::application::run::context::RunInputBufferHandle::new(),
+        continuation: InputContinuationState::default(),
+        run_id: share::ids::RunId::new_v7(),
+        immediate_query:
+            crate::application::loop_engine::chat::immediate_query::test_support::no_io_dispatcher(),
+    };
+
+    let _outcome = adapter
+        .drain_input(DrainEpoch(0))
+        .await
+        .expect("skill 请求 drain 不报错");
+
+    let events = recording_sink.events.lock().unwrap();
+    let queued = events
+        .iter()
+        .find_map(|event| match event {
+            RuntimeStreamEvent::UserMessagesQueued { queued } => Some(queued.clone()),
+            _ => None,
+        })
+        .expect("skill 请求必须发布 UserMessagesQueued 快照（排队回显唯一真相）");
+    assert_eq!(queued.len(), 1, "快照只含本次 skill 请求");
+    assert_eq!(
+        queued[0].0, request.input_id,
+        "快照 id 必须是 skill 请求的 input_id"
+    );
+    assert_eq!(
+        queued[0].1.text_content(),
+        "/archify runtime flow",
+        "排队显示文本 = raw_input"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RuntimeStreamEvent::ControlCommandsQueued { .. })),
+        "skill 请求 NEVER 进入控制命令队列，实际事件: {events:?}"
+    );
+    drop(events);
+    assert!(
+        adapter.pending_input.command_snapshot().is_empty(),
+        "skill 请求 NEVER 进入 pending_input，实际队列: {:?}",
+        adapter.pending_input.command_snapshot()
+    );
+}
+
 /// 按脚本吐出事件的输入源：drain 一次性返回脚本，recv 按序逐条返回。
 #[derive(Clone, Default)]
 struct ScriptedInput {
