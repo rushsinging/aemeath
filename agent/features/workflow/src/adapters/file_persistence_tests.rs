@@ -543,16 +543,18 @@ async fn supersede_failure_recovers_both_graphs_idempotently() {
             persistence.clone(),
             "session_tx",
         ));
-        let old_arc = recovered.get("wf_1").expect("old");
-        let old = old_arc.lock().unwrap();
-        assert_eq!(old.status(), crate::domain::WorkflowStatus::Cancelled);
-        assert_eq!(old.superseded_by(), Some("wf_2"));
-        drop(old);
-        let new_arc = recovered.get("wf_2").expect("new");
-        let new = new_arc.lock().unwrap();
-        assert_eq!(new.status(), crate::domain::WorkflowStatus::Active);
-        assert_eq!(new.supersedes(), Some("wf_1"));
-        drop(new);
+        {
+            let old_arc = recovered.get("wf_1").expect("old");
+            let old = old_arc.lock().unwrap();
+            assert_eq!(old.status(), crate::domain::WorkflowStatus::Cancelled);
+            assert_eq!(old.superseded_by(), Some("wf_2"));
+        }
+        {
+            let new_arc = recovered.get("wf_2").expect("new");
+            let new = new_arc.lock().unwrap();
+            assert_eq!(new.status(), crate::domain::WorkflowStatus::Active);
+            assert_eq!(new.supersedes(), Some("wf_1"));
+        }
         assert!(
             fs::read_dir(&tx_dir).expect("tx dir").next().is_none(),
             "mode={mode}: intent must be removed after recovery"

@@ -339,9 +339,7 @@ impl FileWorkflowPersistence {
             let result = self
                 .save_unlocked(session_id, &intent.old_snapshot, true)
                 .and_then(|_| self.save_unlocked(session_id, &intent.new_snapshot, true));
-            if let Err(error) = result {
-                return Err(error);
-            }
+            result?;
             fs::remove_file(&path).map_err(io(&path))?;
             drop(locks);
         }

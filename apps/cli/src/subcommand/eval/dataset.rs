@@ -192,10 +192,7 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
         messages,
         compact_start,
         steps,
-        trace_tools_available: if trace_capability_flags
-            .iter()
-            .any(|flag| *flag == Some(true))
-        {
+        trace_tools_available: if trace_capability_flags.contains(&Some(true)) {
             Some(true)
         } else if !trace_capability_flags.is_empty()
             && trace_capability_flags
