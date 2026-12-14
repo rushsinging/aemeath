@@ -13,6 +13,8 @@ mod tests;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::constants::{
@@ -25,8 +27,8 @@ use crate::domain::types::workflow::{
     WorkflowListInput, WorkflowListResult, WorkflowLocateTraceInput, WorkflowLocateTraceResult,
     WorkflowNodeKindInput, WorkflowNodeUpdateInput, WorkflowNodeUpdateResult, WorkflowQueryInput,
     WorkflowQueryResult, WorkflowReplanInput, WorkflowReplanResult, WorkflowSuccessorTargetInput,
-    WorkflowTraceMessageResult, WorkflowTraceSearchHitResult, WorkflowTraceStepSpan,
-    WorkflowUpdateInput, WorkflowUpdateResult,
+    WorkflowTraceMessageResult, WorkflowTraceOverviewEntryResult, WorkflowTraceSearchHitResult,
+    WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
 };
 use crate::domain::types::ToolSchema;
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
@@ -498,6 +500,7 @@ fn locate_result(trace: workflow::NodeAttemptTrace) -> WorkflowLocateTraceResult
         conclusion: trace.conclusion,
         opened_at: trace.opened_at,
         closed_at: trace.closed_at,
+        ..Default::default()
     }
 }
 
@@ -594,15 +597,89 @@ impl TypedTool for WorkflowLocateTraceTool {
             );
         }
         let node_id_raw = parsed.node_id.as_deref().unwrap_or("").trim().to_owned();
-        if node_id_raw.is_empty() {
-            return TypedToolResult::error("workflow_locate_trace: node_id or keyword is required");
-        }
         let workflow_id_raw = parsed
             .workflow_id
             .as_deref()
             .unwrap_or("")
             .trim()
             .to_owned();
+        if !workflow_id_raw.is_empty() && node_id_raw.is_empty() {
+            let traces = match self.trace.overview(&workflow_id_raw) {
+                Ok(traces) => traces,
+                Err(error) => return trace_unavailable(&error.to_string()),
+            };
+            let total = traces.len() as u32;
+            let offset = parsed.offset.unwrap_or(0) as usize;
+            if offset > traces.len() {
+                return TypedToolResult::error(format!(
+                    "workflow_locate_trace: overview offset {offset} out of range (total {total})"
+                ));
+            }
+            let limit = parsed.limit.unwrap_or(20).clamp(1, 100) as usize;
+            let entries: Vec<WorkflowTraceOverviewEntryResult> = traces
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|trace| WorkflowTraceOverviewEntryResult {
+                    node_id: trace.node_id.to_string(),
+                    attempt: trace.attempt,
+                    state: attempt_state_label(trace.state).to_owned(),
+                    spans: trace.spans.len() as u32,
+                    sub_run_ids: trace.sub_run_ids.len() as u32,
+                    artifact_paths: trace.artifact_paths.len() as u32,
+                    conclusion: trace.conclusion,
+                    opened_at: trace.opened_at,
+                    closed_at: trace.closed_at,
+                })
+                .collect();
+            let truncated = offset + entries.len() < total as usize;
+            let next_offset = truncated.then_some((offset + entries.len()) as u32);
+            let mut text = format!(
+                "workflow_locate_trace: overview {} — {} of {} node attempt(s)",
+                workflow_id_raw,
+                entries.len(),
+                total
+            );
+            for entry in &entries {
+                text.push_str(&format!(
+                    "\n  {}#{} [{}] spans={} sub_runs={} artifacts={}{}",
+                    entry.node_id,
+                    entry.attempt,
+                    entry.state,
+                    entry.spans,
+                    entry.sub_run_ids,
+                    entry.artifact_paths,
+                    entry
+                        .conclusion
+                        .as_deref()
+                        .map(|conclusion| format!(" — {conclusion}"))
+                        .unwrap_or_default()
+                ));
+            }
+            if truncated {
+                text.push_str(&format!(
+                    "\n  truncated: true; next_offset={}",
+                    next_offset.unwrap_or(0)
+                ));
+            }
+            return TypedToolResult::success(
+                text,
+                WorkflowLocateTraceResult {
+                    mode: "overview".to_owned(),
+                    workflow_id: workflow_id_raw,
+                    entries,
+                    total,
+                    truncated,
+                    next_offset,
+                    ..Default::default()
+                },
+            );
+        }
+        if node_id_raw.is_empty() {
+            return TypedToolResult::error(
+                "workflow_locate_trace: workflow_id, node_id, or keyword is required",
+            );
+        }
         if workflow_id_raw.is_empty() {
             return TypedToolResult::error(
                 "workflow_locate_trace: workflow_id is required when node_id is given",
@@ -650,7 +727,47 @@ impl TypedTool for WorkflowLocateTraceTool {
     }
 }
 
-use crate::constants::{TRACE_PAGE_LIMIT, TRACE_SINGLE_MESSAGE_LIMIT};
+use crate::constants::{
+    TRACE_CURSOR_PREFIX, TRACE_CURSOR_VERSION, TRACE_PAGE_LIMIT, TRACE_SINGLE_MESSAGE_LIMIT,
+};
+
+/// 统一续读游标（R8）：绑定证据身份、消息位置、消息内字节偏移与存档总数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TraceCursorMode {
+    Single,
+    Page,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TraceCursorPayload {
+    version: u8,
+    locator: workflow::EvidenceLocator,
+    mode: TraceCursorMode,
+    message_index: u32,
+    byte_offset: u32,
+    total: u32,
+}
+
+fn encode_trace_cursor(payload: &TraceCursorPayload) -> String {
+    let bytes = serde_json::to_vec(payload).expect("cursor serde");
+    format!("{TRACE_CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn decode_trace_cursor(raw: &str) -> Result<TraceCursorPayload, String> {
+    let encoded = raw
+        .strip_prefix(TRACE_CURSOR_PREFIX)
+        .ok_or_else(|| "unsupported cursor version".to_owned())?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| "cursor is not valid base64url".to_owned())?;
+    let payload: TraceCursorPayload =
+        serde_json::from_slice(&bytes).map_err(|_| "cursor payload is malformed".to_owned())?;
+    if payload.version != TRACE_CURSOR_VERSION {
+        return Err(format!("unsupported cursor version {}", payload.version));
+    }
+    Ok(payload)
+}
 
 /// `workflow_fetch_trace`（#2160 §15.9）：取回轨迹里的原文消息。
 ///
@@ -663,7 +780,21 @@ pub struct WorkflowFetchTraceTool {
 fn fetch_trace_error<T: serde::Serialize + Send + 'static>(
     error: &workflow::TraceContentError,
 ) -> TypedToolResult<T> {
-    TypedToolResult::error(format!("workflow_fetch_trace: {error}"))
+    let kind = match error {
+        workflow::TraceContentError::LocatorMalformed(_) => {
+            crate::domain::ToolErrorKind::InvalidInput
+        }
+        workflow::TraceContentError::LocatorNotFound(_) => {
+            crate::domain::ToolErrorKind::ResourceUnavailable
+        }
+        workflow::TraceContentError::Cleaned(_) => {
+            crate::domain::ToolErrorKind::ResourceUnavailable
+        }
+        workflow::TraceContentError::Unavailable(_) => {
+            crate::domain::ToolErrorKind::ResourceUnavailable
+        }
+    };
+    TypedToolResult::error_with_kind(format!("workflow_fetch_trace: {error}"), kind)
 }
 
 #[async_trait]
@@ -711,21 +842,84 @@ impl TypedTool for WorkflowFetchTraceTool {
             step_id: share::ids::RunStepId::new(&parsed.locator.step_id),
             message_index: parsed.locator.message_index,
         };
-        let query = workflow::TraceContentQuery {
-            locator: locator.clone(),
-            index: parsed.index,
-            page: parsed.page,
+        if parsed.index.is_some() && parsed.page.is_some() {
+            return TypedToolResult::error(
+                "workflow_fetch_trace: index and page are mutually exclusive",
+            );
+        }
+        if parsed.cursor.is_some() && (parsed.index.is_some() || parsed.page.is_some()) {
+            return TypedToolResult::error(
+                "workflow_fetch_trace: cursor is mutually exclusive with index/page",
+            );
+        }
+        let cursor_payload = match parsed.cursor.as_deref() {
+            Some(raw) => {
+                let payload = match decode_trace_cursor(raw) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        return TypedToolResult::error(format!(
+                            "workflow_fetch_trace: invalid cursor: {error}"
+                        ));
+                    }
+                };
+                if payload.locator != locator {
+                    return TypedToolResult::error(
+                        "workflow_fetch_trace: cursor does not match the supplied locator",
+                    );
+                }
+                Some(payload)
+            }
+            None => None,
+        };
+        let mode = match cursor_payload.as_ref() {
+            Some(payload) => payload.mode,
+            None if parsed.index.is_some() => TraceCursorMode::Single,
+            None => TraceCursorMode::Page,
+        };
+        let query = match cursor_payload.as_ref() {
+            Some(payload) => workflow::TraceContentQuery {
+                locator: locator.clone(),
+                index: (mode == TraceCursorMode::Single).then_some(payload.message_index),
+                page: (mode == TraceCursorMode::Page).then_some(payload.message_index),
+                message_offset: Some(payload.byte_offset),
+            },
+            None => workflow::TraceContentQuery {
+                locator: locator.clone(),
+                index: parsed.index,
+                page: parsed.page,
+                message_offset: None,
+            },
         };
         let page = match self.content.fetch(query).await {
             Ok(page) => page,
             Err(error) => return fetch_trace_error(&error),
         };
-        // 预算判定：单条 8KB、单页 16KB；超出则标记并给出 next_page。
+        if let Some(payload) = cursor_payload.as_ref() {
+            if page.total != payload.total {
+                return TypedToolResult::error(format!(
+                    "workflow_fetch_trace: cursor archive changed (expected total {}, got {})",
+                    payload.total, page.total
+                ));
+            }
+        }
+        // 预算判定：单条 8KB、单页 16KB；超限时优先给出统一续读游标。
         let mut truncated = page.truncated;
         let mut next_page = page.next_page;
+        let mut next_cursor = None;
         let mut kept = Vec::new();
         let mut used = 0usize;
+        let mut first = true;
         for mut message in page.messages {
+            let base_offset = if first {
+                cursor_payload
+                    .as_ref()
+                    .map(|payload| payload.byte_offset)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            first = false;
+            let mut single_cut = None;
             if message.text.len() > TRACE_SINGLE_MESSAGE_LIMIT {
                 truncated = true;
                 let mut boundary = TRACE_SINGLE_MESSAGE_LIMIT;
@@ -733,16 +927,51 @@ impl TypedTool for WorkflowFetchTraceTool {
                     boundary -= 1;
                 }
                 message.text.truncate(boundary);
+                single_cut = Some(base_offset + boundary as u32);
             }
             let cost = message.text.len();
             if used + cost > TRACE_PAGE_LIMIT {
                 truncated = true;
                 // 从**未消费**的这条消息下标续读，而不是跳到固定 20 条的下一页。
                 next_page = Some(message.index);
+                next_cursor = Some(encode_trace_cursor(&TraceCursorPayload {
+                    version: TRACE_CURSOR_VERSION,
+                    locator: locator.clone(),
+                    mode,
+                    message_index: message.index,
+                    byte_offset: base_offset,
+                    total: page.total,
+                }));
                 break;
             }
             used += cost;
+            if let Some(offset) = single_cut {
+                // 单条剩余字节由游标在同一消息内继续；旧 next_page 无法表达消息内偏移。
+                next_page = None;
+                next_cursor = Some(encode_trace_cursor(&TraceCursorPayload {
+                    version: TRACE_CURSOR_VERSION,
+                    locator: locator.clone(),
+                    mode,
+                    message_index: message.index,
+                    byte_offset: offset,
+                    total: page.total,
+                }));
+                kept.push(message);
+                break;
+            }
             kept.push(message);
+        }
+        if next_cursor.is_none() {
+            if let Some(start) = next_page {
+                next_cursor = Some(encode_trace_cursor(&TraceCursorPayload {
+                    version: TRACE_CURSOR_VERSION,
+                    locator: locator.clone(),
+                    mode: TraceCursorMode::Page,
+                    message_index: start,
+                    byte_offset: 0,
+                    total: page.total,
+                }));
+            }
         }
         let mut text = format!(
             "workflow_fetch_trace: {}/{}/{} — {} of {} message(s)",
@@ -759,10 +988,13 @@ impl TypedTool for WorkflowFetchTraceTool {
                 message.index, message.role, message.text
             ));
         }
+        if let Some(cursor) = &next_cursor {
+            text.push_str(&format!("\n  next_cursor: {cursor}"));
+        }
         if truncated {
             text.push('\n');
             text.push_str(&format!(
-                "  truncated: true (single message cap {}B, page cap {}B; use page/index to narrow)",
+                "  truncated: true (single message cap {}B, page cap {}B; continue with next_cursor)",
                 TRACE_SINGLE_MESSAGE_LIMIT, TRACE_PAGE_LIMIT
             ));
         }
@@ -783,6 +1015,7 @@ impl TypedTool for WorkflowFetchTraceTool {
                 total: page.total,
                 truncated,
                 next_page,
+                next_cursor,
             },
         )
     }

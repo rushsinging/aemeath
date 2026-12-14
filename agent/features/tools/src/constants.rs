@@ -34,3 +34,7 @@ pub(crate) const TRACE_SINGLE_MESSAGE_LIMIT: usize = 8 * 1024;
 
 /// `workflow_fetch_trace` 单页预算（16KB）。
 pub(crate) const TRACE_PAGE_LIMIT: usize = 16 * 1024;
+
+/// 统一续读游标格式版本与前缀。
+pub(crate) const TRACE_CURSOR_VERSION: u8 = 1;
+pub(crate) const TRACE_CURSOR_PREFIX: &str = "v1.";

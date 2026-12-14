@@ -55,6 +55,7 @@ fn fetch_returns_single_message_by_index() {
             locator: locator("stp_1"),
             index: Some(1),
             page: None,
+            message_offset: None,
         },
     )
     .expect("fetch");
@@ -75,6 +76,7 @@ fn fetch_pages_and_reports_next_page() {
             locator: locator("stp_1"),
             index: None,
             page: Some(0),
+            message_offset: None,
         },
     )
     .expect("page 0");
@@ -88,6 +90,7 @@ fn fetch_pages_and_reports_next_page() {
             locator: locator("stp_1"),
             index: None,
             page: Some(20),
+            message_offset: None,
         },
     )
     .expect("page 1");
@@ -106,6 +109,7 @@ fn missing_step_reports_cleaned() {
             locator: locator("stp_missing"),
             index: None,
             page: None,
+            message_offset: None,
         },
     )
     .expect_err("missing step");
@@ -124,6 +128,7 @@ fn out_of_range_index_reports_locator_not_found() {
             locator: locator("stp_1"),
             index: Some(9),
             page: None,
+            message_offset: None,
         },
     )
     .expect_err("out of range");
@@ -156,6 +161,7 @@ fn tool_blocks_are_labelled_in_text() {
             locator: locator("stp_1"),
             index: Some(0),
             page: None,
+            message_offset: None,
         },
     )
     .expect("fetch");
@@ -182,9 +188,62 @@ fn image_blocks_are_type_only_without_base64() {
             locator: locator("stp_1"),
             index: Some(0),
             page: None,
+            message_offset: None,
         },
     )
     .expect("fetch");
     assert_eq!(page.messages[0].text, "[image]");
     assert!(!page.messages[0].text.contains("BASE64_SECRET"));
+}
+
+#[test]
+fn fetch_applies_message_offset_on_utf8_boundary() {
+    let session = session_with(vec![message("中文abc")]);
+    let page = fetch_from_session(
+        &session,
+        &workflow::TraceContentQuery {
+            locator: locator("stp_1"),
+            index: Some(0),
+            page: None,
+            message_offset: Some(3),
+        },
+    )
+    .expect("fetch");
+    assert_eq!(page.messages[0].text, "文abc");
+}
+
+#[test]
+fn fetch_rejects_non_boundary_message_offset() {
+    let session = session_with(vec![message("中文abc")]);
+    let error = fetch_from_session(
+        &session,
+        &workflow::TraceContentQuery {
+            locator: locator("stp_1"),
+            index: Some(0),
+            page: None,
+            message_offset: Some(1),
+        },
+    )
+    .expect_err("offset inside UTF-8 code point must fail");
+    assert!(
+        matches!(error, workflow::TraceContentError::LocatorMalformed(_)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn fetch_page_applies_message_offset_to_first_message() {
+    let session = session_with(vec![message("first-tail"), message("second")]);
+    let page = fetch_from_session(
+        &session,
+        &workflow::TraceContentQuery {
+            locator: locator("stp_1"),
+            index: None,
+            page: Some(0),
+            message_offset: Some(5),
+        },
+    )
+    .expect("fetch");
+    assert_eq!(page.messages[0].text, "-tail");
+    assert_eq!(page.messages[1].text, "second");
 }

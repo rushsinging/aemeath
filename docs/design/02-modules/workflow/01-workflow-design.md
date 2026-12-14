@@ -892,8 +892,9 @@ TraceUnavailable
   概览；给 `keyword` 走跨 Workflow 检索。只返回 spans / sub_run_ids / artifacts / 结论终稿等
   元数据，**NEVER** 返回过程正文。
 - `workflow_fetch_trace`：`index` 取单个消息（单条上限 8KB）；`page` 是从 0 开始的**消息
-  下标**，不是页码（单页上限 16KB）；`next_page` 是第一个未消费消息下标。超预算返回
-  `truncated` 与 `next_page`，**NEVER** 静默截断。
+  下标**，不是页码（单页上限 16KB）；`next_page` 是第一个未消费消息下标。`cursor` 是统一
+  续读游标（与 index/page 互斥），超长单条或整页裁剪返回 `next_cursor`；`truncated` 必须
+  显式返回，**NEVER** 静默截断。
 - 错误分类：`LocatorMalformed` / `LocatorNotFound` / `SourceCleaned` / `TraceUnavailable`；
   已清理内容 **MUST** 显式返回，不能返回空结果冒充成功。
 
@@ -1499,14 +1500,16 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 ### 17.3 节点完成规则表
 
-| 操作 | successors | resolved_revision | 结果 |
-|---|---|---|---|
-| `complete`，`completion_scope=node`，普通节点 | 必填 ≥1 | 忽略 | 完成当前节点，按出口集合激活/跳过 |
-| `complete`，`completion_scope=node`，CompleteNode | 禁止 | 忽略 | 仅完成 CompleteNode，不自动收口 Workflow |
-| `complete`，`completion_scope=workflow` | 禁止 | 必填且等于当前目标 revision | D2 最小 plan→done 图原子完成整个 Workflow；非最小图或仍有在途 Agent → 拒绝 |
-| `serve` | 禁止 | 忽略 | 选择当前服务节点，不改节点状态 |
-| `fail` | 禁止 | 忽略 | 节点 Failed，其他 Active 转 Stopped，Workflow 进入 Replanning |
-| `redispatch` | 禁止 | 忽略 | 要求存在未提交草稿；旧 attempt Abandoned，新 attempt +1 |
+| 操作 | successors | resolved_revision | 在途 Agent | 结论 | 结果 |
+|---|---|---|---|---|---|
+| `complete`，`completion_scope=node`，普通节点 | 必填 ≥1 | 忽略 | 节点级不检查 session 在途账本 | 必须非空或存在已写草稿可采纳 | 完成当前节点，按出口集合激活/跳过 |
+| `complete`，`completion_scope=node`，CompleteNode | 禁止 | 忽略 | 不检查 | 必须非空或存在已写草稿 | 仅完成 CompleteNode，不自动收口 Workflow |
+| `complete`，`completion_scope=workflow` | 禁止 | 必填且等于当前目标 revision | 任一非终态 Agent → 拒绝 | 必须非空或存在已写草稿 | D2 最小 plan→done 图原子完成整个 Workflow；非最小图拒绝 |
+| `serve` | 禁止 | 忽略 | 不检查 | 必须为空 | 选择当前服务节点，不改节点状态 |
+| `fail` | 禁止 | 忽略 | 不检查 | 必须非空 | 节点 Failed，其他 Active 转 Stopped，Workflow 进入 Replanning |
+| `redispatch` | 禁止 | 忽略 | 不检查 | 必须为空 | Running 拒绝；允许中断恢复（无草稿）或已返回后的显式重做；旧 attempt Abandoned，新 attempt +1 |
+
+拒绝时不得改变节点、图或持久化快照。普通节点、CompleteNode、workflow 级完成的拒绝类型分别由生产校验给出（`CompletionConditionsUnsatisfied` / `InvalidSuccessor` 等），调用方不得依赖未列出的顺序。
 
 其它约束：普通节点与 CompleteNode 的差异、`create` 的 `next_node_id`、skipped 边与 AND-join 语义见 §3、§5.5；本章只固定“哪个动作允许哪些参数”的唯一判定。
 
@@ -1514,13 +1517,18 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 模式 | 输入 | 返回 |
 |---|---|---|
-| 精确节点 | `workflow_id` + `node_id`（`attempt` 可选） | 该 attempt 的 spans / sub run / artifacts / 结论终稿等元数据 |
-| 仅 overview | `workflow_id`，无 `node_id` | 该 Workflow 的节点段概览 |
-| 关键词 | `keyword`（`workflow_id` / `node_id` 可空） | 跨 Workflow 的命中元数据与分数，不返回正文 |
+| 关键词（优先级最高） | 非空 `keyword`（`workflow_id`/`node_id` 可为空，当前不按它们过滤） | 跨 Workflow 的命中元数据与分数，默认上限 10、范围 1–50 |
+| 精确节点 | `workflow_id` + `node_id`（`attempt` 可选） | 该 attempt 的 spans / sub run / artifacts / 结论终稿 |
+| 仅 overview | 仅 `workflow_id` | 节点 attempt 列表：`node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`；按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset`；空图为成功空列表 |
+| 输入不足 | 三者均为空 | 显式错误，不扫描全库 |
 
-- `workflow_locate_trace` **NEVER** 返回过程正文；结论终稿可返回（结论归 `workflow_query`，过程正文归 `workflow_fetch_trace`）。
-- `workflow_fetch_trace` 的 `index` 取单个消息（单条上限 8KB）；`page` 是**消息下标**而不是页码（单页上限 16KB），`next_page` 是第一个未消费消息下标。
-- 缺失内容必须返回 `LocatorMalformed` / `LocatorNotFound` / `SourceCleaned` / `TraceUnavailable`，**NEVER** 返回空结果冒充成功。
+- `workflow_locate_trace` **NEVER** 返回过程正文；只返回定位元数据与结论终稿。
+- `workflow_fetch_trace` 的单条/整页预算与游标：
+  - `index` 取单个消息（单条上限 8KB）；`page` 是**消息下标**不是页码（单页上限 16KB，最多 20 条）；
+  - `next_page` 是第一个未消费消息下标，保留兼容；
+  - `cursor` 与 `index`/`page` 互斥，绑定 locator、模式、消息下标、消息内 UTF-8 字节偏移与存档总数；超长单条被 8KB 裁剪或整页被 16KB/20 条裁剪时返回 `next_cursor`，按游标拼接可得到完整原文；存档总数变化、locator 不匹配或非法版本一律拒绝；
+  - 单条 8KB、整页 16KB、20 条消息是三个独立限制；单条裁剪不再宣称可仅靠旧 `page/index` 取回尾部。
+- 错误分层：输入/游标非法 → `LocatorMalformed`（工具 error_kind=InvalidInput）；locator 不存在或消息下标越界 → `LocatorNotFound`；原文已清理 → `SourceCleaned`；存储/索引不可用 → `TraceUnavailable`（后三类工具 error_kind=ResourceUnavailable）。**NEVER** 返回空成功冒充成功。
 
 ### 17.5 指标定义与判定
 
@@ -1554,6 +1562,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | B2 轨迹与节点：实现仅 workflow_id 概览、统一续读游标与 R7 完成矩阵回归；§17.3/§17.4 与工具描述同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B1 规范归位：删除 §5/§12 否定内部 revision 的过时断言，§9 收敛为动机引用，新增 §17.6 规范归属表（R1、R9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | S7 真相源收敛：新增 §17 唯一规范定义（写入口/trace 边界、持久化分层、节点完成规则表、轨迹检索、指标判定）；§1.1、§2.2、§2.4、§5.5、§5.9、§9、§15.7、§15.9 改为引用；修正并发口径为 S2 revision + prev + 跨进程锁；修正轨迹 `page` 为消息下标与 `next_page` 语义；指标补齐对照条件、统计口径与成功判定 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2222](https://github.com/rushsinging/aemeath/issues/2222) |
 | 2026-11-04 | 节点工作索引定稿：新增 §15.9（过程必留 / 索引派生 / 摘要带指针 / 缺失显式，正向与反向链，trace 落点与重建，职责归属，路线 1 跨 dataset 只读引用）；§5.9 新增 `workflow_locate_trace` / `workflow_fetch_trace`；`workflow_node_update` → `workflow_update_node`（无 alias）；工具六个 → 八个；`EvidenceRef.fact_id` → `EvidenceLocator` 四元组；§2.4 落盘根改 `~/.aemeath/state/workflows/`；§4.4 增补 summary 指针与缓存重建点；§15.6/§15.7 同步回查两跳与 P3/P5 拆分 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |

@@ -445,8 +445,10 @@ pub struct WorkflowLocateTraceInput {
     /// 关键词检索（#2160 D5）：在结论与产物路径上跨 workflow 匹配。
     /// 提供时走检索分支，`workflow_id` / `node_id` 可留空。
     pub keyword: Option<String>,
-    /// 检索返回上限，缺省 10。
+    /// 检索返回上限（search 缺省 10/上限 50；overview 缺省 20/上限 100）。
     pub limit: Option<u32>,
+    /// overview 起始条目下标；缺省 0。
+    pub offset: Option<u32>,
 }
 
 /// 跨 workflow 检索的命中项（只含元数据与分数）。
@@ -472,14 +474,35 @@ pub struct WorkflowTraceStepSpan {
     pub message_count: Option<u32>,
 }
 
+/// overview 条目：节点 attempt 的定位元数据，不含过程正文。
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct WorkflowTraceOverviewEntryResult {
+    pub node_id: String,
+    pub attempt: u32,
+    pub state: String,
+    pub spans: u32,
+    pub sub_run_ids: u32,
+    pub artifact_paths: u32,
+    pub conclusion: Option<String>,
+    pub opened_at: String,
+    pub closed_at: Option<String>,
+}
+
 /// `workflow_locate_trace` 结果：只返回元数据，**不含任何正文**。
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowLocateTraceResult {
     /// locate / search
     pub mode: String,
-    /// 检索命中的节点段（locate 模式为空）。
+    /// 检索命中的节点段（locate / overview 模式为空）。
     pub hits: Vec<WorkflowTraceSearchHitResult>,
+    /// overview 返回的节点段（其他模式为空）。
+    pub entries: Vec<WorkflowTraceOverviewEntryResult>,
+    /// overview 条目总数。
+    pub total: u32,
+    pub truncated: bool,
+    pub next_offset: Option<u32>,
     #[serde(default)]
     pub workflow_id: String,
     pub node_id: String,
@@ -505,6 +528,9 @@ pub struct WorkflowFetchTraceInput {
     pub index: Option<u32>,
     /// 分页模式：从该**消息下标**开始（不是页码；单页上限 16KB）。
     pub page: Option<u32>,
+    /// 统一续读游标：绑定 locator、消息下标、消息内偏移与存档总数。
+    /// 与 index/page 互斥；超长单条被裁剪时用它取回同条剩余字节。
+    pub cursor: Option<String>,
 }
 
 /// 一条 canonical 消息原文。
@@ -529,6 +555,8 @@ pub struct WorkflowFetchTraceResult {
     /// 存在因预算未返回的内容（**不静默截断**）。
     pub truncated: bool,
     pub next_page: Option<u32>,
+    /// 统一续读游标；旧 index/page 字段继续兼容。
+    pub next_cursor: Option<String>,
 }
 
 /// `workflow_query` 结果。

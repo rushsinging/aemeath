@@ -50,8 +50,8 @@ pub use workflow::{
     WorkflowPendingRewritesInput, WorkflowQueryInput, WorkflowQueryResult, WorkflowRejoinEdgeInput,
     WorkflowReplanBoundaryInput, WorkflowReplanInput, WorkflowReplanResult, WorkflowRoleInput,
     WorkflowStatusInput, WorkflowSuccessorInput, WorkflowSuccessorTargetInput,
-    WorkflowSummaryResult, WorkflowTraceMessageResult, WorkflowTraceSearchHitResult,
-    WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
+    WorkflowSummaryResult, WorkflowTraceMessageResult, WorkflowTraceOverviewEntryResult,
+    WorkflowTraceSearchHitResult, WorkflowTraceStepSpan, WorkflowUpdateInput, WorkflowUpdateResult,
 };
 
 // Re-exports for ergonomic `use crate::domain::types::XxxResult;`.

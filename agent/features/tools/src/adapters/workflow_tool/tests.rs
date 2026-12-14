@@ -1154,6 +1154,107 @@ fn all_business_errors_round_trip() {
     assert!(!text.contains("evidence_not_found"));
 }
 
+/// R2：仅传 workflow_id 返回稳定节点 attempt 概览，支持分页且不回正文。
+#[tokio::test]
+async fn workflow_locate_trace_overview_lists_node_attempts() {
+    use workflow::WorkflowTracePort as _;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    for (node, attempt, conclusion) in [
+        ("aaaa", 1, "first"),
+        ("aaaa", 2, "second"),
+        ("bbbb", 1, "other"),
+    ] {
+        let node = nid(node);
+        store
+            .record(workflow::TraceEvent::SegmentOpened {
+                workflow_id: "wf_overview".to_owned(),
+                node_id: node.clone(),
+                attempt,
+                run_id: Some(format!("run_{attempt}")),
+                at: format!("t{attempt}"),
+                project_dir: None,
+            })
+            .expect("open");
+        store
+            .record(workflow::TraceEvent::AttemptClosed {
+                workflow_id: "wf_overview".to_owned(),
+                node_id: node,
+                attempt,
+                state: workflow::AttemptState::Completed,
+                at: format!("t{attempt}-close"),
+                conclusion: Some(conclusion.to_owned()),
+                artifact_paths: Vec::new(),
+            })
+            .expect("close");
+    }
+    let tool = WorkflowLocateTraceTool { trace: store };
+    let result = tool
+        .call(json!({ "workflow_id": "wf_overview" }), &context())
+        .await;
+    assert!(!result.is_error, "overview must succeed: {}", result.text);
+    let data = result.data.expect("typed data");
+    assert_eq!(data.mode, "overview");
+    assert_eq!(data.total, 3);
+    assert!(!data.truncated);
+    assert_eq!(data.entries.len(), 3);
+    let mut expected = vec![
+        (nid("aaaa").to_string(), 1u32),
+        (nid("aaaa").to_string(), 2u32),
+        (nid("bbbb").to_string(), 1u32),
+    ];
+    expected.sort();
+    let actual: Vec<_> = data
+        .entries
+        .iter()
+        .map(|entry| (entry.node_id.clone(), entry.attempt))
+        .collect();
+    assert_eq!(actual, expected, "overview order must be stable");
+    assert!(
+        data.entries.iter().all(|entry| entry.state == "completed"),
+        "overview entries must expose state metadata"
+    );
+
+    let page = tool
+        .call(
+            json!({ "workflow_id": "wf_overview", "offset": 1, "limit": 1 }),
+            &context(),
+        )
+        .await;
+    let page = page.data.expect("page data");
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        (page.entries[0].node_id.clone(), page.entries[0].attempt),
+        expected[1]
+    );
+    assert!(page.truncated);
+    assert_eq!(page.next_offset, Some(2));
+}
+
+/// R2：空概览是成功空列表；offset 越界显式报错。
+#[tokio::test]
+async fn workflow_locate_trace_overview_distinguishes_empty_and_bad_offset() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    let tool = WorkflowLocateTraceTool { trace: store };
+    let empty = tool
+        .call(json!({ "workflow_id": "wf_empty" }), &context())
+        .await;
+    assert!(!empty.is_error, "empty overview is a valid empty list");
+    let data = empty.data.expect("data");
+    assert_eq!(data.mode, "overview");
+    assert!(data.entries.is_empty());
+    assert_eq!(data.total, 0);
+
+    let bad = tool
+        .call(
+            json!({ "workflow_id": "wf_empty", "offset": 2 }),
+            &context(),
+        )
+        .await;
+    assert!(bad.is_error);
+    assert!(bad.text.contains("out of range"), "text: {}", bad.text);
+}
 /// locate trace：命中索引返回元数据，缺失返回错误（不假装成功）。
 #[tokio::test]
 async fn workflow_locate_trace_reads_index_and_errors_when_missing() {
@@ -1220,16 +1321,69 @@ struct FakeContent {
 impl workflow::WorkflowTraceContentPort for FakeContent {
     async fn fetch(
         &self,
-        _query: workflow::TraceContentQuery,
+        query: workflow::TraceContentQuery,
     ) -> Result<workflow::TraceContentPage, workflow::TraceContentError> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
+        let total = self.messages.len() as u32;
+        let apply_offset = |message: &mut workflow::TraceMessageData| {
+            if let Some(offset) = query.message_offset {
+                let start = offset as usize;
+                if start > message.text.len() || !message.text.is_char_boundary(start) {
+                    return Err(workflow::TraceContentError::LocatorMalformed(format!(
+                        "offset {offset} invalid"
+                    )));
+                }
+                message.text = message.text[start..].to_owned();
+            }
+            Ok(())
+        };
+        if let Some(wanted) = query.index {
+            let Some(mut message) = self
+                .messages
+                .iter()
+                .find(|message| message.index == wanted)
+                .cloned()
+            else {
+                return Err(workflow::TraceContentError::LocatorNotFound(format!(
+                    "index {wanted} out of range"
+                )));
+            };
+            apply_offset(&mut message)?;
+            return Ok(workflow::TraceContentPage {
+                messages: vec![message],
+                total,
+                truncated: false,
+                next_page: None,
+            });
+        }
+        let start = query.page.unwrap_or(0);
+        let mut messages: Vec<workflow::TraceMessageData> = self
+            .messages
+            .iter()
+            .filter(|message| message.index >= start)
+            .take(20)
+            .cloned()
+            .collect();
+        if messages.is_empty() {
+            return Err(workflow::TraceContentError::LocatorNotFound(format!(
+                "page {start} out of range"
+            )));
+        }
+        if let Some(first) = messages.first_mut() {
+            apply_offset(first)?;
+        }
+        let next_page = if start + (messages.len() as u32) < total {
+            Some(start + messages.len() as u32)
+        } else {
+            None
+        };
         Ok(workflow::TraceContentPage {
-            messages: self.messages.clone(),
-            total: self.messages.len() as u32,
-            truncated: false,
-            next_page: None,
+            messages,
+            total,
+            truncated: next_page.is_some(),
+            next_page,
         })
     }
 }
@@ -1318,6 +1472,212 @@ async fn workflow_fetch_trace_resumes_from_unconsumed_message_index() {
     assert_eq!(data.messages.last().map(|message| message.index), Some(3));
 }
 
+/// R8：单条超过 8KiB 时用统一游标在消息内续读，拼接后原文完整。
+#[tokio::test]
+async fn workflow_fetch_trace_long_message_round_trips_with_cursor() {
+    let original = format!(
+        "{}S9{}TAIL!!",
+        "A".repeat(9 * 1024 + 128),
+        "B".repeat(20 * 1024)
+    );
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: vec![workflow::TraceMessageData {
+                index: 0,
+                role: "assistant".to_owned(),
+                text: original.clone(),
+            }],
+            error: None,
+        }),
+    };
+    let mut input = fetch_input();
+    input["index"] = json!(0);
+    let mut collected = String::new();
+    let mut calls = 0;
+    loop {
+        calls += 1;
+        assert!(calls <= 10, "cursor must converge");
+        let result = tool.call(input.clone(), &context()).await;
+        assert!(!result.is_error, "fetch must succeed: {}", result.text);
+        let data = result.data.expect("typed data");
+        assert_eq!(data.messages.len(), 1);
+        collected.push_str(&data.messages[0].text);
+        if let Some(cursor) = data.next_cursor {
+            input = fetch_input();
+            input["cursor"] = json!(cursor);
+        } else {
+            assert!(!data.truncated);
+            break;
+        }
+    }
+    assert!(calls >= 4, "30KB message needs multiple 8KB pages");
+    assert_eq!(collected, original);
+    assert!(collected.contains("S9"));
+    assert!(collected.ends_with("TAIL!!"));
+}
+
+/// R8：8191/8192/8193 字节边界；只有 8193 触发游标且尾字节可读取。
+#[tokio::test]
+async fn workflow_fetch_trace_single_message_boundary() {
+    for (size, expect_cursor) in [(8191usize, false), (8192, false), (8193, true)] {
+        let tool = WorkflowFetchTraceTool {
+            content: std::sync::Arc::new(FakeContent {
+                messages: vec![workflow::TraceMessageData {
+                    index: 0,
+                    role: "assistant".to_owned(),
+                    text: "a".repeat(size),
+                }],
+                error: None,
+            }),
+        };
+        let mut input = fetch_input();
+        input["index"] = json!(0);
+        let result = tool.call(input, &context()).await;
+        let data = result.data.expect("data");
+        assert_eq!(data.next_cursor.is_some(), expect_cursor, "size={size}");
+        assert_eq!(data.messages[0].text.len(), size.min(8192));
+        if let Some(cursor) = data.next_cursor {
+            let mut next = fetch_input();
+            next["cursor"] = json!(cursor);
+            let tail = tool.call(next, &context()).await;
+            let tail = tail.data.expect("tail data");
+            assert_eq!(tail.messages[0].text, "a");
+        }
+    }
+}
+/// R8：中文跨界游标不切坏 UTF-8，拼接仍等于原文。
+#[tokio::test]
+async fn workflow_fetch_trace_cursor_respects_utf8_boundaries() {
+    let original = "中".repeat(3000); // 9000 bytes
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: vec![workflow::TraceMessageData {
+                index: 0,
+                role: "assistant".to_owned(),
+                text: original.clone(),
+            }],
+            error: None,
+        }),
+    };
+    let mut input = fetch_input();
+    input["index"] = json!(0);
+    let mut collected = String::new();
+    loop {
+        let result = tool.call(input.clone(), &context()).await;
+        assert!(!result.is_error, "{}", result.text);
+        let data = result.data.expect("typed data");
+        collected.push_str(&data.messages[0].text);
+        if let Some(cursor) = data.next_cursor {
+            input = fetch_input();
+            input["cursor"] = json!(cursor);
+        } else {
+            break;
+        }
+    }
+    assert_eq!(collected, original);
+}
+
+/// R8：cursor 与 index/page 互斥，且必须匹配 locator 与存档总数。
+#[tokio::test]
+async fn workflow_fetch_trace_cursor_validates_binding_and_mutex() {
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: vec![workflow::TraceMessageData {
+                index: 0,
+                role: "assistant".to_owned(),
+                text: "x".repeat(9 * 1024),
+            }],
+            error: None,
+        }),
+    };
+    let first = tool
+        .call(
+            {
+                let mut input = fetch_input();
+                input["index"] = json!(0);
+                input
+            },
+            &context(),
+        )
+        .await;
+    let cursor = first.data.expect("data").next_cursor.expect("cursor");
+
+    let mut mixed = fetch_input();
+    mixed["cursor"] = json!(cursor.clone());
+    mixed["index"] = json!(0);
+    let error = tool.call(mixed, &context()).await;
+    assert!(error.is_error);
+    assert!(error.text.contains("mutually exclusive"), "{}", error.text);
+
+    let mut mismatch = fetch_input();
+    mismatch["cursor"] = json!(cursor);
+    mismatch["locator"]["step_id"] = json!("stp_other");
+    let error = tool.call(mismatch, &context()).await;
+    assert!(error.is_error);
+    assert!(error.text.contains("does not match"), "{}", error.text);
+
+    // 存档总数变化：用不同长度的消息集合模拟 canonical 追加/变更。
+    let changed = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages: vec![
+                workflow::TraceMessageData {
+                    index: 0,
+                    role: "assistant".to_owned(),
+                    text: "x".repeat(9 * 1024),
+                },
+                workflow::TraceMessageData {
+                    index: 1,
+                    role: "assistant".to_owned(),
+                    text: "new".to_owned(),
+                },
+            ],
+            error: None,
+        }),
+    };
+    let mut input = fetch_input();
+    input["cursor"] = json!(cursor);
+    let error = changed.call(input, &context()).await;
+    assert!(error.is_error);
+    assert!(error.text.contains("archive changed"), "{}", error.text);
+}
+
+/// R8：index+page 互斥；20 条消息上限给出 page 游标。
+#[tokio::test]
+async fn workflow_fetch_trace_page_cursor_and_mutual_exclusion() {
+    let messages = (0..25)
+        .map(|index| workflow::TraceMessageData {
+            index,
+            role: "assistant".to_owned(),
+            text: format!("m{index}"),
+        })
+        .collect();
+    let tool = WorkflowFetchTraceTool {
+        content: std::sync::Arc::new(FakeContent {
+            messages,
+            error: None,
+        }),
+    };
+    let mut input = fetch_input();
+    input["page"] = json!(0);
+    let result = tool.call(input, &context()).await;
+    let data = result.data.expect("data");
+    assert_eq!(data.messages.len(), 20);
+    assert_eq!(data.next_page, Some(20));
+    assert!(
+        data.next_cursor.is_some(),
+        "page mode must also expose cursor"
+    );
+
+    let both = {
+        let mut input = fetch_input();
+        input["index"] = json!(0);
+        input["page"] = json!(0);
+        input
+    };
+    let error = tool.call(both, &context()).await;
+    assert!(error.is_error);
+    assert!(error.text.contains("mutually exclusive"), "{}", error.text);
+}
 /// fetch trace：内容已清理 / 不可用走错误通道，不返回空成功。
 #[tokio::test]
 async fn workflow_fetch_trace_surfaces_cleaned_content() {

@@ -87,6 +87,25 @@ fn role_label(message: &Message) -> String {
     .to_owned()
 }
 
+/// 对单条消息应用续读字节偏移；偏移必须落在 UTF-8 边界内。
+fn apply_message_offset(
+    message: &mut TraceMessageData,
+    offset: u32,
+    locator: &workflow::EvidenceLocator,
+) -> Result<(), TraceContentError> {
+    let start = offset as usize;
+    if start > message.text.len() || !message.text.is_char_boundary(start) {
+        return Err(TraceContentError::LocatorMalformed(format!(
+            "{}/{}/{} message {}: byte offset {offset} is out of range or not a UTF-8 boundary",
+            locator.session_id, locator.run_id, locator.step_id, message.index
+        )));
+    }
+    if start > 0 {
+        message.text = message.text[start..].to_owned();
+    }
+    Ok(())
+}
+
 /// 从已加载的 canonical session 里解析出请求的页（纯函数，便于单测）。
 pub(crate) fn fetch_from_session(
     session: &CanonicalSession,
@@ -133,11 +152,14 @@ pub(crate) fn fetch_from_session(
 
         // 单条模式：取该 index 一条。
         if let Some(wanted) = query.index {
-            let Some(message) = messages.into_iter().find(|item| item.index == wanted) else {
+            let Some(mut message) = messages.into_iter().find(|item| item.index == wanted) else {
                 return Err(TraceContentError::LocatorNotFound(format!(
                     "{session_id}/{run_id}/{step_id}: message index {wanted} out of range (total {total})"
                 )));
             };
+            if let Some(offset) = query.message_offset {
+                apply_message_offset(&mut message, offset, &query.locator)?;
+            }
             return Ok(TraceContentPage {
                 messages: vec![message],
                 total,
@@ -150,7 +172,7 @@ pub(crate) fn fetch_from_session(
         // 预算截断后可用真实消费位置续读，避免固定 20 条分页跳读漏内容。
         const PAGE_SIZE: u32 = 20;
         let start = query.page.unwrap_or(0);
-        let page_messages: Vec<TraceMessageData> = messages
+        let mut page_messages: Vec<TraceMessageData> = messages
             .into_iter()
             .skip(start as usize)
             .take(PAGE_SIZE as usize)
@@ -159,6 +181,9 @@ pub(crate) fn fetch_from_session(
             return Err(TraceContentError::LocatorNotFound(format!(
                 "{session_id}/{run_id}/{step_id}: page {start} out of range (total {total})"
             )));
+        }
+        if let (Some(first), Some(offset)) = (page_messages.first_mut(), query.message_offset) {
+            apply_message_offset(first, offset, &query.locator)?;
         }
         let next_page = if start + (page_messages.len() as u32) < total {
             Some(start + page_messages.len() as u32)

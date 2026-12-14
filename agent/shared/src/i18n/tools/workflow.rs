@@ -51,15 +51,15 @@ pub fn workflow_replan(lang: &str) -> &'static str {
 /// `workflow_locate_trace` description。
 pub fn workflow_locate_trace(lang: &str) -> &'static str {
     match lang {
-        "zh" => "定位执行轨迹，两种模式：①按 workflow_id + node_id（可选 attempt）取单节点某次 attempt 的轨迹——起止时间、归属 RunStep 区间（session/run/step）、派生 sub run、产物路径与结论引用；②只给 keyword 时跨 workflow 检索（在结论与产物路径上匹配，返回命中列表）。只返回元数据，不返回正文；取原文请用 workflow_fetch_trace。只读。",
-        _ => "Locate an execution trace in two modes: (1) by workflow_id + node_id (optional attempt) for one node attempt — time range, RunStep spans (session/run/step), derived sub runs, artifact paths and the conclusion reference; (2) with keyword only, search across workflows on conclusions and artifact paths and return the hit list. Returns metadata only, never message bodies; use workflow_fetch_trace to read the original text. Read-only.",
+        "zh" => "定位执行轨迹，三种模式：①按 workflow_id + node_id（可选 attempt）取单节点某次 attempt 的元数据；②仅给 workflow_id 返回该图节点段概览（可按 offset/limit 分页，稳定排序）；③给 keyword 时跨 workflow 检索结论与产物路径（优先级最高）。只返回元数据与结论终稿，不返回过程正文；取原文请用 workflow_fetch_trace。只读。",
+        _ => "Locate an execution trace in three modes: (1) workflow_id + node_id (optional attempt) for one node attempt; (2) workflow_id only returns a paginated, stably sorted node-attempt overview; (3) keyword runs a cross-workflow search over conclusions and artifact paths and takes priority. Returns metadata and final conclusions only, never process message bodies; use workflow_fetch_trace for the original text. Read-only.",
     }
 }
 
 /// `workflow_fetch_trace` description。
 pub fn workflow_fetch_trace(lang: &str) -> &'static str {
     match lang {
-        "zh" => "按定位器取回执行轨迹里的原文消息：传 index 取单条（上限 8KB），传 page 从指定消息下标开始读取（单页上限 16KB；page 是消息下标，不是页码）。原文来自 canonical 会话存档，只读、不导出明文；超出预算时 truncated=true 并给出 next_page（下一个未消费消息下标），绝不静默截断。只读。",
-        _ => "Fetch the original messages behind an execution trace: pass index for a single message (8KB cap) or page to start reading at that message index (16KB per page; page is a message index, not a page number). Text comes straight from the canonical session archive, read-only and never exported as plaintext; when the budget is exceeded truncated=true and next_page (the next unconsumed message index) is returned — never silently cut. Read-only.",
+        "zh" => "按定位器取回执行轨迹里的原文消息：传 index 取单条（上限 8KB），传 page 从指定消息下标开始读取（单页上限 16KB；page 是消息下标，不是页码），或传 cursor 续读超长单条/整页（cursor 与 index/page 互斥）。原文来自 canonical 会话存档，只读、不导出明文；超出预算时 truncated=true，并返回 next_cursor（优先）与兼容的 next_page，绝不静默截断。只读。",
+        _ => "Fetch original messages behind an execution trace: pass index for one message (8KB cap), page to start at that message index (16KB per page; page is a message index, not a page number), or cursor to continue a long message/page (cursor is mutually exclusive with index/page). Text comes straight from the canonical archive, read-only and never exported as plaintext; when over budget truncated=true and next_cursor (preferred) plus legacy next_page are returned — never silently cut. Read-only.",
     }
 }

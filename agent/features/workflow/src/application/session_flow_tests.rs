@@ -631,3 +631,167 @@ async fn confirm_blocks_dispatch_and_done_gets_finalization_advice() {
         .expect("done advice")
         .contains("done Active"));
 }
+
+/// R7：完成矩阵的结论、后继与目标版本约束在跨层入口统一生效。
+#[tokio::test]
+async fn completion_matrix_enforces_successors_conclusion_and_revision() {
+    let (backend1, _store) = backend();
+    let workflow_id = create_minimal(&backend1).await;
+    let cmd = |action: NodeAction,
+               conclusion: &str,
+               successors: Vec<crate::domain::tool_data::SuccessorDecision>,
+               rev: Option<u64>| UpdateNodeCommand {
+        workflow_id: workflow_id.clone(),
+        node_id: nid("plan"),
+        action,
+        conclusion: conclusion.to_owned(),
+        evidence_refs: Vec::new(),
+        successors,
+        supersedes: Vec::new(),
+        resolved_revision: rev,
+    };
+
+    // serve 禁止结论与后继。
+    let error = backend1
+        .node_update(cmd(NodeAction::Serve, "not empty", Vec::new(), None))
+        .await
+        .expect_err("serve rejects conclusion");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+    backend1
+        .node_update(cmd(NodeAction::Serve, "", Vec::new(), None))
+        .await
+        .expect("serve with empty payload");
+
+    // 普通 complete 无草稿时必须有结论，且必须给完整出口集合。
+    let error = backend1
+        .node_update(cmd(NodeAction::Complete, "", Vec::new(), None))
+        .await
+        .expect_err("complete needs conclusion or draft");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+    let error = backend1
+        .node_update(cmd(NodeAction::Complete, "done", Vec::new(), None))
+        .await
+        .expect_err("ordinary node complete needs successors");
+    assert!(
+        matches!(
+            error,
+            WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+        ),
+        "{error:?}"
+    );
+
+    // workflow 级完成必须给当前目标 revision，且禁止 successors。
+    let error = backend1
+        .node_update(cmd(
+            NodeAction::CompleteWorkflow,
+            "done",
+            Vec::new(),
+            Some(1),
+        ))
+        .await
+        .expect_err("stale revision rejected");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+
+    // 正常完成 plan 激活 CompleteNode。
+    backend1
+        .node_update(cmd(
+            NodeAction::Complete,
+            "plan done",
+            vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "next".to_owned(),
+            }],
+            None,
+        ))
+        .await
+        .expect("complete plan");
+
+    // CompleteNode 禁止 successors。
+    let error = backend1
+        .node_update(UpdateNodeCommand {
+            workflow_id: workflow_id.clone(),
+            node_id: nid("done"),
+            action: NodeAction::Complete,
+            conclusion: "done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("plan"),
+                reason: "illegal".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect_err("CompleteNode forbids successors");
+    assert!(
+        matches!(
+            error,
+            WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+        ),
+        "{error:?}"
+    );
+
+    // 独立图：fail 必须非空结论且禁止 successors；redispatch 禁止后续/结论。
+    let (backend2, _) = backend();
+    let wf2 = create_minimal(&backend2).await;
+    let fail = |conclusion: &str, successors: Vec<crate::domain::tool_data::SuccessorDecision>| {
+        UpdateNodeCommand {
+            workflow_id: wf2.clone(),
+            node_id: nid("plan"),
+            action: NodeAction::Fail,
+            conclusion: conclusion.to_owned(),
+            evidence_refs: Vec::new(),
+            successors,
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        }
+    };
+    let error = backend2
+        .node_update(fail("", Vec::new()))
+        .await
+        .expect_err("fail needs conclusion");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+    let error = backend2
+        .node_update(fail(
+            "boom",
+            vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "illegal".to_owned(),
+            }],
+        ))
+        .await
+        .expect_err("fail forbids successors");
+    assert!(
+        matches!(error, WorkflowToolError::InvalidSuccessor { .. }),
+        "{error:?}"
+    );
+    let error = backend2
+        .node_update(UpdateNodeCommand {
+            workflow_id: wf2,
+            node_id: nid("plan"),
+            action: NodeAction::Redispatch,
+            conclusion: "no".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect_err("redispatch rejects conclusion");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+}

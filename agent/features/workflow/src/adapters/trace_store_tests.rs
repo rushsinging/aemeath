@@ -358,3 +358,48 @@ fn cjk_keywords_use_character_bigrams() {
     assert_eq!(coverage(&grams, "修复登录超时问题"), 1.0);
     assert!(coverage(&grams, "无关内容") < 1.0);
 }
+
+/// R2：workflow 概览按绑定项目隔离，且稳定按 node_id / attempt 排序。
+#[test]
+fn overview_is_project_scoped_and_stably_sorted() {
+    let (dir, all) = store();
+    let node_a = NodeId::new("n_a");
+    let node_b = NodeId::new("n_b");
+    for (workflow, node, attempt, project) in [
+        ("wfl_o", &node_b, 1, "proj_a"),
+        ("wfl_o", &node_a, 2, "proj_a"),
+        ("wfl_o", &node_a, 1, "proj_a"),
+        ("wfl_o", &node_a, 1, "proj_b"),
+    ] {
+        all.record(TraceEvent::SegmentOpened {
+            workflow_id: workflow.to_owned(),
+            node_id: node.clone(),
+            attempt,
+            run_id: None,
+            at: "t0".to_owned(),
+            project_dir: Some(project.to_owned()),
+        })
+        .expect("open");
+    }
+    let scoped = FileWorkflowTraceStore::new(dir.path()).with_project_dir("proj_a");
+    let overview = scoped.overview("wfl_o").expect("overview");
+    let actual: Vec<_> = overview
+        .iter()
+        .map(|trace| (trace.node_id.clone(), trace.attempt))
+        .collect();
+    let mut expected = vec![
+        (node_a.clone(), 1),
+        (node_a.clone(), 2),
+        (node_b.clone(), 1),
+    ];
+    expected.sort_by(|left, right| {
+        left.0
+            .as_str()
+            .cmp(right.0.as_str())
+            .then(left.1.cmp(&right.1))
+    });
+    assert_eq!(
+        actual, expected,
+        "overview must be sorted and project scoped"
+    );
+}

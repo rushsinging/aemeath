@@ -464,6 +464,17 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             }
         }
         let node_id = command.node_id.clone();
+        let conclusion_required = matches!(
+            command.action,
+            crate::domain::tool_data::NodeAction::Complete
+                | crate::domain::tool_data::NodeAction::CompleteWorkflow
+        ) && aggregate.node_draft(node_id.as_str()).is_none()
+            || command.action == crate::domain::tool_data::NodeAction::Fail;
+        if conclusion_required && command.conclusion.trim().is_empty() {
+            return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                subject: "complete requires non-empty conclusion or written draft; fail requires non-empty conclusion".to_owned(),
+            });
+        }
         if command.action == crate::domain::tool_data::NodeAction::Serve {
             if !command.successors.is_empty() || !command.conclusion.trim().is_empty() {
                 return Err(WorkflowToolError::CompletionConditionsUnsatisfied {

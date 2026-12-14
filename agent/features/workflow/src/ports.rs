@@ -200,6 +200,14 @@ pub trait WorkflowTracePort: Send + Sync {
     /// append 一条轨迹事件。
     fn record(&self, event: crate::domain::TraceEvent) -> Result<(), TraceError>;
 
+    /// 某 Workflow 全部节点 attempt 概览（稳定按 node_id、attempt 升序）。
+    fn overview(
+        &self,
+        _workflow_id: &str,
+    ) -> Result<Vec<crate::domain::NodeAttemptTrace>, TraceError> {
+        Ok(Vec::new())
+    }
+
     /// 某节点全部 attempt（按 attempt 升序）。
     fn attempts(
         &self,
@@ -245,6 +253,8 @@ pub struct TraceContentQuery {
     pub index: Option<u32>,
     /// 分页模式：取该 step 的第 page 页（从 0 计）。
     pub page: Option<u32>,
+    /// 统一续读游标：从第一条返回消息的该 UTF-8 字节偏移开始（缺省 0）。
+    pub message_offset: Option<u32>,
 }
 
 /// 一条 canonical 消息（原文）。
@@ -270,6 +280,8 @@ pub struct TraceContentPage {
 /// 原文读取错误：区分为「索引未覆盖」「内容已清理」两类。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TraceContentError {
+    #[error("locator malformed: {0}")]
+    LocatorMalformed(String),
     #[error("content unavailable: {0}")]
     Unavailable(String),
     #[error("content cleaned: {0}")]

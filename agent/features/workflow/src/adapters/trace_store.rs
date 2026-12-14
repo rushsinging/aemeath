@@ -216,6 +216,20 @@ impl WorkflowTracePort for FileWorkflowTraceStore {
         Ok(())
     }
 
+    fn overview(&self, workflow_id: &str) -> Result<Vec<NodeAttemptTrace>, TraceError> {
+        let mut traces = crate::domain::trace::replay(self.read_events(workflow_id)?);
+        if let Some(project_dir) = self.project_dir.as_deref() {
+            traces.retain(|trace| trace.project_dir.as_deref() == Some(project_dir));
+        }
+        traces.sort_by(|left, right| {
+            left.node_id
+                .as_str()
+                .cmp(right.node_id.as_str())
+                .then(left.attempt.cmp(&right.attempt))
+        });
+        Ok(traces)
+    }
+
     fn attempts(
         &self,
         workflow_id: &str,
