@@ -42,6 +42,33 @@ fn business_error<T: serde::Serialize + Send + 'static>(
     TypedToolResult::error(mapping::error_text(error))
 }
 
+/// 省略 workflow_id 时由系统解析当前唯一 Active Workflow。
+fn resolve_workflow_id(
+    backend: &Arc<dyn WorkflowToolBackend>,
+    raw: &str,
+) -> Result<String, String> {
+    if !raw.trim().is_empty() {
+        return Ok(raw.to_owned());
+    }
+    backend
+        .active_workflow_id()
+        .ok_or_else(|| "workflow_id 省略时要求当前 Session 恰有一个 Active Workflow".to_owned())
+}
+
+/// 省略 node_id 时由系统解析当前唯一服务节点。
+fn resolve_node_id(
+    backend: &Arc<dyn WorkflowToolBackend>,
+    workflow_id: &str,
+    raw: &str,
+) -> Result<String, String> {
+    if !raw.trim().is_empty() {
+        return Ok(raw.to_owned());
+    }
+    backend.serving_node_id(workflow_id).ok_or_else(|| {
+        format!("node_id 省略时要求 workflow {workflow_id} 恰有一个 Active work 节点；多 Active 时先 serve")
+    })
+}
+
 /// `workflow_create`
 pub struct WorkflowCreateTool {
     pub backend: Arc<dyn WorkflowToolBackend>,
@@ -254,8 +281,12 @@ impl TypedTool for WorkflowQueryTool {
                 return TypedToolResult::error(format!("workflow_query: invalid input: {error}"));
             }
         };
+        let workflow_id = match resolve_workflow_id(&self.backend, &parsed.workflow_id) {
+            Ok(id) => id,
+            Err(error) => return TypedToolResult::error(format!("workflow_query: {error}")),
+        };
         let query = QueryWorkflowQuery {
-            workflow_id: parsed.workflow_id,
+            workflow_id,
             include_facts: parsed.include_facts.unwrap_or(false),
         };
         match self.backend.query(query).await {
@@ -393,8 +424,12 @@ impl TypedTool for WorkflowUpdateTool {
                 kind: workflow::EvidenceKind::UserMessage,
             });
         }
+        let workflow_id = match resolve_workflow_id(&self.backend, &parsed.workflow_id) {
+            Ok(id) => id,
+            Err(error) => return TypedToolResult::error(format!("workflow_update: {error}")),
+        };
         let command = UpdateWorkflowCommand {
-            workflow_id: parsed.workflow_id,
+            workflow_id,
             action,
             summary: parsed.summary,
             evidence_refs,
@@ -910,7 +945,7 @@ fn node_update_input_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["workflow_id", "node_id", "action", "conclusion"],
+        "required": ["action"],
         "properties": {
             "goal": {
                 "type": "string",
@@ -918,11 +953,11 @@ fn node_update_input_schema() -> Value {
             },
             "workflow_id": {
                 "type": "string",
-                "description": "目标 Workflow 的 wfl_ id；须与 workflow_query 返回的一致。"
+                "description": "可选；省略时由系统解析当前唯一 Active Workflow。"
             },
             "node_id": {
                 "type": "string",
-                "description": "要推进的 Active 节点真实 wnd_ id；从 workflow_query 原样复制，禁止手改或重映射。"
+                "description": "可选；省略时由系统解析当前唯一服务节点；多 Active work 时先 serve。"
             },
             "action": {
                 "type": "string",
@@ -1136,9 +1171,17 @@ impl TypedTool for WorkflowNodeUpdateTool {
                 workflow::SuccessorDecision::Select { .. } => None,
             })
             .collect();
+        let workflow_id = match resolve_workflow_id(&self.backend, &parsed.workflow_id) {
+            Ok(id) => id,
+            Err(error) => return TypedToolResult::error(format!("workflow_update_node: {error}")),
+        };
+        let node_id = match resolve_node_id(&self.backend, &workflow_id, &parsed.node_id) {
+            Ok(id) => id,
+            Err(error) => return TypedToolResult::error(format!("workflow_update_node: {error}")),
+        };
         let command = UpdateNodeCommand {
-            workflow_id: parsed.workflow_id,
-            node_id: workflow::NodeId::new(&parsed.node_id),
+            workflow_id,
+            node_id: workflow::NodeId::new(&node_id),
             action,
             conclusion: parsed.conclusion,
             evidence_refs: mapping::evidence_refs_from_input(&parsed.evidence_refs),
@@ -1262,8 +1305,12 @@ impl TypedTool for WorkflowReplanTool {
             .iter()
             .filter_map(|index| new_node_ids.get(*index).cloned())
             .collect::<Vec<_>>();
+        let workflow_id = match resolve_workflow_id(&self.backend, &parsed.workflow_id) {
+            Ok(id) => id,
+            Err(error) => return TypedToolResult::error(format!("workflow_replan: {error}")),
+        };
         let command = ReplanWorkflowCommand {
-            workflow_id: parsed.workflow_id,
+            workflow_id,
             boundary: mapping::boundary_from_input(&parsed.boundary),
             new_nodes: new_definitions,
             new_edges: mapping::edges_from_indexes(&parsed.new_edges, &new_node_ids),

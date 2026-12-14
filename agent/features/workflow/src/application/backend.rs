@@ -17,7 +17,7 @@ use crate::domain::tool_data::{
 };
 use crate::domain::tool_error::WorkflowToolError;
 use crate::domain::{NodeKind, NodeStatus};
-use crate::ports::WorkflowToolBackend;
+use crate::ports::{WorkflowStateProbe, WorkflowToolBackend};
 
 /// 内存 backend：id 与时间戳由注入的生成器提供（测试可固定序列）。
 pub struct InMemoryWorkflowBackend {
@@ -333,6 +333,17 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             );
         }
         Ok(summary)
+    }
+
+    fn active_workflow_id(&self) -> Option<String> {
+        self.store.active_workflow_id()
+    }
+
+    fn serving_node_id(&self, workflow_id: &str) -> Option<String> {
+        self.store
+            .serving_node()
+            .filter(|binding| binding.workflow_id == workflow_id)
+            .map(|binding| binding.node_id.to_string())
     }
 
     async fn list(

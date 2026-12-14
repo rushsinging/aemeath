@@ -31,6 +31,10 @@ struct MockBackend {
     fail_with: Option<WorkflowToolError>,
     /// query 结果中额外拼接的节点（用于 skipped / active 文本推导）。
     extra_nodes: Vec<NodeViewData>,
+    /// S6：系统可推断的当前 Active Workflow。
+    active_workflow_id: Option<String>,
+    /// S6：系统可推断的当前唯一服务节点。
+    serving_node_id: Option<String>,
 }
 
 fn summary() -> WorkflowSummaryData {
@@ -51,6 +55,14 @@ fn summary() -> WorkflowSummaryData {
 
 #[async_trait]
 impl WorkflowToolBackend for MockBackend {
+    fn active_workflow_id(&self) -> Option<String> {
+        self.active_workflow_id.clone()
+    }
+
+    fn serving_node_id(&self, _workflow_id: &str) -> Option<String> {
+        self.serving_node_id.clone()
+    }
+
     async fn create(
         &self,
         spec: CreateWorkflowSpec,
@@ -514,6 +526,76 @@ async fn workflow_update_revise_binds_current_user_message_evidence() {
     assert_eq!(command.evidence_refs.len(), 1);
     assert_eq!(command.evidence_refs[0].kind, EvidenceKind::UserMessage);
     assert_eq!(command.evidence_refs[0].locator.message_index, 0);
+}
+
+/// S6：省略 workflow_id/node_id 时由系统填充，模型只给业务判断。
+#[tokio::test]
+async fn workflow_update_node_resolves_identity_and_empty_conclusion() {
+    let backend = Arc::new(MockBackend {
+        active_workflow_id: Some("wf_auto".to_owned()),
+        serving_node_id: Some("wnd_auto".to_owned()),
+        ..Default::default()
+    });
+    let tool = WorkflowNodeUpdateTool {
+        backend: backend.clone(),
+    };
+    let result = tool
+        .call(
+            json!({
+                "action": "complete",
+                "successors": [{ "target": { "action": "select", "node_id": "done" }, "reason": "finish" }]
+            }),
+            &context(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    let command = backend
+        .node_command
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("command recorded");
+    assert_eq!(command.workflow_id, "wf_auto");
+    assert_eq!(command.node_id, nid("wnd_auto"));
+    assert_eq!(command.conclusion, "", "省略 conclusion 时默认为空");
+}
+
+/// S6：手写 schema 只强制 action；身份与结论可由系统/动作决定。
+#[test]
+fn node_update_schema_only_requires_action() {
+    let backend = Arc::new(MockBackend::default());
+    let schema = WorkflowNodeUpdateTool { backend }.input_schema();
+    assert_eq!(schema["required"], json!(["action"]));
+    for field in ["workflow_id", "node_id", "conclusion"] {
+        assert!(
+            schema["properties"][field].is_object(),
+            "{field} must stay discoverable"
+        );
+    }
+}
+
+/// S6：其余工具 schema 也不再把 workflow_id 强制给模型抄写。
+#[test]
+fn workflow_identity_is_optional_in_generated_schemas() {
+    let backend = Arc::new(MockBackend::default());
+    let schemas = vec![
+        WorkflowQueryTool {
+            backend: backend.clone(),
+        }
+        .input_schema(),
+        WorkflowUpdateTool {
+            backend: backend.clone(),
+        }
+        .input_schema(),
+        WorkflowReplanTool { backend }.input_schema(),
+    ];
+    for schema in schemas {
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !required.iter().any(|field| field == "workflow_id"),
+            "workflow_id 不应 required: {required:?}"
+        );
+    }
 }
 
 /// node_update：conclusion / successors / evidence 全量映射。

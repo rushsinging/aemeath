@@ -30,6 +30,16 @@ pub trait WorkflowToolBackend: Send + Sync {
         spec: CreateWorkflowSpec,
     ) -> Result<WorkflowSummaryData, WorkflowToolError>;
 
+    /// 当前唯一 Active Workflow；用于省略 workflow_id 时由系统推断身份。
+    fn active_workflow_id(&self) -> Option<String> {
+        None
+    }
+
+    /// 当前唯一服务节点；用于省略 node_id 时由系统推断。
+    fn serving_node_id(&self, _workflow_id: &str) -> Option<String> {
+        None
+    }
+
     /// S5：原子取代旧 Workflow 并创建新图；默认忽略 supersede，仅创建新图。
     async fn create_superseding(
         &self,

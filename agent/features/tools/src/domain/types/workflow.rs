@@ -258,6 +258,8 @@ pub struct WorkflowQueryInput {
     /// 本次调用意图（仅用于 TUI 卡片标题语义化展示，不参与校验）。
     #[serde(default)]
     pub goal: Option<String>,
+    /// 目标 Workflow 的 wfl_ id；省略时由系统解析当前唯一 Active Workflow。
+    #[serde(default)]
     pub workflow_id: String,
     /// 是否附带执行事实摘要；默认 false。
     #[serde(default)]
@@ -270,6 +272,8 @@ pub struct WorkflowUpdateInput {
     /// 本次调用意图（仅用于 TUI 卡片标题语义化展示，不参与校验）。
     #[serde(default)]
     pub goal: Option<String>,
+    /// 目标 Workflow 的 wfl_ id；省略时由系统解析当前唯一 Active Workflow。
+    #[serde(default)]
     pub workflow_id: String,
     pub action: WorkflowLifecycleActionInput,
     /// complete 必填交付摘要；fail 必填失败原因；cancel 必填理由；其他动作禁止。
@@ -294,13 +298,18 @@ pub struct WorkflowNodeUpdateInput {
     /// 本次调用意图（仅用于 TUI 卡片标题语义化展示，不参与校验）。
     #[serde(default)]
     pub goal: Option<String>,
+    /// 目标 Workflow 的 wfl_ id；省略时由系统解析当前唯一 Active Workflow。
+    #[serde(default)]
     pub workflow_id: String,
+    /// 当前服务节点的 wnd_ id；省略时要求恰有一个 Active work 节点。
+    #[serde(default)]
     pub node_id: String,
     pub action: WorkflowNodeActionInput,
     /// 仅 action=complete 有效：`node`（默认）只完成节点；`workflow` 显式确认整个
     /// 用户目标完成，并仅对未拆分的最小图执行 D2 原子收口。
     #[serde(default)]
     pub completion_scope: Option<WorkflowCompletionScopeInput>,
+    #[serde(default)]
     pub conclusion: String,
     #[serde(default)]
     pub evidence_refs: Option<Vec<WorkflowEvidenceRefInput>>,
@@ -321,6 +330,8 @@ pub struct WorkflowReplanInput {
     /// 本次调用意图（仅用于 TUI 卡片标题语义化展示，不参与校验）。
     #[serde(default)]
     pub goal: Option<String>,
+    /// 目标 Workflow 的 wfl_ id；省略时由系统解析当前唯一 Active Workflow。
+    #[serde(default)]
     pub workflow_id: String,
     pub boundary: WorkflowReplanBoundaryInput,
     /// continuation 新增节点；仅重组 Pending 时可为空。
@@ -364,6 +375,7 @@ pub struct WorkflowSummaryResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowCreateResult {
+    #[serde(default)]
     pub workflow_id: String,
     /// 节点 index → 系统生成的真实 node id（LLM 后续引用的唯一来源）。
     #[serde(default)]
@@ -441,6 +453,7 @@ pub struct WorkflowLocateTraceInput {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowTraceSearchHitResult {
+    #[serde(default)]
     pub workflow_id: String,
     pub node_id: String,
     pub attempt: u32,
@@ -467,6 +480,7 @@ pub struct WorkflowLocateTraceResult {
     pub mode: String,
     /// 检索命中的节点段（locate 模式为空）。
     pub hits: Vec<WorkflowTraceSearchHitResult>,
+    #[serde(default)]
     pub workflow_id: String,
     pub node_id: String,
     pub attempt: u32,
@@ -521,6 +535,7 @@ pub struct WorkflowFetchTraceResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowQueryResult {
+    #[serde(default)]
     pub workflow_id: String,
     pub name: String,
     pub objective: String,
@@ -540,6 +555,7 @@ pub struct WorkflowQueryResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowUpdateResult {
+    #[serde(default)]
     pub workflow_id: String,
     pub status: String,
     pub objective_revision: u64,
@@ -551,6 +567,7 @@ pub struct WorkflowUpdateResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowNodeUpdateResult {
+    #[serde(default)]
     pub workflow_id: String,
     pub node_id: String,
     pub node_status: String,
@@ -565,6 +582,7 @@ pub struct WorkflowNodeUpdateResult {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct WorkflowReplanResult {
+    #[serde(default)]
     pub workflow_id: String,
     pub status: String,
     pub active_mode: Option<String>,
