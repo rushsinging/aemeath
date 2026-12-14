@@ -102,17 +102,19 @@ eval/compact/
 `early` = 被摘要覆盖的 committed steps，`tail` = 压缩后保留的 steps；
 用户输入取自 `step.accepted_input.messages`（`outcome.messages` 只有模型输出与工具结果）。
 
-| 指标 | 含义 | 数据来源 |
+| 指标 | 含义 / 口径（V2，规范见设计 §17.5） | 数据来源 |
 |---|---|---|
-| 压缩后重问率 | 压缩后 5 个 turn 内再次提出相似请求 | steps + CJK bigram Jaccard ≥0.8 |
-| 压缩后重复读取率 | 重新 Read/Grep 压缩前已访问文件 | tool_use 路径集合差分 |
-| 压缩前后工具错误率 | 信息缺失导致乱调工具/参数错 | step outcome / tool_result |
-| 压缩后中断/取消率 | 用户被停顿或质量劝退 | runtime / TUI 日志 |
-| 显式不满信号 | 「前面说过/不是说了」等（弱信号，只做趋势） | user messages |
-| 压缩成本 | input/output token | provider usage |
-| 触发时机比 | `early_tokens` / 阈值、剩余窗口占用 | context.log + 预算公式 |
+| 压缩后重问率 | 命中相似请求数 / 合格候选数；最近 5 个 ≥8 字符 user turn，与早期任一 ≥8 字符 user 消息 Jaccard ≥0.8；剔除注入 | steps + user messages |
+| 压缩后重复读取率 | 三分口径：全程重复率、压缩后历史重读率、每路径平均额外次数；A/B/C 读 6/3/1 次为例：7/10、7/3 | tool_use 路径 |
+| 摘要回查率 | `summary_trace_calls / tool_calls_tail`（调用口径）；节点口径需 `(workflow_id,node_id,attempt)`，缺失时标不可测 | tail tool_use / tool_result |
+| 工具错误率 | early/tail 分别按 tool_result 计；零分母为 `null` | step outcome / tool_result |
+| 中断/取消率 | tail interrupted steps 计数 | step finalize_cause |
+| 显式不满信号 | 「前面说过/不是说了」等弱信号，只做趋势 | user messages |
+| 总 Token / 压缩成本 | Main + 全部 sub 的 input+output token；本反馈表只覆盖主 session，sub 需 usage 按 run_id 汇总 | provider usage |
+| 延迟 / 触发时机比 | step duration p50/p95；early_tokens / 阈值 | step meta / context.log |
 
-约束：全部标注「趋势/代理」，不做单点因果断言；不做 CI 硬门禁，只做周报/版本对比。
+约束（V2）：全部标注「趋势/代理」，不做单点因果断言；不做 CI 硬门禁，只做周报/版本对比。
+聚合按跨 session 加权总比，缺失/零分母输出 `null`；单任务退化必须在报告中单列，不能被总体改善掩盖。
 实现细节：重问只比较 ≥8 字符的实质请求（短指令不参与），观察压缩后最近 5 个 user turn，
 字符 bigram Jaccard ≥0.8 记命中；`<system-reminder>` / `<hook-feedback>` 等注入块不计入用户输入。
 

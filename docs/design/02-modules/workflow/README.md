@@ -55,6 +55,7 @@ Workflow **不**创建、调度、暂停或终止 Run；**不**调用 LLM；**�
 | 2026-10-26 | 目录级说明同步六 Tool、五状态生命周期与 Replanning continuation 口径 | [#2090](https://github.com/rushsinging/aemeath/issues/2090) |
 | 2026-10-29 | 按已落地实现（#2082–#2089）重写：DAG 禁回边自环、六 Tool、五状态、Stopped、continuation、Node Role MVP 不启用 | [#2091](https://github.com/rushsinging/aemeath/issues/2091) |
 | 2026-11-02 | #2160 底层化定稿：真相源新增 §15 与 §4.4 等配套修订，索引同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
+| 2026-12-14 | B4 评测：六项指标口径、分母、不可测条件、±5% 判定与复算样例（#2233 R3/R4/R10） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B3 身份和恢复：跨图接续状态表、supersedes 输入、逐工具身份推断契约（#2233 R5/R6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B2 轨迹与节点：节点概览、统一续读游标、完成矩阵回归（#2233 R2/R7/R8） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B1 规范归位：删除旧并发断言、§9 收敛为动机、新增 §17.6 规范归属表（#2233 R1/R9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |

@@ -1562,20 +1562,31 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
   - 单条 8KB、整页 16KB、20 条消息是三个独立限制；单条裁剪不再宣称可仅靠旧 `page/index` 取回尾部。
 - 错误分层：输入/游标非法 → `LocatorMalformed`（工具 error_kind=InvalidInput）；locator 不存在或消息下标越界 → `LocatorNotFound`；原文已清理 → `SourceCleaned`；存储/索引不可用 → `TraceUnavailable`（后三类工具 error_kind=ResourceUnavailable）。**NEVER** 返回空成功冒充成功。
 
-### 17.5 指标定义与判定
+### 17.5 指标定义与判定（V2 口径）
 
-对照条件：同一模型、同一题集，分别开启与关闭 `workflow.enabled`；复杂编码任务使用既有验收样例集。统计口径：
+**对照条件**：同一模型、同一题集，分别开启与关闭 `workflow.enabled`；每个任务组独立记录模型、缓存状态、是否 compact。复杂编码质量沿用既有验收样例集。重复采样至少 3 次，报告中位与均值并列出失败样本；不放宽失败样本。
 
-- **总 token**：Main Run + 该 Run 触发的全部 sub run 的输入/输出 token 之和，不遗漏 sub。
-- **重复读取率**：同一 Run 内对同一路径的第二次及以后读取次数 ÷ 去重后的读取路径数。
-- **摘要回查率**：发生 compact 的节点中，main 调用 `workflow_locate_trace` / `workflow_fetch_trace` 的节点数 ÷ 发生 compact 的节点数。
-- **缓存命中**：必须分别统计正常追加命中率与摘要前缀重建后的命中率，不能用混合值代替。
+| 指标 | 分子 / 分母（单位） | 窗口与数据源 | 不可测条件 |
+|---|---|---|---|
+| 压缩后重问率 | 命中相似请求数 / 合格候选数（比例） | 仅 compact 后最近 5 个实质 user turn（≥8 字符，剔除系统注入），与 compact 前任一 ≥8 字符 user 消息按 CJK/字符 bigram Jaccard ≥0.8 匹配；数据源 session messages | 无 compact、候选数为 0、无早期实质请求 → `null` |
+| 重复读取率 | 分三值：全程重复率 = 所有非首次读取 / 全部读取；压缩后历史重读率 = tail 中命中 early 路径集合的读取 / tail 全部读取；每路径平均额外次数 = Σ(max(count-1,0)) / 去重路径数 | tail 读取路径按去重后的 `file_path/path/glob` 计数；路径、区间、内容变更均以 tool_use 参数为准；跨 Run 不合并（同一 Run 内计算） | 无 compact、tail 无读取、去重路径数为 0 → `null` |
+| 摘要回查率 | 调用数 / 全部工具调用（P5 历史口径）或发生回查的 compact 节点数 / compact 节点数（节点口径） | 两种单位不得混用；当前 `eval feedback` 可算调用口径，节点口径需 workflow trace 关联键 `(workflow_id,node_id,attempt)`，缺该键时标不可测 | 无 trace 工具版本、节点未 compact、调用数为 0 → `null` |
+| 总 Token | Main Run + 该 Run 全部 sub run 的 input + output token 之和（token） | provider usage 审计按 run_id 前缀聚合；不遗漏 sub；分 early/tail 时段 | 无 usage 记录 → `null` |
+| 缓存命中率 | `cache_read_tokens / input_tokens`，必须分“正常追加段”与“摘要前缀重建段” | usage 审计；重建点为 compact 后首个 step，其余为 append 段 | 无 cache 字段 → `null` |
+| 延迟 | 每 step `duration_ms` 的均值与 p50/p95，分 early/tail（毫秒） | step 元数据 | 无 duration → `null` |
 
-成功判定：
-- 复杂编码质量不得低于既有验收样例（以既有 L4/L5 用例为准）；
-- 重复读取率与总 token 不高于关闭 workflow 的基线（允许单次波动 ±5%，超出需给出原因）；
-- 摘要回查率用于判断摘要是否不足，不以“越低越好”单独判定；
-- 任一项回退必须在验收报告中列出原因与后续项，不得只报平均值。
+**聚合方式**：session 内先按上式求比例；跨 session 用加权总比（分子和 / 分母和），不能只对每 session 比例求平均。失败样本单列，不混入成功均值。缺失值用 `null`，不以 0 代替。
+
+**成功判定**（同一题集、同一模型、≥3 次采样）：
+- 复杂编码质量不得低于既有验收样例；任何任务级质量回退先判失败，不被总体均值掩盖；
+- 总 token、重复读取率、延迟不高于关闭 workflow 的基线；单次采样允许 ±5% 波动，超出必须给出失败样本与原因；
+- 摘要回查率用于判断摘要是否不足，不以“越低越好”单独判定；缓存命中率按 append/重建分别判定，不能用混合值抵消重建回退；
+- 若出现“单任务退化但总体改善”，结论必须同时列出退化任务与总体值，禁止只报总体均值。
+
+**复算样例**：
+- 读取：A/B/C 分别读 6/3/1 次 → 总读取 10，去重路径 3，额外读取 7，全程重复率 7/10 = 0.70，每路径平均额外次数 7/3 ≈ 2.33；若早期已读 A，则 tail 历史重读 = 6/10 = 0.60。
+- 零分母：无条件候选或 tail 无读取时输出 `null`，不得输出 0.0 冒充“无问题”。
+- 单任务退化但总体改善：任务 1 质量下降 1 题、任务 2 提升 3 题 → 总体可提升，但任务 1 仍计入失败样本并在验收报告列为未通过项。
 
 ### 17.6 规范归属表与引用规则
 
@@ -1595,6 +1606,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | B4 评测：补齐六项指标的数据源、窗口、分母、不可测条件、对照与 ±5% 判定，新增 A/B/C 复算样例与零分母/退化样例（R3、R4、R10） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B3 身份和恢复：补 §3.6 跨图接续/原图终态互斥状态表，§5.1 补 supersedes 输入，新增 §5.10 逐工具身份推断契约（R5、R6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B2 轨迹与节点：实现仅 workflow_id 概览、统一续读游标与 R7 完成矩阵回归；§17.3/§17.4 与工具描述同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B1 规范归位：删除 §5/§12 否定内部 revision 的过时断言，§9 收敛为动机引用，新增 §17.6 规范归属表（R1、R9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |

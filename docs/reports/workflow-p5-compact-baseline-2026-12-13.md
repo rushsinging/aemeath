@@ -6,6 +6,7 @@
   - `~/.aemeath/state/session/*/*.dataset`（committed_steps、compact marker、canonical 消息）
   - `~/.aemeath/state/audit/usage/<session>.jsonl`（provider input/cache_read tokens）
 - 分析脚本：`/tmp/workflow_p5_metrics.py`（一次性离线统计，方法已固化在本文）
+- 口径版本：本文保留 2026-12-13 历史统计与当时定义；V2 指标规范统一以设计 §17.5 为准，本文数字不重新贴成新口径实验结果。
 
 ## 1. 指标定义
 

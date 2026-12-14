@@ -113,3 +113,73 @@ fn summary_uses_weighted_error_rates_and_ignores_empty_denominators() {
     assert_eq!(report.error_rate_early, Some(0.5));
     assert_eq!(report.error_rate_tail, Some(0.25));
 }
+
+fn assistant_tool(name: &str) -> Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "tool_use", "id": "c1", "name": name, "input": {} }]
+    })
+}
+
+/// R4：A/B/C 分别读 6/3/1 次时，全程重复读取率 = 7/10，平均额外次数 = 7/3。
+#[test]
+fn repeated_read_metrics_are_path_based() {
+    let mut tail = vec![
+        assistant_read("A"),
+        assistant_read("B"),
+        assistant_read("C"),
+    ];
+    for _ in 0..5 {
+        tail.push(assistant_read("A"));
+    }
+    for _ in 0..2 {
+        tail.push(assistant_read("B"));
+    }
+    let mut messages = vec![user("压缩前请求")];
+    messages.extend(tail);
+    let session = SessionSnapshot {
+        session_id: "s_reads".to_string(),
+        compact_start: Some(("run_b".to_string(), "stp_b".to_string())),
+        compacted_message_count: 1,
+        messages,
+        ..Default::default()
+    };
+    let feedback = evaluate(&session).expect("feedback");
+    assert_eq!(feedback.tail_reads_total, 10);
+    assert_eq!(feedback.tail_reads_unique, 3);
+    assert_eq!(feedback.extra_reads_total, 7);
+    assert_eq!(feedback.repeated_read_paths, 0, "压缩前未读过这些路径");
+}
+
+/// R3/R10：摘要回查按调用计，零分母为 None；总数可复算。
+#[test]
+fn summary_trace_calls_and_zero_denominator() {
+    let session = SessionSnapshot {
+        session_id: "s_trace".to_string(),
+        compact_start: Some(("run_b".to_string(), "stp_b".to_string())),
+        compacted_message_count: 1,
+        messages: vec![
+            user("压缩前请求"),
+            assistant_tool("workflow_locate_trace"),
+            tool_result(false),
+            assistant_tool("workflow_fetch_trace"),
+            tool_result(false),
+            assistant_tool("Read"),
+            tool_result(false),
+        ],
+        ..Default::default()
+    };
+    let feedback = evaluate(&session).expect("feedback");
+    assert_eq!(feedback.summary_trace_calls, 2);
+    assert_eq!(feedback.summary_trace_rate, Some(2.0 / 3.0));
+
+    let report = summarize(
+        &[SessionFeedback {
+            summary_trace_calls: 1,
+            tool_calls_tail: 0,
+            ..Default::default()
+        }],
+        1,
+    );
+    assert_eq!(report.summary_trace_rate, None, "零分母不可测");
+}

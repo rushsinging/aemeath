@@ -6,7 +6,7 @@
 //!   不读取压缩实现内部状态，也不重新跑压缩。
 //! - 未压缩的 session 直接跳过：没有 tail/early 对比就没有指标。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -30,6 +30,11 @@ pub(crate) struct SessionFeedback {
     requery_hits: usize,
     requery_rate: Option<f64>,
     repeated_read_paths: usize,
+    tail_reads_total: usize,
+    tail_reads_unique: usize,
+    extra_reads_total: usize,
+    summary_trace_calls: usize,
+    summary_trace_rate: Option<f64>,
     tool_calls_early: usize,
     tool_errors_early: usize,
     error_rate_early: Option<f64>,
@@ -48,6 +53,11 @@ pub(crate) struct FeedbackReport {
     sessions_with_compaction: usize,
     requery_rate_mean: Option<f64>,
     repeated_read_paths_total: usize,
+    tail_reads_total: usize,
+    tail_reads_unique_total: usize,
+    extra_reads_total: usize,
+    summary_trace_calls_total: usize,
+    summary_trace_rate: Option<f64>,
     error_rate_early: Option<f64>,
     error_rate_tail: Option<f64>,
     interrupted_steps_total: usize,
@@ -125,6 +135,21 @@ fn tool_read_path(block: &Value) -> Option<String> {
         }
     }
     None
+}
+
+fn count_summary_trace_calls(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .filter(|block| {
+            matches!(
+                block.get("name").and_then(Value::as_str),
+                Some("workflow_locate_trace" | "workflow_fetch_trace")
+            )
+        })
+        .count()
 }
 
 fn count_tool_results(messages: &[Value]) -> (usize, usize) {
@@ -217,16 +242,31 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         .flatten()
         .filter_map(tool_read_path)
         .collect();
-    let repeated_read_paths = tail
+    let tail_read_paths: Vec<String> = tail
         .iter()
         .filter_map(|message| message.get("content").and_then(Value::as_array))
         .flatten()
         .filter_map(tool_read_path)
-        .filter(|path| early_paths.contains(path))
+        .collect();
+    let repeated_read_paths = tail_read_paths
+        .iter()
+        .filter(|path| early_paths.contains(*path))
         .count();
-
+    let mut tail_read_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for path in &tail_read_paths {
+        *tail_read_counts.entry(path.clone()).or_default() += 1;
+    }
+    let tail_reads_total = tail_read_paths.len();
+    let tail_reads_unique = tail_read_counts.len();
+    let extra_reads_total: usize = tail_read_counts
+        .values()
+        .map(|count| count.saturating_sub(1))
+        .sum();
+    let summary_trace_calls = count_summary_trace_calls(tail);
     let (tool_calls_early, tool_errors_early) = count_tool_results(early);
     let (tool_calls_tail, tool_errors_tail) = count_tool_results(tail);
+    let summary_trace_rate = rate(summary_trace_calls, tool_calls_tail);
+
     let (early_steps, tail_steps) = split_steps(&session.steps, compact_start);
 
     let dissatisfaction_signals = tail_users
@@ -251,6 +291,11 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         requery_hits,
         requery_rate: rate(requery_hits, candidates.len()),
         repeated_read_paths,
+        tail_reads_total,
+        tail_reads_unique,
+        extra_reads_total,
+        summary_trace_calls,
+        summary_trace_rate,
         tool_calls_early,
         tool_errors_early,
         error_rate_early: rate(tool_errors_early, tool_calls_early),
@@ -291,6 +336,14 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
         sessions_with_compaction: sessions.len(),
         requery_rate_mean: mean(&requery),
         repeated_read_paths_total: sessions.iter().map(|item| item.repeated_read_paths).sum(),
+        tail_reads_total: sessions.iter().map(|item| item.tail_reads_total).sum(),
+        tail_reads_unique_total: sessions.iter().map(|item| item.tail_reads_unique).sum(),
+        extra_reads_total: sessions.iter().map(|item| item.extra_reads_total).sum(),
+        summary_trace_calls_total: sessions.iter().map(|item| item.summary_trace_calls).sum(),
+        summary_trace_rate: rate(
+            sessions.iter().map(|item| item.summary_trace_calls).sum(),
+            sessions.iter().map(|item| item.tool_calls_tail).sum(),
+        ),
         error_rate_early: rate(early_errors, early_calls),
         error_rate_tail: rate(tail_errors, tail_calls),
         interrupted_steps_total: sessions
