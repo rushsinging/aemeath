@@ -716,6 +716,7 @@ impl WorkflowAggregate {
             })
             .map(|node| node.node_id.to_string())
             .collect();
+        let legal_targets = self.legal_rejoin_targets();
         let blocking_reason = if pending_nodes.is_empty() {
             "no pending non-complete node can serve as a rejoin target; only the complete node remains".to_owned()
         } else {
@@ -723,19 +724,28 @@ impl WorkflowAggregate {
                 "pending nodes {pending_nodes:?} are not valid rejoin targets (new continuation must rejoin an existing pending non-complete node)"
             )
         };
-        let cannot = |subject: &str| {
-            let _ = subject;
-            WorkflowToolError::WorkflowCannotContinue {
-                workflow_id: self.workflow_id.clone(),
-                pending_nodes: pending_nodes.clone(),
-                blocking_reason: blocking_reason.clone(),
-                suggested_actions: vec![
-                    "workflow_create with supersedes_workflow_id to continue in a linked workflow"
-                        .to_owned(),
-                    "workflow_update(cancel, superseded_by=...) if the goal is abandoned"
-                        .to_owned(),
-                    "workflow_update(fail, summary=...) to stop explicitly".to_owned(),
-                ],
+        let replan_error = |subject: &str| {
+            if legal_targets.is_empty() {
+                WorkflowToolError::WorkflowCannotContinue {
+                    workflow_id: self.workflow_id.clone(),
+                    pending_nodes: pending_nodes.clone(),
+                    blocking_reason: blocking_reason.clone(),
+                    suggested_actions: vec![
+                        "workflow_create with supersedes_workflow_id to continue in a linked workflow"
+                            .to_owned(),
+                        "workflow_update(cancel, superseded_by=...) if the goal is abandoned"
+                            .to_owned(),
+                        "workflow_update(fail, summary=...) to stop explicitly".to_owned(),
+                    ],
+                }
+            } else {
+                WorkflowToolError::InvalidReplanInput {
+                    subject: subject.to_owned(),
+                    legal_rejoin_targets: legal_targets.clone(),
+                    suggested_actions: vec![format!(
+                        "fix replan input and retry using one of {legal_targets:?}; do not call supersede while replan is still possible"
+                    )],
+                }
             }
         };
 
@@ -744,8 +754,11 @@ impl WorkflowAggregate {
                 workflow_id: self.workflow_id.clone(),
             });
         }
-        if command.rejoin_edges.is_empty() || command.entry_node_ids.is_empty() {
-            return Err(cannot("rejoin_edges and entry_node_ids are both required"));
+        if command.rejoin_edges.is_empty() {
+            return Err(replan_error("rejoin_edges is required"));
+        }
+        if command.entry_node_ids.is_empty() {
+            return Err(replan_error("entry_node_ids is required"));
         }
 
         let new_ids: Vec<&str> = command
@@ -770,7 +783,9 @@ impl WorkflowAggregate {
         // + 不在 new_nodes；from 必须属于 continuation 新节点。
         for rejoin in &command.rejoin_edges {
             if !new_ids.contains(&rejoin.from_node_id.as_str()) {
-                return Err(cannot("rejoin from_node must be a new continuation node"));
+                return Err(replan_error(
+                    "rejoin from_node must be a new continuation node",
+                ));
             }
             let target_ok = !new_ids.contains(&rejoin.target_node_id.as_str())
                 && self
@@ -783,7 +798,7 @@ impl WorkflowAggregate {
                         && node.kind == crate::domain::NodeKind::Complete
                 });
             if !target_ok {
-                return Err(cannot(&format!(
+                return Err(replan_error(&format!(
                     "illegal rejoin target {}",
                     rejoin.target_node_id
                 )));
@@ -901,11 +916,11 @@ impl WorkflowAggregate {
             .iter()
             .any(|edge| edge.from_node_id == edge.to_node_id)
         {
-            return Err(cannot("self loop in merged graph"));
+            return Err(replan_error("self loop in merged graph"));
         }
         // 无环（三色 DFS）。
         if Self::merged_graph_has_cycle(&effective_edges, &all_effective) {
-            return Err(cannot("cycle in merged graph"));
+            return Err(replan_error("cycle in merged graph"));
         }
         // 每个 entry 存在到 CompleteNode 的有向路径（BFS 每 entry）。
         for entry in &command.entry_node_ids {
@@ -917,7 +932,7 @@ impl WorkflowAggregate {
                     .map(|id| id.to_string())
                     .collect::<Vec<_>>(),
             ) {
-                return Err(cannot(&format!(
+                return Err(replan_error(&format!(
                     "entry {entry} has no path to complete node"
                 )));
             }
@@ -932,7 +947,7 @@ impl WorkflowAggregate {
             if node.kind != crate::domain::NodeKind::Complete
                 && !has_successor(node.node_id.as_str())
             {
-                return Err(cannot(&format!(
+                return Err(replan_error(&format!(
                     "node {} has no successor in merged graph",
                     node.node_id
                 )));

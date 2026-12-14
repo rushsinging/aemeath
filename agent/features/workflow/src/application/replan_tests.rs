@@ -150,11 +150,10 @@ fn d3_valid_continuation_resumes_executing() {
     assert_eq!(agg.node_status("right"), Some(NodeStatus::Stopped));
 }
 
-/// D4：无合法 rejoin target（全部 Pending 均不合规或不存在）→ WorkflowCannotContinue。
+/// RRR7：有合法候选时，错误目标/非法输入是 InvalidReplanInput，不是无路可走。
 #[test]
-fn d4_no_valid_rejoin_target() {
+fn d4_invalid_target_reports_legal_candidates() {
     let mut agg = replanning_aggregate();
-    // 汇入不存在的节点。
     let error = agg
         .replan(replan_command(
             vec![fix_node("fix")],
@@ -163,35 +162,31 @@ fn d4_no_valid_rejoin_target() {
         ))
         .expect_err("must reject");
     match error {
-        WorkflowToolError::WorkflowCannotContinue {
-            pending_nodes,
-            blocking_reason,
+        WorkflowToolError::InvalidReplanInput {
+            subject,
+            legal_rejoin_targets,
             suggested_actions,
-            ..
         } => {
+            assert!(subject.contains("illegal rejoin target"), "{subject}");
             assert!(
-                blocking_reason.contains("rejoin target"),
-                "{blocking_reason}"
+                legal_rejoin_targets
+                    .iter()
+                    .any(|target| target == &nid("join").to_string()),
+                "{legal_rejoin_targets:?}"
             );
-            assert!(!suggested_actions.is_empty());
             assert!(
                 suggested_actions
                     .iter()
-                    .any(|action| action.contains("supersedes_workflow_id")),
+                    .any(|action| action.contains("do not call supersede")),
                 "{suggested_actions:?}"
             );
-            let _ = pending_nodes;
         }
         other => panic!("unexpected error: {other:?}"),
     }
-    assert_eq!(
-        agg.active_mode(),
-        Some(ActiveMode::Replanning),
-        "失败保持 Replanning"
-    );
+    assert_eq!(agg.active_mode(), Some(ActiveMode::Replanning));
 }
 
-/// D5：直连 CompleteNode 被拒。
+/// D5：直连 CompleteNode 被拒（存在合法候选时给输入错误与候选）。
 #[test]
 fn d5_direct_complete_node_rejected() {
     let mut agg = replanning_aggregate();
@@ -202,10 +197,10 @@ fn d5_direct_complete_node_rejected() {
             vec!["fix"],
         ))
         .expect_err("must reject");
-    assert!(matches!(
-        error,
-        WorkflowToolError::WorkflowCannotContinue { .. }
-    ));
+    assert!(
+        matches!(error, WorkflowToolError::InvalidReplanInput { .. }),
+        "{error:?}"
+    );
     assert_eq!(agg.active_mode(), Some(ActiveMode::Replanning));
 }
 
@@ -222,18 +217,17 @@ fn d6_illegal_targets_rejected() {
             ))
             .expect_err(target);
         assert!(
-            matches!(error, WorkflowToolError::WorkflowCannotContinue { .. }),
-            "{target}"
+            matches!(error, WorkflowToolError::InvalidReplanInput { .. }),
+            "{target}: {error:?}"
         );
     }
     assert_eq!(agg.active_mode(), Some(ActiveMode::Replanning));
 }
 
-/// D7：entry 无有效到 CompleteNode 的路径 → 拒绝。
+/// D7：entry 无有效到 CompleteNode 的路径 → 输入错误并列出候选。
 #[test]
 fn d7_entry_without_path_rejected() {
     let mut agg = replanning_aggregate();
-    // fix2 无 rejoin 也无边 → 合并图中 fix2 到不了 done。
     let error = agg
         .replan(replan_command(
             vec![fix_node("fix2")],
@@ -241,10 +235,51 @@ fn d7_entry_without_path_rejected() {
             vec!["fix2"],
         ))
         .expect_err("must reject");
-    assert!(matches!(
-        error,
-        WorkflowToolError::WorkflowCannotContinue { .. }
-    ));
+    assert!(
+        matches!(error, WorkflowToolError::InvalidReplanInput { .. }),
+        "{error:?}"
+    );
+}
+
+/// 只有 Complete 仍 Pending（无任何合法候选）时才是 WorkflowCannotContinue。
+#[test]
+fn replan_without_any_legal_target_reports_cannot_continue() {
+    let spec = CreateWorkflowSpec {
+        name: "tail".to_owned(),
+        objective: "o".to_owned(),
+        root_node_id: nid("root"),
+        nodes: vec![
+            node("root", NodeKind::Work),
+            node("done", NodeKind::Complete),
+        ],
+        edges: vec![edge("root", "done")],
+    };
+    let mut agg = WorkflowAggregate::new(spec, "wf_tail", "t0").expect("valid");
+    agg.advance_node("root", NodeAction::Fail, "boom".to_owned(), vec![], vec![])
+        .expect("fail root");
+    let error = agg
+        .replan(replan_command(
+            vec![fix_node("fix")],
+            vec![("fix", "done")],
+            vec!["fix"],
+        ))
+        .expect_err("no legal target");
+    match error {
+        WorkflowToolError::WorkflowCannotContinue {
+            suggested_actions,
+            blocking_reason,
+            ..
+        } => {
+            assert!(blocking_reason.contains("no pending"), "{blocking_reason}");
+            assert!(
+                suggested_actions
+                    .iter()
+                    .any(|action| action.contains("supersedes_workflow_id")),
+                "{suggested_actions:?}"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 /// D8：冻结历史不可改——rewrites 作用于 Failed 节点 / remove CompleteNode / 新边接冻结节点。
@@ -371,4 +406,59 @@ fn rewrites_update_and_retire_pending() {
     assert!(agg.node_exits("join").is_none(), "join 仍 Pending 无出口");
     // 描述更新可在节点定义中查到（join 仍存在）。
     assert!(agg.nodes.iter().any(|n| n.node_id == nid("join")));
+}
+
+/// RRR7：空边、空入口、非法来源分别给出具体输入错误与合法候选，不滑动取代。
+#[test]
+fn rrr7_replan_input_errors_are_specific_and_do_not_advance() {
+    let mut agg = replanning_aggregate();
+    let cases = vec![
+        (
+            "rejoin_edges is required",
+            replan_command(vec![fix_node("fix")], vec![], vec!["fix"]),
+        ),
+        (
+            "entry_node_ids is required",
+            replan_command(vec![fix_node("fix")], vec![("fix", "join")], vec![]),
+        ),
+        (
+            "rejoin from_node must be a new continuation node",
+            replan_command(vec![fix_node("fix")], vec![("ghost", "join")], vec!["fix"]),
+        ),
+    ];
+    for (expected, command) in cases {
+        let error = agg.replan(command).expect_err(expected);
+        match error {
+            WorkflowToolError::InvalidReplanInput {
+                subject,
+                legal_rejoin_targets,
+                suggested_actions,
+            } => {
+                assert!(subject.contains(expected), "{subject}");
+                assert!(
+                    legal_rejoin_targets
+                        .iter()
+                        .any(|target| target == &nid("join").to_string()),
+                    "{legal_rejoin_targets:?}"
+                );
+                assert!(
+                    suggested_actions
+                        .iter()
+                        .any(|action| action.contains("do not call supersede")),
+                    "{suggested_actions:?}"
+                );
+            }
+            other => panic!("{expected}: unexpected error: {other:?}"),
+        }
+        assert_eq!(agg.active_mode(), Some(ActiveMode::Replanning));
+        assert_eq!(agg.node_status("join"), Some(NodeStatus::Pending));
+    }
+    // 修正输入后同一快照可继续 replan。
+    agg.replan(replan_command(
+        vec![fix_node("fix")],
+        vec![("fix", "join")],
+        vec!["fix"],
+    ))
+    .expect("valid replan");
+    assert_eq!(agg.active_mode(), Some(ActiveMode::Executing));
 }

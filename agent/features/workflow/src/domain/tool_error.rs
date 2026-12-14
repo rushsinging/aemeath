@@ -76,4 +76,13 @@ pub enum WorkflowToolError {
         workflow_id: String,
         rejoin_targets: Vec<String>,
     },
+    /// RR7：replan 输入非法，但图中仍有合法候选；应修正输入而不是转 supersede。
+    #[error("invalid replan input: {subject}")]
+    InvalidReplanInput {
+        subject: String,
+        #[serde(default)]
+        legal_rejoin_targets: Vec<String>,
+        #[serde(default)]
+        suggested_actions: Vec<String>,
+    },
 }

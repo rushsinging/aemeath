@@ -481,6 +481,8 @@ ContinuationSubgraph
 | 重复取代同一旧图 | 已 Cancelled | 再次传入 | 拒绝 |
 | 越权修改冻结历史/CompleteNode | 任意 | replan 改写冻结节点 | `NodeHistoryFrozen` / Kernel 拒绝 |
 
+replan 输入错误与“无合法汇入点”分开：空边、空入口、非法来源、错误/非法目标在有合法候选时返回 `InvalidReplanInput`（附 `legal_rejoin_targets` 与修正建议，明确不得 supersede），只有 `legal_rejoin_targets()` 为空才返回 `WorkflowCannotContinue`。诊断与跨图准入复用同一领域候选判定。
+
 跨图取代只解除“旧图无法继续”的死路，不修改旧图目标、不复制旧图结论，也不放宽 CompleteNode
 唯一性与图不变量；节点级 `supersedes`（替代同图已完成节点结论）与跨图 `supersedes_workflow_id`
 是两套独立字段，不可互相替代。
@@ -1626,6 +1628,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | D4b replan 诊断：无合法候选才是 `WorkflowCannotContinue`；有合法候选但输入非法/来源非法/目标错误返回 `InvalidReplanInput` 并列候选与“不要 supersede”建议（RRR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D4a 全程成本口径：无 Compact 会话纳入全程统计、Compact 专项字段标 no compact、Run 归属缺失排除并报告 valid/excluded 与 full 合计（RRR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D3 轨迹可见性：只读轨迹关系统一为项目级可见性（写仍 Session 级）；创建即写根 SegmentOpened 的真实路径与缺失索引区分，补跨 Session/跨项目/重载/真实空图贯通测试（RRR4、RRR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D2 评测样本偏差：加权汇总只纳入有效会话；RunStep outcome 记录最小 `trace_tools_available` 能力标记并由真实 loader/CLI 贯通，报告有效/排除会话覆盖（RRR2、RRR3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
