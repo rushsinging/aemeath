@@ -1894,3 +1894,61 @@ async fn workflow_locate_trace_reports_empty_search() {
         result.text
     );
 }
+
+/// RR8：20 是 fetch 消息条数，不是 locate span 上限；21 个 span 全部返回。
+#[tokio::test]
+async fn locate_span_list_is_not_capped_at_20() {
+    use workflow::WorkflowTracePort as _;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    let node = nid("span_node");
+    store
+        .record(workflow::TraceEvent::SegmentOpened {
+            workflow_id: "wf_spans".to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            run_id: Some("run_1".to_owned()),
+            at: "t0".to_owned(),
+            project_dir: None,
+        })
+        .expect("open");
+    for index in 0..21 {
+        store
+            .record(workflow::TraceEvent::SpanAdded {
+                workflow_id: "wf_spans".to_owned(),
+                node_id: node.clone(),
+                attempt: 1,
+                span: workflow::StepSpan {
+                    session_id: "ses_1".to_owned(),
+                    run_id: "run_1".to_owned(),
+                    step_id: format!("stp_{index}"),
+                    message_count: Some(1),
+                },
+            })
+            .expect("span");
+    }
+    store
+        .record(workflow::TraceEvent::AttemptClosed {
+            workflow_id: "wf_spans".to_owned(),
+            node_id: node.clone(),
+            attempt: 1,
+            state: workflow::AttemptState::Completed,
+            at: "t1".to_owned(),
+            conclusion: Some("ok".to_owned()),
+            artifact_paths: Vec::new(),
+        })
+        .expect("close");
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: None,
+    };
+    let result = tool
+        .call(
+            json!({ "workflow_id": "wf_spans", "node_id": node.to_string() }),
+            &context(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    let data = result.data.expect("data");
+    assert_eq!(data.spans.len(), 21, "locate span list is not capped at 20");
+}

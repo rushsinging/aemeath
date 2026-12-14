@@ -34,3 +34,21 @@
 - 初版声称：§9/§15.4、§2.4/§15.9、§1.1/§15.9、§5.5/D2、§5.9/实现、§15.7 六处分歧“全部消除”。
 - 复审结论：#2233 证明 R1（§5/§12 旧断言）与 R2（overview 无生产分支）不成立，指标定义也未达到可复算要求；初版仅保留作历史，不再作为验收通过依据。
 - 链接检查：`cargo run -p xtask -- guard --fast`、Markdown 相对链接与 `rg` 入站锚点检查结果在 B5 提交中复验。
+
+## 第三轮 #2242 整改证据（C1–C5）
+
+> 上表为 B1–B5 交付记录；本表为 #2242 复审后的最终分层证据。每项区分“已实现 / 已有测试 / 已执行 L2 / 跨层契约 / 未验证”。
+
+| 编号 | 交付提交 | 实现与契约 | 已执行 L2 | 未验证 / 剩余 |
+|---|---|---|---|---|
+| RR1 | `d5b461eb5` | `backend.rs` 普通节点完成只检查本节点 Running attempt，Workflow 级才查全局 guard；§17.3 同步 | `node_completion_isolated_from_sibling_running_agent`、`running_attempt_ids_include_older_attempts` 通过 | 生产装配真实 A→D 事件顺序的 L4 未执行 |
+| RR2 | `b812c95b0` | `feedback.rs` 回查率分母改 `summary_trace_tool_uses`；零调用/能力未知给 null 原因 | `summary_trace_rate_uses_call_denominator`、`summary_trace_zero_hit_requires_observable_capability` 通过 | 真实会话 CLI 对照未执行 |
+| RR3 | `b812c95b0` | `requery_rate_weighted` 用总命中/总候选；保留 `requery_rate_mean` 辅助 | `requery_summary_is_weighted_and_order_independent` 通过 | 真实数据权重核验未执行 |
+| RR4 | `b812c95b0` | 按 step.run_id 归属计算 `full_*`、`tail_within_run_repeated`；跨 Run 首读不计重复 | `full_read_metrics_are_run_scoped` 通过 | 多次 compact/路径别名/写后重读场景未实测 |
+| RR5 | `b812c95b0` | `requery_unmeasurable_reason`、`summary_trace_unmeasurable_reason`、`trace_tools_available`；不可测不输出 0% | `requery_is_null_without_comparison_objects`、能力可用/不可用/未知用例通过 | 真实历史会话能力来源仍依赖可用元数据 |
+| RR6 | `b7eb5a0e5` | `TraceOverviewAccess` 可见性判定；真实空图成功、未知/跨项目统一资源不可用、可见且有执行历史但索引缺失报 `TraceUnavailable` | workflow_locate_trace overview 可见性/缺失用例、`trace_overview_access_uses_execution_history` 通过 | 跨项目真实 L4 未执行 |
+| RR7 | `30049141d` | `legal_rejoin_targets()` 实时校验；存在合法汇入点返回 `SupersedeBlockedByRejoin` 且旧图不变；图内 replan 仍成功 | `supersede_requires_no_legal_rejoin_target` 及既有 supersede/replan 用例通过 | 真实咨询链/历史链 L4 未执行 |
+| RR8 | C5 本提交 | §5.9 只保留输入形状，§17.4 为唯一规范；新增原 8 节点/20 span/locator/续查迁移表，明确 locator 列表未实现 | `locate_span_list_is_not_capped_at_20`、既有 overview/cursor 用例通过 | 原“locate 直接返回 locator 列表”登记为差距，未宣称实现 |
+| RR9 | C5 本提交 | 本报告分层记录实现、测试、L2、契约与未验证项；B 表仅作历史 | 文档/链接/守卫检查通过 | L4 真实会话与 L5 终端验收归 #2160 / 后续验证，不记为通过 |
+
+**关闭边界**：本轮仅完成 C1–C5 代码与文档整改；L4/L5、真实三类任务 before/after 基线、真实生产装配事件顺序仍保持待验证，不因本报告出现“通过”而关闭 #2242/#2160。

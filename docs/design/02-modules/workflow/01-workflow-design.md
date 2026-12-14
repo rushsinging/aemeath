@@ -900,20 +900,27 @@ TraceUnavailable
 
 ### 5.9 执行轨迹检索（`workflow_locate_trace` / `workflow_fetch_trace`）
 
-这两个 Tool 只读，不修改任何 Workflow 状态；索引属派生数据（§15.9）。域名沿用
-`workflow_`，语义是「作用域在 Workflow 域内的执行轨迹」，不是「操作 workflow 实体」。
+两个 Tool 只读，不修改任何 Workflow 状态；索引属派生数据（§15.9）。
 
-- `workflow_locate_trace`：精确定位用 `workflow_id + node_id`；仅给 `workflow_id` 返回节点段
-  概览；给 `keyword` 走跨 Workflow 检索。只返回 spans / sub_run_ids / artifacts / 结论终稿等
-  元数据，**NEVER** 返回过程正文。
-- `workflow_fetch_trace`：`index` 取单个消息（单条上限 8KB）；`page` 是从 0 开始的**消息
-  下标**，不是页码（单页上限 16KB）；`next_page` 是第一个未消费消息下标。`cursor` 是统一
-  续读游标（与 index/page 互斥），超长单条或整页裁剪返回 `next_cursor`；`truncated` 必须
-  显式返回，**NEVER** 静默截断。
-- 错误分类：`LocatorMalformed` / `LocatorNotFound` / `SourceCleaned` / `TraceUnavailable`；
-  已清理内容 **MUST** 显式返回，不能返回空结果冒充成功。
+```text
+workflow_locate_trace Input
+├─ workflow_id?: string
+├─ node_id?: string
+├─ attempt?: u32
+├─ keyword?: string
+├─ limit?: u32
+└─ offset?: u32                 仅 overview 使用
 
-模式、游标与错误的唯一规范定义见 §17.4。使用判据（写入 main 侧 guidance，不复述 schema）：
+workflow_fetch_trace Input
+├─ locator: { session_id, run_id, step_id, message_index }
+├─ index?: u32                  单条消息（与 page/cursor 互斥）
+├─ page?: u32                   起始消息下标（与 index/cursor 互斥）
+└─ cursor?: string              统一续读游标（与 index/page 互斥）
+```
+
+模式优先级、overview 可见性/分页、单条 8KB 与整页 16KB 预算、`page/next_page`、`cursor/next_cursor`、错误分层与响应形状的唯一规范定义见 §17.4；本节不再复述阈值与分支。
+
+使用判据（写入 main 侧 guidance，不复述 schema）：
 
 ```text
 要图 / 节点 / 结论        → workflow_query
@@ -1562,6 +1569,16 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
   - 单条 8KB、整页 16KB、20 条消息是三个独立限制；单条裁剪不再宣称可仅靠旧 `page/index` 取回尾部。
 - 错误分层：输入/游标非法 → `LocatorMalformed`（工具 error_kind=InvalidInput）；locator 不存在或消息下标越界 → `LocatorNotFound`；原文已清理 → `SourceCleaned`；存储/索引不可用 → `TraceUnavailable`（后三类工具 error_kind=ResourceUnavailable）。**NEVER** 返回空成功冒充成功。
 
+**原定位预算迁移表（RR8）**
+
+| 原约束（§5.9 旧版） | 对象 | 当前实现 | 决策/差距与用例 |
+|---|---|---|---|
+| 单次 8 节点 | locate 列表分页 | `workflow_locate_trace` 无 overview 节点硬上限；overview 使用 `offset/limit`（默认 20、最大 100） | 旧 8 节点硬上限不再适用，边界由新分页契约承担；`workflow_locate_trace_overview_*` |
+| 20 span | locate 单节点 span 列表 | locate 精确模式返回该 attempt 全部 spans，不单独截断 span 数 | 旧 20 span 上限未实现/已取消；20 仅指 fetch 消息条数；`locate_span_list_is_not_capped_at_20` |
+| 返回可直接 fetch 的 locator | locate 输出 `locators` | 当前 locate 返回 spans（session/run/step）与结论，不产出 evidence locator 列表；fetch 需要显式 locator | **未实现，登记为差距**；保留现有 spans 能力，后续单列接口与兼容测试，不在文档中假称已交付 |
+| 截断与续查 | fetch 预算 | 单条 8KB 用 `next_cursor` 续读消息内字节；整页 16KB/20 条用 `next_cursor`/`next_page` 续读消息下标 | 已实现；`workflow_fetch_trace_*cursor*`、`single_message_boundary`、中文跨界 |
+| 单页 20 条消息 | fetch page | 运行时最多取 20 条，工具再按 16KB 预算截断并从第一条未消费消息返回 `next_page` | 已实现；`workflow_fetch_trace_page_cursor_and_mutual_exclusion` |
+
 ### 17.5 指标定义与判定（V2 口径）
 
 **对照条件**：同一模型、同一题集，分别开启与关闭 `workflow.enabled`；每个任务组独立记录模型、缓存状态、是否 compact。复杂编码质量沿用既有验收样例集。重复采样至少 3 次，报告中位与均值并列出失败样本；不放宽失败样本。
@@ -1606,6 +1623,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | C5 文档证据：§5.9 只保留形状与引用，新增原定位预算迁移表（8 节点/20 span/locator 逐项去向），补 21 span 临界测试与报告分层证据（RR8、RR9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C4 跨图准入：supersede 前实时校验旧图不存在合法 rejoin target，有则返回 `SupersedeBlockedByRejoin` 并保持旧图不变（RR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C3 概览可见性：仅 workflow_id 概览区分真实空图、未知/跨项目、已有执行历史但索引缺失与元数据不可用（RR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C2 评测统计：回查率改用 tool_use 分母、重问率加权总比、全程读取按 Run 归属、无观测条件输出 null 原因（RR2–RR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
