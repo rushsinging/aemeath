@@ -581,3 +581,140 @@ async fn supersede_failure_recovers_both_graphs_idempotently() {
         assert_eq!(result.status, crate::domain::WorkflowStatus::Inactive);
     }
 }
+
+fn supersede_candidates() -> (
+    WorkflowSnapshotData,
+    WorkflowSnapshotData,
+    WorkflowSnapshotData,
+) {
+    let mut previous = snapshot("wf_a");
+    previous.revision = 1;
+    previous.active_mode = Some(crate::domain::ActiveMode::Replanning);
+    let mut old_b = previous.clone();
+    old_b.revision = 2;
+    old_b.status = crate::domain::WorkflowStatus::Cancelled;
+    old_b.active_mode = None;
+    old_b.superseded_by = Some("wf_b".to_owned());
+    let mut new_b = snapshot("wf_b");
+    new_b.revision = 1;
+    new_b.supersedes = Some("wf_a".to_owned());
+    (previous, old_b, new_b)
+}
+
+/// RRR F1：两个独立 persistence 竞争同一旧图的不同后继，锁内校验保证仅一个成功。
+#[test]
+fn concurrent_supersede_has_single_winner_and_no_loser_intent() {
+    let dir = tempfile::tempdir().expect("dir");
+    let seed = FileWorkflowPersistence::new(dir.path());
+    let (previous, old_b, new_b) = supersede_candidates();
+    seed.save("session_tx", &previous).expect("seed old");
+    let mut old_c = old_b.clone();
+    old_c.superseded_by = Some("wf_c".to_owned());
+    let mut new_c = new_b.clone();
+    new_c.workflow_id = "wf_c".to_owned();
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let root = dir.path().to_path_buf();
+    let mut handles = Vec::new();
+    for (old, new) in [
+        (old_b.clone(), new_b.clone()),
+        (old_c.clone(), new_c.clone()),
+    ] {
+        let root = root.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let persistence = FileWorkflowPersistence::new(root);
+            barrier.wait();
+            persistence.commit_superseding("session_tx", &old, &new)
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let successes = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(successes, 1, "exactly one successor wins: {results:?}");
+    assert!(
+        results
+            .iter()
+            .any(|result| matches!(result, Err(PersistenceError::Conflict(_)))),
+        "loser must be explicit conflict: {results:?}"
+    );
+    let tx_dir = dir.path().join("transactions");
+    let leftovers: Vec<_> = fs::read_dir(&tx_dir)
+        .map(|dir| dir.flatten().collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "loser leaves no intent");
+
+    let persistence = FileWorkflowPersistence::new(dir.path());
+    let loaded = persistence.load_all("session_tx").expect("load");
+    let old = loaded
+        .iter()
+        .find(|s| s.workflow_id == "wf_a")
+        .expect("old");
+    let winner = old.superseded_by.as_deref().expect("winner pointer");
+    assert!(loaded.iter().any(|s| s.workflow_id == winner));
+    let loser = if winner == "wf_b" { "wf_c" } else { "wf_b" };
+    assert!(!loaded.iter().any(|s| s.workflow_id == loser));
+    // 完全相同事务重复执行幂等成功。
+    let (winner_old, winner_new) = if winner == "wf_b" {
+        (old_b, new_b)
+    } else {
+        (old_c, new_c)
+    };
+    persistence
+        .commit_superseding("session_tx", &winner_old, &winner_new)
+        .expect("duplicate identical transaction");
+}
+
+/// RRR F4：提交完成但 intent 删除失败，后续版本推进后重放不得回退索引 revision/状态。
+#[test]
+fn stale_intent_replay_never_downgrades_index_or_resurrects_status() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = FileWorkflowPersistence::new(dir.path());
+    let (previous, old_target, new_target) = supersede_candidates();
+    persistence.save("session_tx", &previous).expect("seed");
+    persistence.fail_next_intent_remove();
+    let error = persistence
+        .commit_superseding("session_tx", &old_target, &new_target)
+        .expect_err("intent removal injected");
+    assert!(matches!(error, PersistenceError::Io(_)), "{error:?}");
+    assert!(
+        fs::read_dir(dir.path().join("transactions"))
+            .unwrap()
+            .next()
+            .is_some(),
+        "intent retained after cleanup failure"
+    );
+
+    // 新图继续推进 2 代，旧图也推进 2 代（模拟后续合法写入）。
+    let mut old_later = old_target.clone();
+    old_later.revision = 3;
+    persistence
+        .save("session_tx", &old_later)
+        .expect("old rev3");
+    old_later.revision = 4;
+    persistence
+        .save("session_tx", &old_later)
+        .expect("old rev4");
+    let mut new_later = new_target.clone();
+    for revision in 2..=4 {
+        new_later.revision = revision;
+        persistence
+            .save("session_tx", &new_later)
+            .expect("new advance");
+    }
+    persistence
+        .recover_supersessions("session_tx")
+        .expect("replay");
+    let index = persistence.load_context("session_tx").expect("index");
+    assert_eq!(index.workflow_revision("wf_a"), Some(4), "旧索引不得倒退");
+    assert_eq!(index.workflow_revision("wf_b"), Some(4), "新索引不得倒退");
+    assert!(persistence
+        .load_all("session_tx")
+        .expect("load")
+        .iter()
+        .any(|s| s.workflow_id == "wf_b"));
+    let mut next = new_later;
+    next.revision = 5;
+    persistence
+        .save("session_tx", &next)
+        .expect("subsequent write after replay");
+}

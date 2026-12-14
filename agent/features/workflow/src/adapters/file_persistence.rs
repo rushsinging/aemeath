@@ -28,6 +28,8 @@ pub struct FileWorkflowPersistence {
     fail_index_write_skip: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fail_entity_write_for: Mutex<Option<String>>,
+    #[cfg(test)]
+    fail_intent_remove: std::sync::atomic::AtomicBool,
 }
 
 impl FileWorkflowPersistence {
@@ -42,6 +44,8 @@ impl FileWorkflowPersistence {
             fail_index_write_skip: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_entity_write_for: Mutex::new(None),
+            #[cfg(test)]
+            fail_intent_remove: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -60,6 +64,13 @@ impl FileWorkflowPersistence {
         self.fail_index_write_skip
             .store(skip, std::sync::atomic::Ordering::SeqCst);
         self.fail_index_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 故障注入：提交完成后 intent 删除失败（一次性）。
+    #[cfg(test)]
+    pub fn fail_next_intent_remove(&self) {
+        self.fail_intent_remove
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -253,10 +264,18 @@ impl FileWorkflowPersistence {
                 .as_ref()
                 .is_some_and(|current| current.revision >= snapshot.revision)
         {
+            let effective = current.as_ref().expect("checked some");
+            // RRR F4：索引必须来自已核验的当前实体，且永不倒退。
+            if index
+                .workflow_revision(&snapshot.workflow_id)
+                .is_some_and(|indexed| indexed > effective.revision)
+            {
+                return Ok(());
+            }
             index.register_with_revision(
                 snapshot.workflow_id.clone(),
-                snapshot.status,
-                snapshot.revision,
+                effective.status,
+                effective.revision,
             );
             return self.store_index(&index);
         }
@@ -304,6 +323,53 @@ impl FileWorkflowPersistence {
         Ok(())
     }
 
+    fn read_entity_snapshot(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowSnapshotData>, PersistenceError> {
+        let path = self.entity_path(workflow_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(io(&path))?;
+        let snapshot = serde_json::from_slice(&bytes).map_err(|_| corrupt(&path))?;
+        Ok(Some(snapshot))
+    }
+
+    fn intent_state(&self, intent: &SupersedeIntent) -> Result<IntentState, PersistenceError> {
+        let old_current = self.read_entity_snapshot(&intent.old_snapshot.workflow_id)?;
+        let new_current = self.read_entity_snapshot(&intent.new_snapshot.workflow_id)?;
+        let old_prev = old_current.as_ref().is_some_and(|old| {
+            old.revision.saturating_add(1) == intent.old_snapshot.revision
+                && old.superseded_by.is_none()
+        });
+        let old_target = old_current.as_ref() == Some(&intent.old_snapshot);
+        let new_target = new_current.as_ref() == Some(&intent.new_snapshot);
+        let ownership = old_current.as_ref().is_some_and(|old| {
+            old.superseded_by.as_deref() == Some(intent.new_snapshot.workflow_id.as_str())
+                && old.revision >= intent.old_snapshot.revision
+        }) && new_current.as_ref().is_some_and(|new| {
+            new.supersedes.as_deref() == Some(intent.old_snapshot.workflow_id.as_str())
+                && new.revision >= intent.new_snapshot.revision
+        });
+        if ownership || (old_target && new_target) {
+            return Ok(IntentState::Applied);
+        }
+        if new_current.is_none() && old_prev {
+            return Ok(IntentState::Fresh);
+        }
+        if new_current.is_none() && old_target {
+            return Ok(IntentState::Continue);
+        }
+        Err(PersistenceError::Conflict(format!(
+            "supersede intent {} -> {} conflicts with current entities (old_rev={:?}, new_rev={:?})",
+            intent.old_snapshot.workflow_id,
+            intent.new_snapshot.workflow_id,
+            old_current.as_ref().map(|old| old.revision),
+            new_current.as_ref().map(|new| new.revision),
+        )))
+    }
+
     /// 重放 transactions/ 下未完成的 supersede intent；幂等且可重复调用。
     fn recover_supersessions_unlocked(&self, session_id: &str) -> Result<(), PersistenceError> {
         let dir = self.transactions_dir();
@@ -323,8 +389,15 @@ impl FileWorkflowPersistence {
             if intent.session_id != session_id {
                 continue;
             }
-            if intent.version != 1 {
+            if intent.version != 1 && intent.version != 2 {
                 return Err(corrupt(&path));
+            }
+            let expected_id = transaction_id_for(&intent.old_snapshot, &intent.new_snapshot);
+            if !intent.transaction_id.is_empty() && intent.transaction_id != expected_id {
+                return Err(PersistenceError::Conflict(format!(
+                    "supersede intent transaction id mismatch: {}",
+                    path.display()
+                )));
             }
             let mut ids = vec![
                 intent.old_snapshot.workflow_id.clone(),
@@ -336,6 +409,8 @@ impl FileWorkflowPersistence {
             for id in &ids {
                 locks.push(self.lock_workflow(id)?);
             }
+            // RRR F1/F4：锁内重新核验归属；冲突时保留 intent 证据并返回 Conflict。
+            let _state = self.intent_state(&intent)?;
             let result = self
                 .save_unlocked(session_id, &intent.old_snapshot, true)
                 .and_then(|_| self.save_unlocked(session_id, &intent.new_snapshot, true));
@@ -350,9 +425,25 @@ impl FileWorkflowPersistence {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SupersedeIntent {
     version: u8,
+    #[serde(default)]
+    transaction_id: String,
     session_id: String,
     old_snapshot: WorkflowSnapshotData,
     new_snapshot: WorkflowSnapshotData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntentState {
+    Fresh,
+    Continue,
+    Applied,
+}
+
+fn transaction_id_for(old: &WorkflowSnapshotData, new: &WorkflowSnapshotData) -> String {
+    format!(
+        "{}#{}->{}#{}",
+        old.workflow_id, old.revision, new.workflow_id, new.revision
+    )
 }
 
 fn io(path: &Path) -> impl Fn(std::io::Error) -> PersistenceError + '_ {
@@ -414,25 +505,60 @@ impl WorkflowPersistence for FileWorkflowPersistence {
         for id in &ids {
             locks.push(self.lock_workflow(id)?);
         }
-        let intent = SupersedeIntent {
-            version: 1,
-            session_id: session_id.to_owned(),
-            old_snapshot: old_snapshot.clone(),
-            new_snapshot: new_snapshot.clone(),
-        };
         let intent_path = self.intent_path(
             old_snapshot.workflow_id.as_str(),
             new_snapshot.workflow_id.as_str(),
         );
+        let intent = SupersedeIntent {
+            version: 2,
+            transaction_id: transaction_id_for(old_snapshot, new_snapshot),
+            session_id: session_id.to_owned(),
+            old_snapshot: old_snapshot.clone(),
+            new_snapshot: new_snapshot.clone(),
+        };
+        // RRR F1：双图锁内重做版本与归属校验；失败方不写 intent。
+        match self.intent_state(&intent)? {
+            IntentState::Applied => {
+                self.save_unlocked(session_id, old_snapshot, true)?;
+                self.save_unlocked(session_id, new_snapshot, true)?;
+                if intent_path.exists() {
+                    let _ = fs::remove_file(&intent_path);
+                }
+                drop(locks);
+                return Ok(());
+            }
+            IntentState::Fresh => {}
+            IntentState::Continue => {
+                if !intent_path.exists() {
+                    drop(locks);
+                    return Err(PersistenceError::Conflict(format!(
+                        "supersede {} -> {} is partially applied without an intent",
+                        old_snapshot.workflow_id, new_snapshot.workflow_id
+                    )));
+                }
+            }
+        }
         let bytes = serde_json::to_vec(&intent).map_err(|_| corrupt(&intent_path))?;
         atomic_write(&intent_path, bytes).map_err(io(&intent_path))?;
         let result = self
             .save_unlocked(session_id, old_snapshot, true)
             .and_then(|_| self.save_unlocked(session_id, new_snapshot, true));
         let outcome = match result {
-            Ok(()) => fs::remove_file(&intent_path)
-                .map_err(io(&intent_path))
-                .map(|_| ()),
+            Ok(()) => {
+                #[cfg(test)]
+                if self
+                    .fail_intent_remove
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    drop(locks);
+                    return Err(PersistenceError::Io(
+                        "injected intent remove failure".to_owned(),
+                    ));
+                }
+                fs::remove_file(&intent_path)
+                    .map_err(io(&intent_path))
+                    .map(|_| ())
+            }
             Err(error) => Err(error),
         };
         drop(locks);

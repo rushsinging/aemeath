@@ -1535,7 +1535,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|
 | 单个实体快照文件 | temp + rename 原子替换 | fail-closed：继承快照是真相源，写失败返回 typed error 并回滚内存 |
 | 实体 + Session 索引的一次提交 | 单调 `revision`；只接受 `previous + 1`；保留 `entities/{id}.prev.json`；跨进程 workflow 文件锁 | 旧候选/重复 revision → `PersistenceError::Conflict`；索引失败回滚实体；进程在两次 rename 间退出时按索引 revision 回退上一代 |
-| 跨图 supersede 两次写入 | 先原子写 `transactions/{old}__{new}.json` intent（含旧/新候选快照与 session），再写旧图与新图并更新索引；两个文件都落盘后删除 intent | intent 写入前失败 → 原图不变、取代未生效；intent 写入后任一写失败 → 返回 `PersistenceFailed` 且保留 intent；启动/读取前 `recover_supersessions` 幂等重放两图与索引，再开放读写；禁止出现双 Active、无可继续图或孤立新图 |
+| 跨图 supersede 两次写入 | 先原子写 `transactions/{old}__{new}.json` intent（version 2：transaction_id、session、旧/新候选快照），再写旧图与新图并更新索引；双图锁内校验旧图预期前序 revision、`superseded_by`、新图不存在与事务身份；两个文件落盘后删除 intent | 锁外前置检查不构成授权：并发不同后继只有一个成功，失败方在写 intent 前返回 Conflict 且无残留；相同事务可幂等重放，同版本内容/归属不同或更高版本归属不明返回 Conflict；intent 写入后任一写失败返回 `PersistenceFailed` 且保留 intent；恢复只按已核验实体更新索引，旧 intent 落后多代也绝不回退索引 revision/状态 |
 | trace journal | append-only、单行 <4KB、跨进程 `flock`、可重建 | fail-open：只记 warn，不阻断 Run；索引损坏可 rebuild |
 
 跨进程并发写**明确不支持**，以文件锁与 revision 冲突表达；普通多图写不提供分布式事务，但显式 `supersede` 由 intent 日志提供**业务级可恢复提交**：读者在 intent 完成前看不到两图同时切换，崩溃后恢复把同一 intent 幂等完成，而不是依赖两次独立保存的恰好成功。
@@ -1628,6 +1628,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | E1 事务身份与锁内校验：intent v2 记录 transaction_id，双图锁内重验前序版本/归属/新图不存在；并发不同 successor 仅一胜者且失败方无 intent；旧 intent 重放只使用已核验当前实体更新索引，禁止回退 revision/状态（F1、F4） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | D5 证据收口：定位预算迁移表逐行唯一决策状态与 8/9 节点、20/21 span、20/21 消息、长消息续读用例；报告补第四轮 RRR1–RRR8 分层证据（RRR8） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D4b replan 诊断：无合法候选才是 `WorkflowCannotContinue`；有合法候选但输入非法/来源非法/目标错误返回 `InvalidReplanInput` 并列候选与“不要 supersede”建议（RRR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D4a 全程成本口径：无 Compact 会话纳入全程统计、Compact 专项字段标 no compact、Run 归属缺失排除并报告 valid/excluded 与 full 合计（RRR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
