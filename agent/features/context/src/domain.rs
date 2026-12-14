@@ -629,6 +629,11 @@ pub enum CompactSummaryQuality {
 pub struct CompactResult {
     pub summary: String,
     pub recent_messages: Vec<ContextMessage>,
+    /// 冻结快照中实际被摘要替代（移出窗口）的 early 消息（#2240 AC-10）。
+    /// 与摘要、recent tail、最终 marker 共用同一 `compact_window_with_budget`
+    /// 切分计划；Runtime 的 PreCompact 反思与记忆取材必须直接消费该段，
+    /// NEVER 从压缩后的会话或 Runtime 窗口重算——避免取到压缩期间新追加的消息。
+    pub discarded_messages: Vec<ContextMessage>,
     pub source_revision: SessionRevision,
     pub quality: CompactSummaryQuality,
     /// 本次压缩的观测指标（#2132）：形状/阶段耗时/降级计数。
@@ -643,6 +648,57 @@ pub enum CompactSkipReason {
     HookBlocked,
     CircuitBreakerOpen,
     Cancelled,
+    /// 结构变更（clear / 二次 compact / marker 移动）造成的 revision 冲突。
+    RevisionConflict,
+    /// 摘要无法解码为 canonical checkpoint；不等同于熔断。
+    SummaryDecodeFailed,
+    /// 摘要预算收敛失败（保护分区超过预算）；不等同于熔断。
+    BudgetConvergenceFailed,
+    /// 语义校验或约束协调失败；模型返回成功不代表语义验收通过。
+    SemanticValidationFailed,
+}
+
+impl CompactSkipReason {
+    /// 中性跳过：没有发生真实压缩故障，不得计入连续失败。
+    pub fn is_neutral(self) -> bool {
+        matches!(
+            self,
+            Self::ResumeProtection
+                | Self::HookBlocked
+                | Self::CircuitBreakerOpen
+                | Self::Cancelled
+                | Self::RevisionConflict
+        )
+    }
+
+    /// 真实压缩故障：计入连续失败，但仍不得伪报为熔断。
+    pub fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::SummaryDecodeFailed
+                | Self::BudgetConvergenceFailed
+                | Self::SemanticValidationFailed
+        )
+    }
+
+    /// 是否为断路器本身打开的跳过。
+    pub fn is_circuit_breaker(self) -> bool {
+        matches!(self, Self::CircuitBreakerOpen)
+    }
+
+    /// 稳定的诊断标签；不携带摘要正文或 provider 原文。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ResumeProtection => "resume_protection",
+            Self::HookBlocked => "hook_blocked",
+            Self::CircuitBreakerOpen => "circuit_breaker_open",
+            Self::Cancelled => "cancelled",
+            Self::RevisionConflict => "revision_conflict",
+            Self::SummaryDecodeFailed => "summary_decode_failed",
+            Self::BudgetConvergenceFailed => "budget_convergence_failed",
+            Self::SemanticValidationFailed => "semantic_validation_failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

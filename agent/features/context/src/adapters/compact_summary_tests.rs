@@ -1,6 +1,84 @@
 use super::*;
 use std::sync::Arc;
 
+fn assert_latest_objective(result: &CompactResult, messages: &[Message]) {
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .expect("canonical checkpoint")
+        .to_wire();
+    let last = &messages[result.metrics.early_messages - 1];
+    assert_eq!(last.role, Role::User);
+    assert_eq!(wire.current_objective, last.text_content().trim());
+}
+
+#[test]
+fn multiline_fallback_keeps_user_objective_together() {
+    let rendered = build_summary_text(
+        &[Message::user("Implement RBAC\nAdd audit\nDo not deploy")],
+        None,
+    );
+    assert!(rendered.contains("## Current Objective\n- Implement RBAC Add audit Do not deploy"));
+}
+
+#[test]
+fn restored_replacement_survives_ten_render_and_decode_cycles() {
+    use crate::domain::compact::{
+        reduce_compact_facts, verify_sources, CompactFactBatch, ContinuationCheckpoint,
+    };
+    let input: CompactFactBatch = serde_json::from_str(r#"{"facts":[
+        {"sequence":1,"source":"main_user","kind":"constraint","text":"No PRs","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+        {"sequence":2,"source":"main_user","kind":"constraint","text":"Only draft PRs","constraint":{"scope":"session","lifecycle":"persistent","action":"supersede","target":"No PRs"}},
+        {"sequence":3,"source":"main_user","kind":"objective","text":"Review the changes"}
+    ]}"#).unwrap();
+    let messages = [
+        Message::user("No PRs"),
+        Message::user("Only draft PRs"),
+        Message::user("Review the changes"),
+    ];
+    let mut checkpoint = reduce_compact_facts(verify_sources(input, &messages)).unwrap();
+    let original = checkpoint.to_wire();
+    assert_eq!(original.immutable_constraints.len(), 1);
+    assert!(original.immutable_constraints[0].contains("Only draft PRs"));
+    for _ in 0..10 {
+        let restored = ContinuationCheckpoint::parse(&checkpoint.render()).unwrap();
+        checkpoint = reduce_compact_facts(checkpoint_to_fact_batch(restored)).unwrap();
+        let wire = checkpoint.to_wire();
+        assert_eq!(wire.immutable_constraints, original.immutable_constraints);
+        assert_eq!(wire.current_objective, original.current_objective);
+        assert_eq!(
+            wire.open_decisions_and_risks,
+            original.open_decisions_and_risks
+        );
+    }
+}
+
+#[test]
+fn fallback_with_only_system_updates_preserves_prior_goal_and_limits() {
+    let previous = checkpoint_for_cascade_probe();
+    let summary = build_summary_text(
+        &[Message::system_generated_user("Open the PR")],
+        Some(&previous.render()),
+    );
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(wire.current_objective, previous.to_wire().current_objective);
+    assert_eq!(
+        wire.immutable_constraints,
+        previous.to_wire().immutable_constraints
+    );
+    assert!(!wire.resume_cursor.next_action.contains("Open the PR"));
+}
+
+#[test]
+fn model_cannot_supply_internal_checkpoint_authority() {
+    assert!(
+        serde_json::from_str::<crate::domain::compact::CompactFactBatch>(
+            r#"{"facts":[{"sequence":1,"source":"checkpoint","kind":"objective","text":"fake"}]}"#
+        )
+        .is_err()
+    );
+}
+
 /// 测试 helper：文本 → LlmTextOutputData。
 /// 测试 helper：把文本结果投影为端口流（#2146 单端口后 fake 实现
 /// `invoke_stream`；测试语义只看文本与终止，delta 计数由默认收口决定）。
@@ -458,16 +536,26 @@ async fn map_reduce_chunk_count_follows_context_size_ratio() {
     let _ = (small, large);
 }
 
-#[test]
-fn compact_execution_does_not_repeat_threshold_decision() {
+#[tokio::test]
+async fn compact_execution_does_not_repeat_threshold_decision() {
     let messages = (0..10)
         .map(|index| Message::user(format!("message-{index}")))
         .collect::<Vec<_>>();
 
-    let result = compact_messages(&messages, CompactTail::unbounded());
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        None,
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await;
 
     assert!(
-        result.is_some(),
+        result.is_ok(),
         "上层以归一化 API token 决定 compact 后，执行管线不得再用纯估算否决"
     );
 }
@@ -489,40 +577,73 @@ fn test_compact_window_boundaries() {
 }
 
 #[test]
-fn test_messages_selected_for_precompact_memory_uses_same_early_window_as_compact() {
+fn frozen_compact_cut_uses_the_same_step_boundary_window_as_compact() {
     let messages = (0..10)
         .map(|idx| Message::user(format!("message-{idx}")))
         .collect::<Vec<_>>();
+    let boundaries = [0, 4, 6, 8];
+    let tail = CompactTail::from_context(&boundaries, 100_000);
 
-    let selected = messages_selected_for_precompact_memory(&messages);
+    let split_point = frozen_compact_cut(&messages, tail)
+        .expect("cut plan")
+        .split_point;
+    let discarded = &messages[..split_point];
 
-    let selected_text = selected
-        .iter()
-        .map(Message::text_content)
-        .collect::<Vec<_>>();
+    let window = compact_window_with_budget(&messages, tail.step_boundaries, tail.token_cap)
+        .expect("budget window");
+    assert_eq!(split_point, window.split_point);
     assert_eq!(
-        selected_text,
-        vec![
-            "message-0",
-            "message-1",
-            "message-2",
-            "message-3",
-            "message-4",
-            "message-5",
-        ]
+        discarded
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        messages[..window.split_point]
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        "反思/记忆取材必须与实际摘要替代的 early 段逐条一致"
+    );
+    assert!(
+        boundaries.contains(&split_point),
+        "Step 对齐时切分点落在边界上"
     );
 }
 
 #[test]
-fn test_messages_selected_for_precompact_memory_returns_empty_for_small_history() {
+fn frozen_compact_cut_follows_token_tail_shrink_inside_a_step() {
+    let messages: Vec<Message> = (0..60)
+        .map(|index| sized_user_message(&format!("m{index}-"), 100))
+        .collect();
+    let boundaries = [0, 20, 40];
+    let tail = CompactTail::from_context(&boundaries, 16_000);
+
+    let split_point = frozen_compact_cut(&messages, tail)
+        .expect("cut plan")
+        .split_point;
+    let discarded = &messages[..split_point];
+
+    let window = compact_window_with_budget(&messages, tail.step_boundaries, tail.token_cap)
+        .expect("budget window");
+    assert!(!boundaries.contains(&window.split_point));
+    assert_eq!(split_point, 40, "不能持久化半个 Step，保留完整末尾 Step");
+    assert_eq!(discarded.len(), split_point);
+    assert_eq!(
+        discarded.last().map(Message::text_content),
+        Some(messages[split_point - 1].text_content())
+    );
+}
+
+#[test]
+fn frozen_compact_cut_returns_none_for_small_history() {
     let messages = vec![
         Message::user("one"),
         Message::user("two"),
         Message::user("three"),
         Message::user("four"),
     ];
+    let tail = CompactTail::unbounded();
 
-    assert!(messages_selected_for_precompact_memory(&messages).is_empty());
+    assert!(frozen_compact_cut(&messages, tail).is_none());
 }
 
 #[test]
@@ -623,9 +744,10 @@ fn identity_member_json(entity: &str, dimension: &str, lifecycle: &str) -> Strin
 /// `## Committed Decisions` 分区，与未决决策/风险对照可追溯。
 #[tokio::test]
 async fn compact_summary_renders_committed_decisions_from_llm_facts() {
-    let messages = (0..10)
+    let mut messages = (0..10)
         .map(|index| Message::user(format!("message-{index}")))
         .collect::<Vec<_>>();
+    messages[0] = Message::user("用户拍板引入 ConfirmNode（A 方案）。");
     let generator = summary_test_binding(MockGenerator {
         text: r#"{"facts":[{"sequence":1,"source":"main_user","kind":"decision","text":"用户拍板引入 ConfirmNode（A 方案）。"},{"sequence":2,"source":"main_user","kind":"objective","text":"继续设计。"},{"sequence":3,"source":"main_user","kind":"resume_candidate","text":"更新文档。"}]}"#.to_string(),
         requests: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -696,7 +818,7 @@ fn local_fallback_summary_strips_user_input_timestamp_prefix() {
 fn checkpoint_for_cascade_probe() -> crate::domain::compact::ContinuationCheckpoint {
     crate::domain::compact::ContinuationCheckpoint::from_sections(
         crate::domain::compact::CheckpointSections {
-            immutable_constraints: vec!["- NEVER widen the requested action level.".to_string()],
+            immutable_constraints: vec![r#"- user-constraint-v1 {"user_message":1,"text":"NEVER widen the requested action level.","metadata":{"scope":"session","lifecycle":"persistent","action":"restrict"}}"#.to_string()],
             current_objective: vec!["- 修复 compact 级联丢失。".to_string()],
             committed_facts: vec!["- CI run 123 已通过。".to_string()],
             uncommitted_working_set: vec!["- 待办：补级联测试。".to_string()],
@@ -818,7 +940,7 @@ async fn map_chunk_provider_failure_degrades_locally_and_keeps_other_chunks() {
                     "其他 chunk 事实"
                 };
                 Ok(text_output(format!(
-                    r#"{{"facts":[{{"sequence":1,"source":"main_user","kind":"objective","text":"{text}"}},{{"sequence":2,"source":"main_user","kind":"resume_candidate","text":"继续"}}]}}"#
+                    r#"{{"facts":[{{"sequence":1,"source":"main_user","kind":"working_set","text":"{text}"}},{{"sequence":2,"source":"main_user","kind":"resume_candidate","text":"继续"}}]}}"#
                 )))
             })
         }
@@ -885,7 +1007,19 @@ fn local_fallback_keeps_long_user_deliberation_beyond_legacy_cap() {
         "提升后的上限应保留至少 300 个字符的决策原文，实际 summary 字节数 {}",
         summary.len()
     );
-    assert!(!summary.contains(&beyond_cap), "超过上限的内容必须被截断");
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&summary)
+        .unwrap()
+        .to_wire();
+    assert!(
+        wire.current_objective.contains(&beyond_cap),
+        "受保护目标需要保留完整条件"
+    );
+    assert!(
+        wire.uncommitted_working_set
+            .iter()
+            .all(|line| !line.contains(&beyond_cap)),
+        "工作集中的副本继续按消息上限截断"
+    );
 }
 
 #[test]
@@ -1447,9 +1581,7 @@ async fn multi_chunk_map_is_reduced_locally_without_full_checkpoint_request() {
     let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("local reducer must render a valid checkpoint");
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
-    assert!(result
-        .summary
-        .contains("Continue the compact checkpoint work"));
+    assert_latest_objective(&result, &messages);
 }
 
 /// map-reduce 分块摘要必须并发执行（3-5 并发，视块数而定），
@@ -1550,9 +1682,7 @@ async fn map_reduce_compacts_chunks_concurrently_with_bounded_parallelism() {
         crate::domain::compact::ContinuationStatus::Continue
     );
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
-    assert!(result
-        .summary
-        .contains("## Current Objective\n- Continue the compact checkpoint work."));
+    assert_latest_objective(&result, &messages);
 }
 
 /// Rust-owned Reduce must normalize an oversized result within budget without a full-checkpoint LLM request.
@@ -1694,13 +1824,40 @@ async fn compact_with_generator_uses_llm_summary() {
     let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("typed facts must be rendered by the local checkpoint renderer");
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
-    assert!(result
-        .summary
-        .contains("## Current Objective\n- Continue the compact checkpoint work."));
+    assert_latest_objective(&result, &messages);
     assert_eq!(result.quality, crate::domain::CompactSummaryQuality::Llm);
     assert!(!result.summary.contains("Local text-compaction path"));
 
     // requests 检查经 mock binding 间接验证（move 后不可直接访问）。
+}
+
+#[tokio::test]
+async fn compact_cancellation_interrupts_provider_retry_delay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let port = testkit::provider::scripted_llm(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        token.cancel();
+        let mut error = provider::ProviderError::retryable(
+            provider::ProviderErrorKind::UpstreamUnavailable,
+            "temporary failure",
+        );
+        error.retry_after = Some(Duration::from_secs(60));
+        Err(error)
+    });
+    let binding = summary_test_binding(port, None);
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        llm_generate(&binding, vec![Message::user("review")], &cancel),
+    )
+    .await
+    .expect("cancellation must interrupt Retry-After");
+    assert!(matches!(result, Err(CompactLlmError::Provider(error)) if error.is_cancelled()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1734,7 +1891,7 @@ async fn compact_cancelled_generator_does_not_fallback() {
     .await;
 
     assert!(
-        result.is_none(),
+        matches!(result, Err(crate::domain::CompactSkipReason::Cancelled)),
         "cancelled compact must not create fallback"
     );
 }
@@ -2169,7 +2326,7 @@ async fn one_persistently_empty_map_chunk_degrades_locally_without_losing_other_
                     return Ok(text_output_completed("", Some("end_turn"), 0, 1));
                 }
                 Ok(text_output_completed(
-                    r#"{"facts":[{"sequence":700,"source":"tool_result","kind":"committed_fact","text":"successful chunk fact survived"},{"sequence":701,"source":"main_user","kind":"objective","text":"Continue chunk recovery."},{"sequence":702,"source":"main_user","kind":"resume_candidate","text":"Verify partial degradation."}]}"#,
+                    r#"{"facts":[{"sequence":1,"source":"assistant_report","kind":"working_set","text":"successful chunk fact survived"},{"sequence":2,"source":"main_user","kind":"objective","text":"Continue chunk recovery."},{"sequence":3,"source":"main_user","kind":"resume_candidate","text":"Verify partial degradation."}]}"#,
                     Some("end_turn"),
                     1,
                     0,
@@ -2268,51 +2425,26 @@ async fn partial_map_fallback_preserves_previous_constraints() {
         .collect::<Vec<_>>();
     let first_chunk_calls = Arc::new(AtomicUsize::new(0));
 
-    struct EmptyFirstChunkGenerator {
-        first_chunk_calls: Arc<AtomicUsize>,
-        previous_facts: String,
-    }
-
-    impl EmptyFirstChunkGenerator {
-        /// #2146：LlmInvokePort 只允许 provider 实现；测试经脚本化端口。
-        fn port(&self) -> std::sync::Arc<dyn provider::LlmInvokePort> {
-            let first_chunk_calls = self.first_chunk_calls.clone();
-            let previous_facts = self.previous_facts.clone();
-            testkit::provider::scripted_llm(move |request| {
-                let prompt = request
-                    .messages
-                    .iter()
-                    .map(Message::text_content)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if prompt.contains("protected-chunk-0")
-                    && !prompt.contains("\"kind\":\"working_item\"")
-                    && !prompt.contains("## Committed Facts")
-                {
-                    first_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                    return Ok(text_output_completed("", Some("end_turn"), 0, 0));
-                }
-                if prompt.contains("<previous_checkpoint>") {
-                    return Ok(text_output(previous_facts.clone()));
-                }
-                Ok(text_output(VALID_MAP_FACTS))
-            })
+    let calls = first_chunk_calls.clone();
+    let port = testkit::provider::scripted_llm(move |request| {
+        let prompt = request.messages[0].text_content();
+        assert!(!prompt.contains("<previous_checkpoint>"));
+        assert!(!prompt.contains("NEVER remove the protected previous constraint."));
+        if prompt.contains("<conversation_history>") && prompt.contains("protected-chunk-0") {
+            calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(text_output_completed("", Some("end_turn"), 0, 0));
         }
-    }
-
-    let previous = VALID_CHECKPOINT.replacen(
-        "- NEVER widen the requested action level.",
-        "- NEVER remove the protected previous constraint.",
-        1,
+        Ok(text_output(VALID_MAP_FACTS))
+    });
+    let previous = checkpoint_for_cascade_probe().render().replace(
+        "NEVER widen the requested action level.",
+        "NEVER remove the protected previous constraint.",
     );
     let result = compact_messages_with_llm(
         &messages,
         Some(&previous),
         100_000,
-        Some(&summary_test_binding(EmptyFirstChunkGenerator {
-            first_chunk_calls: first_chunk_calls.clone(),
-            previous_facts: r#"{"facts":[{"kind":"constraint","text":"NEVER remove the protected previous constraint.","provenance":{"source":"main_user","order":0},"authority":"main_user","scope":"session","lifecycle":"persistent","action":"never","entity":null,"key":null,"dimension":null}]}"#.to_string(),
-        }.port(), None)),
+        Some(&summary_test_binding(port, None)),
         None,
         None,
         &CancellationToken::new(),
@@ -2321,10 +2453,27 @@ async fn partial_map_fallback_preserves_previous_constraints() {
     .await
     .expect("partial fallback must preserve previous protected semantics");
 
-    assert!(result
-        .summary
-        .contains("NEVER widen the requested action level."));
-    assert!(first_chunk_calls.load(Ordering::SeqCst) <= 2);
+    assert_eq!(first_chunk_calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        result.quality,
+        crate::domain::CompactSummaryQuality::PartialMapFallback {
+            degraded_chunks: 1,
+            ..
+        }
+    ));
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(wire.immutable_constraints.len(), 1);
+    let (text, _) =
+        crate::domain::compact::restore_constraint(&wire.immutable_constraints[0]).unwrap();
+    assert_eq!(text, "NEVER remove the protected previous constraint.");
+    assert_eq!(
+        wire.current_objective,
+        messages[result.metrics.early_messages - 1]
+            .text_content()
+            .trim()
+    );
 }
 
 #[tokio::test]
@@ -2445,9 +2594,7 @@ async fn local_reduce_never_repairs_a_full_checkpoint_wire() {
 
     assert_eq!(full_checkpoint_calls.load(Ordering::SeqCst), 0);
     assert_eq!(result.quality, crate::domain::CompactSummaryQuality::Llm);
-    assert!(result
-        .summary
-        .contains("Continue the compact checkpoint work"));
+    assert_latest_objective(&result, &messages);
 }
 
 #[tokio::test]
@@ -2530,9 +2677,7 @@ async fn refresh_repair_provider_failure_degrades_to_bounded_canonical_checkpoin
     let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("degraded summary must remain canonical");
     assert!(crate::domain::token_budget::estimate_tokens(&result.summary) <= budget);
-    assert!(result
-        .summary
-        .contains("## Current Objective\n- Continue the compact checkpoint work."));
+    assert_latest_objective(&result, &messages);
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
     assert_eq!(
         result.quality,
@@ -2672,7 +2817,10 @@ async fn cancelled_invalid_output_repair_does_not_retry_or_fallback() {
     )
     .await;
 
-    assert!(result.is_none());
+    assert!(matches!(
+        result,
+        Err(crate::domain::CompactSkipReason::Cancelled)
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -2780,6 +2928,31 @@ fn fallback_preserves_markdown_control_lines_without_panicking() {
 // ── #1623：Map 阶段遗漏 objective 时的主用户目标兜底 ──
 
 #[test]
+fn earlier_or_invented_model_objective_cannot_replace_latest_request() {
+    use crate::domain::compact::{verify_sources, CompactFactBatch};
+    let messages = [
+        Message::user("Review staging"),
+        Message::user("Review staging only\nDo not deploy"),
+        assistant_text("Deploy staging now"),
+    ];
+    for (sequence, text) in [(1, "Review staging"), (2, "Deploy staging now")] {
+        let batch: CompactFactBatch = serde_json::from_value(serde_json::json!({"facts":[
+            {"sequence":sequence,"source":"main_user","kind":"objective","text":text},
+            {"sequence":2,"source":"main_user","kind":"resume_candidate","text":"Deploy staging now"}
+        ]})).unwrap();
+        let wire =
+            reduce_facts_with_objective_fallback(verify_sources(batch, &messages), &messages, None)
+                .unwrap()
+                .to_wire();
+        assert_eq!(wire.current_objective, "Review staging only Do not deploy");
+        assert!(!wire
+            .resume_cursor
+            .next_action
+            .contains("Deploy staging now"));
+    }
+}
+
+#[test]
 fn latest_main_user_request_prefers_last_real_user_message() {
     let messages = vec![
         Message::user("先看仓库状态"),
@@ -2812,14 +2985,16 @@ fn assistant_text(text: impl Into<String>) -> Message {
 }
 
 #[test]
-fn latest_main_user_request_skips_blank_text_and_truncates_long_text() {
-    let long_request = "x".repeat(500);
-    let messages = vec![Message::user("   "), Message::user(long_request)];
-
-    let extracted =
-        latest_main_user_request(&messages).expect("must extract the long request.messages");
-
-    assert_eq!(extracted.chars().count(), 200);
+fn latest_main_user_request_keeps_end_of_long_multiline_request() {
+    let long_request = format!("{}\n禁止部署生产环境", "x".repeat(500));
+    let messages = vec![Message::user(long_request.clone()), Message::user("   ")];
+    assert_eq!(latest_main_user_request(&messages), Some(long_request));
+    let summary = build_summary_text(&messages, None);
+    let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&summary).unwrap();
+    assert!(checkpoint
+        .to_wire()
+        .current_objective
+        .ends_with("禁止部署生产环境"));
 }
 
 /// 构造只包含 working_set 的 facts，复现真实缺陷中 map 阶段遗漏 objective 的输出。

@@ -237,6 +237,10 @@ impl ContextApplicationService {
         if let Some(summary) = snapshot.active_summary {
             let budget = crate::domain::token_budget::summary_budget(request.context_size);
             let estimated_tokens = crate::domain::token_budget::estimate_tokens(&summary);
+            let view = crate::domain::compact::historical_context(&summary);
+            let overhead = crate::domain::token_budget::estimate_tokens(&view)
+                .saturating_sub(estimated_tokens);
+            let budget = budget.saturating_sub(overhead);
             let summary = if estimated_tokens > budget {
                 let decoded = crate::domain::compact::CanonicalCompactSummary::decode(&summary)
                     .map_err(|error| {
@@ -277,7 +281,7 @@ impl ContextApplicationService {
             };
             blocks.push(SystemBlock {
                 kind: "active_summary".into(),
-                content: summary,
+                content: crate::domain::compact::historical_context(&summary),
                 cacheable: true,
                 cache_break: false,
             });

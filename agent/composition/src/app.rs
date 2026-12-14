@@ -1101,7 +1101,7 @@ pub async fn run_compact_for_eval(
         tail,
     )
     .await
-    .ok_or_else(|| "压缩返回 None（消息过少或被取消）".to_string())?;
+    .map_err(|reason| format!("压缩未提交（{}）", reason.label()))?;
     let metrics = serde_json::to_value(&outcome.metrics).ok();
     Ok(EvalCompactOutcome {
         model,

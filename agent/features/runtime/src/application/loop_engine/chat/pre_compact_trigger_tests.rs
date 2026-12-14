@@ -331,12 +331,17 @@ fn pre_compact_test_binding() -> Arc<crate::ports::ProviderBindingData> {
 }
 
 fn committed_outcome() -> CompactOutcome {
+    committed_outcome_with(Vec::new())
+}
+
+fn committed_outcome_with(discarded_messages: Vec<Message>) -> CompactOutcome {
     CompactOutcome::Committed(CompactResult {
         summary: "summary".to_string(),
         recent_messages: vec![],
         source_revision: SessionRevision::new(7),
         quality: CompactSummaryQuality::LocalOnly,
         metrics: Box::default(),
+        discarded_messages,
     })
 }
 
@@ -345,10 +350,11 @@ fn committed_outcome() -> CompactOutcome {
 /// Skipped 不暂存也不改动已暂存材料；执行点已上移 engine reflection phase。
 #[tokio::test]
 async fn pre_compact_observer_stages_material_only_on_committed() {
-    let snapshot = vec![
+    let discarded = vec![
         Message::user("kept-by-compact"),
         Message::user("discarded-by-compact"),
     ];
+    let committed = committed_outcome_with(discarded.clone());
     let skipped = CompactOutcome::Skipped(CompactSkipReason::ResumeProtection);
 
     let slot = PreCompactMaterialSlot::default();
@@ -358,7 +364,7 @@ async fn pre_compact_observer_stages_material_only_on_committed() {
     };
 
     observer
-        .on_compacted(&skipped, &snapshot)
+        .on_compacted(&skipped)
         .await
         .expect("Skipped 不得报错");
     assert!(
@@ -367,22 +373,22 @@ async fn pre_compact_observer_stages_material_only_on_committed() {
     );
 
     observer
-        .on_compacted(&committed_outcome(), &snapshot)
+        .on_compacted(&committed)
         .await
         .expect("Committed 不得报错");
     assert_eq!(
         slot.staged().as_ref().map(|messages| texts(messages)),
-        Some(texts(&snapshot)),
-        "Committed 必须把被丢弃消息快照暂存进共享槽"
+        Some(texts(&discarded)),
+        "Committed 必须把实际移出窗口的消息暂存进共享槽"
     );
 
     observer
-        .on_compacted(&skipped, &snapshot)
+        .on_compacted(&skipped)
         .await
         .expect("Skipped 不得报错");
     assert_eq!(
         slot.staged().as_ref().map(|messages| texts(messages)),
-        Some(texts(&snapshot)),
+        Some(texts(&discarded)),
         "Skipped 不得改动已暂存材料"
     );
 
@@ -390,7 +396,7 @@ async fn pre_compact_observer_stages_material_only_on_committed() {
     let taken = slot.take_for_reflection(&share::config::MemoryConfig::default());
     assert_eq!(
         taken.as_ref().map(|material| texts(&material.messages)),
-        Some(texts(&snapshot)),
+        Some(texts(&discarded)),
         "开启时必须取走暂存材料"
     );
     assert!(slot.staged().is_none(), "取出后槽位必须清空");
@@ -498,14 +504,18 @@ async fn pre_compact_execution_reports_history_failure() {
 /// 早期窗口暂存进共享槽（尚未执行反思）；取出执行后恰好落一条 PreCompact 记录。
 #[tokio::test]
 async fn pre_compact_trigger_stages_material_after_compact_outcome_committed() {
-    let pre_compact_messages: Vec<Message> = (0..10)
+    // 压缩冻结快照的实际 early 段（压缩后新增消息只在 runtime window 中）。
+    let frozen_discarded: Vec<Message> = (0..9)
         .map(|idx| Message::user(format!("u-{idx}")))
         .collect();
-    let port_messages = pre_compact_messages.clone();
-    let window = window_with(pre_compact_messages);
+    let mut window_messages = frozen_discarded.clone();
+    window_messages.push(Message::user("u-9"));
+    window_messages.push(Message::user("u-appended-after-freeze"));
+    let port_messages = window_messages.clone();
+    let window = window_with(window_messages);
     let request = frozen_request();
 
-    let harness = CompactHarness::new(Ok(committed_outcome()));
+    let harness = CompactHarness::new(Ok(committed_outcome_with(frozen_discarded.clone())));
 
     let mut execution = crate::application::run::execution_state::RunExecutionState::new();
     execution.initialize_for_launch(port_messages, 1);
@@ -527,13 +537,19 @@ async fn pre_compact_trigger_stages_material_after_compact_outcome_committed() {
         .expect("Committed 必须把被丢弃消息暂存进共享槽");
     assert!(!staged.is_empty(), "被丢弃的早期窗口非空");
     assert_eq!(
-        staged.first().map(|message| message.text_content()),
-        Some("u-0".to_string()),
-        "必须暂存压缩前窗口的早期消息"
+        texts(&staged),
+        texts(&frozen_discarded),
+        "PreCompact 取材必须逐条等于实际压缩冻结快照的 early 段"
     );
     assert!(
         !staged.iter().any(|message| message.text_content() == "u-9"),
         "不得暂存压缩保留的 recent tail"
+    );
+    assert!(
+        !staged
+            .iter()
+            .any(|message| message.text_content() == "u-appended-after-freeze"),
+        "不得取到压缩后新追加的消息"
     );
     assert!(
         harness.persisted_triggers().is_empty(),
@@ -1125,7 +1141,7 @@ async fn pre_compact_observer_stages_only_uncovered_residual() {
     };
 
     observer
-        .on_compacted(&committed_outcome(), &staged_discarded_segment())
+        .on_compacted(&committed_outcome_with(staged_discarded_segment()))
         .await
         .expect("Committed 不得报错");
     assert!(

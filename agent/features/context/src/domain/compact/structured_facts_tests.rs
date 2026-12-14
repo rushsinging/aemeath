@@ -275,7 +275,7 @@ fn later_main_user_session_authority_supersedes_tool_call_read_only_constraint()
             ConstraintMetadata::new(
                 ConstraintScope::Session,
                 ConstraintLifecycle::Persistent,
-                ConstraintAction::Supersede,
+                ConstraintAction::Grant,
             ),
         )
         .unwrap(),
@@ -314,6 +314,35 @@ fn later_main_user_session_authority_supersedes_tool_call_read_only_constraint()
 }
 
 #[test]
+fn ambiguous_revoke_keeps_independent_session_limits() {
+    let facts = ["No deployment", "No PR", "Revoke"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            CompactFact::constraint(
+                index as u64,
+                CompactFactSource::MainUser,
+                text,
+                ConstraintMetadata::new(
+                    ConstraintScope::Session,
+                    ConstraintLifecycle::Persistent,
+                    if index == 2 {
+                        ConstraintAction::Revoke
+                    } else {
+                        ConstraintAction::Restrict
+                    },
+                ),
+            )
+            .unwrap()
+        })
+        .collect();
+    let wire = reduce_compact_facts(CompactFactBatch::new(facts))
+        .unwrap()
+        .to_wire();
+    assert_eq!(wire.immutable_constraints, ["No deployment", "No PR"]);
+}
+
+#[test]
 fn later_revoke_removes_earlier_session_restriction() {
     let facts = CompactFactBatch::new(vec![
         CompactFact::constraint(
@@ -335,7 +364,8 @@ fn later_revoke_removes_earlier_session_restriction() {
                 ConstraintScope::Session,
                 ConstraintLifecycle::Persistent,
                 ConstraintAction::Revoke,
-            ),
+            )
+            .targeting("Do not edit files."),
         )
         .unwrap(),
     ]);

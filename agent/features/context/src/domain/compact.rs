@@ -7,7 +7,11 @@ mod budget_sources;
 mod constants;
 pub(crate) mod llm_error;
 pub(crate) use constants::TASK_STATE_HEADING;
+mod constraint_history;
 mod context_read_candidate;
+pub(crate) use constraint_history::{
+    historical_context, is_main_user, restore_constraint, verify_sources,
+};
 mod continuation_checkpoint;
 mod fact_consolidation;
 mod metrics;

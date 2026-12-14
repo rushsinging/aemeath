@@ -1906,8 +1906,9 @@ async fn compact_conflicts_when_history_cleared_during_generation() {
     let compact_result = compact_task.await.unwrap();
     assert!(matches!(
         compact_result,
-        Err(crate::ContextPortError::Compact(ref message))
-            if message.contains("Session revision 冲突")
+        Ok(crate::CompactOutcome::Skipped(
+            crate::domain::CompactSkipReason::RevisionConflict
+        ))
     ));
     let session = holder.read().unwrap();
     assert!(session.compact.is_none());
@@ -1966,8 +1967,9 @@ async fn compact_conflicts_when_second_compact_commits_during_generation() {
     let first_result = first_task.await.unwrap();
     assert!(matches!(
         first_result,
-        Err(crate::ContextPortError::Compact(ref message))
-            if message.contains("Session revision 冲突")
+        Ok(crate::CompactOutcome::Skipped(
+            crate::domain::CompactSkipReason::RevisionConflict
+        ))
     ));
     let session = holder.read().unwrap();
     // 会话保留第二路压缩的结果，未被晚到的写回覆盖。
@@ -2030,7 +2032,11 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
     let repository_under_test = base_repository;
     let llm = test_llm_binding(
         FixedTextInvoker {
-            text: valid_fact_batch("LLM 生成的语义摘要"),
+            text: serde_json::json!({"facts":[
+                {"sequence":2,"source":"main_user","kind":"objective","text":"stale goal"},
+                {"sequence":6,"source":"main_user","kind":"working_set","text":"LLM 生成的语义摘要"}
+            ]})
+            .to_string(),
             started: Arc::new(Mutex::new(None)),
             release: Arc::new(tokio::sync::Mutex::new(tokio::sync::mpsc::channel(1).1)),
             fail_with_cancel: false,
@@ -2064,13 +2070,10 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
         .expect("compact must replace state member");
     let state = crate::SessionGenerationCodec::decode_state(state_member.bytes())
         .expect("decode committed state");
-    assert!(
-        state
-            .compact_summary()
-            .is_some_and(|summary| summary.contains("LLM 生成的语义摘要")),
-        "summary 应来自 LLM 生成器: {:?}",
-        state.compact_summary()
-    );
+    let summary = state.compact_summary().expect("committed summary");
+    assert!(summary.contains("## Uncommitted Working Set\n- LLM 生成的语义摘要"));
+    assert!(summary.contains("## Current Objective\n- message-5"));
+    assert!(!summary.contains("stale goal"));
     assert!(
         state
             .compact_summary()
@@ -2217,5 +2220,558 @@ async fn append_surfaces_error_when_rebuild_also_fails() {
     assert!(
         writer.rebuilt.lock().unwrap().is_empty(),
         "plain disk-full failures have an intact dataset and must not trigger rebuild"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_automatic_compact_keeps_failure_budget_for_next_attempt() {
+    use tokio_util::sync::CancellationToken;
+
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("cancelled-does-not-trip-session");
+    let (repository, _) = repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
+    let llm = test_llm_binding(
+        FixedTextInvoker {
+            text: String::new(),
+            started: Arc::new(Mutex::new(None)),
+            release: Arc::new(tokio::sync::Mutex::new(tokio::sync::mpsc::channel(1).1)),
+            fail_with_cancel: true,
+        }
+        .port(),
+    );
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let mut request = compact_request(session_id.clone());
+    request.context_size = 100_000;
+    request.config_snapshot = ConfigSnapshot::from_arc(Arc::new(Config {
+        context: share::config::ContextConfig {
+            auto_compact_failure_limit: 1,
+            ..Default::default()
+        },
+        ..Config::default()
+    }));
+
+    let cancelled = repository
+        .commit_compaction(&CompactRequestData {
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request.clone(),
+            trigger: CompactTrigger::Automatic,
+            progress: None,
+            task_snapshot: None,
+            llm,
+            cancellation,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        cancelled,
+        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::Cancelled)
+    ));
+    assert!(!repository.auto_compact_state_snapshot().circuit_broken);
+
+    let committed = repository
+        .commit_compaction(&CompactRequestData {
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request,
+            trigger: CompactTrigger::Automatic,
+            progress: None,
+            task_snapshot: None,
+            llm: None,
+            cancellation: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(committed, crate::CompactOutcome::Committed(_)));
+}
+
+#[tokio::test]
+async fn structural_revision_conflict_does_not_trip_automatic_breaker() {
+    use tokio::sync::{mpsc, oneshot};
+
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("conflict-does-not-trip-session");
+    let (repository, holder) =
+        repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
+    let (started_sender, started_receiver) = oneshot::channel();
+    let (release_sender, release_receiver) = mpsc::channel(1);
+    let llm = test_llm_binding(
+        FixedTextInvoker {
+            text: valid_fact_batch("generated"),
+            started: Arc::new(Mutex::new(Some(started_sender))),
+            release: Arc::new(tokio::sync::Mutex::new(release_receiver)),
+            fail_with_cancel: false,
+        }
+        .port(),
+    );
+    let repository = Arc::new(repository);
+    let mut request = compact_request(session_id);
+    request.context_size = 100_000;
+    request.config_snapshot = ConfigSnapshot::from_arc(Arc::new(Config {
+        context: share::config::ContextConfig {
+            auto_compact_failure_limit: 1,
+            ..Default::default()
+        },
+        ..Config::default()
+    }));
+    let compact_task = {
+        let repository = Arc::clone(&repository);
+        tokio::spawn(async move {
+            repository
+                .commit_compaction(&CompactRequestData {
+                    run_id: request.run_id.clone(),
+                    source_revision: SessionRevision::new(0),
+                    source: request,
+                    trigger: CompactTrigger::Automatic,
+                    progress: None,
+                    task_snapshot: None,
+                    llm,
+                    cancellation: tokio_util::sync::CancellationToken::new(),
+                })
+                .await
+        })
+    };
+
+    started_receiver
+        .await
+        .expect("compact generator should begin before structural mutation");
+    {
+        let mut locked = holder.write().unwrap();
+        let mut structurally_changed = (**locked).clone();
+        structurally_changed.run_slices = Vec::new().into();
+        structurally_changed.revision = 1;
+        *locked = Arc::new(structurally_changed);
+    }
+    release_sender.send(()).await.unwrap();
+
+    let result = compact_task.await.unwrap();
+    assert!(matches!(
+        result,
+        Ok(crate::CompactOutcome::Skipped(
+            crate::domain::CompactSkipReason::RevisionConflict
+        ))
+    ));
+    let snapshot = repository.auto_compact_state_snapshot();
+    assert_eq!(snapshot.consecutive_failures, 0);
+    assert!(!snapshot.circuit_broken);
+}
+
+#[tokio::test]
+async fn manual_compact_success_resets_automatic_breaker() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleWriter {
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl CanonicalSessionWriter for ToggleWriter {
+        async fn commit(
+            &self,
+            _session_id: &str,
+            _expected_revision: u64,
+            _plan: SessionCommitPlan,
+        ) -> Result<(), String> {
+            if self.fail.load(Ordering::SeqCst) {
+                Err("disk full".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let writer = Arc::new(ToggleWriter {
+        fail: AtomicBool::new(true),
+    });
+    let session_id = SessionId::new("manual-resets-breaker-session");
+    let (repository, _) =
+        repository_with_session(writer.clone(), ten_step_session(&session_id, vec![], 0));
+    let mut request = compact_request(session_id);
+    request.context_size = 100_000;
+    request.config_snapshot = ConfigSnapshot::from_arc(Arc::new(Config {
+        context: share::config::ContextConfig {
+            auto_compact_failure_limit: 1,
+            ..Default::default()
+        },
+        ..Config::default()
+    }));
+
+    assert!(repository
+        .commit_compaction(&CompactRequestData {
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request.clone(),
+            trigger: CompactTrigger::Automatic,
+            progress: None,
+            task_snapshot: None,
+            llm: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        })
+        .await
+        .is_err());
+    assert!(repository.auto_compact_state_snapshot().circuit_broken);
+
+    writer.fail.store(false, Ordering::SeqCst);
+    let outcome = repository
+        .commit_compaction(&CompactRequestData {
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request,
+            trigger: CompactTrigger::Manual,
+            progress: None,
+            task_snapshot: None,
+            llm: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, crate::CompactOutcome::Committed(_)));
+    let snapshot = repository.auto_compact_state_snapshot();
+    assert_eq!(snapshot.consecutive_failures, 0);
+    assert!(!snapshot.circuit_broken);
+}
+
+// ── #2240 AC-10：压缩切分计划统一（摘要 / PreCompact 取材 / marker） ──
+
+/// 构造约 `tokens` 估算 token 的 user 文本消息。
+fn sized_user_message(label: &str, tokens: usize) -> Message {
+    let label_tokens = crate::domain::token_budget::estimate_tokens(label);
+    let remaining = tokens.saturating_sub(label_tokens.max(1));
+    let filler_chars = ((remaining as f64) / share::TOKENS_PER_LATIN_CHAR).ceil() as usize;
+    Message::user(format!("{label}{}", "x".repeat(filler_chars)))
+}
+
+/// 按显式 Step 划分构造可见历史，保留每个 Step 的消息条数。
+fn sized_step_session(session_id: &SessionId, steps: Vec<Vec<Message>>) -> CanonicalSession {
+    let run_slices = steps
+        .into_iter()
+        .enumerate()
+        .map(|(index, messages)| {
+            CommittedRunSlice::new(
+                format!("run-{index}"),
+                vec![CommittedRunStep::compatibility_outcome_only(
+                    format!("step-{index}"),
+                    messages,
+                )],
+            )
+        })
+        .collect();
+    CanonicalSession {
+        id: session_id.to_string(),
+        chats: vec![],
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        updated_at: "2026-01-01T00:00:00Z".to_string(),
+        metadata: Default::default(),
+        tasks: SessionSnapshotState::Missing,
+        workspace: SessionSnapshotState::Captured(workspace()),
+        revision: 0,
+        compact: None,
+        cleared_after: None,
+        run_slices,
+        committed_steps: Default::default(),
+        skill_load_records: Vec::new(),
+    }
+}
+
+fn message_texts(messages: &[Message]) -> Vec<String> {
+    messages.iter().map(Message::text_content).collect()
+}
+
+async fn compact_with_outcome(
+    repository: &CanonicalSessionRepository,
+    session_id: SessionId,
+    context_size: usize,
+) -> crate::CompactOutcome {
+    let mut request = compact_request(session_id);
+    request.context_size = context_size;
+    repository
+        .commit_compaction(&CompactRequestData {
+            llm: None,
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request,
+            trigger: CompactTrigger::Automatic,
+            progress: None,
+            task_snapshot: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn model_protected_budget_failure_cannot_fall_back_to_an_empty_constraint_set() {
+    let session_id = SessionId::new("model-protected-budget");
+    let restriction = "Do not deploy without approval. "
+        .repeat(90)
+        .trim()
+        .to_string();
+    let mut steps: Vec<_> = (0..10)
+        .map(|index| vec![Message::user(format!("m{index}"))])
+        .collect();
+    steps[0] = vec![Message::user(&restriction)];
+    let (repository, holder) = repository_with_session(
+        Arc::new(RecordingWriter::default()),
+        sized_step_session(&session_id, steps),
+    );
+    let response = serde_json::json!({"facts":[
+        {"sequence":1,"source":"main_user","kind":"constraint","text":restriction,"constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+        {"sequence":6,"source":"main_user","kind":"objective","text":"m5"}
+    ]}).to_string();
+    let llm = test_llm_binding(testkit::provider::scripted_llm(move |_| {
+        Ok(testkit::provider::text_stream(&response))
+    }));
+    let mut source = compact_request(session_id);
+    source.context_size = 10_000;
+    let outcome = repository
+        .commit_compaction(&CompactRequestData {
+            run_id: source.run_id.clone(),
+            source,
+            llm,
+            source_revision: SessionRevision::new(0),
+            trigger: CompactTrigger::Automatic,
+            progress: None,
+            task_snapshot: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::BudgetConvergenceFailed)
+    ));
+    let persisted = holder.read().unwrap();
+    assert_eq!(persisted.revision, 0);
+    assert!(persisted.compact.is_none());
+}
+
+#[tokio::test]
+async fn oversized_protected_objective_does_not_replace_previous_marker() {
+    let session_id = SessionId::new("protected-goal-over-budget");
+    let steps = (0..10)
+        .map(|index| {
+            vec![Message::user(if index == 5 {
+                "protected user condition ".repeat(5000)
+            } else {
+                format!("m{index}")
+            })]
+        })
+        .collect();
+    let mut session = sized_step_session(&session_id, steps);
+    session.compact = Some(crate::ActiveCompactMarker {
+        summary: crate::adapters::compact_summary::build_summary_text(
+            &[Message::user("last valid objective")],
+            None,
+        ),
+        start_at: Some(session.flattened_steps_from_marker()[0].0.clone()),
+        source_revision: 0,
+    });
+    let previous = session.compact.clone();
+    let (repository, holder) =
+        repository_with_session(Arc::new(RecordingWriter::default()), session);
+    let outcome = compact_with_outcome(&repository, session_id, 10_000).await;
+    assert!(matches!(
+        outcome,
+        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::BudgetConvergenceFailed)
+    ));
+    let persisted = holder.read().unwrap();
+    assert_eq!(persisted.revision, 0);
+    let retained = persisted.compact.as_ref().unwrap();
+    let previous = previous.unwrap();
+    assert_eq!(retained.summary, previous.summary);
+    assert_eq!(retained.start_at, previous.start_at);
+    assert_eq!(retained.source_revision, previous.source_revision);
+    assert_eq!(
+        repository
+            .auto_compact_state_snapshot()
+            .consecutive_failures,
+        1
+    );
+}
+
+#[tokio::test]
+async fn automatic_compact_discarded_messages_follow_step_aligned_window() {
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("cut-plan-step-aligned");
+    let (repository, holder) =
+        repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
+
+    let outcome = compact_with_outcome(&repository, session_id.clone(), 100_000).await;
+    let crate::CompactOutcome::Committed(result) = outcome else {
+        panic!("step 对齐历史必须提交压缩");
+    };
+
+    let expected = ten_step_session(&session_id, vec![], 0);
+    let all_messages: Vec<Message> = expected
+        .flattened_steps_from_marker()
+        .into_iter()
+        .flat_map(|(_, messages)| messages)
+        .collect();
+    let boundaries: Vec<usize> = expected
+        .flattened_steps_from_marker()
+        .iter()
+        .scan(0usize, |offset, (_, messages)| {
+            let boundary = *offset;
+            *offset += messages.len();
+            Some(boundary)
+        })
+        .collect();
+    let tail = crate::adapters::compact_summary::CompactTail::from_context(&boundaries, 100_000);
+    let window = crate::adapters::compact_summary::compact_window_with_budget(
+        &all_messages,
+        tail.step_boundaries,
+        tail.token_cap,
+    )
+    .expect("window");
+
+    assert_eq!(window.split_point, 6, "Step 边界对齐后的切分点");
+    assert_eq!(
+        message_texts(&result.discarded_messages),
+        message_texts(&all_messages[..window.split_point]),
+        "PreCompact/记忆取材必须逐条等于实际移出窗口的消息"
+    );
+    assert_eq!(
+        message_texts(&result.recent_messages),
+        message_texts(&all_messages[window.split_point..]),
+        "recent tail 与丢弃段互补，不得重叠或遗漏"
+    );
+    let marker_start = holder
+        .read()
+        .unwrap()
+        .compact
+        .as_ref()
+        .and_then(|marker| marker.start_at.clone())
+        .expect("marker 必须安装");
+    assert_eq!(
+        marker_start.step_id.as_str(),
+        format!("step-{}", window.split_point),
+        "最终 marker 与统一切分计划的保留首 Step 一致"
+    );
+}
+
+#[tokio::test]
+async fn automatic_compact_discarded_messages_follow_token_tail_shrink_inside_step() {
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("cut-plan-token-shrink");
+    let steps: Vec<Vec<Message>> = (0..10)
+        .map(|step| {
+            (0..10)
+                .map(|offset| sized_user_message(&format!("s{step}-m{offset}-"), 100))
+                .collect()
+        })
+        .collect();
+    let all_messages: Vec<Message> = steps.iter().flatten().cloned().collect();
+    let boundaries: Vec<usize> = (0..10).map(|step| step * 10).collect();
+    let (repository, holder) =
+        repository_with_session(writer, sized_step_session(&session_id, steps));
+
+    let outcome = compact_with_outcome(&repository, session_id, 10_000).await;
+    let crate::CompactOutcome::Committed(result) = outcome else {
+        panic!("预算收缩历史必须提交压缩");
+    };
+
+    let tail = crate::adapters::compact_summary::CompactTail::from_context(&boundaries, 10_000);
+    let window = crate::adapters::compact_summary::compact_window_with_budget(
+        &all_messages,
+        tail.step_boundaries,
+        tail.token_cap,
+    )
+    .expect("window");
+    assert!(
+        !boundaries.contains(&window.split_point),
+        "token tail 收缩必须真实落在 Step 内部：split={}",
+        window.split_point
+    );
+    let restored: Vec<_> = holder
+        .read()
+        .unwrap()
+        .flattened_steps_from_marker()
+        .into_iter()
+        .flat_map(|(_, messages)| messages)
+        .collect();
+    assert_eq!(restored.len(), 10, "最后一个 Step 必须完整可恢复");
+    assert_eq!(
+        message_texts(&result.recent_messages),
+        message_texts(&restored)
+    );
+    assert_eq!(result.metrics.early_messages, 90);
+    assert_eq!(
+        message_texts(&result.discarded_messages),
+        message_texts(&all_messages[..90])
+    );
+    assert_eq!(message_texts(&restored), message_texts(&all_messages[90..]));
+}
+
+#[tokio::test]
+async fn automatic_compact_discarded_messages_exclude_appends_during_generation() {
+    use tokio::sync::{mpsc, oneshot};
+
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("cut-plan-concurrent-append");
+    let (repository, _) = repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
+    let (started_sender, started_receiver) = oneshot::channel();
+    let (release_sender, release_receiver) = mpsc::channel(1);
+    let llm = test_llm_binding(
+        FixedTextInvoker {
+            text: valid_fact_batch("append during generation"),
+            started: Arc::new(Mutex::new(Some(started_sender))),
+            release: Arc::new(tokio::sync::Mutex::new(release_receiver)),
+            fail_with_cancel: false,
+        }
+        .port(),
+    );
+    let repository = Arc::new(repository);
+    let mut request = compact_request(session_id.clone());
+    request.context_size = 100_000;
+    let compact_task = {
+        let repository = Arc::clone(&repository);
+        let run_id = request.run_id.clone();
+        tokio::spawn(async move {
+            repository
+                .commit_compaction(&CompactRequestData {
+                    llm,
+                    run_id,
+                    source_revision: SessionRevision::new(0),
+                    source: request,
+                    trigger: CompactTrigger::Automatic,
+                    progress: None,
+                    task_snapshot: None,
+                    cancellation: tokio_util::sync::CancellationToken::new(),
+                })
+                .await
+        })
+    };
+
+    started_receiver
+        .await
+        .expect("compaction must freeze source before generating");
+    let mut appended = append();
+    appended.session_id = session_id;
+    appended.expected_revision = SessionRevision::new(0);
+    appended.run_id = RunId::new("run-appended-during-generation");
+    appended.step_id = RunStepId::new("step-appended-during-generation");
+    appended.messages = vec![Message::user("appended-during-generation")];
+    repository
+        .append_finalized(&appended)
+        .await
+        .expect("append during generation must succeed");
+    release_sender.send(()).await.expect("release generator");
+
+    let outcome = compact_task.await.unwrap().unwrap();
+    let crate::CompactOutcome::Committed(result) = outcome else {
+        panic!("尾部追加必须 rebase 提交");
+    };
+    assert_eq!(
+        result.discarded_messages.len(),
+        6,
+        "取材必须来自冻结快照的 early 窗口"
+    );
+    assert!(
+        !result
+            .discarded_messages
+            .iter()
+            .any(|message| message.text_content() == "appended-during-generation"),
+        "压缩期间新追加的消息不得进入 PreCompact 反思材料"
     );
 }
