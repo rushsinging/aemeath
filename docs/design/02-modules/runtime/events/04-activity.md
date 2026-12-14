@@ -77,6 +77,10 @@ Lifecycle producer MAY 同时通知 Activity observer，但两条路径职责独
 - Activity publish 失败：不得撤销 Lifecycle terminal；
 - TUI Activity gap：等待 Snapshot，不从 Lifecycle 补造 Activity detail。
 
+`ActivityCoordinator` 在同一把注册表锁下关闭 Run 的活动树并结束所有存活活动。与关闭并发的创建请求，先取得锁的会随本次关闭一起结束，后取得锁的会收到 `RunClosed`。重复关闭不会推进 revision 或再次发布变更。关闭状态独立于有界的终态记录，裁剪历史不会重新开放活动树。
+
+首次观测可以按需创建根活动。主运行关闭后，即使后台子运行仍持有它的上下文，迟到的 `SubRunStop` 也只由主运行用原会话身份发送通知。此时 Hook 不再挂接活动观察器，TUI 不会收到新的运行中根活动。
+
 ## 7. 不变量
 
 1. Activity 不拥有 Run、Step、Session、Interaction reply 或 Task commit；

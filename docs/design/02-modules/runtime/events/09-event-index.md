@@ -42,6 +42,8 @@
 | `RuntimeActivityEvent::Changed` | `ActivityChanged` | `ObserveActivityChange` | run + activity + revision | delta | 否 | Current |
 | `RuntimeActivityEvent::Snapshot` | `ActivitySnapshot` | `ReplaceActivitySnapshot` | run + revision | snapshot | 否 | Current |
 
+同一 `run_id` 的活动树关闭后，迟到的 Hook 通知不会产生新的运行中活动。关闭与发布顺序见 [Activity 事件](04-activity.md#6-lifecycle-并行投影)。
+
 Activity detail 中的 `CompactOperation` 使用 typed stage/work，不建立顶层 `CompactProgress` 事件。
 
 ## 4. Published State

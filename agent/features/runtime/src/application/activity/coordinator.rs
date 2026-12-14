@@ -93,6 +93,8 @@ pub(crate) enum ActivityError {
     DuplicateLiveSource(String),
     #[error("活动父节点不存在: {0}")]
     UnknownParent(ActivityId),
+    #[error("运行已关闭，无法启动新活动")]
+    RunClosed,
     #[error("活动所属 Run 不匹配")]
     RunMismatch,
     #[error("ActivityCoordinator 尚未绑定到 RunLoop")]
@@ -103,6 +105,8 @@ pub(crate) enum ActivityError {
 
 #[derive(Default)]
 struct ActivityRegistry {
+    // 和活动创建共用一把锁。终态记录会被裁剪，不能用根活动是否存在判断 Run 是否已关闭。
+    run_closed: bool,
     activities: HashMap<ActivityId, ActivityObservation>,
 }
 
@@ -357,6 +361,9 @@ impl ActivityCoordinator {
         validate_source_scope(&command)?;
         let now = self.clock.now_monotonic_ms();
         let mut registry = self.registry.lock();
+        if registry.run_closed {
+            return Err(ActivityError::RunClosed);
+        }
         if let Some(parent) = &command.parent_activity_id {
             let parent_activity = registry
                 .activities
@@ -455,10 +462,23 @@ impl ActivityCoordinator {
             }
             return Err(ActivityError::TerminalActivity(activity_id));
         }
-        let active_elapsed_ms = current_active_elapsed(activity, now);
+        let published = self.finish_live_activity(activity, terminal, now);
+        prune_terminal_activities(&mut registry);
+        drop(registry);
+        log_activity_change(ActivityChangeKind::Finished, &published);
+        self.publish_after_mutation();
+        Ok(())
+    }
+
+    fn finish_live_activity(
+        &self,
+        activity: &mut ActivityObservation,
+        terminal: ActivityTerminal,
+        now: u64,
+    ) -> ActivityView {
         activity.timing = ActivityTiming {
             total_elapsed_ms: now.saturating_sub(activity.started_at_monotonic_ms),
-            active_elapsed_ms,
+            active_elapsed_ms: current_active_elapsed(activity, now),
             state_elapsed_ms: now.saturating_sub(activity.last_transition_monotonic_ms),
             started_at_unix_ms: activity.timing.started_at_unix_ms,
             finished_at_unix_ms: Some(self.clock.now_unix_ms()),
@@ -467,27 +487,31 @@ impl ActivityCoordinator {
         activity.last_transition_monotonic_ms = now;
         activity.state = terminal.state();
         activity.revision = self.next_revision();
-        let published = activity.to_sdk(now);
-        prune_terminal_activities(&mut registry);
-        drop(registry);
-        log_activity_change(ActivityChangeKind::Finished, &published);
-        self.publish_after_mutation();
-        Ok(())
+        activity.to_sdk(now)
     }
 
-    pub(crate) fn close_run(&self, terminal: ActivityTerminal) -> Result<(), ActivityError> {
-        let activity_ids = self
-            .registry
-            .lock()
-            .activities
-            .values()
-            .filter(|activity| !activity.state.is_terminal())
-            .map(|activity| activity.id.clone())
-            .collect::<Vec<_>>();
-        for activity_id in activity_ids {
-            self.finish(activity_id, terminal)?;
+    pub(crate) fn close_run(&self, terminal: ActivityTerminal) {
+        let mut registry = self.registry.lock();
+        if registry.run_closed {
+            return;
         }
-        Ok(())
+        registry.run_closed = true;
+        let now = self.clock.now_monotonic_ms();
+        let finished = registry
+            .activities
+            .values_mut()
+            .filter(|activity| !activity.state.is_terminal())
+            .map(|activity| self.finish_live_activity(activity, terminal, now))
+            .collect::<Vec<_>>();
+        if finished.is_empty() {
+            return;
+        }
+        prune_terminal_activities(&mut registry);
+        drop(registry);
+        for activity in &finished {
+            log_activity_change(ActivityChangeKind::Finished, activity);
+        }
+        self.publish_after_mutation();
     }
 
     fn snapshot_with_ordering(&self, revision: u64, heartbeat_sequence: u64) -> ActivitySnapshot {
