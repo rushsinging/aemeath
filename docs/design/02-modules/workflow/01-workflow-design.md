@@ -475,7 +475,7 @@ ContinuationSubgraph
 | 场景 | 原图状态要求 | 动作 | 结果 |
 |---|---|---|---|
 | 图内仍有合法汇入点 | Active(Replanning) | `workflow_replan` | 新 Plan Graph 生效，原模式回 Executing |
-| 无合法汇入点且目标继续 | 旧图仍 Active(Replanning)，且含 Failed 节点 | `workflow_create(supersedes_workflow_id=旧图)` | 同一提交内旧图 Cancelled + superseded_by，新图 Active 并继承当前目标 |
+| 无合法汇入点且目标继续 | 旧图仍 Active(Replanning)，含 Failed 节点，且领域实时判定 `legal_rejoin_targets()` 为空 | `workflow_create(supersedes_workflow_id=旧图)` | 同一提交内旧图 Cancelled + superseded_by，新图 Active 并继承当前目标；若仍存在合法 rejoin target → `SupersedeBlockedByRejoin`，必须先 replan |
 | 无合法汇入点且决定放弃 | Active(Replanning) | `workflow_update(fail)` | 原图进入终态 Failed；之后不能再 supersede |
 | 旧图已终态（Completed/Failed/Cancelled） | 非 Active | 传入 `supersedes_workflow_id` | 拒绝，不创建新图 |
 | 重复取代同一旧图 | 已 Cancelled | 再次传入 | 拒绝 |
@@ -1606,6 +1606,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | C4 跨图准入：supersede 前实时校验旧图不存在合法 rejoin target，有则返回 `SupersedeBlockedByRejoin` 并保持旧图不变（RR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C3 概览可见性：仅 workflow_id 概览区分真实空图、未知/跨项目、已有执行历史但索引缺失与元数据不可用（RR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C2 评测统计：回查率改用 tool_use 分母、重问率加权总比、全程读取按 Run 归属、无观测条件输出 null 原因（RR2–RR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C1 节点并发：节点完成按本节点 Running attempt 隔离，仅 workflow 级完成检查全部在途 Agent；补并行节点生产守卫测试 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |

@@ -70,4 +70,10 @@ pub enum WorkflowToolError {
     /// S5：连续 supersede 链过长，要求用户确认或显式 fail。
     #[error("supersede chain too long: {workflow_id} depth={depth}")]
     SupersedeChainTooLong { workflow_id: String, depth: usize },
+    /// RR7：旧图仍存在合法 rejoin target，必须先走图内 replan。
+    #[error("supersede blocked: workflow {workflow_id} can still replan via {rejoin_targets:?}")]
+    SupersedeBlockedByRejoin {
+        workflow_id: String,
+        rejoin_targets: Vec<String>,
+    },
 }

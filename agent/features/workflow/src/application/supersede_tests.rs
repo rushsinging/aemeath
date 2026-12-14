@@ -305,3 +305,180 @@ async fn supersede_rejects_terminal_and_duplicate_old_graphs() {
         WorkflowStatus::Cancelled
     );
 }
+
+/// RR7：旧图仍有合法 rejoin target 时禁止跨图取代；图内 replan 仍可成功。
+#[tokio::test]
+async fn supersede_requires_no_legal_rejoin_target() {
+    let (store, backend1) = backend();
+    let graph = CreateWorkflowSpec {
+        name: "tail".to_owned(),
+        objective: "ship".to_owned(),
+        root_node_id: NodeId::new("a"),
+        nodes: vec![
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("a"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "a".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("b"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "b".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("c"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "c".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("d"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "d".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: NodeId::new("done"),
+                kind: NodeKind::Complete,
+                role: None,
+                description: "done".to_owned(),
+                completion_criteria: None,
+            },
+        ],
+        edges: vec![
+            crate::domain::EdgeDefinition {
+                from_node_id: NodeId::new("a"),
+                to_node_id: NodeId::new("b"),
+            },
+            crate::domain::EdgeDefinition {
+                from_node_id: NodeId::new("b"),
+                to_node_id: NodeId::new("c"),
+            },
+            crate::domain::EdgeDefinition {
+                from_node_id: NodeId::new("c"),
+                to_node_id: NodeId::new("d"),
+            },
+            crate::domain::EdgeDefinition {
+                from_node_id: NodeId::new("d"),
+                to_node_id: NodeId::new("done"),
+            },
+        ],
+    };
+    backend1.create(graph.clone()).await.expect("create");
+    backend1
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: NodeId::new("a"),
+            action: NodeAction::Complete,
+            conclusion: "a done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![SuccessorDecision::Select {
+                node_id: NodeId::new("b"),
+                reason: "next".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("complete a");
+    backend1
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: NodeId::new("b"),
+            action: NodeAction::Fail,
+            conclusion: "b failed".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("fail b");
+
+    let error = backend1
+        .create_superseding(spec("replacement", "ignored"), Some("wf_1".to_owned()))
+        .await
+        .expect_err("replan is still possible");
+    match error {
+        crate::domain::WorkflowToolError::SupersedeBlockedByRejoin {
+            workflow_id,
+            rejoin_targets,
+        } => {
+            assert_eq!(workflow_id, "wf_1");
+            assert_eq!(rejoin_targets.len(), 2, "c and d remain legal targets");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(
+        store.get("wf_2").is_err(),
+        "rejected supersede creates no new graph"
+    );
+    assert_eq!(
+        store.get("wf_1").unwrap().lock().unwrap().status(),
+        WorkflowStatus::Active
+    );
+
+    // 同源快照上的图内 replan 合法且可提交。
+    let (_store2, backend2) = backend();
+    backend2.create(graph).await.expect("create2");
+    backend2
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: NodeId::new("a"),
+            action: NodeAction::Complete,
+            conclusion: "a done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![SuccessorDecision::Select {
+                node_id: NodeId::new("b"),
+                reason: "next".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("complete a2");
+    backend2
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: NodeId::new("b"),
+            action: NodeAction::Fail,
+            conclusion: "b failed".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("fail b2");
+    backend2
+        .replan(crate::domain::tool_data::ReplanWorkflowCommand {
+            workflow_id: "wf_1".to_owned(),
+            boundary: crate::domain::tool_data::ReplanBoundary {
+                trigger_node_id: NodeId::new("b"),
+                stopped_node_ids: Vec::new(),
+                frozen_fact_refs: Vec::new(),
+            },
+            new_nodes: vec![crate::domain::NodeDefinition {
+                node_id: NodeId::new("fix"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "fix".to_owned(),
+                completion_criteria: None,
+            }],
+            new_edges: Vec::new(),
+            entry_node_ids: vec![NodeId::new("fix")],
+            rejoin_edges: vec![crate::domain::tool_data::RejoinEdge {
+                from_node_id: NodeId::new("fix"),
+                target_node_id: NodeId::new("c"),
+            }],
+            pending_rewrites: None,
+        })
+        .await
+        .expect("legal replan succeeds");
+}

@@ -3,8 +3,8 @@
 /// `workflow_create` description。
 pub fn workflow_create(lang: &str) -> &'static str {
     match lang {
-        "zh" => "一次创建 Workflow Graph：提交完整 DAG（名称、目标、root 节点、节点集合、边集合）。成功后 Workflow 变为 Active，root 成为唯一初始 Active 节点。当前会话已有 Active Workflow 时会被拒绝，需先 deactivate；若 replan 返回无合法汇入点，可传 supersedes_workflow_id 原子取代旧图并继承其当前目标（旧图必须有失败节点）。",
-        _ => "Create a Workflow Graph in one call: submit the complete DAG (name, objective, root node, nodes, edges). On success the workflow becomes Active and the root node becomes the only initial Active node. Rejected when this session already has an Active workflow; deactivate it first. When replan reports no legal rejoin target, pass supersedes_workflow_id to atomically replace the old workflow and inherit its current objective (the old graph must contain a failed node).",
+        "zh" => "一次创建 Workflow Graph：提交完整 DAG（名称、目标、root 节点、节点集合、边集合）。成功后 Workflow 变为 Active，root 成为唯一初始 Active 节点。当前会话已有 Active Workflow 时会被拒绝，需先 deactivate；若 replan 返回无合法汇入点，可传 supersedes_workflow_id 原子取代旧图并继承其当前目标（旧图必须有失败节点且不存在合法 rejoin target；仍可图内 replan 时拒绝取代）。",
+        _ => "Create a Workflow Graph in one call: submit the complete DAG (name, objective, root node, nodes, edges). On success the workflow becomes Active and the root node becomes the only initial Active node. Rejected when this session already has an Active workflow; deactivate it first. When replan reports no legal rejoin target, pass supersedes_workflow_id to atomically replace the old workflow and inherit its current objective (the old graph must contain a failed node and have no legal rejoin target; reject when replan is still possible).",
     }
 }
 

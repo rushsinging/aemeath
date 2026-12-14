@@ -250,6 +250,13 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
                         workflow_id: old_id.to_owned(),
                     });
                 }
+                let rejoin_targets = old.legal_rejoin_targets();
+                if !rejoin_targets.is_empty() {
+                    return Err(WorkflowToolError::SupersedeBlockedByRejoin {
+                        workflow_id: old_id.to_owned(),
+                        rejoin_targets,
+                    });
+                }
                 let (objective, revision) = old.current_objective();
                 (old.to_snapshot(), objective.to_owned(), revision)
             };

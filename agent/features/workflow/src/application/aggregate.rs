@@ -1357,6 +1357,51 @@ impl WorkflowAggregate {
             .and_then(|records| records.get(&attempt))
     }
 
+    /// RR7：当前图中仍可作为 Replan rejoin target 的节点（Pending、非 Complete、可到 Complete）。
+    pub fn legal_rejoin_targets(&self) -> Vec<String> {
+        let Some(complete_id) = self
+            .nodes
+            .iter()
+            .find(|node| node.kind == crate::domain::NodeKind::Complete)
+            .map(|node| node.node_id.clone())
+        else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        for node in &self.nodes {
+            if node.kind == crate::domain::NodeKind::Complete
+                || self.node_status(node.node_id.as_str())
+                    != Some(crate::domain::NodeStatus::Pending)
+            {
+                continue;
+            }
+            if self.can_reach_complete(node.node_id.as_str(), complete_id.as_str()) {
+                targets.push(node.node_id.to_string());
+            }
+        }
+        targets.sort();
+        targets
+    }
+
+    fn can_reach_complete(&self, start: &str, complete_id: &str) -> bool {
+        let mut stack = vec![start.to_owned()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if current == complete_id {
+                return true;
+            }
+            for edge in &self.edges {
+                if edge.from_node_id.as_str() == current {
+                    stack.push(edge.to_node_id.to_string());
+                }
+            }
+        }
+        false
+    }
+
     /// 是否已有执行历史（用于区分“从未执行的真实空图”和“索引缺失”）。
     pub fn has_execution_history(&self) -> bool {
         self.attempt_records.values().any(|records| {
