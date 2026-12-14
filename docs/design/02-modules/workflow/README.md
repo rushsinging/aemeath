@@ -8,7 +8,7 @@
 
 | 编号 | 文档 | 内容 |
 |---|---|---|
-| 01 | [01-workflow-design.md](01-workflow-design.md) | **唯一设计真相源**：Workflow / Runtime / LLM 边界，Graph 创建与 Kernel 不变量，八个 `workflow_*` Tool 协议（含执行轨迹检索），五状态生命周期与 ActiveMode，Node 五状态含 Stopped，Replanning continuation，持久化与 `/clear`，不变量与 POST-MVP 清单；§15 底层化定稿（D1–D6：全程激活 / Selecting / main 禁写 / agent 结论管道 / 两级上下文 / sub 落盘，跨 workflow 检索与失真框架，P0–P5 分期；§15.9 节点工作索引：过程必留、索引可重建、locator 四元组、跨 dataset 只读回查） |
+| 01 | [01-workflow-design.md](01-workflow-design.md) | **唯一设计真相源**：Workflow / Runtime / LLM 边界，Graph 创建与 Kernel 不变量，八个 `workflow_*` Tool 协议（含执行轨迹检索），五状态生命周期与 ActiveMode，Node 五状态含 Stopped，Replanning continuation，持久化与 `/clear`，不变量与 POST-MVP 清单；§15 底层化定稿（D1–D6：全程激活 / Selecting / main 禁写 / agent 结论管道 / 两级上下文 / sub 落盘，跨 workflow 检索与失真框架，P0–P5 分期；§15.9 节点工作索引：过程必留、索引可重建、locator 四元组、跨 dataset 只读回查）；§17 V2 唯一规范定义（写入口/trace 边界、持久化分层、节点完成规则表、轨迹检索、指标判定） |
 | — | [01-reasoning-graph.md](01-reasoning-graph.md) | **退役历史说明**：旧 Reasoning Graph（五节点固定 effort 状态机、ReasoningPort、Reasoning Node）设计，仅供追溯，不再是 Target |
 
 ## 定位
@@ -46,7 +46,7 @@ Workflow **不**创建、调度、暂停或终止 Run；**不**调用 LLM；**�
 
 - [01-workflow-design.md](01-workflow-design.md) —— 设计真相源
 - [docs/design/02-modules/README.md](../README.md) —— 模块文档索引
-- [specs/3.10-storage.md](../../../specs/3.10-storage.md) §3.10.2.1 —— Workflow 落盘与统一清理契约
+- [specs/3.10-storage.md](../../../../specs/3.10-storage.md) §3.10.2.1 —— Workflow 落盘与统一清理契约
 
 ## 修改历史
 
@@ -55,3 +55,4 @@ Workflow **不**创建、调度、暂停或终止 Run；**不**调用 LLM；**�
 | 2026-10-26 | 目录级说明同步六 Tool、五状态生命周期与 Replanning continuation 口径 | [#2090](https://github.com/rushsinging/aemeath/issues/2090) |
 | 2026-10-29 | 按已落地实现（#2082–#2089）重写：DAG 禁回边自环、六 Tool、五状态、Stopped、continuation、Node Role MVP 不启用 | [#2091](https://github.com/rushsinging/aemeath/issues/2091) |
 | 2026-11-02 | #2160 底层化定稿：真相源新增 §15 与 §4.4 等配套修订，索引同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
+| 2026-12-14 | S7 真相源收敛：新增 §17 唯一规范定义，旧章节改为引用；索引同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2222](https://github.com/rushsinging/aemeath/issues/2222) |

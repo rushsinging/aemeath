@@ -44,7 +44,8 @@ Runtime 原则上不直接修改 Workflow Definition、Node State 或 Workflow S
 节点完成 / 失败 / Replan / 终态提交等业务语义仍只能由 LLM 经八个 Tool 提交。
 
 Runtime 为组织上下文而读取当前 Active Workflow 的 `workflow_id` 与 `ActiveMode`，这是内部
-装配职责，不等于执行 Workflow 语义操作。
+装配职责，不等于执行 Workflow 语义操作。执行轨迹事件由 Workflow backend 写入 trace store，
+是派生索引而非业务写入；写入口与 trace 的唯一边界定义见 §17.1。
 
 ### 1.2 LLM
 
@@ -202,13 +203,8 @@ Executing。这是与 Replanning 同构的状态硬约束，不是提示约束�
 索引恢复 active 指针与 mode，`/clear` 时随 session 上下文重置，不写入 WorkflowStatus。
 sub run 有独立 SessionState，不受该模式约束。
 
-**简单出口（D2，#2160）**：图自创建后未分裂、仍为 `plan→done` 最小结构时，
-`workflow_update_node(complete, completion_scope=workflow)` 显式确认整个用户目标已交付后，
-完成 plan 节点即**原子完成整个 Workflow**（同一领域提交内完成 CompleteNode 与 Workflow，
-无需第二次显式 `workflow_update(complete)`），一问一答场景固定开销为一次工具调用。
-`completion_scope` 缺省为 `node`，只完成当前节点；计划完成、存在待确认事项或仍有运行中
-Agent 时不得声明 workflow 级完成，backend 对非终态 Agent 进行硬拒绝。图一旦分裂过，
-回到常规显式提交流程。
+**简单出口（D2，#2160）**：允许条件、参数与拒绝语义的唯一规范表见 §17.3。设计动机是让
+一问一答场景的固定开销收敛为一次工具调用；图一旦分裂过则回到常规显式提交流程。
 
 ### 2.3 Session reset（`/clear`）
 
@@ -231,12 +227,13 @@ Agent 时不得声明 workflow 级完成，backend 对非终态 Agent 进行硬�
 
 ```text
 ~/.aemeath/state/workflows/
-├── index/{session_id}.json      workflow_id 集合 + active 指针
+├── index/{session_id}.json      workflow_id 集合 + active 指针 + 每个 workflow 的已提交 revision
 ├── entities/{workflow_id}.json  聚合快照
 └── trace/{workflow_id}.jsonl    执行轨迹索引（§15.9；append-only，可重建）
 ```
 
-- 写入一律 temp + rename 原子替换；
+- 单文件实体快照使用 temp + rename 原子替换；实体与索引的统一提交、revision 校验与
+  `prev` 代回退见 §17.2；trace journal 是派生索引，写入 fail-open 且可重建；
 - 索引引用缺失实体、实体 JSON 损坏 → fail-closed（`PersistenceError::Corrupt`），**NEVER**
   静默重置；
 - resume 按索引加载全部实体，恢复 `WorkflowStatus`、`ActiveMode`、`pending_mode` 与全部
@@ -776,20 +773,19 @@ Output
 └─ replan_boundary?: { trigger_node_id, stopped_node_ids, frozen_fact_refs[] }
 ```
 
+参数允许/禁止组合的唯一判定表见 §17.3。以下只规定出口集合的语义：
+
 `successors` 提交规则：
 
-- `action = complete` 且 Node 不是 CompleteNode：必填，≥1；
+- 哪些动作必须/禁止提交 successors 见 §17.3；
 - 数组是本次执行的完整出口集合；未列出的旧 outgoing edge 标记 skipped；
 - 多个 successor 形成并行 Active Node；同批 create 不能互相引用，链式节点逐个创建；
-- CompleteNode 完成时禁止提交；
-- `serve` / `fail` / `redispatch` 禁止提交；`redispatch` 要求当前有未提交草稿；
 - 同一目标重复提交被拒绝；create 的真实 id、next_node_id 与 skipped 事实由回执返回。
 
 其它行为：
 
-- `complete`：提交节点结果、证据引用和出口决定；触发隐式 AND-join 激活判定。默认
-  `completion_scope=node` 只完成节点；**最小图例外（D2）**仅在显式
-  `completion_scope=workflow` 且无运行中 Agent 时原子完成整个 Workflow（§2.2）；
+- `complete`：提交节点结果、证据引用和出口决定；触发隐式 AND-join 激活判定。节点级与
+  Workflow 级完成的允许条件、参数与例外统一见 §17.3（D2 最小图例外不再在此复述）；
 - `fail`：提交失败结论和证据引用，不激活后继；整个 Workflow 立即进入 `Active(Replanning)`，
   其他并行 Active Node 在同一领域提交中进入 Stopped；Tool Result 返回 Replanning 模式、
   冻结事实与合法下一步；
@@ -891,58 +887,22 @@ TraceUnavailable
 这两个 Tool 只读，不修改任何 Workflow 状态；索引属派生数据（§15.9）。域名沿用
 `workflow_`，语义是「作用域在 Workflow 域内的执行轨迹」，不是「操作 workflow 实体」。
 
-#### `workflow_locate_trace`（定位）
+- `workflow_locate_trace`：精确定位用 `workflow_id + node_id`；仅给 `workflow_id` 返回节点段
+  概览；给 `keyword` 走跨 Workflow 检索。只返回 spans / sub_run_ids / artifacts / 结论终稿等
+  元数据，**NEVER** 返回过程正文。
+- `workflow_fetch_trace`：`index` 取单个消息（单条上限 8KB）；`page` 是从 0 开始的**消息
+  下标**，不是页码（单页上限 16KB）；`next_page` 是第一个未消费消息下标。超预算返回
+  `truncated` 与 `next_page`，**NEVER** 静默截断。
+- 错误分类：`LocatorMalformed` / `LocatorNotFound` / `SourceCleaned` / `TraceUnavailable`；
+  已清理内容 **MUST** 显式返回，不能返回空结果冒充成功。
 
-```text
-Input
-├─ workflow_id: string            省略 = 当前 Active
-├─ mode: overview | node          必填
-├─ node_id: string                mode = node 必填
-└─ attempt: int                   省略 = latest
-
-Output
-├─ truncation?: { truncated, after }
-└─ nodes / node
-     ├─ node_id, attempt, state
-     ├─ spans: [{ session_id, run_id, step_ids[], message_counts[] }]
-     ├─ sub_run_ids: []
-     ├─ artifact_paths: []
-     └─ locators: [EvidenceLocator]   结论引用过的、可直接 fetch 的条目
-```
-
-- 只返回定位元数据与 locator，**NEVER** 返回 conclusion 正文或消息内容（正文归
-  `workflow_fetch_trace`，结论归 `workflow_query`）；
-- 单次上限 8 个节点 / 20 条 span，超出返回 `truncation` 与续查游标，不静默截断；
-- `mode = overview` 不带 `node_id` 时返回全图节点段概览，用于「先看有哪些段」。
-
-#### `workflow_fetch_trace`（取原文）
-
-```text
-Input
-├─ locator: EvidenceLocator       必填
-├─ offset: int                    省略 = 0；仅无 message_index 时生效
-└─ max_bytes: int                 省略 = 默认（单条 8KB / step 页 16KB）
-
-Output
-├─ role, created_at, bytes
-├─ content
-└─ truncation?: { truncated, next_offset }
-```
-
-- `locator.message_index` 存在 → 取该 RunStep 内的单条消息；
-- 缺 `message_index` → 按序返回该 RunStep 的全部消息，分页续读；
-- 超限返回 `truncation` 与 `next_offset`，**NEVER** 静默截断；
-- 错误定义见 §5.8：`LocatorMalformed` / `LocatorNotFound` / `SourceCleaned`（原文已随
-  统一清理消失，属「可接受失真」，**MUST** 显式返回而非空结果）/ `TraceUnavailable`
-  （索引缺失且重建失败）。
-
-#### 使用判据（写入 main 侧 guidance，不复述 schema）
+模式、游标与错误的唯一规范定义见 §17.4。使用判据（写入 main 侧 guidance，不复述 schema）：
 
 ```text
 要图 / 节点 / 结论        → workflow_query
 要「这块活怎么做的」      → workflow_locate_trace
 要某个事实的原始内容      → workflow_fetch_trace（locator 必填）
-要通读整段过程            → workflow_fetch_trace（无 message_index，分页）
+要通读整段过程            → workflow_fetch_trace（无 message_index，按 page 续读）
 要重做一整块活            → Agent 重派同节点（attempt + 1，不 replan）
 图本身错了                → workflow_replan
 ```
@@ -1148,16 +1108,17 @@ Runtime facts 以引用形式进入 Node 的 `evidence_refs`；Workflow 只校�
 工具执行入口拒绝；确需重做同一工作必须显式 redispatch，推进 attempt、清除旧草稿并保留
 旧 attempt 轨迹，不触发 Replanning。新工作一律创建新节点。
 
-## 9. MVP 一致性与并发边界
+## 9. 一致性与并发边界
 
-Workflow MVP 不做版本控制或并发写协调：
+Workflow 不向模型暴露通用 `expected_revision`，也不实现分布式事务、自动合并或
+mutation_id；但持久化层已有内部并发一致性协议（§17.2）：
 
-- 八个 Tool 不带通用 `expected_revision`，不实现 CAS、stale mutation conflict、自动合并或
-  mutation_id；
-- 目标版本是业务语义例外：`workflow_update(revise)` 追加 `objective_revisions`，complete
-  必须携带与当前版本一致的 `resolved_revision`，防止旧目标 summary 收口新目标；
-- 每次更新针对请求到达时的当前状态顺序校验并提交；
-- 若未来真实并发需求出现，另行设计一致性协议，不在当前类型中预埋通用并发字段。
+- 每个 Workflow 维护单调 `revision`，一次提交只接受 `previous + 1`；
+- 旧候选、重复 revision → `PersistenceError::Conflict`，不静默覆盖；
+- 实体与索引在同一提交临界区完成，索引失败回滚实体，进程中断按 `prev` 代回退；
+- 跨进程并发写明确不支持，以 workflow 文件锁与 revision 冲突表达；
+- 目标版本仍由业务显式校验：`workflow_update(revise)` 追加 `objective_revisions`，
+  complete 必须携带与当前版本一致的 `resolved_revision`。
 
 这不放松业务校验：每个请求仍必须基于提交时的当前状态通过状态机、冻结历史与 DAG 不变量
 校验；不满足时返回对应 typed business error。
@@ -1411,7 +1372,7 @@ P0–P5 对应子 issue #2161–#2166。依赖：全部依赖 P0（设计文档�
 
 - P4 是 D3 生死验收：禁写形态下复杂编码任务端到端完成；
 - P5 指标：压缩后重问率、重复读取率、摘要回查率、前缀缓存命中率；开/关 workflow 的
-  token 与延迟基线对比。
+  token 与延迟基线对比。指标口径与成功判定见 §17.5，不得只报平均值。
 
 **P3 一并交付（同一批文件，避免二次迁移）**：
 
@@ -1486,6 +1447,8 @@ EvidenceLocator → 原文              （workflow_fetch_trace）
 - 写入 **fail-open**：索引写失败只记 warn，**NEVER** 阻断 Run；这一点与 entity 快照的
   fail-closed 相反——快照是真相源，索引不是。
 
+检索模式、游标与错误分类的唯一规范见 §17.4。
+
 **职责归属（唯一写入口）**
 
 | 职责 | 归属 |
@@ -1515,10 +1478,81 @@ Runtime **NEVER** 直接写 jsonl 或拼路径。
 - 同 workflow 两个 sub 并发完成，无丢行、无交错；
 - 缺归属三元组的历史 step 归入 `unattributed` 桶：可见但不伪造归属。
 
+## 17. V2 规范定义（唯一真相源）
+
+> 本章是 #2160 V2 的规范性定义。其他章节涉及相同主题时只引用本章，不重复规则；
+> 若旧章节文字与本章冲突，以本章为准。
+
+### 17.1 写入口与执行轨迹的边界
+
+| 行为 | 唯一归属 | 性质 |
+|---|---|---|
+| 创建默认 `plan→done` 最小图 | Runtime（D1） | 固定写入口 |
+| 写 agent 结论草稿 | Runtime（D4） | 固定写入口 |
+| 节点完成 / 失败 / Replan / 生命周期终态 | LLM 经 `workflow_*` Tool | 业务写入口 |
+| 执行轨迹事件（SegmentOpened / InputBound / SubRunBound / AttemptClosed / Dangling） | Workflow backend → trace store | 派生索引，不是业务状态写入 |
+
+Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索引，可从 canonical 与实体快照重建（§15.9）。
+
+### 17.2 持久化保证分层
+
+| 层 | 保证 | 失败语义 |
+|---|---|---|
+| 单个实体快照文件 | temp + rename 原子替换 | fail-closed：继承快照是真相源，写失败返回 typed error 并回滚内存 |
+| 实体 + Session 索引的一次提交 | 单调 `revision`；只接受 `previous + 1`；保留 `entities/{id}.prev.json`；跨进程 workflow 文件锁 | 旧候选/重复 revision → `PersistenceError::Conflict`；索引失败回滚实体；进程在两次 rename 间退出时按索引 revision 回退上一代 |
+| trace journal | append-only、单行 <4KB、跨进程 `flock`、可重建 | fail-open：只记 warn，不阻断 Run；索引损坏可 rebuild |
+
+跨进程并发写**明确不支持**，以文件锁与 revision 冲突表达，不提供分布式事务；不同 Workflow 实体之间的跨文件原子性不在保证范围内。
+
+### 17.3 节点完成规则表
+
+| 操作 | successors | resolved_revision | 结果 |
+|---|---|---|---|
+| `complete`，`completion_scope=node`，普通节点 | 必填 ≥1 | 忽略 | 完成当前节点，按出口集合激活/跳过 |
+| `complete`，`completion_scope=node`，CompleteNode | 禁止 | 忽略 | 仅完成 CompleteNode，不自动收口 Workflow |
+| `complete`，`completion_scope=workflow` | 禁止 | 必填且等于当前目标 revision | D2 最小 plan→done 图原子完成整个 Workflow；非最小图或仍有在途 Agent → 拒绝 |
+| `serve` | 禁止 | 忽略 | 选择当前服务节点，不改节点状态 |
+| `fail` | 禁止 | 忽略 | 节点 Failed，其他 Active 转 Stopped，Workflow 进入 Replanning |
+| `redispatch` | 禁止 | 忽略 | 要求存在未提交草稿；旧 attempt Abandoned，新 attempt +1 |
+
+其它约束：普通节点与 CompleteNode 的差异、`create` 的 `next_node_id`、skipped 边与 AND-join 语义见 §3、§5.5；本章只固定“哪个动作允许哪些参数”的唯一判定。
+
+### 17.4 执行轨迹检索语义
+
+| 模式 | 输入 | 返回 |
+|---|---|---|
+| 精确节点 | `workflow_id` + `node_id`（`attempt` 可选） | 该 attempt 的 spans / sub run / artifacts / 结论终稿等元数据 |
+| 仅 overview | `workflow_id`，无 `node_id` | 该 Workflow 的节点段概览 |
+| 关键词 | `keyword`（`workflow_id` / `node_id` 可空） | 跨 Workflow 的命中元数据与分数，不返回正文 |
+
+- `workflow_locate_trace` **NEVER** 返回过程正文；结论终稿可返回（结论归 `workflow_query`，过程正文归 `workflow_fetch_trace`）。
+- `workflow_fetch_trace` 的 `index` 取单个消息（单条上限 8KB）；`page` 是**消息下标**而不是页码（单页上限 16KB），`next_page` 是第一个未消费消息下标。
+- 缺失内容必须返回 `LocatorMalformed` / `LocatorNotFound` / `SourceCleaned` / `TraceUnavailable`，**NEVER** 返回空结果冒充成功。
+
+### 17.5 指标定义与判定
+
+对照条件：同一模型、同一题集，分别开启与关闭 `workflow.enabled`；复杂编码任务使用既有验收样例集。统计口径：
+
+- **总 token**：Main Run + 该 Run 触发的全部 sub run 的输入/输出 token 之和，不遗漏 sub。
+- **重复读取率**：同一 Run 内对同一路径的第二次及以后读取次数 ÷ 去重后的读取路径数。
+- **摘要回查率**：发生 compact 的节点中，main 调用 `workflow_locate_trace` / `workflow_fetch_trace` 的节点数 ÷ 发生 compact 的节点数。
+- **缓存命中**：必须分别统计正常追加命中率与摘要前缀重建后的命中率，不能用混合值代替。
+
+成功判定：
+- 复杂编码质量不得低于既有验收样例（以既有 L4/L5 用例为准）；
+- 重复读取率与总 token 不高于关闭 workflow 的基线（允许单次波动 ±5%，超出需给出原因）；
+- 摘要回查率用于判断摘要是否不足，不以“越低越好”单独判定；
+- 任一项回退必须在验收报告中列出原因与后续项，不得只报平均值。
+
+### 17.6 文档引用规则
+
+同一规则只在本章或对应单一章节规范定义；其他章节引用编号，不再复述参数表、状态表或阈值。新增规则必须先判断归属章节，避免再次形成多份口径。
+
 ## 16. 修改历史
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | S7 真相源收敛：新增 §17 唯一规范定义（写入口/trace 边界、持久化分层、节点完成规则表、轨迹检索、指标判定）；§1.1、§2.2、§2.4、§5.5、§5.9、§9、§15.7、§15.9 改为引用；修正并发口径为 S2 revision + prev + 跨进程锁；修正轨迹 `page` 为消息下标与 `next_page` 语义；指标补齐对照条件、统计口径与成功判定 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2222](https://github.com/rushsinging/aemeath/issues/2222) |
 | 2026-11-04 | 节点工作索引定稿：新增 §15.9（过程必留 / 索引派生 / 摘要带指针 / 缺失显式，正向与反向链，trace 落点与重建，职责归属，路线 1 跨 dataset 只读引用）；§5.9 新增 `workflow_locate_trace` / `workflow_fetch_trace`；`workflow_node_update` → `workflow_update_node`（无 alias）；工具六个 → 八个；`EvidenceRef.fact_id` → `EvidenceLocator` 四元组；§2.4 落盘根改 `~/.aemeath/state/workflows/`；§4.4 增补 summary 指针与缓存重建点；§15.6/§15.7 同步回查两跳与 P3/P5 拆分 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
 | 2026-11-02 | #2160 底层化定稿落地：§1.1 Runtime 写入口、§2.1 默认建图、§2.2 Selecting 与 D2 原子收口、§2.3 终态检索放开、§4.4 两级上下文、§6.3 D4 草稿管道、§11.1 D3 固定 Profile、新增 §15（D1–D6、跨 workflow 失真框架、分期与搁置项） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
 | 2026-10-29 | 按已落地实现（#2082–#2089）重写本文：补充 §2.4 落盘与统一清理、§3.2 Kernel reason 全表、§3.4 有效前驱 AND-join 语义、§5.5 校验顺序、§10.1 实现位置表、§12 不变量扩充至 32 条 | [#2091](https://github.com/rushsinging/aemeath/issues/2091) |
