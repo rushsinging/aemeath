@@ -579,7 +579,12 @@ where
             return;
         }
         match event {
-            sdk::ChatInputEvent::UserMessage { .. } => self.input.admit_user_message(event).await,
+            // skill 请求与普通用户消息同属「用户消息」语义：进 Run 输入缓冲并发布
+            // `UserMessagesQueued` 快照（显示文本 = raw_input）。NEVER 归入控制命令
+            // 队列——`queue_display_text()` 对 SkillRequest 返回 None，界面会静默。
+            sdk::ChatInputEvent::UserMessage { .. } | sdk::ChatInputEvent::SkillRequest(_) => {
+                self.input.admit_user_message(event).await
+            }
             sdk::ChatInputEvent::WithdrawAll => {
                 // 撤回语义覆盖所有待处理输入：Run 内消息 + 排队的控制命令（#1816）。
                 let mut texts = self
