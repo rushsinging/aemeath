@@ -6,6 +6,8 @@ pub(crate) enum CompactLlmError {
     Provider(provider::ProviderError),
     /// 空响应 / typed JSON 无效（compact 语义，触发重试或本地回退）。
     InvalidSummary(String),
+    /// 已通过证据校验的保护分区不能安全缩减，不允许丢弃后重做本地摘要。
+    ProtectedBudgetExceeded,
 }
 
 impl CompactLlmError {
@@ -14,6 +16,7 @@ impl CompactLlmError {
         match self {
             Self::Provider(_) => "Provider",
             Self::InvalidSummary(_) => "InvalidSummary",
+            Self::ProtectedBudgetExceeded => "ProtectedBudgetExceeded",
         }
     }
 }
@@ -23,6 +26,7 @@ impl std::fmt::Display for CompactLlmError {
         match self {
             Self::Provider(error) => write!(f, "LLM 调用失败：{error}"),
             Self::InvalidSummary(message) => write!(f, "compact 输出无效：{message}"),
+            Self::ProtectedBudgetExceeded => f.write_str("受保护摘要超过预算"),
         }
     }
 }

@@ -23,6 +23,7 @@ pub enum CompactFactSource {
     /// 归并时确认，级联时必须按对应 kind 的权威来源等价保留，否则每轮 compact
     /// 都会把已确立事实逐级降级（约束落进 scope unverified，已提交事实被标
     /// unverified，objective / resume cursor 被静默丢弃）。
+    #[serde(skip_deserializing)]
     Checkpoint,
     Unknown,
 }
@@ -78,10 +79,15 @@ pub struct ConstraintMetadata {
     scope: ConstraintScope,
     lifecycle: ConstraintLifecycle,
     action: ConstraintAction,
+    /// 撤销或替换时引用被更新的原始约束全文，缺失或有歧义时不扩大权限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip)]
+    evidence: Option<u64>,
 }
 
 impl ConstraintMetadata {
-    /// 构造约束元数据（compact 级联回填等生产路径与测试共用）。
+    #[cfg(test)]
     pub const fn new(
         scope: ConstraintScope,
         lifecycle: ConstraintLifecycle,
@@ -91,7 +97,28 @@ impl ConstraintMetadata {
             scope,
             lifecycle,
             action,
+            target: None,
+            evidence: None,
         }
+    }
+
+    pub(super) fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    #[cfg(test)]
+    fn targeting(mut self, target: &str) -> Self {
+        self.target = Some(target.to_owned());
+        self
+    }
+
+    pub(super) fn verified(mut self, sequence: u64) -> Self {
+        self.evidence = Some(sequence);
+        self
+    }
+
+    pub(super) fn evidence(&self) -> Option<u64> {
+        self.evidence
     }
 
     pub const fn scope(&self) -> ConstraintScope {
@@ -359,6 +386,15 @@ impl CompactFact {
         self.identity.as_ref()
     }
 
+    pub(super) fn with_evidence(mut self, verified: bool) -> Self {
+        if !verified {
+            self.source = CompactFactSource::Unknown;
+        } else if let Some(metadata) = self.constraint.take() {
+            self.constraint = Some(metadata.verified(self.sequence));
+        }
+        self
+    }
+
     pub fn normalize_scope(mut self) -> Self {
         if !matches!(
             self.source,
@@ -546,17 +582,12 @@ pub fn reduce_compact_facts_with_objective_fallback(
                 ) && metadata.scope() == ConstraintScope::Session
                     && metadata.lifecycle() == ConstraintLifecycle::Persistent
                 {
-                    match metadata.action() {
-                        ConstraintAction::Grant
-                        | ConstraintAction::Restrict
-                        | ConstraintAction::Supersede => {
-                            if metadata.action() == ConstraintAction::Supersede {
-                                immutable_constraints.clear();
-                            }
-                            immutable_constraints.push(as_fact_bullet(fact.text()));
-                        }
-                        ConstraintAction::Revoke => immutable_constraints.clear(),
-                    }
+                    super::constraint_history::apply_constraint(
+                        &mut immutable_constraints,
+                        &mut risks,
+                        &fact,
+                        metadata,
+                    );
                 } else {
                     risks.push(format!(
                         "- scope unverified ({:?}/{:?}): {}",
@@ -566,6 +597,9 @@ pub fn reduce_compact_facts_with_objective_fallback(
                     ));
                 }
             }
+            CompactFactKind::Objective
+                if fact.source() == CompactFactSource::Checkpoint
+                    && objective_fallback.is_some() => {}
             CompactFactKind::Objective
                 if matches!(
                     fact.source(),

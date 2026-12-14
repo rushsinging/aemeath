@@ -567,6 +567,7 @@ impl ContextCompactPort for StubContextService {
         Ok(CompactOutcome::Committed(CompactResult {
             summary: "summary".to_string(),
             recent_messages: request.source.pending_messages.clone(),
+            discarded_messages: vec![],
             source_revision: SessionRevision::new(1),
             quality: CompactSummaryQuality::LocalOnly,
             metrics: Box::default(),

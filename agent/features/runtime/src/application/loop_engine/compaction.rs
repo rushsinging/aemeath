@@ -11,11 +11,10 @@ use crate::ports::CompactOutcome;
 
 #[async_trait]
 pub(crate) trait CompactionObserver: Send {
-    async fn on_compacted(
-        &mut self,
-        _outcome: &CompactOutcome,
-        _discarded_messages: &[share::message::Message],
-    ) -> Result<(), LoopEngineError> {
+    /// 压缩终态回调。取材只消费 `CompactOutcome::Committed` 携带的冻结快照
+    /// 切分结果（#2240 AC-10）：Runtime 侧的 ContextWindow 可能已包含压缩期间
+    /// 新追加的消息，NEVER 用它重算 PreCompact 反思 / 记忆的丢弃段。
+    async fn on_compacted(&mut self, _outcome: &CompactOutcome) -> Result<(), LoopEngineError> {
         Ok(())
     }
 }
@@ -87,16 +86,9 @@ impl CompactionCoordinator {
     where
         O: CompactionObserver,
     {
-        let (source_revision, discarded_messages) = execution
+        let source_revision = execution
             .context_window()
-            .map(|window| {
-                (
-                    window.backing_revision,
-                    context::compact::messages_selected_for_precompact_memory(
-                        &window.messages.to_vec(),
-                    ),
-                )
-            })
+            .map(|window| window.backing_revision)
             .ok_or_else(|| LoopEngineError::Adapter("ContextWindowData 尚未构建".to_string()))?;
         let request = execution
             .context_request()
@@ -114,7 +106,7 @@ impl CompactionCoordinator {
             .await
             .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
         apply_automatic_compact_outcome(&outcome, &self.usage, execution.context_window_mut());
-        observer.on_compacted(&outcome, &discarded_messages).await
+        observer.on_compacted(&outcome).await
     }
 }
 

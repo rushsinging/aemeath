@@ -1,5 +1,10 @@
 //! compact 子域常量（#1146 双轨归位）。
 
+/// 跳闸后先冷却，再允许一次半开探测，避免持续重试。
+pub(super) const AUTO_COMPACT_RECOVERY_COOLDOWN: std::time::Duration =
+    std::time::Duration::from_secs(30);
+pub(super) const AUTO_COMPACT_RECOVERY_PROBES: u8 = 1;
+
 pub(crate) const EXPLORATORY_TOOLS: &[&str] = &[
     "Read",
     "Grep",

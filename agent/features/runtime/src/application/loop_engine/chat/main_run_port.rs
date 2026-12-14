@@ -269,15 +269,16 @@ impl crate::application::loop_engine::compaction::CompactionObserver for ChatCom
     async fn on_compacted(
         &mut self,
         outcome: &crate::ports::CompactOutcome,
-        discarded_messages: &[Message],
     ) -> Result<(), LoopEngineError> {
-        if matches!(outcome, crate::ports::CompactOutcome::Committed(_)) {
+        if let crate::ports::CompactOutcome::Committed(result) = outcome {
             let cursor = crate::application::loop_engine::chat::reflection::latest_coverage_cursor(
                 &self.reflection_history,
             )
             .await;
+            // 取材只来自压缩冻结快照的统一计划（#2240 AC-10），不从 Runtime
+            // ContextWindow 重算：后者可能已包含压缩期间新追加的消息。
             self.pre_compact_material
-                .stage(discarded_messages.to_vec(), cursor);
+                .stage(result.discarded_messages.clone(), cursor);
         }
         Ok(())
     }
@@ -343,21 +344,39 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
             .await
         {
             Ok(crate::ports::CompactOutcome::Committed(result)) => {
+                use context::compact::CompactSummaryQuality;
+                let notice = match result.quality {
+                    CompactSummaryQuality::Llm => "✓ 上下文压缩完成".to_string(),
+                    CompactSummaryQuality::LocalOnly => "✓ 上下文压缩完成（本地摘要）".to_string(),
+                    CompactSummaryQuality::LocalFallback(_) => {
+                        "上下文压缩已回退到本地摘要".to_string()
+                    }
+                    CompactSummaryQuality::PartialMapFallback {
+                        degraded_chunks, ..
+                    } => format!("上下文压缩完成，{degraded_chunks} 个分块回退到本地摘要"),
+                    CompactSummaryQuality::LlmWithLocalBudgetDegradation => {
+                        "上下文压缩完成，摘要已按预算在本地精简".to_string()
+                    }
+                };
                 self.runtime_context
                     .event_sink()
                     .send_event(RuntimeStreamEvent::CompactOperationCompleted {
                         messages: result.recent_messages,
-                        notice: "✓ 上下文压缩完成".to_string(),
+                        notice,
                     })
                     .await;
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Committed)
             }
-            Ok(crate::ports::CompactOutcome::Skipped(_)) => {
+            Ok(crate::ports::CompactOutcome::Skipped(reason)) => {
+                let notice = match reason {
+                    context::compact::CompactSkipReason::ResumeProtection => {
+                        "Not enough messages to compact.".to_string()
+                    }
+                    _ => format!("上下文压缩未提交（{}），保留原会话。", reason.label()),
+                };
                 self.runtime_context
                     .event_sink()
-                    .send_event(RuntimeStreamEvent::SystemMessage(
-                        "Not enough messages to compact.".to_string(),
-                    ))
+                    .send_event(RuntimeStreamEvent::SystemMessage(notice))
                     .await;
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Skipped)
             }

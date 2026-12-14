@@ -1,13 +1,11 @@
 //! 消息压缩 — 本地文本摘要和 LLM 摘要
 //!
-//! 提供 `compact_messages` 作为本地压缩入口，以及 LLM 压缩相关的
-//! 请求构建 / 响应解析 / 摘要文本生成。
+//! 本地与 LLM 压缩共用冻结窗口，按同一切分点生成摘要和保留消息。
 
 use super::constants::{
     COMPACT_PROMPT, COMPACT_PROVIDER_RETRY_LIMIT, COMPACT_REFRESH_PROMPT,
     FALLBACK_PREVIOUS_SUMMARY_CAP, FALLBACK_TEXT_BLOCK_MAX_BYTES, FALLBACK_TOOL_RESULT_MAX_BYTES,
-    MAIN_USER_OBJECTIVE_MAX_CHARS, MAX_REDUCE_REFRESH_ROUNDS, MAX_TYPED_OUTPUT_REPAIR_ATTEMPTS,
-    REFRESH_BUDGET_RATIO,
+    MAX_REDUCE_REFRESH_ROUNDS, MAX_TYPED_OUTPUT_REPAIR_ATTEMPTS, REFRESH_BUDGET_RATIO,
 };
 use crate::domain::compact::llm_error::CompactLlmError;
 use crate::domain::compact::{
@@ -75,6 +73,9 @@ struct MapReduceCompactOutput {
 impl MapReduceCompactOutput {
     fn quality(&self) -> CompactSummaryQuality {
         match &self.degradation_failure {
+            Some(failure) if self.degraded_chunks == self.metrics.chunk_count => {
+                CompactSummaryQuality::LocalFallback(failure.clone())
+            }
             Some(failure) => CompactSummaryQuality::PartialMapFallback {
                 degraded_chunks: self.degraded_chunks,
                 failure: failure.clone(),
@@ -98,6 +99,13 @@ pub struct CompactResult {
     pub quality: CompactSummaryQuality,
     /// 本次压缩的观测指标（#2132）。
     pub metrics: crate::domain::compact::CompactMetricsData,
+}
+
+impl CompactResult {
+    /// 与生产请求使用相同的历史视图，评测调用不直接注入存储文本。
+    pub fn historical_context(&self) -> String {
+        crate::domain::compact::historical_context(&self.summary)
+    }
 }
 
 /// 构建再压提示词（#1490）：硬预算 + 激进压缩指令。
@@ -150,38 +158,6 @@ async fn llm_refresh(
     )
     .await?;
     Ok(refreshed)
-}
-
-/// 使用本地文本提取压缩消息（LLM 不可用时的回退方案）。
-///
-/// 调用方已经根据归一化的 Provider usage 或无 usage 时的完整估算完成决策；
-/// 本函数只执行压缩。返回 `None` 仅表示消息太少，无法形成有效压缩窗口。
-/// summary 不再注入 messages，走 system 通道。
-pub fn compact_messages(messages: &[Message], tail: CompactTail<'_>) -> Option<CompactResult> {
-    let total = messages.len();
-    let window = compact_window_with_budget(messages, tail.step_boundaries, tail.token_cap)?;
-    if total <= 4 {
-        return None;
-    }
-
-    // summary 必须覆盖所有将从 active messages 移除的内容。
-    // `head_protect` 只参与窗口边界计算；头部消息不进入 recent tail，
-    // 因此也必须进入 summary，避免首条用户请求永久丢失。
-    let early_messages = &messages[..window.split_point]; // allow unsafe_text_op: Vec slice
-    let summary = build_summary_text(early_messages, None);
-
-    // recent tail：split_point 到末尾的原始消息
-    let mut recent = messages[window.split_point..].to_vec();
-    sanitize_tool_pairs(&mut recent);
-    // 截断 recent tail 中超阈值的 ToolResult，避免大输出导致 compact 后仍超 context 阈值。
-    placeholder_tool_results(&mut recent);
-
-    Some(CompactResult {
-        summary,
-        recent_messages: recent,
-        quality: CompactSummaryQuality::LocalOnly,
-        metrics: Default::default(),
-    })
 }
 
 /// #1688：compact tail 保留的窗口预算输入。
@@ -314,10 +290,28 @@ pub fn compact_window_with_budget(
     })
 }
 
-pub fn messages_selected_for_precompact_memory(messages: &[Message]) -> Vec<Message> {
-    compact_window(messages.len())
-        .map(|window| messages[..window.split_point].to_vec()) // allow unsafe_text_op: Vec slice
-        .unwrap_or_default()
+/// 持久游标只能指向完整 Step。优先向后对齐以满足预算，最后一个 Step 超出
+/// 软上限时保留整个 Step。无合法切分时保留原快照，避免重复归并或丢失消息。
+pub(super) fn frozen_compact_cut(
+    messages: &[Message],
+    tail: CompactTail<'_>,
+) -> Option<CompactWindow> {
+    let mut window = compact_window_with_budget(messages, tail.step_boundaries, tail.token_cap)?;
+    if !tail.step_boundaries.is_empty() {
+        let mut usable = tail.step_boundaries.iter().copied().filter(|&boundary| {
+            boundary > window.head_protect
+                && messages.get(boundary).is_some_and(|message| {
+                    !message.content.iter().any(|block| block.is_tool_result())
+                })
+        });
+        let boundary = usable
+            .clone()
+            .find(|&pos| pos >= window.split_point)
+            .or_else(|| usable.next_back())?;
+        window.split_point = boundary;
+        window.keep_recent = messages.len() - boundary;
+    }
+    Some(window)
 }
 
 /// 从早期对话历史构建 LLM 压缩请求消息。
@@ -330,11 +324,20 @@ pub fn build_compact_request(
     previous_summary_budget: usize,
 ) -> Vec<Message> {
     let mut conversation_text = String::new();
-    for msg in early_messages {
+    for (index, msg) in early_messages.iter().enumerate() {
         let role = match msg.role {
+            Role::User
+                if msg
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta.source != MessageSource::User) =>
+            {
+                "SystemGenerated"
+            }
             Role::User => "User",
             Role::Assistant => "Assistant",
         };
+        conversation_text.push_str(&format!("[message {}]\n", index + 1));
 
         for block in &msg.content {
             match block {
@@ -452,7 +455,9 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
         } else {
             raw_text.as_str()
         };
-        if !text.is_empty() {
+        if !text.trim().is_empty()
+            && (msg.role == Role::Assistant || crate::domain::compact::is_main_user(msg))
+        {
             let truncated = if text.len() > FALLBACK_TEXT_BLOCK_MAX_BYTES {
                 format!("{}...", slice_head(text, FALLBACK_TEXT_BLOCK_MAX_BYTES))
             } else {
@@ -529,20 +534,16 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
                         checkpoint_text,
                     )
                 })
-                .normalize_to_budget(FALLBACK_PREVIOUS_SUMMARY_CAP / 4)
-                .unwrap_or_else(|_| {
-                    crate::domain::compact::ContinuationCheckpoint::from_legacy_summary(
-                        "## User Requests\n- Revalidate the previous compact checkpoint.\n\n## Next Action\n- Revalidate prior constraints and current objective.\n\n## Continuation Status\nWaiting for User — protected checkpoint content exceeded its budget.",
-                    )
-                })
-                .render()
         });
     let (next_action, continuation_status) = fallback_continuation(last_text.as_ref());
-    let current_objective = user_requests
-        .lines()
-        .last()
-        .unwrap_or("- Unknown current objective.")
-        .to_string();
+    let current_objective = latest_objective_line(messages)
+        .map(|text| format!("- {text}"))
+        .or_else(|| {
+            previous_checkpoint
+                .as_ref()
+                .map(|previous| previous.to_wire().current_objective)
+        })
+        .unwrap_or_else(|| "- Unknown current objective.".to_owned());
     let current_checkpoint = crate::domain::compact::ContinuationCheckpoint::from_sections(
         crate::domain::compact::CheckpointSections {
             immutable_constraints: Vec::new(),
@@ -582,18 +583,15 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
         },
     )
     .expect("fallback checkpoint typed fields must be valid");
-    let checkpoint = previous_checkpoint.map_or(current_checkpoint.clone(), |previous| {
-        crate::domain::compact::ContinuationCheckpoint::parse(&previous)
-            .expect("normalized previous checkpoint must parse")
-            .merge_fallback_update(current_checkpoint)
-    });
+    let checkpoint = match previous_checkpoint {
+        Some(previous) => previous.merge_fallback_update(current_checkpoint),
+        None => current_checkpoint,
+    };
+    // 受保护内容仍超额时交给最终提交预算检查拒绝写回，禁止用占位符覆盖。
     checkpoint
-        .normalize_to_budget(FALLBACK_PREVIOUS_SUMMARY_CAP / 4)
-        .unwrap_or_else(|_| {
-            crate::domain::compact::ContinuationCheckpoint::from_legacy_summary(
-                "## User Requests\n- Revalidate the compact fallback.\n\n## Next Action\n- Revalidate the compact fallback.\n\n## Continuation Status\nWaiting for User — fallback checkpoint exceeded its budget.",
-            )
-        })
+        .clone()
+        .degrade_to_budget(FALLBACK_PREVIOUS_SUMMARY_CAP / 4)
+        .unwrap_or(checkpoint)
         .render()
 }
 
@@ -708,9 +706,7 @@ fn fallback_continuation(
 
 /// 使用 LLM 进行语义化压缩（对早期消息生成结构化摘要）。
 ///
-/// 如果 LLM 调用失败，回退到本地 `build_summary_text`。
-/// 返回 `Some(CompactResult)` 表示发生了压缩；`None` 表示无需压缩。
-/// summary 走 system 通道，不注入 messages。
+/// 模型不可用时可生成本地摘要。取消、没有安全切分点或保护分区超额时返回具体原因。
 pub async fn compact_messages_with_llm(
     messages: &[Message],
     previous_summary: Option<&str>,
@@ -720,7 +716,33 @@ pub async fn compact_messages_with_llm(
     task_snapshot: Option<&task::CompactTaskSnapshotData>,
     cancel: &CancellationToken,
     tail: CompactTail<'_>,
-) -> Option<CompactResult> {
+) -> Result<CompactResult, crate::domain::CompactSkipReason> {
+    let window = frozen_compact_cut(messages, tail)
+        .ok_or(crate::domain::CompactSkipReason::ResumeProtection)?;
+    compact_frozen_window(
+        messages,
+        previous_summary,
+        context_size,
+        binding,
+        progress,
+        task_snapshot,
+        cancel,
+        &window,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compact_frozen_window(
+    messages: &[Message],
+    previous_summary: Option<&str>,
+    context_size: usize,
+    binding: Option<&crate::domain::CompactLlmBinding>,
+    progress: Option<&dyn CompactProgressFn>,
+    task_snapshot: Option<&task::CompactTaskSnapshotData>,
+    cancel: &CancellationToken,
+    window: &CompactWindow,
+) -> Result<CompactResult, crate::domain::CompactSkipReason> {
     // summary 预算归注入窗口；Map 分块归 compact 调用模型窗口（若不同）。
     let budgets = match binding {
         Some(binding) => crate::domain::compact::CompactBudgetSources::resolve(
@@ -732,13 +754,11 @@ pub async fn compact_messages_with_llm(
     // should_compact 判定已在调用方（状态机 needs_compaction）完成。
     // 进入此函数即直接执行 compact 管线，不再二次检查。
     let total = messages.len();
-    if total <= 4 {
-        return None;
+    if cancel.is_cancelled() {
+        return Err(crate::domain::CompactSkipReason::Cancelled);
     }
 
     emit_progress(progress, CompactStageData::Preparing);
-
-    let window = compact_window_with_budget(messages, tail.step_boundaries, tail.token_cap)?;
 
     // 与 recent tail 互补：所有不再保留的消息都必须参与 summary。
     let early_messages = &messages[..window.split_point]; // allow unsafe_text_op: Vec slice
@@ -773,40 +793,20 @@ pub async fn compact_messages_with_llm(
                     crate::domain::compact::CompactMetricsData,
                 ),
                 CompactLlmError,
-            > = if early_tokens > budgets.chunk_target_tokens() {
-                compact_messages_map_reduce(
-                    binding,
-                    early_messages,
-                    previous_summary,
-                    progress,
-                    budgets,
-                    task_snapshot,
-                    cancel,
-                )
-                .await
-                .map(|output| {
-                    let quality = output.quality();
-                    (output.summary, quality, output.metrics)
-                })
-            } else {
-                emit_progress(progress, CompactStageData::Generating);
-                llm_compact(
-                    binding,
-                    early_messages,
-                    previous_summary,
-                    budgets,
-                    task_snapshot,
-                    cancel,
-                )
-                .await
-                .map(|summary| {
-                    (
-                        summary,
-                        CompactSummaryQuality::Llm,
-                        crate::domain::compact::CompactMetricsData::default(),
-                    )
-                })
-            };
+            > = compact_messages_map_reduce(
+                binding,
+                early_messages,
+                previous_summary,
+                progress,
+                budgets,
+                task_snapshot,
+                cancel,
+            )
+            .await
+            .map(|output| {
+                let quality = output.quality();
+                (output.summary, quality, output.metrics)
+            });
             match result {
                 Ok(result) => result,
                 Err(error) if matches!(&error, CompactLlmError::Provider(prov) if prov.is_cancelled()) =>
@@ -815,12 +815,15 @@ pub async fn compact_messages_with_llm(
                         target: crate::LOG_TARGET,
                         "[compact] LLM 摘要取消，不提交本地 fallback：{error}",
                     );
-                    return None;
+                    return Err(crate::domain::CompactSkipReason::Cancelled);
+                }
+                Err(CompactLlmError::ProtectedBudgetExceeded) => {
+                    return Err(crate::domain::CompactSkipReason::BudgetConvergenceFailed);
                 }
                 Err(error) => {
                     log::warn!(
                         target: crate::LOG_TARGET,
-                        "[compact] LLM 摘要失败，回退本地路径：{error}",
+                        "[compact] LLM 摘要失败，回退本地路径：{}", compact_failure_detail(&error),
                     );
                     (
                         build_summary_text(early_messages, previous_summary),
@@ -862,7 +865,7 @@ pub async fn compact_messages_with_llm(
         started.elapsed().as_millis(),
     );
 
-    Some(CompactResult {
+    Ok(CompactResult {
         summary,
         recent_messages: recent,
         quality,
@@ -915,11 +918,18 @@ async fn llm_generate(
                     .unwrap_or_else(|| std::time::Duration::from_millis(500 * u64::from(attempt)));
                 log::warn!(
                     target: crate::LOG_TARGET,
-                    "[compact] llm 调用可重试失败 attempt={attempt}/{} delay_ms={} error={error}",
+                    "[compact] llm 调用可重试失败 attempt={attempt}/{} delay_ms={} kind={:?}",
                     COMPACT_PROVIDER_RETRY_LIMIT,
                     delay.as_millis(),
+                    error.kind,
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(CompactLlmError::Provider(
+                        provider::ProviderError::cancelled(),
+                    )),
+                    _ = tokio::time::sleep(delay) => {}
+                }
             }
             Err(error) => return Err(CompactLlmError::Provider(error)),
         }
@@ -1052,7 +1062,7 @@ where
         log::warn!(
             target: crate::LOG_TARGET,
             "[compact] {stage} typed 输出无效，发起格式修复 attempt={repair_attempt}: {}",
-            validation_error,
+            compact_failure_detail(&validation_error),
         );
         let repair_request = build_typed_output_repair_request(stage, &response, &validation_error);
         let repair_started = std::time::Instant::now();
@@ -1107,7 +1117,9 @@ async fn llm_extract_facts(
         previous_summary,
         budgets.previous_summary_budget(),
     );
-    generate_and_decode_typed(binding, "map", request, cancel).await
+    generate_and_decode_typed(binding, "map", request, cancel)
+        .await
+        .map(|batch| crate::domain::compact::verify_sources(batch, early_messages))
 }
 
 async fn llm_extract_facts_or_local_fallback(
@@ -1152,19 +1164,16 @@ async fn llm_extract_facts_or_local_fallback(
     }
 }
 
-/// 降级原因详情（诊断用）：完整错误文本，按字符截断到 400 字符。
-///
-/// 只记 `kind_label` 会把 `ProviderError` 的内部原因（HTTP 状态、请求校验
-/// 失败文案、取消等）整条丢掉，事后无法定位降级根因。此处截断后随日志输出；
-/// 质量载荷里的 `failure` 标签保持简短不变（用户可见语义不扩散）。
+/// 只记录可枚举的错误类型。JSON 校验错误可能带有模型返回的原文。
 fn compact_failure_detail(error: &CompactLlmError) -> String {
-    const DETAIL_MAX_CHARS: usize = 400;
-    let text = error.to_string();
-    if text.chars().count() <= DETAIL_MAX_CHARS {
-        return text;
+    match error {
+        CompactLlmError::Provider(provider) => {
+            format!("kind={:?} retryable={}", provider.kind, provider.retryable)
+        }
+        CompactLlmError::InvalidSummary(reason) if reason.contains("JSON") => "invalid_json".into(),
+        CompactLlmError::ProtectedBudgetExceeded => "budget_convergence".into(),
+        CompactLlmError::InvalidSummary(_) => "invalid_summary".into(),
     }
-    let truncated: String = text.chars().take(DETAIL_MAX_CHARS).collect();
-    format!("{truncated}…")
 }
 
 /// 单 chunk 的本地降级：按文本摘要折叠该 chunk 的消息为 fact 批次。
@@ -1204,8 +1213,7 @@ fn checkpoint_to_fact_batch(
     checkpoint: crate::domain::compact::ContinuationCheckpoint,
 ) -> crate::domain::compact::CompactFactBatch {
     use crate::domain::compact::{
-        CompactFact, CompactFactKind, CompactFactSource, ConstraintAction, ConstraintLifecycle,
-        ConstraintMetadata, ConstraintScope,
+        CompactFact, CompactFactKind, CompactFactSource, ConstraintMetadata,
     };
 
     let wire = checkpoint.to_wire();
@@ -1224,24 +1232,21 @@ fn checkpoint_to_fact_batch(
         }
     };
 
-    // checkpoint 只保留约束文本，原始 metadata 已不可考；回填时按「会话级
-    // 持久限制」重建 scope/lifecycle（它们决定该条能否回到 Immutable
-    // Constraints 区），action 取 restrict，不改变其授权方向。
-    let session_persistent_restriction = ConstraintMetadata::new(
-        ConstraintScope::Session,
-        ConstraintLifecycle::Persistent,
-        ConstraintAction::Restrict,
-    );
-    for text in wire
+    // 只有已验证的结构化约束可以跨轮继承权威性；旧文本保留在待核实区。
+    for line in wire
         .immutable_constraints
         .iter()
         .chain(wire.resume_cursor.prohibited_actions.iter())
     {
-        push_fact(
-            CompactFactKind::Constraint,
-            text.clone(),
-            Some(session_persistent_restriction.clone()),
-        );
+        if let Some((text, metadata)) = crate::domain::compact::restore_constraint(line) {
+            push_fact(CompactFactKind::Constraint, text, Some(metadata));
+        } else {
+            push_fact(
+                CompactFactKind::Revalidation,
+                format!("Unverified legacy constraint: {line}"),
+                None,
+            );
+        }
     }
 
     push_fact(CompactFactKind::Objective, wire.current_objective, None);
@@ -1274,84 +1279,60 @@ fn checkpoint_to_fact_batch(
 
 /// 提取最后一条**真实主用户**请求文本，用于 compact 目标兜底。
 ///
-/// 只接受 `Role::User` 且来源为真实用户（排除 system-generated、hook、
-/// skill request 等非主用户文本）的非空内容；返回值按单行上限截断。
+/// 排除系统与 hook 等代发内容。目标超预算由保护分区检查拒绝提交，避免丢掉请求末尾的条件。
 pub(crate) fn latest_main_user_request(messages: &[Message]) -> Option<String> {
     messages
         .iter()
         .rev()
-        .filter(|message| message.role == Role::User)
-        .filter(|message| {
-            message
-                .metadata
-                .as_ref()
-                .map(|metadata| metadata.source)
-                .unwrap_or(MessageSource::User)
-                == MessageSource::User
-        })
+        .filter(|message| crate::domain::compact::is_main_user(message))
         .map(Message::text_content)
-        .map(|text| text.trim().to_string())
+        .map(|text| {
+            crate::domain::user_input_timestamp::strip_user_input_timestamp_prefix(&text)
+                .trim()
+                .to_owned()
+        })
         .find(|text| !text.is_empty())
-        .map(|text| slice_head(&text, MAIN_USER_OBJECTIVE_MAX_CHARS).to_string())
 }
 
-/// 归并 typed facts：facts 缺少 main-user objective 时用主用户消息兜底。
-///
-/// LLM 的 map 阶段可能把目标降级为其它 `kind`，或格式修复后丢失目标语义
-/// （见 #1623）。兜底保证 checkpoint 的 `Current Objective` 始终可续接；
-/// 兜底触发时记录 warn，便于统计 LLM 分类失败率（不记录正文）。
+/// Checkpoint 的目标是单行字段。两条路径都先折叠空白，避免跨轮读取只留下首行。
+fn latest_objective_line(messages: &[Message]) -> Option<String> {
+    latest_main_user_request(messages)
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// 比较全局最新用户原文，避免某一块的旧目标覆盖后续更正或局部降级中的请求。
 fn reduce_facts_with_objective_fallback(
     facts: crate::domain::compact::CompactFactBatch,
     messages: &[Message],
     task_snapshot: Option<&task::CompactTaskSnapshotData>,
 ) -> Result<crate::domain::compact::ContinuationCheckpoint, crate::domain::compact::CheckpointError>
 {
-    let facts_have_main_user_objective = facts.facts().iter().any(|fact| {
-        fact.kind() == crate::domain::compact::CompactFactKind::Objective
-            && fact.source() == crate::domain::compact::CompactFactSource::MainUser
-    });
-    let objective_fallback = latest_main_user_request(messages);
-    if !facts_have_main_user_objective {
-        match objective_fallback.as_deref() {
-            Some(objective) => log::warn!(
-                target: crate::LOG_TARGET,
-                "[compact] facts 缺少 main-user objective，使用最后一条主用户请求兜底：{} chars",
-                objective.chars().count(),
-            ),
-            None => log::warn!(
-                target: crate::LOG_TARGET,
-                "[compact] facts 缺少 main-user objective，且消息中没有可用的主用户请求"
-            ),
-        }
+    use crate::domain::compact::{CompactFactBatch, CompactFactKind, CompactFactSource};
+
+    let objective = latest_objective_line(messages);
+    let mut facts = facts.into_facts();
+    if let Some(original) = objective.as_deref() {
+        let matched = facts.iter().any(|fact| {
+            fact.kind() == CompactFactKind::Objective
+                && fact.source() == CompactFactSource::MainUser
+                && fact.text().trim() == original
+        });
+        // 目标和默认游标由同一份原文恢复。活动任务仍可提供更具体的下一步。
+        facts.retain(|fact| {
+            !matches!(
+                fact.kind(),
+                CompactFactKind::Objective | CompactFactKind::ResumeCandidate
+            )
+        });
+        log::info!(target: crate::LOG_TARGET,
+            "[compact] stage=objective matched={matched} restored_from_user={} chars={}",
+            !matched, original.chars().count());
     }
     crate::domain::compact::reduce_compact_facts_with_objective_fallback(
-        facts,
+        CompactFactBatch::new(facts),
         task_snapshot,
-        objective_fallback.as_deref(),
+        objective.as_deref(),
     )
-}
-
-/// 调用 LLM 对 early_messages 提取 typed facts，再由本地 reducer 生成 checkpoint。
-async fn llm_compact(
-    binding: &crate::domain::CompactLlmBinding,
-    early_messages: &[Message],
-    previous_summary: Option<&str>,
-    budgets: crate::domain::compact::CompactBudgetSources,
-    task_snapshot: Option<&task::CompactTaskSnapshotData>,
-    cancel: &CancellationToken,
-) -> Result<String, CompactLlmError> {
-    let facts =
-        llm_extract_facts(binding, early_messages, previous_summary, budgets, cancel).await?;
-    let checkpoint = reduce_facts_with_objective_fallback(facts, early_messages, task_snapshot)
-        .map_err(|error| {
-            CompactLlmError::InvalidSummary(format!("map compact facts 无法归并：{error}"))
-        })?;
-    checkpoint
-        .normalize_to_budget(budgets.summary_budget())
-        .map(|checkpoint| checkpoint.render())
-        .map_err(|error| {
-            CompactLlmError::InvalidSummary(format!("map compact checkpoint 无法收敛：{error}"))
-        })
 }
 
 /// 将消息列表按 token 预算分块（不拆分单条消息）。
@@ -1408,8 +1389,9 @@ async fn compact_messages_map_reduce(
     let chunk_target = budgets.chunk_target_tokens();
     let chunks = split_messages_into_chunks(early_messages, chunk_target);
     let total_chunks = chunks.len();
-    // map: 每个 chunk 独立摘要，按块数决定并发上限（3-5）。
-    // 块数越多并发越高，但不超过 5；避免同时打爆 provider。
+    if total_chunks == 1 {
+        emit_progress(progress, CompactStageData::Generating);
+    }
     // 并发 = min(配置上限, 块数)；块数少时不必超过块数（#2133）。
     let concurrency = binding
         .max_concurrency
@@ -1430,7 +1412,7 @@ async fn compact_messages_map_reduce(
         .iter()
         .enumerate()
         .map(|(chunk_index, chunk)| {
-            let previous_for_chunk = (chunk_index == 0).then_some(previous_summary).flatten();
+            // 上轮快照只由本地归并器读取一次。
             async move {
                 let chunk_started = std::time::Instant::now();
                 match llm_extract_facts_or_local_fallback(
@@ -1438,7 +1420,7 @@ async fn compact_messages_map_reduce(
                     chunk_index,
                     total_chunks,
                     chunk,
-                    previous_for_chunk,
+                    None,
                     budgets,
                     cancel,
                 )
@@ -1482,12 +1464,14 @@ async fn compact_messages_map_reduce(
             }
         }
         completed_chunks += 1;
-        emit_progress_completed(
-            progress,
-            CompactStageData::Mapping,
-            completed_chunks,
-            total_chunks,
-        );
+        if total_chunks > 1 {
+            emit_progress_completed(
+                progress,
+                CompactStageData::Mapping,
+                completed_chunks,
+                total_chunks,
+            );
+        }
         log::debug!(
             target: crate::LOG_TARGET,
             "[compact] chunk {completed_chunks}/{total_chunks} 摘要完成",
@@ -1557,46 +1541,11 @@ async fn compact_messages_map_reduce(
         .collect::<Vec<_>>();
 
     let reduce_started = std::time::Instant::now();
-    // 只有 1 块时无需远端 reduce，本地 reducer 直接生成 checkpoint。
-    if fact_batches.len() <= 1 {
-        let facts = fact_batches
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| crate::domain::compact::CompactFactBatch::new(Vec::new()));
-        let (facts, consolidation) = crate::domain::compact::consolidate_facts(facts.into_facts());
-        log_fact_consolidation(&consolidation);
-        let facts_for_invariants = facts.clone();
-        let facts = crate::domain::compact::CompactFactBatch::new(facts);
-        log::debug!(
-            target: crate::LOG_TARGET,
-            "[compact] reduce 跳过（单块）：elapsed_ms={}",
-            reduce_started.elapsed().as_millis(),
-        );
-        return reduce_facts_with_objective_fallback(facts, early_messages, task_snapshot)
-            .and_then(|checkpoint| checkpoint.normalize_to_budget(budgets.summary_budget()))
-            .map(|checkpoint| {
-                let checkpoint = crate::domain::compact::apply_summary_invariants(
-                    checkpoint,
-                    &facts_for_invariants,
-                );
-                MapReduceCompactOutput {
-                    summary: checkpoint.render(),
-                    degraded_chunks,
-                    degradation_failure,
-                    locally_degraded_to_budget: false,
-                    metrics: crate::domain::compact::CompactMetricsData {
-                        reduce_ms: reduce_started.elapsed().as_millis() as u64,
-                        ..metrics
-                    },
-                }
-            })
-            .map_err(|error| {
-                CompactLlmError::InvalidSummary(format!("map compact facts 无法归并：{error}"))
-            });
-    }
 
     // reduce: Context 按 chunk index 与 fact sequence 确定性归并，LLM 不再构造权威 checkpoint。
-    emit_progress(progress, CompactStageData::Reducing);
+    if total_chunks > 1 {
+        emit_progress(progress, CompactStageData::Reducing);
+    }
     // 每个 chunk 的 sequence 由该 chunk 的 LLM 独立给出（compact 请求不携带
     // 全局序号），跨 chunk 不可比。若直接拼接，不同 chunk 的相同序号会在
     // reduce 排序中交错，让较早 chunk 的事实覆盖较新 chunk 的事实；这里按
@@ -1614,7 +1563,6 @@ async fn compact_messages_map_reduce(
     }
     let (combined_facts, consolidation) = crate::domain::compact::consolidate_facts(combined_facts);
     log_fact_consolidation(&consolidation);
-    let facts_for_invariants = combined_facts.clone();
     let combined_fact_count = combined_facts.len();
     let mut final_checkpoint = reduce_facts_with_objective_fallback(
         crate::domain::compact::CompactFactBatch::new(combined_facts),
@@ -1624,8 +1572,7 @@ async fn compact_messages_map_reduce(
     .map_err(|error| {
         CompactLlmError::InvalidSummary(format!("reduce compact facts 无法归并：{error}"))
     })?;
-    final_checkpoint =
-        crate::domain::compact::apply_summary_invariants(final_checkpoint, &facts_for_invariants);
+    final_checkpoint = crate::domain::compact::apply_summary_invariants(final_checkpoint);
     let mut final_summary = final_checkpoint.render();
     log::info!(
         target: crate::LOG_TARGET,
@@ -1668,7 +1615,7 @@ async fn compact_messages_map_reduce(
             Err(error) => {
                 log::warn!(
                     target: crate::LOG_TARGET,
-                    "[compact] refresh 结果无效，保留当前 typed checkpoint：{error}",
+                    "[compact] refresh 结果无效，保留当前 typed checkpoint：{}", compact_failure_detail(&error),
                 );
                 break;
             }
@@ -1714,13 +1661,11 @@ async fn compact_messages_map_reduce(
     let mut locally_degraded_to_budget = false;
     if crate::domain::token_budget::estimate_tokens(&final_summary) > budget {
         let tokens_before = crate::domain::token_budget::estimate_tokens(&final_summary);
-        final_checkpoint = final_checkpoint
-            .degrade_to_budget(budget)
-            .map_err(|error| {
-                CompactLlmError::InvalidSummary(format!(
-                    "compact checkpoint 无法安全降级到预算：{error}"
-                ))
-            })?;
+        final_checkpoint = final_checkpoint.degrade_to_budget(budget).map_err(|error| {
+            log::warn!(target: crate::LOG_TARGET,
+                "[compact] stage=budget_convergence outcome=failed reason=protected_budget_exceeded action=keep_previous detail={error}");
+            CompactLlmError::ProtectedBudgetExceeded
+        })?;
         final_summary = final_checkpoint.render();
         locally_degraded_to_budget = true;
         log::warn!(

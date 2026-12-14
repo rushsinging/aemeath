@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use super::constants::RESUME_ALIGNMENT_STOP_WORDS;
 use super::continuation_checkpoint::ContinuationCheckpoint;
 use super::structured_facts::{
-    CompactFact, CompactFactDimension, CompactFactEntity, CompactFactKind, CompactFactLifecycle,
+    CompactFact, CompactFactDimension, CompactFactEntity, CompactFactLifecycle,
 };
 
 /// 收敛统计，供 compact 日志观测。
@@ -78,38 +78,16 @@ pub(crate) fn consolidate_facts(facts: Vec<CompactFact>) -> (Vec<CompactFact>, C
     (output, stats)
 }
 
-/// 对归一化后的 checkpoint 应用确定性不变量修复：
-/// - 存在 Constraint 事实时，`Immutable Constraints` 不得为空；
-/// - Resume Cursor 与 Current Objective 无实体交集时，用 Objective 覆盖。
+/// 只校正续接方向。归并后约束集可以为空，不能从原始候选重新填充。
 pub(crate) fn apply_summary_invariants(
     checkpoint: ContinuationCheckpoint,
-    facts: &[CompactFact],
 ) -> ContinuationCheckpoint {
     let mut wire = checkpoint.to_wire();
-    let mut changed = false;
-    if wire
-        .immutable_constraints
-        .iter()
-        .all(|line| line.trim().is_empty())
-    {
-        let constraints = facts
-            .iter()
-            .filter(|fact| fact.kind() == CompactFactKind::Constraint)
-            .map(|fact| fact.text().to_string())
-            .collect::<Vec<_>>();
-        if !constraints.is_empty() {
-            wire.immutable_constraints = constraints;
-            changed = true;
-        }
-    }
-    if !next_action_aligns(&wire.resume_cursor.next_action, &wire.current_objective) {
-        wire.resume_cursor.next_action =
-            format!("Continue: {}", truncate_chars(&wire.current_objective, 240));
-        changed = true;
-    }
-    if !changed {
+    if next_action_aligns(&wire.resume_cursor.next_action, &wire.current_objective) {
         return checkpoint;
     }
+    wire.resume_cursor.next_action =
+        format!("Continue: {}", truncate_chars(&wire.current_objective, 240));
     match ContinuationCheckpoint::try_from(wire) {
         Ok(updated) => updated,
         Err(_) => checkpoint,
