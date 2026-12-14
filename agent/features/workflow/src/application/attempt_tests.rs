@@ -119,3 +119,36 @@ fn legacy_snapshot_without_attempts_is_synthesized() {
         "旧空草稿按 Running 兼容"
     );
 }
+
+/// RR1：旧 attempt 尚未退出时，即使当前 attempt 已返回，节点完成仍能识别 Running。
+#[test]
+fn running_attempt_ids_include_older_attempts() {
+    let agg = aggregate();
+    let root = agg.root_node_id.to_string();
+    let mut snapshot = agg.to_snapshot();
+    let entry = snapshot
+        .node_entries
+        .iter_mut()
+        .find(|entry| entry.node_id.as_str() == root.as_str())
+        .expect("root entry");
+    entry.attempt = 2;
+    entry.attempts.insert(
+        1,
+        crate::domain::AttemptRecord {
+            attempt: 1,
+            state: AttemptExecutionState::Running,
+            ..Default::default()
+        },
+    );
+    entry.attempts.insert(
+        2,
+        crate::domain::AttemptRecord {
+            attempt: 2,
+            state: AttemptExecutionState::Returned,
+            draft: Some("done".to_owned()),
+            ..Default::default()
+        },
+    );
+    let agg = WorkflowAggregate::from_snapshot(snapshot).expect("snapshot");
+    assert_eq!(agg.running_attempt_ids(&root), vec![1]);
+}

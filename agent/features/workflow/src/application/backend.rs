@@ -602,6 +602,21 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             crate::domain::tool_data::NodeAction::Complete
                 | crate::domain::tool_data::NodeAction::CompleteWorkflow
         ) {
+            let running_attempts = aggregate.running_attempt_ids(node_id.as_str());
+            if !running_attempts.is_empty() {
+                return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
+                    subject: format!(
+                        "node {node_id} still has running attempt(s): {}",
+                        running_attempts
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+        }
+        if command.action == crate::domain::tool_data::NodeAction::CompleteWorkflow {
             let running = self
                 .completion_guard
                 .as_ref()
@@ -610,7 +625,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
             if !running.is_empty() {
                 return Err(WorkflowToolError::CompletionConditionsUnsatisfied {
                     subject: format!(
-                        "running Agent tasks must reach a terminal state before node/workflow completion: {}",
+                        "running Agent tasks must reach a terminal state before workflow completion: {}",
                         running.join(", ")
                     ),
                 });

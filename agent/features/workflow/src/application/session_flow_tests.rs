@@ -795,3 +795,194 @@ async fn completion_matrix_enforces_successors_conclusion_and_revision() {
         WorkflowToolError::CompletionConditionsUnsatisfied { .. }
     ));
 }
+
+/// RR1：普通节点完成只受本节点 Running attempt 约束；兄弟/无关 Agent 不阻塞。
+#[tokio::test]
+async fn node_completion_isolated_from_sibling_running_agent() {
+    struct UnrelatedAgent;
+    impl crate::ports::WorkflowCompletionGuard for UnrelatedAgent {
+        fn running_agent_task_ids(&self) -> Vec<String> {
+            vec!["bgp_unrelated".to_owned()]
+        }
+    }
+    let (_unused_backend, store) = backend();
+    let backend = InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_parallel".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_completion_guard(Arc::new(UnrelatedAgent));
+    let spec = crate::domain::tool_data::CreateWorkflowSpec {
+        name: "parallel".to_owned(),
+        objective: "ship".to_owned(),
+        root_node_id: nid("plan"),
+        nodes: vec![
+            crate::domain::NodeDefinition {
+                node_id: nid("plan"),
+                kind: NodeKind::Work,
+                role: Some(Role::Planner),
+                description: "plan".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: nid("left"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "left".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: nid("right"),
+                kind: NodeKind::Work,
+                role: Some(Role::Implementer),
+                description: "right".to_owned(),
+                completion_criteria: None,
+            },
+            crate::domain::NodeDefinition {
+                node_id: nid("done"),
+                kind: NodeKind::Complete,
+                role: None,
+                description: "done".to_owned(),
+                completion_criteria: None,
+            },
+        ],
+        edges: vec![
+            crate::domain::EdgeDefinition {
+                from_node_id: nid("plan"),
+                to_node_id: nid("left"),
+            },
+            crate::domain::EdgeDefinition {
+                from_node_id: nid("plan"),
+                to_node_id: nid("right"),
+            },
+            crate::domain::EdgeDefinition {
+                from_node_id: nid("left"),
+                to_node_id: nid("done"),
+            },
+            crate::domain::EdgeDefinition {
+                from_node_id: nid("right"),
+                to_node_id: nid("done"),
+            },
+        ],
+    };
+    backend.create(spec).await.expect("create");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_parallel".to_owned(),
+            node_id: nid("plan"),
+            action: NodeAction::Complete,
+            conclusion: "split".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![
+                crate::domain::tool_data::SuccessorDecision::Select {
+                    node_id: nid("left"),
+                    reason: "a".to_owned(),
+                },
+                crate::domain::tool_data::SuccessorDecision::Select {
+                    node_id: nid("right"),
+                    reason: "b".to_owned(),
+                },
+            ],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("split plan");
+    // 两个并行 Active work 需先 serve 才能 begin_dispatch。
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_parallel".to_owned(),
+            node_id: nid("left"),
+            action: NodeAction::Serve,
+            conclusion: String::new(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("serve left");
+    let binding = WorkflowStateProbe::serving_node(store.as_ref()).expect("serving left");
+    assert_eq!(binding.node_id, nid("left"));
+    store.begin_dispatch(&binding).expect("begin left");
+
+    // 本节点仍在 Running：拒绝普通完成，图不推进。
+    let error = backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_parallel".to_owned(),
+            node_id: nid("left"),
+            action: NodeAction::Complete,
+            conclusion: "too early".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect_err("own running attempt blocks");
+    assert!(matches!(
+        error,
+        WorkflowToolError::CompletionConditionsUnsatisfied { .. }
+    ));
+
+    // 兄弟节点 right 有自己的完成边界：无关 Agent 不拒绝它，即使 left 仍在 Running。
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_parallel".to_owned(),
+            node_id: nid("right"),
+            action: NodeAction::Complete,
+            conclusion: "right done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("sibling completion must not be blocked by unrelated guard");
+
+    // left 完成 dispatch 返回后允许节点完成。
+    store
+        .finish_dispatch(
+            &binding,
+            "left done",
+            &[],
+            crate::domain::AttemptTerminal::Returned,
+        )
+        .expect("finish left");
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_parallel".to_owned(),
+            node_id: nid("left"),
+            action: NodeAction::Complete,
+            conclusion: "left done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: vec![crate::domain::tool_data::SuccessorDecision::Select {
+                node_id: nid("done"),
+                reason: "finish".to_owned(),
+            }],
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("left completes after return");
+    // CompleteNode 完成也不受无关 Agent 影响。
+    backend
+        .node_update(UpdateNodeCommand {
+            workflow_id: "wf_parallel".to_owned(),
+            node_id: nid("done"),
+            action: NodeAction::Complete,
+            conclusion: "all done".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("CompleteNode not blocked by unrelated agent");
+}

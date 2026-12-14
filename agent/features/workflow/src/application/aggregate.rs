@@ -1357,6 +1357,22 @@ impl WorkflowAggregate {
             .and_then(|records| records.get(&attempt))
     }
 
+    /// 指定节点仍在执行的 attempt 序号（含历史 attempt）；用于节点完成准入。
+    pub fn running_attempt_ids(&self, node_id: &str) -> Vec<u32> {
+        self.attempt_records
+            .get(node_id)
+            .map(|records| {
+                records
+                    .iter()
+                    .filter(|(_, record)| {
+                        record.state == crate::domain::AttemptExecutionState::Running
+                    })
+                    .map(|(attempt, _)| *attempt)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// 启动恢复：进程退出后仍为 `Running` 的 attempt 一律标记中断并归档。
     ///
     /// 外部副作用是否已发生无法从 Workflow 侧判定，因此恢复为 `Abandoned` +

@@ -1534,9 +1534,9 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 操作 | successors | resolved_revision | 在途 Agent | 结论 | 结果 |
 |---|---|---|---|---|---|
-| `complete`，`completion_scope=node`，普通节点 | 必填 ≥1 | 忽略 | 节点级不检查 session 在途账本 | 必须非空或存在已写草稿可采纳 | 完成当前节点，按出口集合激活/跳过 |
-| `complete`，`completion_scope=node`，CompleteNode | 禁止 | 忽略 | 不检查 | 必须非空或存在已写草稿 | 仅完成 CompleteNode，不自动收口 Workflow |
-| `complete`，`completion_scope=workflow` | 禁止 | 必填且等于当前目标 revision | 任一非终态 Agent → 拒绝 | 必须非空或存在已写草稿 | D2 最小 plan→done 图原子完成整个 Workflow；非最小图拒绝 |
+| `complete`，`completion_scope=node`，普通节点 | 必填 ≥1 | 忽略 | 本节点任一 Running attempt（当前或旧）→ 拒绝；独立兄弟节点/无关后台 Agent 不阻塞 | 必须非空或存在已写草稿可采纳 | 完成当前节点，按出口集合激活/跳过 |
+| `complete`，`completion_scope=node`，CompleteNode | 禁止 | 忽略 | 本节点 Running attempt → 拒绝；无关 Agent 不阻塞 | 必须非空或存在已写草稿 | 仅完成 CompleteNode，不自动收口 Workflow |
+| `complete`，`completion_scope=workflow` | 禁止 | 必填且等于当前目标 revision | 本节点 Running attempt 或任一 Session 非终态 Agent → 拒绝 | 必须非空或存在已写草稿 | D2 最小 plan→done 图原子完成整个 Workflow；非最小图拒绝 |
 | `serve` | 禁止 | 忽略 | 不检查 | 必须为空 | 选择当前服务节点，不改节点状态 |
 | `fail` | 禁止 | 忽略 | 不检查 | 必须非空 | 节点 Failed，其他 Active 转 Stopped，Workflow 进入 Replanning |
 | `redispatch` | 禁止 | 忽略 | 不检查 | 必须为空 | Running 拒绝；允许中断恢复（无草稿）或已返回后的显式重做；旧 attempt Abandoned，新 attempt +1 |
@@ -1606,6 +1606,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | C1 节点并发：节点完成按本节点 Running attempt 隔离，仅 workflow 级完成检查全部在途 Agent；补并行节点生产守卫测试 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | B4 评测：补齐六项指标的数据源、窗口、分母、不可测条件、对照与 ±5% 判定，新增 A/B/C 复算样例与零分母/退化样例（R3、R4、R10） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B3 身份和恢复：补 §3.6 跨图接续/原图终态互斥状态表，§5.1 补 supersedes 输入，新增 §5.10 逐工具身份推断契约（R5、R6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B2 轨迹与节点：实现仅 workflow_id 概览、统一续读游标与 R7 完成矩阵回归；§17.3/§17.4 与工具描述同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
