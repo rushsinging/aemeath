@@ -997,7 +997,19 @@ pub(crate) fn apply_storage_patch(
 pub(crate) fn merge_hooks(base: HooksConfig, overlay: HooksConfig) -> HooksConfig {
     let mut events = base.events;
     for (event, entries) in overlay.events {
-        events.insert(event, entries);
+        if overlay.replace_events.contains(&event) {
+            // 显式覆盖：上层列表完整替换下层同名事件列表。
+            events.insert(event, entries);
+        } else {
+            // 默认叠加：下层（全局）在前，上层（项目/环境/CLI）追加在后。
+            events.entry(event).or_default().extend(entries);
+        }
+    }
+    let mut replace_events = base.replace_events;
+    for event in overlay.replace_events {
+        if !replace_events.contains(&event) {
+            replace_events.push(event);
+        }
     }
     HooksConfig {
         max_attempts: overlay.max_attempts.or(base.max_attempts),
@@ -1008,6 +1020,7 @@ pub(crate) fn merge_hooks(base: HooksConfig, overlay: HooksConfig) -> HooksConfi
         } else {
             overlay.env_passthrough
         },
+        replace_events,
         events,
     }
 }
