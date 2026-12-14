@@ -4,17 +4,17 @@
 //! 旧实现直接把相对路径拼到「第一个可用的工作区基准」上就交给系统打开器，
 //! 既不校验文件是否存在，也不看子进程退出码，导致路径错时仍然提示「已打开」。
 //!
-//! 本模块只做纯解析：把 link URL 归类成外部 URL / 已存在本地路径，并把所有
-//! 候选基准回传给调用方用于诊断。真正的进程派发与结果回显在 executor。
+//! 共享分类由 view_model::link 提供。此处仅在点击时检查本地候选路径，
+//! 进程派发和状态回显分别由 open_dispatch 与 executor 负责。
 
 use std::path::{Path, PathBuf};
 
-use crate::tui::render::output::markdown::looks_like_file_path;
+use crate::tui::view_model::link::{parse_link, LinkTarget};
 
 /// link URL 解析结果。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum OpenTarget {
-    /// 外部 URL，直接交给系统打开器。
+    /// 已验证的 HTTP(S) URL，保留原始查询参数与片段。
     Url(String),
     /// 已通过存在性校验的本地路径。
     Local {
@@ -47,10 +47,6 @@ impl OpenTarget {
     }
 }
 
-fn is_external_url(raw: &str) -> bool {
-    raw.starts_with("http://") || raw.starts_with("https://")
-}
-
 /// 为相对路径生成候选绝对路径：按 `workspace_root → path_base → cwd → 进程 cwd`
 /// 顺序尝试，去重并跳过空基准。
 pub(crate) fn local_path_candidates(raw: &str, bases: &[Option<&str>]) -> Vec<PathBuf> {
@@ -77,26 +73,26 @@ pub(crate) fn resolve_open_target(
     cwd: Option<&str>,
     process_cwd: Option<&Path>,
 ) -> Result<OpenTarget, OpenTargetError> {
-    if is_external_url(raw) {
-        return Ok(OpenTarget::Url(raw.to_string()));
-    }
-    if !looks_like_file_path(raw) {
-        return Err(OpenTargetError::Unrecognized(raw.to_string()));
-    }
-
-    let process_cwd = process_cwd.map(|path| path.to_string_lossy().into_owned());
-    let bases = [workspace_root, path_base, cwd, process_cwd.as_deref()];
-
-    let candidates = if Path::new(raw).is_absolute() {
-        vec![PathBuf::from(raw)]
+    let path = match parse_link(raw) {
+        Some(LinkTarget::Web(url)) => return Ok(OpenTarget::Url(url.to_owned())),
+        Some(LinkTarget::Local(path)) => path,
+        None => return Err(OpenTargetError::Unrecognized(raw.to_owned())),
+    };
+    let candidates = if path.is_absolute() {
+        vec![path.into_owned()]
     } else {
-        local_path_candidates(raw, &bases)
+        let process_cwd = process_cwd.map(|path| path.to_string_lossy());
+        local_path_candidates(
+            raw,
+            &[workspace_root, path_base, cwd, process_cwd.as_deref()],
+        )
     };
 
     match candidates.iter().find(|candidate| candidate.exists()) {
         Some(resolved) => Ok(OpenTarget::Local {
             requested: raw.to_string(),
-            resolved: resolved.clone(),
+            resolved: std::path::absolute(resolved)
+                .map_err(|_| OpenTargetError::Unrecognized(raw.to_string()))?,
         }),
         None => Err(OpenTargetError::NotFound {
             requested: raw.to_string(),

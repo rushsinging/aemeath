@@ -363,6 +363,51 @@ fn test_screen_to_anchor_gutter_columns_map_to_plain_zero() {
     );
 }
 #[test]
+fn test_link_at_ignores_gutter_columns() {
+    use crate::tui::render::output::gutter::apply_gutter;
+    use crate::tui::view_model::OutputBlockKind;
+    let view = TextBlockView {
+        key: "md".into(),
+        text: "[中文](https://example.org/path)".into(),
+        style: SemanticStyle::Normal,
+    };
+    let mut block = render_assistant_message("md", &view, &RenderCtx::for_width(38));
+    block.lines = Rc::new(apply_gutter(
+        &OutputBlockKind::AssistantMessage(view),
+        0,
+        Rc::unwrap_or_clone(block.lines),
+    ));
+    let mut output = OutputArea::new();
+    output.replace_document(RenderedDocument {
+        blocks: vec![block],
+        root_group_block_counts: Vec::new(),
+        block_line_ends: Vec::new(),
+    });
+    let area = Rect::new(0, 0, 40, 3);
+    let mut buf = Buffer::empty(area);
+    output.render(
+        area,
+        &mut buf,
+        &render_view_for_area(&area),
+        &no_live_status(),
+    );
+
+    let gutter = output
+        .document()
+        .line_at(0)
+        .expect("assistant 行应存在")
+        .gutter_cols;
+    assert!(gutter > 0, "assistant 行应带 gutter");
+    // gutter 是 chrome：点在 gutter 空白上不能补偿成 plain 字符 0 而误命中行首链接。
+    assert_eq!(output.link_at(0, 0, &area), None, "gutter 空白不应命中链接");
+    assert_eq!(
+        output.link_at(0, gutter as u16, &area),
+        Some("https://example.org/path"),
+        "内容区首字符应命中链接"
+    );
+}
+
+#[test]
 fn test_word_bounds_at_returns_word_half_open_range() {
     let (output, area) = rendered_plain(&["foo bar_baz qux"], 40);
     // 正常路径：点击 "bar_baz" 内 → 半开区间 [4, 11)（下划线视作 word-char）。

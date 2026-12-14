@@ -3,11 +3,11 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::text::Span;
 
-use super::constants::EXTENSIONS;
 #[cfg(test)]
 use crate::tui::render::output::primitives::wrap::{wrap_spans_with_prefix, WrapMode};
 use crate::tui::render::output::rendered::LinkSpan;
 use crate::tui::render::theme;
+use crate::tui::view_model::link::parse_link;
 
 mod table;
 #[cfg(test)]
@@ -36,7 +36,12 @@ fn wrap_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>>
         .collect()
 }
 
-/// 将纯文本中的内联 Markdown 标记转换为 styled Span 列表。
+#[cfg(test)]
+fn inline_markdown_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
+    inline_markdown_spans_with_links(text, base_style).0
+}
+
+/// 将行内 Markdown 转换为显示用的 Span 列表及其链接目标。
 ///
 /// 支持的语法：
 /// - `**bold**`, `__bold__` → Bold
@@ -45,11 +50,7 @@ fn wrap_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>>
 /// - `~~strikethrough~~` → Strikethrough
 /// - `[text](url)` → 链接（青色+下划线样式）
 /// - 格式不完整时原样显示原始文本
-pub fn inline_markdown_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
-    inline_markdown_spans_with_links(text, base_style).0
-}
-
-/// 与 `inline_markdown_spans` 相同，但同时返回 link 元数据（位置 + URL）。
+///
 /// `col_start` / `col_end` 是在产出 spans 拼接后的 **plain 文本** 中的字符偏移。
 pub fn inline_markdown_spans_with_links(
     text: &str,
@@ -58,6 +59,14 @@ pub fn inline_markdown_spans_with_links(
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
     let mut links: Vec<LinkSpan> = Vec::new();
+    // 在记录字符坐标前展开制表符，和折行、表格使用同一份可见文本。
+    let normalized;
+    let text = if text.contains('\t') {
+        normalized = crate::tui::view_model::display_text::normalize_display_control_chars(text);
+        &normalized
+    } else {
+        text
+    };
     let mut chars = text.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -123,10 +132,17 @@ pub fn inline_markdown_spans_with_links(
                     buf.push('[');
                 }
             }
-            'h' if buf.is_empty() || buf.ends_with(' ') || buf.ends_with('\t') => {
-                // 裸 URL 自动检测：http:// 或 https://
-                let rest: String = chars.clone().collect();
-                let candidate = format!("h{rest}");
+            'h' | 'H' | 'f' | 'F'
+                if buf.is_empty()
+                    || buf.ends_with([' ', '\t', '：', '（', '(', '<', '「', '《']) =>
+            {
+                let candidate: String = std::iter::once(ch)
+                    .chain(
+                        chars
+                            .clone()
+                            .take_while(|character| !character.is_whitespace()),
+                    )
+                    .collect();
                 if let Some((url, url_len)) = extract_bare_url(&candidate) {
                     flush_plain(&mut spans, &mut buf, base_style);
                     let col_start: usize = spans.iter().map(|s| s.content.chars().count()).sum();
@@ -142,10 +158,9 @@ pub fn inline_markdown_spans_with_links(
                         col_end,
                         url,
                     });
-                    // 消费 url 长度 - 1（开头的 'h' 已经被 next() 消费）
                     advance_chars(&mut chars, url_len - 1);
                 } else {
-                    buf.push('h');
+                    buf.push(ch);
                 }
             }
             other => buf.push(other),
@@ -197,7 +212,7 @@ fn push_link(
     };
     let inner = rest.get(0..close_bracket).unwrap_or("");
     let url = rest.get(url_start..url_start + close_paren).unwrap_or("");
-    if inner.is_empty() || url.is_empty() {
+    if inner.is_empty() || parse_link(url).is_none() {
         return false;
     }
 
@@ -237,8 +252,10 @@ fn push_code_with_link(
             let col_start: usize = spans.iter().map(|s| s.content.chars().count()).sum();
             let col_end = col_start + inner.chars().count();
             spans.push(Span::styled(inner.clone(), base_style.fg(theme::CODE)));
-            // 如果内容看起来是文件路径，记录 link
-            if looks_like_file_path(&inner) {
+            // 行内代码中的命令行参数不应被误判成路径。
+            if (!inner.contains(' ') || std::path::Path::new(&inner).is_absolute())
+                && parse_link(&inner).is_some()
+            {
                 links.push(LinkSpan {
                     col_start,
                     col_end,
@@ -251,56 +268,24 @@ fn push_code_with_link(
     }
 }
 
-/// 判断行内代码内容是否看起来是文件路径。
-///
-/// 同时供 TUI 打开目标识别复用（#2196），保持「可点击」与「可打开」同一判据。
-pub(crate) fn looks_like_file_path(s: &str) -> bool {
-    if s.is_empty() || s.contains(' ') || s.contains('\n') {
-        return false;
-    }
-    // 包含路径分隔符
-    if s.contains('/') || s.contains('\\') {
-        return true;
-    }
-    EXTENSIONS.iter().any(|ext| s.ends_with(ext))
-}
-
-/// 从文本开头提取裸 URL（http/https）。返回 (url, 消费字符数)。
-/// URL 在遇到空白、中文括号、反引号等非 URL 字符时终止。
+/// 从正文提取裸 URI。保留原文供复制，交给与点击时相同的解析器校验。
 fn extract_bare_url(text: &str) -> Option<(String, usize)> {
-    let prefixes = ["https://", "http://"];
-    for prefix in &prefixes {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            let url_end = rest
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || c == '`'
-                        || c == '('
-                        || c == ')'
-                        || c == '<'
-                        || c == '>'
-                        || c == '"'
-                        || c == '\''
-                        || c == '「'
-                        || c == '」'
-                        || c == '《'
-                        || c == '》'
-                        || c == '，'
-                        || c == '。'
-                })
-                .map(|pos| prefix.len() + pos)
-                .unwrap_or(text.len());
-            // 使用 get() 避免 unsafe text slice；prefix 是 ASCII 所以 prefix.len() 是安全 byte offset，
-            // find 返回的也是 char 对应的 byte offset，都在 char boundary 上。
-            if let Some(url) = text.get(..url_end) {
-                // URL 至少要有 prefix + 3 字符（如 http://x）
-                if url.len() > prefix.len() + 2 {
-                    return Some((url.to_string(), url.chars().count()));
-                }
-            }
-        }
+    let (scheme, rest) = text.split_once(':')?;
+    if !rest.starts_with('/')
+        || !["file", "https", "http"]
+            .iter()
+            .any(|item| scheme.eq_ignore_ascii_case(item))
+    {
+        return None;
     }
-    None
+    let url = text
+        .split([
+            '`', '(', ')', '（', '）', '<', '>', '"', '\'', '「', '」', '《', '》', '，', '。',
+            '、', '；',
+        ])
+        .next()?;
+    parse_link(url)?;
+    Some((url.to_owned(), url.chars().count()))
 }
 
 /// 在迭代器的剩余字符串中查找 closing 标记。如果找到，返回标记前的文本。

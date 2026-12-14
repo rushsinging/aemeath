@@ -80,6 +80,38 @@ fn link_with_cjk_text() {
 }
 
 #[test]
+fn file_uri_is_clickable_in_prose_code_and_labels() {
+    let uri = "file:///C:/tmp/截图%201.png";
+    let text = format!("见：{uri}。 `{uri}` [图片]({uri})");
+    let (spans, links) = inline_markdown_spans_with_links(&text, base());
+    let plain = spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>();
+    let visible: Vec<String> = links
+        .iter()
+        .map(|link| {
+            assert_eq!(link.url, uri);
+            plain
+                .chars()
+                .skip(link.col_start)
+                .take(link.col_end - link.col_start)
+                .collect()
+        })
+        .collect();
+    assert_eq!(visible, [uri, uri, "图片"]);
+}
+
+#[test]
+fn unsupported_schemes_never_turn_into_local_click_targets() {
+    let (_, links) = inline_markdown_spans_with_links(
+        "`file://remote/tmp/img.png` `ssh://host/a` [bad](ftp://host/a) file:///tmp/%00.png",
+        base(),
+    );
+    assert!(links.is_empty());
+}
+
+#[test]
 fn empty_string() {
     let spans = inline_markdown_spans("", base());
     assert_eq!(spans.len(), 0);

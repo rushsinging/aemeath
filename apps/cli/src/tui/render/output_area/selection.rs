@@ -87,8 +87,11 @@ impl super::OutputArea {
         let (logic_idx, _, _) = self.screen_line_map.get(rel_row).copied()?;
         let line = self.document.line_at(logic_idx)?;
         let gutter = line.gutter_cols;
-        let content_col = rel_col.saturating_sub(gutter);
-        // gutter 不进 plain（见 RenderedLine 文档与 apply_gutter_with_frame 实现），
+        // gutter 是 chrome，不参与 plain：点在 gutter 上不能补偿成 plain 字符 0 而误命中行首 link。
+        if rel_col < gutter {
+            return None;
+        }
+        let content_col = rel_col - gutter;
         // plain 只含 content 部分，link 偏移也基于 content。直接对 plain 做坐标转换。
         let char_col = crate::tui::render::output_area::display::screen_col_to_char_idx(
             &line.plain,

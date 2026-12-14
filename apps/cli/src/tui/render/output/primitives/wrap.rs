@@ -1,4 +1,4 @@
-use crate::tui::render::output::rendered::{normalize_span_texts, RenderedLine};
+use crate::tui::render::output::rendered::{normalize_span_texts, LinkSpan, RenderedLine};
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
 
@@ -53,7 +53,7 @@ pub fn wrap_spans_with_prefix(
 
     match mode {
         WrapMode::Char => wrap_char(&spans, max_width, continuation_prefix.as_ref()),
-        WrapMode::Word => wrap_word(&spans, max_width, continuation_prefix.as_ref()),
+        WrapMode::Word => wrap_word(&spans, max_width, continuation_prefix.as_ref(), &[]),
     }
 }
 
@@ -98,11 +98,26 @@ fn wrap_char(
     out
 }
 
+pub(super) fn wrap_with_links(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    links: Vec<LinkSpan>,
+) -> Vec<RenderedLine> {
+    let spans = normalize_span_texts(spans);
+    if width == 0 {
+        let mut line = RenderedLine::new(spans);
+        line.links = links;
+        return vec![line];
+    }
+    wrap_word(&spans, width, None, &links)
+}
+
 /// Word 模式：优先在空格处断行，超长词回退字符断。
 fn wrap_word(
     spans: &[Span<'static>],
     max_width: usize,
     continuation_prefix: Option<&Span<'static>>,
+    links: &[LinkSpan],
 ) -> Vec<RenderedLine> {
     // 展平为 (char, style)
     let chars: Vec<(char, ratatui::style::Style)> = spans
@@ -125,10 +140,21 @@ fn wrap_word(
         }
     }
 
+    let prefix_chars = continuation_prefix.map_or(0, |p| p.content.chars().count());
+    let mut source_start = 0;
     let mut new_line = |line_chars: &mut Vec<(char, ratatui::style::Style)>,
-                        line_width: &mut usize| {
-        push_line(line_chars, &mut out);
-        line_chars.clear();
+                        line_width: &mut usize,
+                        skipped: usize| {
+        let source_end = source_start + line_chars.len() - prefix_chars;
+        let spans = collapse_to_spans(std::mem::take(line_chars));
+        let mut line = RenderedLine::new(spans);
+        line.links.extend(
+            links
+                .iter()
+                .filter_map(|link| link.project(source_start, source_end, prefix_chars)),
+        );
+        out.push(line);
+        source_start = source_end + skipped;
         *line_width = prefix_width;
         if let Some(p) = continuation_prefix {
             for c in p.content.chars() {
@@ -144,8 +170,8 @@ fn wrap_word(
         if ch == ' ' {
             // 空格：尝试放入当前行尾
             if line_width + ch_width > max_width {
-                new_line(&mut line_chars, &mut line_width);
-                // 行首空格丢弃
+                // 丢弃的空格仍占源文本的一个字符位置。
+                new_line(&mut line_chars, &mut line_width, 1);
                 continue;
             }
             line_chars.push((ch, style));
@@ -171,7 +197,7 @@ fn wrap_word(
             line_width += word_w;
         } else if word_w <= max_width.saturating_sub(prefix_width) {
             // 词放不下当前行但能放下一行：断行
-            new_line(&mut line_chars, &mut line_width);
+            new_line(&mut line_chars, &mut line_width, 0);
             line_chars.extend(word);
             line_width += word_w;
         } else {
@@ -179,7 +205,7 @@ fn wrap_word(
             for (wc, ws) in word {
                 let ww = wc.width().unwrap_or(0);
                 if line_width + ww > max_width && line_width > prefix_width {
-                    new_line(&mut line_chars, &mut line_width);
+                    new_line(&mut line_chars, &mut line_width, 0);
                 }
                 line_chars.push((wc, ws));
                 line_width += ww;
@@ -187,13 +213,8 @@ fn wrap_word(
         }
     }
 
-    push_line(&mut line_chars, &mut out);
+    new_line(&mut line_chars, &mut line_width, 0);
     out
-}
-
-fn push_line(chars: &mut Vec<(char, ratatui::style::Style)>, out: &mut Vec<RenderedLine>) {
-    let spans = collapse_to_spans(std::mem::take(chars));
-    out.push(RenderedLine::new(spans));
 }
 
 /// 把 (char, style) 序列合并为连续相同样式的 spans。
