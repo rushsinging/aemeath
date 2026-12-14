@@ -346,6 +346,13 @@ async fn rebuild_trace_from_snapshot_restores_index() {
         .expect("restored");
     assert_eq!(restored.state, AttemptState::Completed);
     assert_eq!(restored.conclusion.as_deref(), Some("rebuilt"));
+    // 恢复幂等：重复重建不产生重复事件或二次副作用。
+    backend.rebuild_trace("wf_1").expect("rebuild again");
+    let restored_again = trace
+        .latest("wf_1", &nid("root"))
+        .expect("latest")
+        .expect("restored again");
+    assert_eq!(restored_again, restored, "重复重建必须幂等");
     assert_eq!(
         restored.sub_run_ids,
         vec![share::ids::SessionId::new("ses_sub").to_string()],

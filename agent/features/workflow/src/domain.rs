@@ -8,7 +8,7 @@ pub mod tool_data;
 pub mod tool_error;
 pub mod trace;
 
-pub use attempt::{AttemptExecutionState, AttemptRecord, AttemptTerminal};
+pub use attempt::{AttemptExecutionState, AttemptRecord, AttemptRecovery, AttemptTerminal};
 pub use kernel::Kernel;
 pub use minimal_graph::minimal_plan_spec;
 pub use session_context::{SessionWorkflowContext, SessionWorkflowMode, SessionWorkflowModeReason};

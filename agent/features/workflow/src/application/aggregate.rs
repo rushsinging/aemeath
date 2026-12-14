@@ -1068,6 +1068,11 @@ impl WorkflowAggregate {
     }
 
     /// 全量快照（#2083 持久化）。
+    /// 恢复落盘失败时把内存 revision 退回，保证下一次提交仍可从磁盘上一代递增。
+    pub(crate) fn reset_state_revision(&mut self, revision: u64) {
+        self.state_revision = revision;
+    }
+
     /// 生成下一次提交的候选快照：先递增内部 revision，再投影。
     pub fn snapshot_for_commit(&mut self) -> crate::domain::snapshot::WorkflowSnapshotData {
         self.state_revision = self.state_revision.saturating_add(1);
@@ -1186,6 +1191,7 @@ impl WorkflowAggregate {
                                     .unwrap_or_default()
                             }),
                         evidence_refs: entry.evidence_refs.clone(),
+                        recovery: Default::default(),
                     },
                 );
                 if let Some(context) = context {
@@ -1201,6 +1207,7 @@ impl WorkflowAggregate {
                                     .get(attempt)
                                     .cloned()
                                     .unwrap_or_default(),
+                                recovery: Default::default(),
                                 evidence_refs: context
                                     .attempt_evidence
                                     .get(attempt)
@@ -1315,6 +1322,43 @@ impl WorkflowAggregate {
         self.attempt_records
             .get(node_id)
             .and_then(|records| records.get(&attempt))
+    }
+
+    /// 启动恢复：进程退出后仍为 `Running` 的 attempt 一律标记中断并归档。
+    ///
+    /// 外部副作用是否已发生无法从 Workflow 侧判定，因此恢复为 `Abandoned` +
+    /// `AttemptRecovery::Interrupted`，只解除“仍在运行”的假象，不自动重放。
+    pub(crate) fn recover_interrupted_attempts(&mut self) -> Vec<(String, u32)> {
+        let mut changed = Vec::new();
+        for (node_id, records) in &mut self.attempt_records {
+            for (attempt, record) in records {
+                if record.state == crate::domain::AttemptExecutionState::Running {
+                    record.state = crate::domain::AttemptExecutionState::Abandoned;
+                    record.recovery = crate::domain::AttemptRecovery::Interrupted;
+                    changed.push((node_id.clone(), *attempt));
+                }
+            }
+        }
+        changed
+    }
+
+    /// 仍未人工确认的中断执行，用于恢复提示。
+    pub fn interrupted_attempts(&self) -> Vec<(String, u32)> {
+        let mut interrupted = Vec::new();
+        for (node_id, records) in &self.attempt_records {
+            if self.node_status(node_id) != Some(crate::domain::NodeStatus::Active) {
+                continue;
+            }
+            let current = self.node_attempt(node_id);
+            for (attempt, record) in records {
+                if *attempt == current
+                    && record.recovery == crate::domain::AttemptRecovery::Interrupted
+                {
+                    interrupted.push((node_id.clone(), *attempt));
+                }
+            }
+        }
+        interrupted
     }
 
     /// 开始派发：仅允许把当前 `Reserved` attempt 推进到 `Running`。

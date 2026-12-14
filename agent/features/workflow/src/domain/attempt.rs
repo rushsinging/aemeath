@@ -37,6 +37,17 @@ impl AttemptExecutionState {
     }
 }
 
+/// 恢复判定：进程重启时对未收口 attempt 的事实结论。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptRecovery {
+    /// 正常执行路径。
+    #[default]
+    Clean,
+    /// 进程在执行中退出；外部副作用可能已发生，禁止自动重放。
+    Interrupted,
+}
+
 /// 派发终态（由 runtime 映射 AgentRunTerminal）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptTerminal {
@@ -65,6 +76,8 @@ pub struct AttemptRecord {
     pub draft: Option<String>,
     pub main_spans: Vec<StepSpan>,
     pub evidence_refs: Vec<EvidenceRef>,
+    #[serde(default)]
+    pub recovery: AttemptRecovery,
 }
 
 impl Default for AttemptRecord {
@@ -75,6 +88,7 @@ impl Default for AttemptRecord {
             draft: None,
             main_spans: Vec::new(),
             evidence_refs: Vec::new(),
+            recovery: AttemptRecovery::Clean,
         }
     }
 }

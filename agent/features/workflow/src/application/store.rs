@@ -45,17 +45,52 @@ impl InMemoryWorkflowStore {
             persistence: Some((session_id.clone(), persistence.clone())),
             commit_lock: Mutex::new(()),
         };
+        let mut recovered = Vec::new();
         if let Ok(snapshots) = persistence.load_all(&session_id) {
             if let Ok(mut workflows) = store.workflows.lock() {
                 for snapshot in snapshots {
-                    if let Ok(aggregate) = WorkflowAggregate::from_snapshot(snapshot) {
+                    if let Ok(mut aggregate) = WorkflowAggregate::from_snapshot(snapshot) {
                         let id = aggregate.workflow_id.clone();
+                        if !aggregate.recover_interrupted_attempts().is_empty() {
+                            recovered.push(aggregate.snapshot_for_commit());
+                        }
                         workflows.insert(id, Arc::new(Mutex::new(aggregate)));
                     }
                 }
             }
         }
+        for snapshot in recovered {
+            store.persist_recovered(&snapshot);
+        }
         store
+    }
+
+    /// 启动恢复写回：失败时保留内存恢复结果并退回 revision，让下一次正常提交
+    /// 仍能按磁盘上一代递增；重启会再次幂等尝试恢复。
+    fn persist_recovered(&self, snapshot: &crate::domain::snapshot::WorkflowSnapshotData) {
+        let Some((session_id, persistence)) = &self.persistence else {
+            return;
+        };
+        match persistence.save(session_id, snapshot) {
+            Ok(()) => {
+                if let Ok(mut context) = self.context.lock() {
+                    context.set_workflow_revision(&snapshot.workflow_id, snapshot.revision);
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "workflow_recovery_persist_failed id={} error={error}",
+                    snapshot.workflow_id
+                );
+                if let Ok(aggregate) = self.get(&snapshot.workflow_id) {
+                    aggregate
+                        .lock()
+                        .expect("aggregate lock")
+                        .reset_state_revision(snapshot.revision.saturating_sub(1));
+                }
+            }
+        }
     }
 
     /// 串行化一次状态变更从读取到落盘的全过程。
@@ -302,6 +337,15 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
         workflows.values().find_map(|aggregate| {
             let aggregate = aggregate.lock().expect("aggregate lock");
             if aggregate.status() != WorkflowStatus::Active { return None; }
+            let interrupted = aggregate.interrupted_attempts();
+            if !interrupted.is_empty() {
+                let nodes = interrupted
+                    .iter()
+                    .map(|(node_id, attempt)| format!("{node_id}#{attempt}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!("检测到上次执行中断（{nodes}）：外部写入/产物可能已发生，禁止自动重放；先核对 canonical 与外部产物，再显式 redispatch 或提交已确认结论。"));
+            }
             let active: Vec<_> = aggregate.nodes.iter().filter(|node| aggregate.node_status(node.node_id.as_str()) == Some(crate::domain::NodeStatus::Active)).collect();
             if active.iter().any(|node| node.kind == crate::domain::NodeKind::Confirm) {
                 return Some("当前有 Active Confirm：等待用户确认时保持 Confirm，不选择 done，不派发业务 Agent；收到用户答复后显式提交 Confirm 再推进后继。".to_owned());
@@ -414,6 +458,7 @@ impl crate::ports::WorkflowDraftSink for InMemoryWorkflowStore {
         &self,
         binding: &crate::ports::ServingNodeHint,
     ) -> Result<(), crate::ports::PersistenceError> {
+        let _commit = self.commit_guard();
         let aggregate = self
             .get(&binding.workflow_id)
             .map_err(|error| crate::ports::PersistenceError::Corrupt(error.to_string()))?;

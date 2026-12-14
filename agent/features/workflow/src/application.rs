@@ -6,6 +6,8 @@ mod store;
 
 #[cfg(test)]
 mod attempt_tests;
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod aggregate_tests;
