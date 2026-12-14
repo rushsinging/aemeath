@@ -99,6 +99,10 @@ pub struct Agent {
             crate::application::background_process::session_runtime::BackgroundProcessRuntime,
         >,
     >,
+    /// Sub Run 的 Workflow 归属；None 表示 main/非 workflow 调用，不做写准入。
+    pub workflow_binding: Option<workflow::ServingNodeHint>,
+    /// Workflow 状态探针；装配时在写工具执行前校验 attempt 仍有效。
+    pub workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
 }
 
 pub use crate::domain::agent_run::ToolCall;
@@ -169,6 +173,8 @@ impl Agent {
             runtime_cancellation: tokio_util::sync::CancellationToken::new(),
             background_threshold: None,
             background_processes: None,
+            workflow_binding: None,
+            workflow_probe: None,
         }
     }
 
@@ -269,6 +275,44 @@ impl Agent {
         results.into_iter().map(|(_, result)| result).collect()
     }
 
+    /// S4：失效 attempt 只允许继续只读；写/执行/工作区控制工具在执行前拒绝。
+    fn stale_write_rejection(&self, call: &ToolCall) -> Option<ToolExecutionOutcome> {
+        let binding = self.workflow_binding.as_ref()?;
+        let probe = self.workflow_probe.as_ref()?;
+        let descriptor = self
+            .catalog
+            .find(&tools::ToolName::new(call.name.as_str()))?;
+        let capabilities = descriptor.required_capabilities;
+        let write_like = capabilities.contains_cap(share::tools_vocab::ToolCapability::Write)
+            || capabilities.contains_cap(share::tools_vocab::ToolCapability::Execute)
+            || capabilities.contains_cap(share::tools_vocab::ToolCapability::WorkspaceControl)
+            || capabilities.contains_cap(share::tools_vocab::ToolCapability::Dispatch)
+            || capabilities.contains_cap(share::tools_vocab::ToolCapability::TaskWrite);
+        if !write_like {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        match probe.validate_attempt(binding) {
+            Ok(()) => None,
+            Err(error) => {
+                let wait_ms = started.elapsed().as_millis() as u64;
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "workflow_stale_write_rejected workflow_id={} node_id={} attempt={} tool={} wait_ms={} outcome=blocked",
+                    binding.workflow_id,
+                    binding.node_id,
+                    binding.attempt,
+                    call.name,
+                    wait_ms
+                );
+                Some(ToolExecutionOutcome::failure(
+                    tools::ToolErrorKind::BlockedByState,
+                    error.to_string(),
+                ))
+            }
+        }
+    }
+
     pub async fn execute_one_with_ctx(
         &self,
         call: &ToolCall,
@@ -287,6 +331,9 @@ impl Agent {
         ctx: &ToolExecutionContext,
         step_id: &sdk::RunStepId,
     ) -> (ToolExecutionOutcome, Option<u64>) {
+        if let Some(outcome) = self.stale_write_rejection(call) {
+            return (outcome, Some(0));
+        }
         let authorization = ctx.authorization();
         let mut input = call.input.clone();
         tools::published::schema_validation::strip_runtime_meta(&mut input);
@@ -385,3 +432,6 @@ pub(crate) fn legacy_outcome(outcome: ToolExecutionOutcome) -> ToolOutcome {
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stale_tests;

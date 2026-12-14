@@ -546,6 +546,8 @@ impl AgentRunner for CliAgentRunner {
                             .current_workspace_root(),
                     ),
                 runtime_cancellation: runtime_token.clone(),
+                workflow_binding: workflow_binding.clone(),
+                workflow_probe: self.workflow_probe.clone(),
                 // Sub Run 禁用自动转后台（#252 D14）：子代理收口后其占位
                 // 无处回注、通知无法语义路由；子代理整体已作为父侧后台
                 // 任务的执行体，内部保持同步语义。

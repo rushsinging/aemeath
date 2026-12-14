@@ -191,6 +191,8 @@ pub(crate) fn make_agent(
             runtime_context,
         ),
         background_processes,
+        workflow_binding: None,
+        workflow_probe: None,
     }
 }
 

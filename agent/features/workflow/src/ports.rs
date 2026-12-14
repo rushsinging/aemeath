@@ -348,6 +348,16 @@ pub struct ServingNodeHint {
 ///
 /// 不暴露 Graph 内容——提示只需 `workflow_id` 与模式，节点详情一律
 /// 走 `workflow_query`。
+/// 写工具准入失败：捕获的 `(workflow, node, attempt)` 已失效。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("stale workflow attempt: {workflow_id}/{node_id} attempt {attempt}: {reason}")]
+pub struct AttemptInvalidated {
+    pub workflow_id: String,
+    pub node_id: String,
+    pub attempt: u32,
+    pub reason: String,
+}
+
 pub trait WorkflowStateProbe: Send + Sync {
     /// main RunStep 在请求边界记录当前服务区段；canonical 不变。
     fn bind_main_step(&self, _span: &crate::domain::StepSpan) {}
@@ -370,6 +380,11 @@ pub trait WorkflowStateProbe: Send + Sync {
     /// Selecting / Replanning / 无 Active 节点时返回 `None`——此时不注入归属。
     fn serving_node(&self) -> Option<ServingNodeHint> {
         None
+    }
+
+    /// 写工具执行前资格校验（S4）：只允许仍 Active 且仍为 Running 的 attempt。
+    fn validate_attempt(&self, _binding: &ServingNodeHint) -> Result<(), AttemptInvalidated> {
+        Ok(())
     }
 }
 

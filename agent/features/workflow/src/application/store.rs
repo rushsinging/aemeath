@@ -332,6 +332,33 @@ impl crate::ports::WorkflowStateProbe for InMemoryWorkflowStore {
         }
     }
 
+    fn validate_attempt(
+        &self,
+        binding: &crate::ports::ServingNodeHint,
+    ) -> Result<(), crate::ports::AttemptInvalidated> {
+        let invalid = |reason: String| crate::ports::AttemptInvalidated {
+            workflow_id: binding.workflow_id.clone(),
+            node_id: binding.node_id.to_string(),
+            attempt: binding.attempt,
+            reason,
+        };
+        let aggregate = self
+            .get(&binding.workflow_id)
+            .map_err(|error| invalid(error.to_string()))?;
+        let aggregate = aggregate.lock().expect("aggregate lock");
+        aggregate
+            .check_dispatch_binding(binding)
+            .map_err(|error| invalid(error.to_string()))?;
+        match aggregate.attempt_record(binding.node_id.as_str(), binding.attempt) {
+            Some(record) if record.state == crate::domain::AttemptExecutionState::Running => Ok(()),
+            Some(record) => Err(invalid(format!(
+                "attempt state is {:?}, not Running",
+                record.state
+            ))),
+            None => Err(invalid("attempt record is missing".to_owned())),
+        }
+    }
+
     fn finalization_advice(&self) -> Option<String> {
         let workflows = self.workflows.lock().expect("store lock");
         workflows.values().find_map(|aggregate| {

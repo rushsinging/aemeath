@@ -258,4 +258,22 @@ async fn redispatch_after_recovery_clears_notice_and_opens_clean_attempt() {
         reloaded.finalization_advice().is_none(),
         "显式重派后不再提示中断"
     );
+
+    // S4：旧绑定失效后写工具被拒；新 attempt 只有 Running 后才放行。
+    let old_binding = crate::ports::ServingNodeHint {
+        workflow_id: "wf_recovery".to_owned(),
+        node_id: node_id.clone(),
+        attempt: 1,
+        role: Role::Implementer,
+        draft_pending: false,
+    };
+    assert!(reloaded.validate_attempt(&old_binding).is_err());
+    let new_binding = reloaded.serving_node().expect("new serving");
+    assert_eq!(new_binding.attempt, 2);
+    assert!(
+        reloaded.validate_attempt(&new_binding).is_err(),
+        "Reserved 尚未启动，不得放行写工具"
+    );
+    reloaded.begin_dispatch(&new_binding).expect("begin new");
+    assert!(reloaded.validate_attempt(&new_binding).is_ok());
 }
