@@ -144,10 +144,10 @@ fn wire_runtime_tool_assembly(
         let persistence = std::sync::Arc::new(workflow::FileWorkflowPersistence::new(
             share::config::paths::global_workflows_dir(),
         ));
-        let store = std::sync::Arc::new(workflow::InMemoryWorkflowStore::with_persistence(
-            persistence,
-            session_id.to_owned(),
-        ));
+        let store = std::sync::Arc::new(
+            workflow::InMemoryWorkflowStore::with_persistence(persistence, session_id.to_owned())
+                .with_project_dir(project_dir.to_string_lossy().into_owned()),
+        );
         let probe: std::sync::Arc<dyn workflow::WorkflowStateProbe> = store.clone();
         let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
         let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =

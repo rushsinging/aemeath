@@ -1559,7 +1559,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|
 | 关键词（优先级最高） | 非空 `keyword`（`workflow_id`/`node_id` 可为空，当前不按它们过滤） | 跨 Workflow 的命中元数据与分数，默认上限 10、范围 1–50 |
 | 精确节点 | `workflow_id` + `node_id`（`attempt` 可选） | 该 attempt 的 spans / sub run / artifacts / 结论终稿 |
-| 仅 overview | 仅 `workflow_id` | 先确认项目内可见性与执行历史：真实可见且从未执行的空图 → 成功空列表；未知/跨项目 → 统一资源不可用（不泄露存在性）；可见且已有执行历史但索引缺失 → `TraceUnavailable`。正常条目为 `node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`，按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset` |
+| 仅 overview | 仅 `workflow_id` | 先确认**项目级**只读可见性与执行历史（同项目其他 Session 的 W 对 trace 查询可见，写操作仍仅当前 Session）：创建 Workflow 会写根节点 `SegmentOpened`，因此正常创建后首次 overview 返回 1 条 Opened 属预期；可见且确实没有任何事件 → 成功空列表；未知/跨项目 → 统一资源不可用（不泄露存在性）；可见且已有执行历史但索引缺失 → `TraceUnavailable`。关键词、精确节点与 overview 使用同一项目范围矩阵。正常条目为 `node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`，按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset` |
 | 输入不足 | 三者均为空 | 显式错误，不扫描全库 |
 
 - `workflow_locate_trace` **NEVER** 返回过程正文；只返回定位元数据与结论终稿。
@@ -1624,6 +1624,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | D3 轨迹可见性：只读轨迹关系统一为项目级可见性（写仍 Session 级）；创建即写根 SegmentOpened 的真实路径与缺失索引区分，补跨 Session/跨项目/重载/真实空图贯通测试（RRR4、RRR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D2 评测样本偏差：加权汇总只纳入有效会话；RunStep outcome 记录最小 `trace_tools_available` 能力标记并由真实 loader/CLI 贯通，报告有效/排除会话覆盖（RRR2、RRR3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D1 跨图提交恢复：supersede 引入持久化 intent 日志，写失败/崩溃/二次恢复均收敛到旧图 Cancelled + 新图 Active，补故障注入与恢复后写入测试（RRR1） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | C5 文档证据：§5.9 只保留形状与引用，新增原定位预算迁移表（8 节点/20 span/locator 逐项去向），补 21 span 临界测试与报告分层证据（RR8、RR9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |

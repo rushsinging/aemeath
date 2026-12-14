@@ -75,6 +75,9 @@ pub struct SessionWorkflowContext {
     revision: u64,
     #[serde(default)]
     updated_at: String,
+    /// RRR4：项目标识；只读轨迹可见性按项目范围统一，Session 写权限不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_dir: Option<String>,
 }
 
 impl SessionWorkflowContext {
@@ -88,6 +91,7 @@ impl SessionWorkflowContext {
             mode_reason: None,
             revision: 0,
             updated_at: String::new(),
+            project_dir: None,
         }
     }
 
@@ -103,6 +107,17 @@ impl SessionWorkflowContext {
             }
         }
         Ok(())
+    }
+
+    pub fn project_dir(&self) -> Option<&str> {
+        self.project_dir.as_deref()
+    }
+
+    pub fn set_project_dir(&mut self, project_dir: impl Into<String>) {
+        let project_dir = project_dir.into();
+        if !project_dir.trim().is_empty() {
+            self.project_dir = Some(project_dir);
+        }
     }
 
     pub fn mode(&self) -> SessionWorkflowMode {

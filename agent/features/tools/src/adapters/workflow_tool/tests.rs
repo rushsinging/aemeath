@@ -1952,3 +1952,207 @@ async fn locate_span_list_is_not_capped_at_20() {
     let data = result.data.expect("data");
     assert_eq!(data.spans.len(), 21, "locate span list is not capped at 20");
 }
+
+/// RRR4/RRR5：同一生产组件链上验证 create→overview→begin_dispatch→跨 Session→
+/// 跨项目→重载→索引缺失，以及“已创建但无事件”的真实空图。
+#[tokio::test]
+async fn overview_project_visibility_and_created_graph_production_chain() {
+    use crate::domain::ToolErrorKind;
+    use workflow::{WorkflowDraftSink as _, WorkflowStateProbe as _, WorkflowToolBackend as _};
+    let dir = tempfile::tempdir().expect("root");
+    let project_p = "proj_p";
+    let persistence = std::sync::Arc::new(workflow::FileWorkflowPersistence::new(dir.path()));
+    let store_a = std::sync::Arc::new(
+        workflow::InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_a")
+            .with_project_dir(project_p),
+    );
+    let trace_p = std::sync::Arc::new(
+        workflow::FileWorkflowTraceStore::new(dir.path()).with_project_dir(project_p),
+    );
+    let backend_a = std::sync::Arc::new(
+        workflow::InMemoryWorkflowBackend::new(
+            store_a.clone(),
+            Box::new(|| "wfl_a".to_owned()),
+            Box::new(|| "t".to_owned()),
+        )
+        .with_project_dir(project_p)
+        .with_trace(trace_p.clone()),
+    );
+    let tool_a = WorkflowLocateTraceTool {
+        trace: trace_p.clone(),
+        backend: Some(backend_a.clone()),
+    };
+    let spec = workflow::minimal_plan_spec(
+        "plan",
+        "objective",
+        workflow::NodeId::new("plan"),
+        workflow::NodeId::new("done"),
+    );
+    backend_a.create(spec).await.expect("create");
+    let first = tool_a
+        .call(json!({ "workflow_id": "wfl_a" }), &context())
+        .await;
+    assert!(!first.is_error, "{}", first.text);
+    let first_data = first.data.expect("data");
+    assert_eq!(first_data.total, 1, "创建即写根 SegmentOpened");
+    assert_eq!(first_data.entries[0].state, "opened");
+
+    let binding = store_a.serving_node().expect("serving");
+    store_a.begin_dispatch(&binding).expect("begin dispatch");
+    let after_dispatch = tool_a
+        .call(json!({ "workflow_id": "wfl_a" }), &context())
+        .await;
+    assert!(!after_dispatch.is_error, "{}", after_dispatch.text);
+
+    // 同项目不同 Session：只读概览按项目找到 W1（写权限仍只在原 Session）。
+    let store_b = std::sync::Arc::new(
+        workflow::InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_b")
+            .with_project_dir(project_p),
+    );
+    let trace_b = std::sync::Arc::new(
+        workflow::FileWorkflowTraceStore::new(dir.path()).with_project_dir(project_p),
+    );
+    let backend_b = std::sync::Arc::new(
+        workflow::InMemoryWorkflowBackend::new(
+            store_b,
+            Box::new(|| "wfl_b".to_owned()),
+            Box::new(|| "t".to_owned()),
+        )
+        .with_project_dir(project_p)
+        .with_trace(trace_b.clone()),
+    );
+    let tool_b = WorkflowLocateTraceTool {
+        trace: trace_b,
+        backend: Some(backend_b),
+    };
+    let cross_session = tool_b
+        .call(json!({ "workflow_id": "wfl_a" }), &context())
+        .await;
+    assert!(!cross_session.is_error, "{}", cross_session.text);
+    assert_eq!(cross_session.data.expect("data").total, 1);
+
+    // 异项目：概览、精确节点与未知 ID 都不暴露可区分资源。
+    let store_c = std::sync::Arc::new(
+        workflow::InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_c")
+            .with_project_dir("proj_q"),
+    );
+    let trace_q = std::sync::Arc::new(
+        workflow::FileWorkflowTraceStore::new(dir.path()).with_project_dir("proj_q"),
+    );
+    let backend_c = std::sync::Arc::new(
+        workflow::InMemoryWorkflowBackend::new(
+            store_c,
+            Box::new(|| "wfl_c".to_owned()),
+            Box::new(|| "t".to_owned()),
+        )
+        .with_project_dir("proj_q")
+        .with_trace(trace_q.clone()),
+    );
+    let tool_q = WorkflowLocateTraceTool {
+        trace: trace_q,
+        backend: Some(backend_c),
+    };
+    let other_project = tool_q
+        .call(json!({ "workflow_id": "wfl_a" }), &context())
+        .await;
+    let unknown = tool_q
+        .call(json!({ "workflow_id": "wfl_unknown" }), &context())
+        .await;
+    assert!(other_project.is_error);
+    assert_eq!(
+        other_project.error_kind,
+        Some(ToolErrorKind::ResourceUnavailable)
+    );
+    assert_eq!(other_project.text, unknown.text);
+    let exact_other = tool_q
+        .call(
+            json!({ "workflow_id": "wfl_a", "node_id": workflow::NodeId::new("plan").to_string() }),
+            &context(),
+        )
+        .await;
+    assert!(
+        exact_other.is_error,
+        "other project must not see exact trace"
+    );
+
+    // 重载后仍可见；移走 trace journal 后，可见且有历史 → TraceUnavailable。
+    drop(tool_a);
+    drop(backend_a);
+    drop(store_a);
+    let store_d = std::sync::Arc::new(
+        workflow::InMemoryWorkflowStore::with_persistence(persistence, "session_a")
+            .with_project_dir(project_p),
+    );
+    let trace_d = std::sync::Arc::new(
+        workflow::FileWorkflowTraceStore::new(dir.path()).with_project_dir(project_p),
+    );
+    let backend_d = std::sync::Arc::new(
+        workflow::InMemoryWorkflowBackend::new(
+            store_d,
+            Box::new(|| "wfl_unused".to_owned()),
+            Box::new(|| "t".to_owned()),
+        )
+        .with_project_dir(project_p)
+        .with_trace(trace_d.clone()),
+    );
+    let tool_d = WorkflowLocateTraceTool {
+        trace: trace_d,
+        backend: Some(backend_d),
+    };
+    let reloaded = tool_d
+        .call(json!({ "workflow_id": "wfl_a" }), &context())
+        .await;
+    assert!(!reloaded.is_error, "reloaded overview: {}", reloaded.text);
+    std::fs::remove_file(dir.path().join("trace/wfl_a.jsonl")).expect("remove journal");
+    let missing = tool_d
+        .call(json!({ "workflow_id": "wfl_a" }), &context())
+        .await;
+    assert!(missing.is_error);
+    assert_eq!(missing.error_kind, Some(ToolErrorKind::ResourceUnavailable));
+    assert!(
+        missing.text.contains("trace index is missing"),
+        "{}",
+        missing.text
+    );
+
+    // 真实创建但 trace 未注入/无事件：可见空图成功空列表。
+    let store_e = std::sync::Arc::new(
+        workflow::InMemoryWorkflowStore::with_persistence(
+            std::sync::Arc::new(workflow::FileWorkflowPersistence::new(
+                dir.path().join("empty-root"),
+            )),
+            "session_e",
+        )
+        .with_project_dir(project_p),
+    );
+    let backend_e = std::sync::Arc::new(
+        workflow::InMemoryWorkflowBackend::new(
+            store_e,
+            Box::new(|| "wfl_empty".to_owned()),
+            Box::new(|| "t".to_owned()),
+        )
+        .with_project_dir(project_p),
+    );
+    backend_e
+        .create(workflow::minimal_plan_spec(
+            "plan",
+            "objective",
+            workflow::NodeId::new("plan"),
+            workflow::NodeId::new("done"),
+        ))
+        .await
+        .expect("create empty");
+    let trace_e = std::sync::Arc::new(
+        workflow::FileWorkflowTraceStore::new(dir.path().join("empty-root"))
+            .with_project_dir(project_p),
+    );
+    let tool_e = WorkflowLocateTraceTool {
+        trace: trace_e,
+        backend: Some(backend_e),
+    };
+    let empty = tool_e
+        .call(json!({ "workflow_id": "wfl_empty" }), &context())
+        .await;
+    assert!(!empty.is_error, "{}", empty.text);
+    assert_eq!(empty.data.expect("data").total, 0);
+}

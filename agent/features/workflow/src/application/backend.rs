@@ -341,14 +341,33 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
     }
 
     fn trace_overview_access(&self, workflow_id: &str) -> crate::ports::TraceOverviewAccess {
-        match self.store.get(workflow_id) {
-            Ok(aggregate) => {
-                let aggregate = aggregate.lock().expect("aggregate lock");
-                crate::ports::TraceOverviewAccess::Visible {
-                    expects_trace: aggregate.has_execution_history(),
+        if let Ok(aggregate) = self.store.get(workflow_id) {
+            let aggregate = aggregate.lock().expect("aggregate lock");
+            return crate::ports::TraceOverviewAccess::Visible {
+                expects_trace: aggregate.has_execution_history(),
+            };
+        }
+        // RRR4：只读轨迹概览按项目范围查找其他 Session 的同项目 Workflow；
+        // 写操作仍只认当前 Session store。
+        let Some(project_dir) = self.project_dir.as_deref() else {
+            return crate::ports::TraceOverviewAccess::NotFound;
+        };
+        match self.store.project_workflows(project_dir) {
+            Ok(snapshots) => {
+                let Some(snapshot) = snapshots
+                    .into_iter()
+                    .find(|snapshot| snapshot.workflow_id == workflow_id)
+                else {
+                    return crate::ports::TraceOverviewAccess::NotFound;
+                };
+                match WorkflowAggregate::from_snapshot(snapshot) {
+                    Ok(aggregate) => crate::ports::TraceOverviewAccess::Visible {
+                        expects_trace: aggregate.has_execution_history(),
+                    },
+                    Err(_) => crate::ports::TraceOverviewAccess::Unavailable,
                 }
             }
-            Err(_) => crate::ports::TraceOverviewAccess::NotFound,
+            Err(_) => crate::ports::TraceOverviewAccess::Unavailable,
         }
     }
 

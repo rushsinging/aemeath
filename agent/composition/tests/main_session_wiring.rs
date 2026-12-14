@@ -304,6 +304,7 @@ async fn production_context_append_reopens_from_atomic_blob() {
         messages: vec![Message::user("production durable fact")],
         receipts: vec![],
         api_input_tokens: Some(34),
+        trace_tools_available: None,
     };
     context
         .append

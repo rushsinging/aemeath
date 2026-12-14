@@ -93,6 +93,35 @@ impl InMemoryWorkflowStore {
         }
     }
 
+    /// RRR4：设置当前会话的项目标识，使只读轨迹可见性与写作用域分离。
+    pub fn with_project_dir(self, project_dir: impl Into<String>) -> Self {
+        let project_dir = project_dir.into();
+        if let Ok(mut context) = self.context.lock() {
+            context.set_project_dir(project_dir);
+            if let Some((_, persistence)) = &self.persistence {
+                if let Err(error) = persistence.save_context(&context) {
+                    log::warn!(
+                        target: crate::LOG_TARGET,
+                        "workflow_context_project_persist_failed session_id={} error={error}",
+                        context.session_id
+                    );
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) fn project_workflows(
+        &self,
+        project_dir: &str,
+    ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, crate::ports::PersistenceError>
+    {
+        let Some((_, persistence)) = &self.persistence else {
+            return Ok(Vec::new());
+        };
+        persistence.load_project_workflows(project_dir)
+    }
+
     /// 串行化一次状态变更从读取到落盘的全过程。
     pub(crate) fn commit_guard(&self) -> std::sync::MutexGuard<'_, ()> {
         self.commit_lock.lock().expect("workflow commit lock")

@@ -143,6 +143,41 @@ impl FileWorkflowPersistence {
         let path = self.index_path(&index.session_id);
         atomic_write(&path, serde_json::to_vec(index).expect("index serde")).map_err(io(&path))
     }
+    /// RRR4：扫描所有 Session 索引，返回同项目 Workflow 快照。
+    pub fn project_workflows(
+        &self,
+        project_dir: &str,
+    ) -> Result<Vec<WorkflowSnapshotData>, PersistenceError> {
+        let dir = self.root.join("index");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(io(&dir))?.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(context) = serde_json::from_slice::<SessionWorkflowContext>(&bytes) else {
+                continue;
+            };
+            if context.project_dir() != Some(project_dir) {
+                continue;
+            }
+            sessions.push(context);
+        }
+        let mut snapshots = Vec::new();
+        for context in sessions {
+            for workflow_id in context.workflow_ids() {
+                if let Ok(snapshot) = self.load_entity(&context, workflow_id) {
+                    snapshots.push(snapshot);
+                }
+            }
+        }
+        Ok(snapshots)
+    }
+
     /// 按索引 revision 读取实体；entity 领先 index 说明上次在两次 rename 之间退出，
     /// 回退到 prev 代，绝不对外发布半提交状态。
     fn load_entity(
@@ -413,6 +448,13 @@ impl WorkflowPersistence for FileWorkflowPersistence {
     fn recover_supersessions(&self, session_id: &str) -> Result<(), PersistenceError> {
         let _process_guard = self.index_lock.lock().expect("index lock");
         self.recover_supersessions_unlocked(session_id)
+    }
+
+    fn load_project_workflows(
+        &self,
+        project_dir: &str,
+    ) -> Result<Vec<WorkflowSnapshotData>, PersistenceError> {
+        self.project_workflows(project_dir)
     }
 
     fn load_context(&self, session_id: &str) -> Result<SessionWorkflowContext, PersistenceError> {

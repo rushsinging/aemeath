@@ -137,6 +137,14 @@ pub trait WorkflowPersistence: Send + Sync {
         false
     }
 
+    /// RRR4：按项目列出所有 Session 的可见 Workflow 快照（只读轨迹可见性）。
+    fn load_project_workflows(
+        &self,
+        _project_dir: &str,
+    ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError> {
+        Ok(Vec::new())
+    }
+
     /// RR1：启动/读取前完成未决跨图提交或保持可重试状态。
     fn recover_supersessions(&self, _session_id: &str) -> Result<(), PersistenceError> {
         Ok(())
