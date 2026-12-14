@@ -41,6 +41,7 @@ fn reflection_record_summary_is_safe_and_deterministic() {
         }),
         duration_ms: 12,
         coverage_end: None,
+        coverage_position: None,
         stale_swept: None,
         error_detail: None,
     };
@@ -63,6 +64,7 @@ fn reflection_record_summary_is_safe_and_deterministic() {
             }),
             duration_ms: 12,
             coverage_end: None,
+            coverage_position: None,
             deviation_texts: None,
             suggested_memories: None,
         }
@@ -100,6 +102,7 @@ fn safe_summary_with_content_carries_texts_and_suggestions() {
         token_usage: None,
         duration_ms: 7,
         coverage_end: None,
+        coverage_position: None,
         stale_swept: None,
         error_detail: None,
     };
@@ -395,6 +398,43 @@ fn coverage_end_is_optional_and_round_trips() {
     let round_trip: ReflectionRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(round_trip.coverage_end, Some(42));
     assert_eq!(record.safe_summary().coverage_end, Some(42));
+}
+
+/// 缺少 coverage_position / coverage_end 的旧记录仍可读；
+/// 新记录 JSON 往返保持坐标；safe projection 作为元数据保留坐标。
+#[test]
+fn coverage_position_is_optional_and_round_trips() {
+    let mut record = ReflectionRecord::running("r-pos", 10, ReflectionTrigger::Interval);
+    assert_eq!(record.coverage_position, None);
+    assert_eq!(record.coverage_end, None);
+
+    // 旧数据（JSON 既无 coverage_position 也无 coverage_end）必须可反序列化。
+    let legacy = serde_json::json!({
+        "id": "r-0",
+        "timestamp": 1,
+        "trigger": "interval",
+        "status": "succeeded",
+        "apply_result": null,
+        "duration_ms": 0
+    });
+    let restored: ReflectionRecord = serde_json::from_value(legacy).expect("旧记录必须可反序列化");
+    assert_eq!(restored.coverage_position, None);
+    assert_eq!(restored.coverage_end, None);
+
+    let position = share::message::MessagePosition {
+        session_id: "session-1".into(),
+        run_id: "run-1".into(),
+        step_id: "step-1".into(),
+        index: 3,
+    };
+    record.coverage_position = Some(position.clone());
+    record.coverage_end = Some(42);
+
+    let json = serde_json::to_string(&record).unwrap();
+    let round_trip: ReflectionRecord = serde_json::from_str(&json).unwrap();
+    assert_eq!(round_trip.coverage_position, Some(position.clone()));
+    assert_eq!(round_trip.coverage_end, Some(42));
+    assert_eq!(record.safe_summary().coverage_position, Some(position));
 }
 
 #[test]

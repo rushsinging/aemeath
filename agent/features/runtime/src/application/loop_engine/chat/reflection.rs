@@ -130,12 +130,15 @@ pub(crate) async fn run(
     lang: &str,
     memory: &Arc<dyn MemoryPort>,
     history: &Arc<dyn ReflectionHistoryStore>,
-    coverage_end: Option<u64>,
+    coverage_end: Option<ReflectionCoverage>,
     _cancel: tokio_util::sync::CancellationToken,
     completion_hook: Option<crate::application::reflection::DetachedCompletionHook>,
 ) -> ReflectionRunOutcome {
     let mut request = ReflectionTaskRequest::new(trigger, messages);
-    request.coverage_end = coverage_end;
+    if let Some(end) = coverage_end {
+        request.coverage_end = Some(end.count);
+        request.coverage_position = Some(end.position);
+    }
     // 反思专用 binding（配置 `memory.reflection.model`，装配期缓存在 adapter 上）
     // 优先；未配置或解析失败（已 fail-open 记 warn）时回退调用方传入的会话 binding。
     let binding = effective_binding(adapter, binding);
@@ -206,7 +209,7 @@ pub(crate) fn detached_completion_hook(
     lang: String,
     usage: Option<DetachedUsageRecording>,
     pre_compact_slot: Option<PreCompactMaterialSlot>,
-    coverage_end: Option<u64>,
+    coverage_end: Option<ReflectionCoverage>,
     trigger: ReflectionTaskTrigger,
 ) -> crate::application::reflection::DetachedCompletionHook {
     std::sync::Arc::new(move |outcome| {
@@ -215,6 +218,7 @@ pub(crate) fn detached_completion_hook(
         let lang = lang.clone();
         let usage = usage.clone();
         let pre_compact_slot = pre_compact_slot.clone();
+        let coverage_end = coverage_end.clone();
         Box::pin(async move {
             if let ReflectionRunOutcome::Completed(completion) = &outcome {
                 match completion.status {
@@ -225,7 +229,7 @@ pub(crate) fn detached_completion_hook(
                         if matches!(trigger, ReflectionTaskTrigger::PreCompact) {
                             if let Some(slot) = &pre_compact_slot {
                                 if let Some(coverage_end) = coverage_end {
-                                    slot.advance_cursor_if_farther(coverage_end);
+                                    slot.advance_cursor_if_farther(&coverage_end.position);
                                 }
                             }
                         }
@@ -308,129 +312,82 @@ pub(crate) fn should_run_turn_reflection(
 /// BusySkipped 时未派发残余经 `restore` 回填滞留（下次 compact 后再试）。
 #[derive(Clone, Default)]
 pub(crate) struct PreCompactMaterialSlot(
-    std::sync::Arc<std::sync::Mutex<Option<StagedPreCompactMaterial>>>,
+    std::sync::Arc<std::sync::Mutex<Option<PreCompactReflectionMaterial>>>,
 );
 
-/// PreCompact 反思材料：按游标过滤后的未覆盖残余 + 游标推进基准
-/// （`coverage_end` = 丢弃段在压缩前历史坐标系中的末位置）。
+/// 消息和原始位置一起过滤、取出和回填。异步回调只能裁掉同一段中的位置。
 #[derive(Debug, Clone)]
 pub(crate) struct PreCompactReflectionMaterial {
     pub messages: Vec<share::message::Message>,
-    /// 成功反思后的游标推进基准（压缩前历史坐标）。
-    pub coverage_end: Option<u64>,
-    /// `messages` 首元素在压缩前历史中的绝对坐标（restore 保持绝对坐标语义）。
-    array_origin: u64,
-    /// take 时的已知游标快照（restore 语义重建用）。
-    known_cursor: Option<u64>,
+    pub coverage_end: Option<ReflectionCoverage>,
+    positions: Vec<share::message::MessagePosition>,
 }
 
-/// PreCompact 槽内部暂存态：丢弃段快照 + 段末坐标 + 已知最新游标。
-#[derive(Default)]
-struct StagedPreCompactMaterial {
-    messages: Vec<share::message::Message>,
-    /// 丢弃段末位置（压缩前历史坐标），派发时作为 `coverage_end` 基准。
-    segment_end: Option<u64>,
-    /// `messages` 首元素的绝对坐标（首次 stage 恒为 0）。
-    array_origin: u64,
-    /// 已知最新 `Succeeded` 游标（stage 时从 history 读取；restore/advance 只前进）。
-    known_cursor: Option<u64>,
-}
-
-impl StagedPreCompactMaterial {
-    /// 按已知游标过滤出未覆盖残余；返回 `(残余, 是否可派发)`。
-    fn uncovered_residual(&self) -> (Vec<share::message::Message>, bool) {
-        let Some(cursor) = self.known_cursor else {
-            return (self.messages.clone(), !self.messages.is_empty());
-        };
-        let relative = cursor.saturating_sub(self.array_origin) as usize;
-        let residual = self
-            .messages
-            .get(relative..)
-            .map(Vec::from)
-            .unwrap_or_default();
-        let dispatchable = cursor
-            < self
-                .segment_end
-                .unwrap_or_else(|| self.array_origin + self.messages.len() as u64)
-            && !residual.is_empty();
-        (residual, dispatchable)
+impl PreCompactReflectionMaterial {
+    fn discard_prefix(&mut self, skip: usize) {
+        let end = skip.min(self.messages.len());
+        self.messages.drain(..end);
+        self.positions.drain(..end);
     }
 }
 
 impl PreCompactMaterialSlot {
     /// 暂存丢弃段快照并刷新已知游标（observer 在 `CompactOutcome::Committed` 时
     /// 从 history 读取游标传入）。已有回填滞留时覆盖（新丢弃段优先）并记 log。
-    pub(crate) fn stage(&self, messages: Vec<share::message::Message>, cursor: Option<u64>) {
+    pub(crate) fn stage_window(
+        &self,
+        messages: Vec<share::message::Message>,
+        positions: Vec<share::message::MessagePosition>,
+        covered: usize,
+    ) {
         let mut staged = self.0.lock().expect("pre-compact 材料槽锁中毒");
         if staged.is_some() {
-            log::warn!(
-                target: crate::LOG_TARGET,
-                "[pre_compact_material_overwritten] 槽内回填滞留被新丢弃段覆盖，滞留残余未派发",
-            );
+            log::warn!(target: crate::LOG_TARGET, "[pre_compact_material_overwritten] 槽内回填滞留被新丢弃段覆盖，滞留残余未派发");
         }
-        *staged = Some(StagedPreCompactMaterial {
-            segment_end: Some(messages.len() as u64),
+        let coverage_end = positions
+            .last()
+            .cloned()
+            .map(|position| ReflectionCoverage {
+                count: messages.len() as u64,
+                position,
+            });
+        let mut material = PreCompactReflectionMaterial {
             messages,
-            array_origin: 0,
-            known_cursor: cursor,
-        });
+            positions,
+            coverage_end,
+        };
+        if material.positions.len() == material.messages.len() {
+            material.discard_prefix(covered);
+        } else {
+            // 旧端口没有位置证据时只允许重读，不能推进游标。
+            material.coverage_end = None;
+            material.positions.clear();
+        }
+        *staged = (!material.messages.is_empty()).then_some(material);
     }
 
-    /// 反思端口取出材料：反思配置关闭时丢弃暂存材料并返回 None——材料既不滞留到
-    /// 下次 compact，也不让 engine 空走一次 Reflecting 往返；开启时按已知游标
-    /// 过滤出未覆盖残余（整段已覆盖 → 不派发），取走材料返回。
     pub(crate) fn take_for_reflection(
         &self,
         config: &share::config::MemoryConfig,
     ) -> Option<PreCompactReflectionMaterial> {
-        let staged = self.0.lock().expect("pre-compact 材料槽锁中毒").take()?;
-        if !reflection_enabled(config) {
-            return None;
-        }
-        let segment_end = staged
-            .segment_end
-            .unwrap_or(staged.array_origin + staged.messages.len() as u64);
-        let known_cursor = staged.known_cursor;
-        // 残余起点绝对坐标（restore 后保持：相对数组下标 + 数组首元素绝对坐标）。
-        let residual_origin = staged.array_origin
-            + known_cursor
-                .map(|cursor| cursor.saturating_sub(staged.array_origin))
-                .unwrap_or_default();
-        let (residual, dispatchable) = staged.uncovered_residual();
-        dispatchable.then_some(PreCompactReflectionMaterial {
-            messages: residual,
-            coverage_end: Some(segment_end),
-            array_origin: residual_origin,
-            known_cursor,
-        })
+        let material = self.0.lock().expect("pre-compact 材料槽锁中毒").take()?;
+        reflection_enabled(config).then_some(material)
     }
 
-    /// BusySkipped 时回填未派发的残余滞留（下次 compact 后再试）：保持绝对坐标
-    /// 语义，已知游标只前进不回退。
     pub(crate) fn restore(&self, material: &PreCompactReflectionMaterial) {
         let mut slot = self.0.lock().expect("pre-compact 材料槽锁中毒");
-        let known_cursor = slot
-            .as_ref()
-            .and_then(|staged| staged.known_cursor)
-            .or(material.known_cursor)
-            .map(|known| known.max(material.array_origin));
-        *slot = Some(StagedPreCompactMaterial {
-            segment_end: material.coverage_end,
-            messages: material.messages.clone(),
-            array_origin: material.array_origin,
-            known_cursor,
-        });
+        slot.get_or_insert_with(|| material.clone());
     }
 
-    /// 已知游标只前进地推进到 `cursor`（反思成功后的游标缓存刷新）。
-    pub(crate) fn advance_cursor_if_farther(&self, cursor: u64) {
+    pub(crate) fn advance_cursor_if_farther(&self, position: &share::message::MessagePosition) {
         let mut slot = self.0.lock().expect("pre-compact 材料槽锁中毒");
-        if let Some(staged) = slot.as_mut() {
-            staged.known_cursor = Some(
-                staged
-                    .known_cursor
-                    .map_or(cursor, |known| known.max(cursor)),
-            );
+        if let Some(material) = slot.as_mut() {
+            if let Some(index) = material.positions.iter().position(|pos| pos == position) {
+                material.discard_prefix(index + 1);
+                if material.messages.is_empty() {
+                    *slot = None;
+                }
+            }
         }
     }
 
@@ -447,59 +404,49 @@ impl PreCompactMaterialSlot {
 
 // ── 反思游标（#1827）─────────────────────────────────────────────
 
-/// 游标增量切片：cursor 有效（≤ 历史长度）→ `历史[cursor..]`（可为空切片）；
-/// 缺失（None）或失效（cursor > len，如 compact 截断后）→ None，调用方回退。
-pub(crate) fn slice_increment_since_cursor(
-    messages: &[share::message::Message],
-    cursor: Option<u64>,
-) -> Option<Vec<share::message::Message>> {
-    let cursor = cursor? as usize;
-    if cursor > messages.len() {
-        return None;
-    }
-    Some(messages[cursor..].to_vec())
+/// 计数只用于诊断。跨窗口的去重依据是末条消息的原始位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReflectionCoverage {
+    pub count: u64,
+    pub position: share::message::MessagePosition,
 }
 
-/// 从 history 读最新游标：newest-first 列表中第一条 `Succeeded` 且带
-/// `coverage_end` 的记录的游标值。读取失败/无记录/无游标 → None（回退路径）。
-pub(crate) async fn latest_coverage_cursor(
+/// 只比较同一快照内的位置。旧计数、其他会话、已被移出的 Step 不能裁剪当前窗口。
+/// 异步任务可能倒序完成，取当前窗口内最远的成功位置，避免较早的任务覆盖进度。
+pub(crate) async fn covered_prefix(
     history: &Arc<dyn memory::api::ReflectionHistoryStore>,
-) -> Option<u64> {
-    let records = history.list(usize::MAX).await.ok()?;
-    records
+    positions: &[share::message::MessagePosition],
+) -> usize {
+    if positions.is_empty() {
+        return 0;
+    }
+    let Ok(records) = history.list(usize::MAX).await else {
+        return 0;
+    };
+    let covered: std::collections::HashSet<_> = records
+        .into_iter()
+        .filter(|record| record.status == memory::api::reflection::ReflectionStatus::Succeeded)
+        .filter_map(|record| record.coverage_position)
+        .collect();
+    positions
         .iter()
-        .find(|record| {
-            record.status == memory::api::reflection::ReflectionStatus::Succeeded
-                && record.coverage_end.is_some()
-        })
-        .and_then(|record| record.coverage_end)
+        .rposition(|pos| covered.contains(pos))
+        .map_or(0, |i| i + 1)
 }
 
-/// Interval 反思材料：历史增量切片 + 装槽时的历史总长（游标推进基准）。
-pub(crate) struct IntervalReflectionMaterial {
-    pub messages: Vec<share::message::Message>,
-    pub history_len_at_stage: u64,
-}
-
-/// Interval 反思材料的共享槽：session driver 在 Main Run 启动时读游标、切片
-/// session 历史增量装入；engine 的 reflection phase 经反思端口取出（与 Run 内
-/// 增量消息拼接）。与 `PreCompactMaterialSlot` 同构——装配层与状态机分离。
-#[derive(Clone, Default)]
-pub(crate) struct IntervalReflectionMaterialSlot(
-    std::sync::Arc<std::sync::Mutex<Option<IntervalReflectionMaterial>>>,
-);
-
-impl IntervalReflectionMaterialSlot {
-    pub(crate) fn stage(&self, messages: Vec<share::message::Message>, history_len: u64) {
-        *self.0.lock().expect("interval 反思材料槽锁中毒") = Some(IntervalReflectionMaterial {
-            messages,
-            history_len_at_stage: history_len,
-        });
-    }
-
-    pub(crate) fn take(&self) -> Option<IntervalReflectionMaterial> {
-        self.0.lock().expect("interval 反思材料槽锁中毒").take()
-    }
+pub(crate) async fn session_increment(
+    session: &context::session::CanonicalSession,
+    history: &Arc<dyn memory::api::ReflectionHistoryStore>,
+) -> (Vec<share::message::Message>, Option<ReflectionCoverage>) {
+    let mut messages = session.structured_messages();
+    let mut positions = session.message_positions();
+    let skip = covered_prefix(history, &positions).await;
+    let end = positions.pop().map(|position| ReflectionCoverage {
+        count: messages.len() as u64,
+        position,
+    });
+    messages.drain(..skip);
+    (messages, end)
 }
 
 #[cfg(test)]

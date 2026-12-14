@@ -78,6 +78,7 @@ fn identity() -> ReflectionExecutionIdentity {
         timestamp: 42,
         trigger: memory::api::reflection::ReflectionTrigger::Manual,
         coverage_end: None,
+        coverage_position: None,
     }
 }
 

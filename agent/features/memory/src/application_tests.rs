@@ -48,6 +48,7 @@ fn identity() -> ReflectionExecutionIdentity {
         timestamp: 42,
         trigger: ReflectionTrigger::PreCompact,
         coverage_end: None,
+        coverage_position: None,
     }
 }
 
@@ -265,6 +266,88 @@ async fn malformed_response_persists_safe_parse_failure_without_raw_text() {
     assert_eq!(summaries[0].duration_ms, 9);
 }
 
+fn coverage_position() -> share::message::MessagePosition {
+    share::message::MessagePosition {
+        session_id: "session-1".into(),
+        run_id: "run-1".into(),
+        step_id: "step-1".into(),
+        index: 3,
+    }
+}
+
+/// 成功记录写入持久化坐标；失败路径（解析失败 / 运行期失败）
+/// 不推进坐标——即使 identity 携带了坐标也不落盘。
+#[tokio::test]
+async fn coverage_position_persists_only_for_successful_records() {
+    let history = RecordingHistory::default();
+    let mut succeeded = identity();
+    succeeded.coverage_position = Some(coverage_position());
+    succeeded.coverage_end = Some(4);
+    ReflectionWorkflow::complete(
+        &history,
+        &NoOpMemory,
+        &succeeded,
+        r#"{"deviations":[],"suggested_memories":[]}"#,
+        &ReflectionReferenceTable::default(),
+        "en",
+        false,
+        ReflectionTokenUsage::default(),
+        1,
+        None,
+    )
+    .await
+    .unwrap();
+    let summaries = history.list(1).await.unwrap();
+    assert_eq!(summaries[0].status, ReflectionStatus::Succeeded);
+    assert_eq!(summaries[0].coverage_position, Some(coverage_position()));
+    assert_eq!(summaries[0].coverage_end, Some(4));
+
+    // 解析失败：坐标不推进。
+    let failed_history = RecordingHistory::default();
+    let mut failing = identity();
+    failing.coverage_position = Some(coverage_position());
+    failing.coverage_end = Some(4);
+    let error = ReflectionWorkflow::complete(
+        &failed_history,
+        &NoOpMemory,
+        &failing,
+        "SECRET-raw-provider-response",
+        &ReflectionReferenceTable::default(),
+        "en",
+        false,
+        ReflectionTokenUsage::default(),
+        2,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, ReflectionWorkflowError::Unparseable);
+    let summaries = failed_history.list(10).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].status, ReflectionStatus::Failed);
+    assert_eq!(summaries[0].coverage_position, None);
+    assert_eq!(summaries[0].coverage_end, None);
+
+    // 运行期失败（未触达解析）：同样不推进。
+    let runtime_history = RecordingHistory::default();
+    let mut timed_out = identity();
+    timed_out.coverage_position = Some(coverage_position());
+    timed_out.coverage_end = Some(4);
+    ReflectionWorkflow::record_failure(
+        &runtime_history,
+        &timed_out,
+        ReflectionErrorCategory::TimedOut,
+        3,
+        None,
+    )
+    .await
+    .unwrap();
+    let summaries = runtime_history.list(10).await.unwrap();
+    assert_eq!(summaries[0].status, ReflectionStatus::Failed);
+    assert_eq!(summaries[0].coverage_position, None);
+    assert_eq!(summaries[0].coverage_end, None);
+}
+
 #[tokio::test]
 async fn malformed_synthesis_keeps_prior_committed_noise_in_failure_history() {
     let history = RecordingHistory::default();
@@ -451,6 +534,7 @@ async fn reap_stale_running_closes_only_age_exceeded_running_records() {
                 timestamp,
                 trigger: ReflectionTrigger::Interval,
                 coverage_end: None,
+                coverage_position: None,
             },
         )
         .await

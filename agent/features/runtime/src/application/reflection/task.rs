@@ -52,9 +52,10 @@ impl ReflectionTaskTrigger {
 pub struct ReflectionTaskRequest {
     pub trigger: ReflectionTaskTrigger,
     pub messages: Vec<ReflectionInputMessage>,
-    /// 反思游标：本次快照覆盖到的 session active 历史终点（消息计数）。
-    /// 由触发编排层（知道快照来源）填写；仅 Succeeded 落盘时推进。
+    /// 快照内的覆盖消息计数，仅用于诊断及兼容旧记录。
     pub coverage_end: Option<u64>,
+    /// 触发时同一快照的末条消息位置，仅成功后推进。
+    pub coverage_position: Option<share::message::MessagePosition>,
 }
 
 impl ReflectionTaskRequest {
@@ -63,6 +64,7 @@ impl ReflectionTaskRequest {
             trigger,
             messages,
             coverage_end: None,
+            coverage_position: None,
         }
     }
 }
@@ -353,6 +355,7 @@ impl ReflectionTaskAdapter {
             timestamp: now,
             trigger: trigger.memory_trigger(),
             coverage_end: request.coverage_end,
+            coverage_position: request.coverage_position,
         };
         let persistence = Some(ReflectionPersistence {
             identity: identity.clone(),

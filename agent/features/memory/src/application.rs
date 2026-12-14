@@ -16,9 +16,12 @@ pub struct ReflectionExecutionIdentity {
     pub id: String,
     pub timestamp: u64,
     pub trigger: ReflectionTrigger,
-    /// 反思游标：本次快照覆盖到的 session active 历史终点（消息计数）。
+    /// 快照内的覆盖消息计数，仅用于诊断及兼容旧记录。
     /// 仅 Succeeded 落盘时写入 record；失败/取消不推进（None）。
     pub coverage_end: Option<u64>,
+    /// 持久化消息坐标，与 `coverage_end` 同源写入成功记录，
+    /// 供压缩丢弃段/会话恢复与反思去重共享同一坐标系；失败/取消不推进。
+    pub coverage_position: Option<share::message::MessagePosition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +411,11 @@ impl ReflectionWorkflow {
             duration_ms,
             coverage_end: if error_category.is_none() {
                 identity.coverage_end
+            } else {
+                None
+            },
+            coverage_position: if error_category.is_none() {
+                identity.coverage_position.clone()
             } else {
                 None
             },

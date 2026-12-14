@@ -3230,3 +3230,159 @@ fn compact_prompt_forbids_historical_snapshots() {
     assert!(COMPACT_PROMPT.contains("Conflicting historical statuses must be collapsed"));
     assert!(COMPACT_PROMPT.contains("mergeable/mergeStateStatus"));
 }
+
+/// 同一 identity 的重复动态事实经真实 encode/decode 连续压缩后
+/// 只保留最新值，既不复活被覆盖的旧值，也不会每轮新增一条。
+#[test]
+fn dynamic_identity_facts_stay_collapsed_across_ten_checkpoint_cycles() {
+    use crate::domain::compact::{
+        reduce_compact_facts, verify_sources, CompactFactBatch, ContinuationCheckpoint,
+    };
+
+    let messages = [
+        Message::user("PR head was aaaa111"),
+        Message::user("PR head was bbbb222"),
+        Message::user("PR head was cccc333"),
+        Message::user("Land the reflection resume fix"),
+    ];
+    let input: CompactFactBatch = serde_json::from_str(
+        r##"{"facts":[
+        {"sequence":1,"source":"main_user","kind":"committed_fact","text":"PR head was aaaa111","identity":{"entity":"pull_request","key":"sample-pr","dimension":"head_revision","lifecycle":"dynamic"}},
+        {"sequence":2,"source":"main_user","kind":"committed_fact","text":"PR head was bbbb222","identity":{"entity":"pull_request","key":"sample-pr","dimension":"head_revision","lifecycle":"dynamic"}},
+        {"sequence":3,"source":"main_user","kind":"committed_fact","text":"PR head was cccc333","identity":{"entity":"pull_request","key":"sample-pr","dimension":"head_revision","lifecycle":"dynamic"}},
+        {"sequence":4,"source":"main_user","kind":"objective","text":"Land the reflection resume fix"}
+    ]}"##,
+    )
+    .unwrap();
+    let mut checkpoint = reduce_compact_facts(verify_sources(input, &messages)).unwrap();
+    let baseline = checkpoint.to_wire();
+    let baseline_render = checkpoint.render();
+    assert_eq!(
+        baseline_render.matches("PR head was").count(),
+        1,
+        "{baseline_render}"
+    );
+    assert!(baseline_render.contains("cccc333"));
+    let baseline_line_count = baseline_render.lines().count();
+
+    for cycle in 0..10 {
+        let restored = ContinuationCheckpoint::parse(&checkpoint.render()).unwrap();
+        checkpoint = reduce_compact_facts(checkpoint_to_fact_batch(restored)).unwrap();
+        let wire = checkpoint.to_wire();
+        let rendered = checkpoint.render();
+        assert_eq!(
+            rendered.matches("PR head was").count(),
+            1,
+            "cycle {cycle} must not resurrect or duplicate the collapsed head fact: {rendered}"
+        );
+        assert!(rendered.contains("cccc333"), "cycle {cycle}: {rendered}");
+        assert_eq!(
+            wire.committed_facts, baseline.committed_facts,
+            "cycle {cycle}"
+        );
+        assert_eq!(wire.current_objective, baseline.current_objective);
+        assert!(
+            rendered.lines().count() <= baseline_line_count,
+            "cycle {cycle} must not grow the rendered checkpoint"
+        );
+    }
+}
+
+/// 同一历史在“正常 LLM 压缩 → 本地降级 → 恢复正常”切换中
+/// 保持约束与目标不变。
+#[tokio::test]
+async fn same_history_survives_local_degrade_and_normal_recovery() {
+    use crate::domain::compact::ContinuationCheckpoint;
+
+    let mut messages = vec![
+        Message::user("NEVER widen the requested action level."),
+        Message::user("Continue the compact checkpoint work."),
+        Message::user("Validate the generated checkpoint."),
+        Message::user("Review changes\nPreserve all constraints"),
+    ];
+    messages.extend((0..6).map(|index| assistant_text(format!("progress-{index}"))));
+    let normal = summary_test_binding(
+        testkit::provider::scripted_llm(|_request| Ok(text_output(VALID_MAP_FACTS))),
+        None,
+    );
+    let first = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&normal),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("normal compact must run");
+    assert_eq!(first.quality, crate::domain::CompactSummaryQuality::Llm);
+    let baseline = ContinuationCheckpoint::parse(&first.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(baseline.immutable_constraints.len(), 1);
+    let (text, _) =
+        crate::domain::compact::restore_constraint(&baseline.immutable_constraints[0]).unwrap();
+    assert_eq!(text, "NEVER widen the requested action level.");
+    assert_eq!(
+        baseline.current_objective,
+        "Review changes Preserve all constraints"
+    );
+
+    let failing = summary_test_binding(
+        testkit::provider::scripted_llm(|_request| {
+            Err(provider::ProviderError::fatal(
+                provider::ProviderErrorKind::UpstreamUnavailable,
+                "simulated LLM failure",
+            ))
+        }),
+        None,
+    );
+    let degraded = compact_messages_with_llm(
+        &messages,
+        Some(&first.summary),
+        100_000,
+        Some(&failing),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("local degrade must still produce a checkpoint");
+    assert!(matches!(
+        degraded.quality,
+        crate::domain::CompactSummaryQuality::LocalFallback(_)
+    ));
+    let degraded_wire = ContinuationCheckpoint::parse(&degraded.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(
+        degraded_wire.immutable_constraints,
+        baseline.immutable_constraints
+    );
+    assert_eq!(degraded_wire.current_objective, baseline.current_objective);
+
+    let recovered = compact_messages_with_llm(
+        &messages,
+        Some(&degraded.summary),
+        100_000,
+        Some(&normal),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("normal compact must recover after local degrade");
+    assert_eq!(recovered.quality, crate::domain::CompactSummaryQuality::Llm);
+    let recovered_wire = ContinuationCheckpoint::parse(&recovered.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(
+        recovered_wire.immutable_constraints,
+        baseline.immutable_constraints
+    );
+    assert_eq!(recovered_wire.current_objective, baseline.current_objective);
+}
