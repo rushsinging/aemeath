@@ -1,19 +1,21 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-use crate::tui::render::output::rendered::CellSpan;
+use crate::tui::render::output::rendered::{CellSpan, LinkSpan};
 
 /// 渲染期的表格行归属（表格实例序号由调用方补齐后写入 `RenderedLine.table_row`）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TableRowRenderRef {
     pub data_row: usize,
     pub cells: Vec<CellSpan>,
+    /// 本物理行 plain 坐标系下的行内 link（单元格内 markdown 链接 + 折行拆分）。
+    pub links: Vec<LinkSpan>,
 }
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::render::theme;
 
-use super::inline_markdown_spans;
+use super::inline_markdown_spans_with_links;
 
 /// 检测 Markdown 表格分隔行，如 `|---|---|`、`| :---: | ---: |`
 pub fn is_table_separator(line: &str) -> bool {
@@ -64,22 +66,31 @@ pub fn render_table_block_with_rows(
         return (vec![], vec![]);
     }
 
-    let mut all_cells: Vec<Vec<String>> = Vec::new();
-    let mut separator_idx: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate() {
+    // 列宽、折行和链接坐标均从同一份可见内容计算，隐藏的 URL 不占用列宽。
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut natural_widths = Vec::new();
+    let mut style = base_style.add_modifier(Modifier::BOLD);
+    for line in lines {
         if is_table_separator(line) {
-            separator_idx = Some(i);
-        } else {
-            all_cells.push(
-                parse_table_cells(line)
-                    .into_iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-            );
+            rows.push(None);
+            style = base_style;
+            continue;
         }
+        let mut cells = Vec::new();
+        for (column, text) in parse_table_cells(line).into_iter().enumerate() {
+            let (spans, links) = inline_markdown_spans_with_links(text, style);
+            let width: usize = spans.iter().map(|span| span.content.width()).sum();
+            if column == natural_widths.len() {
+                natural_widths.push(width);
+            } else {
+                natural_widths[column] = natural_widths[column].max(width);
+            }
+            cells.push(ParsedCell { spans, links });
+        }
+        rows.push(Some((style, cells)));
     }
 
-    let num_cols = all_cells.iter().map(|r| r.len()).max().unwrap_or(0);
+    let num_cols = natural_widths.len();
     if num_cols == 0 {
         let plain_rows = lines
             .iter()
@@ -88,38 +99,28 @@ pub fn render_table_block_with_rows(
         return (plain_rows, vec![None; lines.len()]);
     }
 
-    // 计算列宽：取内容最大宽度，但受 available_width 限制
-    let natural_widths = natural_column_widths(&all_cells, num_cols);
     let col_widths = constrain_column_widths(&natural_widths, num_cols, available_width);
 
     let mut result = Vec::new();
     let mut row_refs: Vec<Option<TableRowRenderRef>> = Vec::new();
     let mut data_row_idx = 0;
-    let header_style = base_style.add_modifier(Modifier::BOLD);
     let border_style = base_style.fg(theme::BORDER);
 
-    for (i, line) in lines.iter().enumerate() {
-        if is_table_separator(line) {
+    for row in rows {
+        let Some((style, cells)) = row else {
             result.push(separator_spans(&col_widths, border_style));
             row_refs.push(None);
-        } else {
-            let cells = if data_row_idx < all_cells.len() {
-                &all_cells[data_row_idx]
-            } else {
-                continue;
-            };
-            let is_header = separator_idx.is_none_or(|si| i < si);
-            let style = if is_header { header_style } else { base_style };
-            let row = wrapped_row_spans(cells, &col_widths, style, border_style);
-            for (spans, cell_spans) in row {
-                row_refs.push(Some(TableRowRenderRef {
-                    data_row: data_row_idx,
-                    cells: cell_spans,
-                }));
-                result.push(spans);
-            }
-            data_row_idx += 1;
+            continue;
+        };
+        for wrapped_line in wrapped_row_spans(cells, &col_widths, style, border_style) {
+            row_refs.push(Some(TableRowRenderRef {
+                data_row: data_row_idx,
+                cells: wrapped_line.cells,
+                links: wrapped_line.links,
+            }));
+            result.push(wrapped_line.spans);
         }
+        data_row_idx += 1;
     }
 
     // #520 诊断日志：记录表格渲染输入与每行产出宽度，用于排查 CJK 表格错位
@@ -145,17 +146,10 @@ pub fn render_table_block_with_rows(
     (result, row_refs)
 }
 
-/// 按内容最大宽度计算自然列宽
-fn natural_column_widths(all_cells: &[Vec<String>], num_cols: usize) -> Vec<usize> {
-    let mut col_widths = vec![0usize; num_cols];
-    for row in all_cells {
-        for (c, cell) in row.iter().enumerate() {
-            if c < num_cols {
-                col_widths[c] = col_widths[c].max(cell.width());
-            }
-        }
-    }
-    col_widths
+#[derive(Default)]
+struct ParsedCell {
+    spans: Vec<Span<'static>>,
+    links: Vec<LinkSpan>,
 }
 
 /// 将列宽约束到可用宽度内。
@@ -200,32 +194,67 @@ fn constrain_column_widths(natural: &[usize], num_cols: usize, available: usize)
     result
 }
 
-/// 将一个数据行的单元格按列宽换行，返回 1-N 行 `(spans, 各列字符区间)`。
-/// 单元格内容会先解析 inline markdown（`code`、**bold** 等）再换行。
+/// 一个数据行折行后的单条物理行。
+struct WrappedRowLine {
+    spans: Vec<Span<'static>>,
+    /// 按列序排列的单元格内容字符区间（不含 padding）。
+    cells: Vec<CellSpan>,
+    /// 本物理行 plain 坐标系下的行内 link。
+    links: Vec<LinkSpan>,
+}
+
+/// 单个单元格折行后的结果。
+struct WrappedCell {
+    lines: Vec<Vec<Span<'static>>>,
+    /// 每条折行在单元格 plain 中的字符区间（wrap 不丢字符，区间连续覆盖）。
+    line_ranges: Vec<(usize, usize)>,
+    /// 单元格内 link（相对单元格 plain 的字符偏移）。
+    links: Vec<LinkSpan>,
+}
+
+/// 将一个数据行的单元格按列宽换行，返回 1-N 条 `WrappedRowLine`。
+/// 单元格内容会先解析 inline markdown（`code`、**bold**、link 等）再换行。
 ///
-/// 列区间在拼装 spans 的同一次遍历中累计得到（char 偏移），是选区侧的唯一真相源。
+/// 列区间与 link 区间在拼装 spans 的同一次遍历中累计得到（char 偏移），是选区/点击侧的唯一真相源。
 fn wrapped_row_spans(
-    cells: &[String],
+    cells: Vec<ParsedCell>,
     col_widths: &[usize],
     style: Style,
     border_style: Style,
-) -> Vec<(Vec<Span<'static>>, Vec<CellSpan>)> {
+) -> Vec<WrappedRowLine> {
     let num_cols = col_widths.len();
-    // 每个单元格解析 inline markdown 得到 styled spans，再按列宽换行
-    let wrapped_cells: Vec<Vec<Vec<Span<'static>>>> = (0..num_cols)
-        .map(|c| {
-            let cell = cells.get(c).map(|s| s.as_str()).unwrap_or("");
-            let spans = inline_markdown_spans(cell, style);
-            wrap_spans_to_width(spans, col_widths[c])
+    let mut cells = cells.into_iter();
+    let wrapped_cells: Vec<WrappedCell> = col_widths
+        .iter()
+        .map(|&width| {
+            let ParsedCell { spans, links } = cells.next().unwrap_or_default();
+            let lines = wrap_spans_to_width(spans, width);
+            let mut line_ranges = Vec::with_capacity(lines.len());
+            let mut offset = 0usize;
+            for line in &lines {
+                let len: usize = line.iter().map(|s| s.content.chars().count()).sum();
+                line_ranges.push((offset, offset + len));
+                offset += len;
+            }
+            WrappedCell {
+                lines,
+                line_ranges,
+                links,
+            }
         })
         .collect();
 
-    let max_lines = wrapped_cells.iter().map(|l| l.len()).max().unwrap_or(1);
+    let max_lines = wrapped_cells
+        .iter()
+        .map(|c| c.lines.len())
+        .max()
+        .unwrap_or(1);
 
     let mut rows = Vec::with_capacity(max_lines);
     for line_idx in 0..max_lines {
         let mut spans = Vec::new();
         let mut cell_ranges = Vec::with_capacity(num_cols);
+        let mut links = Vec::new();
         let mut char_pos = 0usize;
         for c in 0..num_cols {
             if c > 0 {
@@ -235,7 +264,9 @@ fn wrapped_row_spans(
                 spans.push(Span::styled(" ".to_string(), style));
                 char_pos += 1;
             }
-            let cell_spans = wrapped_cells[c]
+            let wrapped_cell = &wrapped_cells[c];
+            let cell_spans = wrapped_cell
+                .lines
                 .get(line_idx)
                 .cloned()
                 .unwrap_or_else(|| vec![Span::styled(String::new(), style)]);
@@ -248,6 +279,16 @@ fn wrapped_row_spans(
                 start,
                 end: char_pos,
             });
+
+            // 单元格内 link 按本折行片段裁剪，并平移到整行 plain 坐标。
+            if let Some(&(line_from, line_to)) = wrapped_cell.line_ranges.get(line_idx) {
+                links.extend(
+                    wrapped_cell
+                        .links
+                        .iter()
+                        .filter_map(|link| link.project(line_from, line_to, start)),
+                );
+            }
 
             // 计算已有宽度，补齐到列宽（padding 每空格 1 char）。
             let cell_width: usize = cell_spans.iter().map(|s| s.content.width()).sum();
@@ -264,7 +305,11 @@ fn wrapped_row_spans(
                 char_pos += 1;
             }
         }
-        rows.push((spans, cell_ranges));
+        rows.push(WrappedRowLine {
+            spans,
+            cells: cell_ranges,
+            links,
+        });
     }
 
     rows
@@ -293,10 +338,14 @@ fn wrap_spans_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<
 
     for span in spans {
         let span_width = span.content.width();
-        if current_width + span_width <= width {
+        if current_width > 0 && current_width + span_width > width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        if span_width <= width {
             current.push(span);
             current_width += span_width;
-        } else if current_width == 0 {
+        } else {
             // 单个 span 就超过宽度，按字符切分
             let mut buf = String::new();
             let mut buf_width = 0usize;
@@ -314,11 +363,6 @@ fn wrap_spans_to_width(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<
                 current.push(Span::styled(buf, span.style));
                 current_width = buf_width;
             }
-        } else {
-            // 当前行已有内容，把当前行结束，这个 span 开新行
-            lines.push(std::mem::take(&mut current));
-            current = vec![span];
-            current_width = span_width;
         }
     }
 

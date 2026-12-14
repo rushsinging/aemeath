@@ -528,6 +528,7 @@ dependencies = [
  "tokio-util",
  "tui-test-rs",
  "unicode-width 0.2.3",
+ "url",
  "utils",
  "uuid",
 ]

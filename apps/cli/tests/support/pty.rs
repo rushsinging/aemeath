@@ -182,6 +182,17 @@ fn display_col(line: &str, byte_offset: usize) -> usize {
         .sum()
 }
 
+/// 在屏幕文本中定位 `needle` 首次出现的位置：(屏幕行, 显示列)，均为 0-based。
+pub fn locate_text(screen: &str, needle: &str) -> (usize, usize) {
+    let (row, line) = screen
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(needle))
+        .unwrap_or_else(|| panic!("屏幕中找不到 {needle:?}；当前屏幕：\n{screen}"));
+    let byte_offset = line.find(needle).expect("contains 命中则 find 必然命中");
+    (row, display_col(line, byte_offset))
+}
+
 /// 键入文本并回车（回车使用 kitty keyboard protocol 的 CSI 13u）。
 pub fn submit(terminal: &Session, data: &str) {
     terminal

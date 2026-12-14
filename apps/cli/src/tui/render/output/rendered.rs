@@ -52,6 +52,19 @@ pub struct LinkSpan {
     pub url: String,
 }
 
+impl LinkSpan {
+    /// 将原文区间内可见的部分平移到物理行的内容起点。
+    pub(super) fn project(&self, from: usize, to: usize, offset: usize) -> Option<Self> {
+        let start = self.col_start.max(from);
+        let end = self.col_end.min(to);
+        (start < end).then(|| Self {
+            col_start: offset + (start - from),
+            col_end: offset + (end - from),
+            url: self.url.clone(),
+        })
+    }
+}
+
 /// 只在 viewport 绘制阶段解析的行级动画；不进入 `plain`，不改变选择/复制语义。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LineAnimation {

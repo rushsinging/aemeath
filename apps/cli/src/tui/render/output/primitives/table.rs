@@ -19,11 +19,17 @@ pub fn table(
         .zip(row_refs)
         .map(|(spans, table_row)| match table_row {
             // 折行产生的多个物理行共享同一数据行序号，供单元格选区/复制拼回同一格。
-            Some(row) => RenderedLine::new(spans).with_table_row_ref(TableRowRef {
-                table: table_index,
-                data_row: row.data_row,
-                cells: row.cells,
-            }),
+            // 单元格内 markdown 链接的偏移由渲染期给出，随 plain 一同落到 RenderedLine。
+            Some(row) => {
+                let plain: String = spans.iter().map(|span| span.content.as_ref()).collect();
+                RenderedLine::with_plain_and_links(spans, plain, row.links).with_table_row_ref(
+                    TableRowRef {
+                        table: table_index,
+                        data_row: row.data_row,
+                        cells: row.cells,
+                    },
+                )
+            }
             None => RenderedLine::new(spans),
         })
         .collect()

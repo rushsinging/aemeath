@@ -44,6 +44,82 @@ fn markdown_link_in_assistant_message_produces_clickable_linkspan() {
 }
 
 #[test]
+fn modified_click_uses_visible_columns_for_file_links() {
+    use crate::tui::effect::effect::Effect;
+    let uri = "file:///C:/tmp/example%201.png";
+    for (text, marker) in [
+        (format!("- 列表 [查看]({uri})"), "看"),
+        (format!("> 引用 [图片]({uri})"), "片"),
+        (
+            format!("| 类型 | 截图 |\n|---|---|\n| 链接 | [表格]({uri}) |"),
+            "格",
+        ),
+        (format!("地址：{uri}"), "x"),
+    ] {
+        let mut harness = TuiScenarioHarness::new(80, 24);
+        harness.runtime_event(TuiRuntimeEvent::TurnStarted { messages: vec![] });
+        harness.runtime_event(TuiRuntimeEvent::AssistantTextDelta {
+            context: context(),
+            delta: text.clone(),
+        });
+        harness.runtime_event(TuiRuntimeEvent::BlockComplete {
+            context: context(),
+            text,
+        });
+        harness.runtime_event(TuiRuntimeEvent::Done {
+            context: context(),
+            duration_ms: None,
+        });
+        harness.render();
+        let area = harness.app.layout.output_area_rect;
+        let buffer = harness.screen_buffer();
+        let (column, row) = (area.top()..area.bottom())
+            .find_map(|y| {
+                (area.left()..area.right())
+                    .find(|&x| buffer[(x, y)].symbol() == marker)
+                    .map(|x| (x, y))
+            })
+            .unwrap_or_else(|| panic!("missing {marker:?} in {}", harness.screen()));
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
+            let mouse = MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers,
+            };
+            let effects = harness.app.handle_mouse_event(mouse, area);
+            assert!(
+                matches!(effects.as_slice(), [Effect::OpenUrl { url }] if url == uri),
+                "marker={marker}, effects={effects:?}"
+            );
+        }
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let mouse = MouseEvent {
+                kind,
+                row,
+                column: if matches!(kind, MouseEventKind::Down(_)) {
+                    column
+                } else {
+                    column + 2
+                },
+                modifiers: KeyModifiers::NONE,
+            };
+            let effects = harness.app.handle_mouse_event(mouse, area);
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::OpenUrl { .. })),
+                "普通选区不应打开链接"
+            );
+        }
+    }
+}
+
+#[test]
 fn cmd_click_on_markdown_link_opens_url_after_full_render() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     harness.runtime_event(TuiRuntimeEvent::TurnStarted { messages: vec![] });

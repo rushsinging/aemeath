@@ -3,6 +3,7 @@ pub mod conversation;
 pub mod dialog;
 pub mod display_text;
 pub mod input;
+pub(super) mod link;
 pub mod live_status;
 pub mod markdown_spacing;
 pub mod nesting;

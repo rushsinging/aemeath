@@ -150,8 +150,11 @@ impl TuiScenarioHarness {
         );
         self.app.draw(&mut self.terminal).expect("TestBackend draw");
     }
+    pub fn screen_buffer(&self) -> &ratatui::buffer::Buffer {
+        self.terminal.backend().buffer()
+    }
     pub fn screen(&self) -> String {
-        let buffer = self.terminal.backend().buffer();
+        let buffer = self.screen_buffer();
         let area = buffer.area;
         super::screen::normalize_screen(
             &(0..area.height)
