@@ -52,3 +52,18 @@
 | RR9 | C5 本提交 | 本报告分层记录实现、测试、L2、契约与未验证项；B 表仅作历史 | 文档/链接/守卫检查通过 | L4 真实会话与 L5 终端验收归 #2160 / 后续验证，不记为通过 |
 
 **关闭边界**：本轮仅完成 C1–C5 代码与文档整改；L4/L5、真实三类任务 before/after 基线、真实生产装配事件顺序仍保持待验证，不因本报告出现“通过”而关闭 #2242/#2160。
+
+## 第四轮 #2243 整改证据（D1–D5）
+
+| 编号 | 交付提交 | 实现 / 契约 | 已执行 L2 | 未验证 / 剩余风险 |
+|---|---|---|---|---|
+| RRR1 | `c8f112e` | 跨图 supersede 持久化 intent 日志，旧/新快照与索引可幂等恢复；失败返回 PersistenceFailed 且重启恢复双图 | `supersede_failure_recovers_both_graphs_idempotently` 覆盖旧图写失败、新图写失败、新图索引失败、二次恢复中断、恢复后写入 | 真实进程强杀 L4 未执行 |
+| RRR2 | `82f99173e` | 加权重问只纳入 `requery_rate.is_some()` 有效会话，原始诊断保留 | `weighted_requery_excludes_unmeasurable_sessions` 通过 | 无 |
+| RRR3 | `82f99173e` | RunStep outcome 记录 `trace_tools_available`（Runtime 从冻结 tool_schemas 计算，不计入内容指纹）；真实 loader/CLI 读取并报告有效/排除覆盖 | `loader_capability_marker_flows_to_feedback_report`、`capability_coverage_is_reported_for_weighted_summary`、CLI 1589 passed | 真实生产数据采集覆盖仍需后续运行观察 |
+| RRR4 | `8422cae57` | Session 索引记录 project_dir；只读轨迹概览按项目范围查找同项目其他 Session，写操作仍限当前 Session | `overview_project_visibility_and_created_graph_production_chain` 覆盖同项目异 Session、异项目、未知 ID、精确节点负例 | 权限拒绝真实 L4 未执行 |
+| RRR5 | `8422cae57` | create 写根 SegmentOpened → overview 返回 1 条 Opened；无事件可见图为空；重载与索引缺失/元数据不可用分层 | 同一生产链测试覆盖 create/overview/begin_dispatch/重载/移走索引/无事件空图 | 真实终端 L5 未执行 |
+| RRR6 | `532fbde80` | 无 Compact 会话保留并计算全程读取；Compact 专项字段标 `no compact`；Run 归属缺失不进入 `full_*` 有效分母并报告 valid/excluded | `uncompressed_session_keeps_full_cost_metrics_only`、`full_cost_combines_uncompressed_and_compact_runs` 通过（1/3、3/6、4/9、1/2、0/2） | 多次 Compact 历史语义仍受单 compact marker 数据模型限制，需真实数据另行核验 |
+| RRR7 | `95227f9a9` | replan 有合法候选时输入错误返回 `InvalidReplanInput` + 候选 + 禁止 supersede 建议；无候选才 `WorkflowCannotContinue`；与 C4 共用 `legal_rejoin_targets()` | `rrr7_replan_input_errors_are_specific_and_do_not_advance`、d4–d7 更新用例、`supersede_requires_no_legal_rejoin_target` 通过 | L4/L5 模型实际错误文本验收未执行 |
+| RRR8 | D5 本提交 | §5.9 仅保留输入形状，§17.4 唯一规范；预算迁移表每行唯一状态；补 9 节点、21 span、21 消息、长消息续读边界用例 | `overview_lists_nine_nodes_without_legacy_cap`、`locate_span_list_is_not_capped_at_20`、page cursor 用例通过 | 原 locator 列表未实现保持登记差距 |
+
+**第四轮关闭边界**：D1–D5 代码、测试与文档已交付；真实进程中断、真实 CLI 数据覆盖、L4/L5 终端证据仍列为待验证，不将静态/L2 结果扩大为整项通过。

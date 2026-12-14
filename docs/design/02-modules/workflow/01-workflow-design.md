@@ -1572,15 +1572,15 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
   - 单条 8KB、整页 16KB、20 条消息是三个独立限制；单条裁剪不再宣称可仅靠旧 `page/index` 取回尾部。
 - 错误分层：输入/游标非法 → `LocatorMalformed`（工具 error_kind=InvalidInput）；locator 不存在或消息下标越界 → `LocatorNotFound`；原文已清理 → `SourceCleaned`；存储/索引不可用 → `TraceUnavailable`（后三类工具 error_kind=ResourceUnavailable）。**NEVER** 返回空成功冒充成功。
 
-**原定位预算迁移表（RR8）**
+**原定位预算迁移表（RRR8）**
 
-| 原约束（§5.9 旧版） | 对象 | 当前实现 | 决策/差距与用例 |
-|---|---|---|---|
-| 单次 8 节点 | locate 列表分页 | `workflow_locate_trace` 无 overview 节点硬上限；overview 使用 `offset/limit`（默认 20、最大 100） | 旧 8 节点硬上限不再适用，边界由新分页契约承担；`workflow_locate_trace_overview_*` |
-| 20 span | locate 单节点 span 列表 | locate 精确模式返回该 attempt 全部 spans，不单独截断 span 数 | 旧 20 span 上限未实现/已取消；20 仅指 fetch 消息条数；`locate_span_list_is_not_capped_at_20` |
-| 返回可直接 fetch 的 locator | locate 输出 `locators` | 当前 locate 返回 spans（session/run/step）与结论，不产出 evidence locator 列表；fetch 需要显式 locator | **未实现，登记为差距**；保留现有 spans 能力，后续单列接口与兼容测试，不在文档中假称已交付 |
-| 截断与续查 | fetch 预算 | 单条 8KB 用 `next_cursor` 续读消息内字节；整页 16KB/20 条用 `next_cursor`/`next_page` 续读消息下标 | 已实现；`workflow_fetch_trace_*cursor*`、`single_message_boundary`、中文跨界 |
-| 单页 20 条消息 | fetch page | 运行时最多取 20 条，工具再按 16KB 预算截断并从第一条未消费消息返回 `next_page` | 已实现；`workflow_fetch_trace_page_cursor_and_mutual_exclusion` |
+| 原约束（历史兼容） | 对象 | 现行行为 | 唯一决策状态 | 验证用例 |
+|---|---|---|---|---|
+| 单次 8 节点 | locate 列表分页 | 无 8 节点硬上限；overview 按 `offset/limit` 分页（默认 20、最大 100） | **已替代**：由 overview 分页契约替代，8/9 节点均可返回 | `overview_lists_nine_nodes_without_legacy_cap`、`workflow_locate_trace_overview_lists_node_attempts` |
+| 20 span | locate 单节点 span 列表 | 精确模式返回该 attempt 全部 spans，不单独截断；20 仅指 fetch 单页消息条数 | **已取消**：20 span 上限不再适用，20/21 span 均返回 | `locate_span_list_is_not_capped_at_20` |
+| 返回可直接 fetch 的 locator | locate 输出 `locators` | locate 返回 spans（session/run/step）与结论，不产出 evidence locator 列表 | **未实现（登记差距）**：保留 spans 能力，后续单独接口与兼容测试 | 无生产入口；不得声称已交付 |
+| 截断与续查 | fetch 预算 | 单条 8KB 用 `next_cursor` 续读消息内字节；整页 16KB/20 条用 `next_cursor`/`next_page` 续读消息下标 | **已实现**：长消息按游标拼接完整原文，UTF-8 边界安全 | `workflow_fetch_trace_long_message_round_trips_with_cursor`、`workflow_fetch_trace_cursor_respects_utf8_boundaries`、`workflow_fetch_trace_single_message_boundary` |
+| 单页 20 条消息 | fetch page | 运行时单页最多 20 条，工具再按 16KB 预算截断并从第一条未消费消息续读 | **已实现**：20/21 消息首报 20 条并给 `next_cursor/next_page` | `workflow_fetch_trace_page_cursor_and_mutual_exclusion` |
 
 ### 17.5 指标定义与判定（V2 口径）
 
@@ -1628,6 +1628,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | D5 证据收口：定位预算迁移表逐行唯一决策状态与 8/9 节点、20/21 span、20/21 消息、长消息续读用例；报告补第四轮 RRR1–RRR8 分层证据（RRR8） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D4b replan 诊断：无合法候选才是 `WorkflowCannotContinue`；有合法候选但输入非法/来源非法/目标错误返回 `InvalidReplanInput` 并列候选与“不要 supersede”建议（RRR7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D4a 全程成本口径：无 Compact 会话纳入全程统计、Compact 专项字段标 no compact、Run 归属缺失排除并报告 valid/excluded 与 full 合计（RRR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D3 轨迹可见性：只读轨迹关系统一为项目级可见性（写仍 Session 级）；创建即写根 SegmentOpened 的真实路径与缺失索引区分，补跨 Session/跨项目/重载/真实空图贯通测试（RRR4、RRR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |

@@ -1585,7 +1585,7 @@ async fn workflow_fetch_trace_returns_text_and_flags_truncation() {
 /// 固定 20 条分页导致 4..19 被跳过。
 #[tokio::test]
 async fn workflow_fetch_trace_resumes_from_unconsumed_message_index() {
-    let messages = (0..25)
+    let messages = (0..21)
         .map(|index| workflow::TraceMessageData {
             index,
             role: "assistant".to_owned(),
@@ -2155,4 +2155,41 @@ async fn overview_project_visibility_and_created_graph_production_chain() {
         .await;
     assert!(!empty.is_error, "{}", empty.text);
     assert_eq!(empty.data.expect("data").total, 0);
+}
+
+/// RRR8：8 节点旧硬上限已取消；9 节点按现行 overview 分页契约全部返回。
+#[tokio::test]
+async fn overview_lists_nine_nodes_without_legacy_cap() {
+    use workflow::WorkflowTracePort as _;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = std::sync::Arc::new(workflow::FileWorkflowTraceStore::new(dir.path()));
+    for index in 0..9 {
+        store
+            .record(workflow::TraceEvent::SegmentOpened {
+                workflow_id: "wf_nine".to_owned(),
+                node_id: nid(&format!("node{index}")),
+                attempt: 1,
+                run_id: None,
+                at: format!("t{index}"),
+                project_dir: None,
+            })
+            .expect("open");
+    }
+    let tool = WorkflowLocateTraceTool {
+        trace: store,
+        backend: Some(Arc::new(MockBackend {
+            trace_overview_access: Some(workflow::ports::TraceOverviewAccess::Visible {
+                expects_trace: true,
+            }),
+            ..Default::default()
+        })),
+    };
+    let result = tool
+        .call(json!({ "workflow_id": "wf_nine" }), &context())
+        .await;
+    assert!(!result.is_error, "{}", result.text);
+    let data = result.data.expect("data");
+    assert_eq!(data.total, 9);
+    assert_eq!(data.entries.len(), 9, "no legacy 8-node cap");
+    assert!(!data.truncated);
 }
