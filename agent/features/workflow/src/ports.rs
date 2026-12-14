@@ -137,6 +137,11 @@ pub trait WorkflowPersistence: Send + Sync {
         false
     }
 
+    /// RRR F2：当前 Session 是否有尚未恢复的 supersede intent。
+    fn has_pending_supersede(&self, _session_id: &str) -> Result<bool, PersistenceError> {
+        Ok(false)
+    }
+
     /// RRR4：按项目列出所有 Session 的可见 Workflow 快照（只读轨迹可见性）。
     fn load_project_workflows(
         &self,

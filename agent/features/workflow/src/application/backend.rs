@@ -122,6 +122,15 @@ impl InMemoryWorkflowBackend {
         })
     }
 
+    fn ensure_writable(&self) -> Result<(), WorkflowToolError> {
+        if self.store.recovery_pending() {
+            return Err(WorkflowToolError::PersistenceFailed {
+                subject: "supersede recovery pending; run recovery before writing".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     fn summary_data(aggregate: &WorkflowAggregate) -> WorkflowSummaryData {
         WorkflowSummaryData {
             workflow_id: aggregate.workflow_id.clone(),
@@ -225,6 +234,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         supersedes_workflow_id: Option<String>,
     ) -> Result<WorkflowSummaryData, WorkflowToolError> {
         let _commit = self.store.commit_guard();
+        self.ensure_writable()?;
         if supersedes_workflow_id.is_none() && self.store.active_workflow_id().is_some() {
             return Err(WorkflowToolError::ActiveWorkflowAlreadyExists);
         }
@@ -292,32 +302,37 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let summary = Self::summary_data(&aggregate);
         let new_snapshot = aggregate.snapshot_for_commit();
 
-        let old_snapshot = if let Some((old, _, _, _)) = replaced.as_ref() {
-            let mut old = old.lock().expect("aggregate lock");
-            old.supersede(&format!("superseded by {new_id}"), new_id.as_str())?;
-            Some(old.snapshot_for_commit())
-        } else {
-            None
-        };
+        let mut old_candidate =
+            if let Some((_, snapshot_before, _, _)) = replaced.as_ref() {
+                let mut candidate = WorkflowAggregate::from_snapshot(snapshot_before.clone())
+                    .map_err(|error| WorkflowToolError::PersistenceFailed {
+                        subject: error.to_string(),
+                    })?;
+                candidate.supersede(&format!("superseded by {new_id}"), new_id.as_str())?;
+                Some(candidate)
+            } else {
+                None
+            };
+        let old_snapshot = old_candidate
+            .as_mut()
+            .map(|candidate| candidate.snapshot_for_commit());
 
-        self.store.insert(aggregate)?;
         if let Some(old_snapshot) = old_snapshot {
             if let Err(error) = self.store.persist_superseding(&old_snapshot, &new_snapshot) {
-                if !self.store.supports_supersede_transaction() {
-                    self.store.remove(&new_id);
-                    if let Some((_, snapshot_before, _, _)) = replaced.as_ref() {
-                        if let Ok(old) = WorkflowAggregate::from_snapshot(snapshot_before.clone()) {
-                            self.store.replace(old);
-                        }
-                    }
+                if self.store.has_pending_supersede() {
+                    self.store.mark_recovery_required();
                 }
                 return Err(WorkflowToolError::PersistenceFailed {
                     subject: error.to_string(),
                 });
             }
-        } else if let Err(error) = self.persist_snapshot(&new_snapshot) {
-            self.store.remove(&new_id);
-            return Err(error);
+            self.store.publish_superseded(
+                old_candidate.take().expect("old candidate present"),
+                aggregate,
+            );
+        } else {
+            self.persist_snapshot(&new_snapshot)?;
+            self.store.publish_created(aggregate, new_snapshot.revision);
         }
         self.record_trace(crate::domain::TraceEvent::SegmentOpened {
             workflow_id: summary.workflow_id.clone(),
@@ -417,6 +432,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         command: UpdateWorkflowCommand,
     ) -> Result<LifecycleResultData, WorkflowToolError> {
         let _commit = self.store.commit_guard();
+        self.ensure_writable()?;
         let aggregate = self.store.get(&command.workflow_id)?;
         let mut aggregate = aggregate.lock().expect("aggregate lock");
         match command.action {
@@ -473,6 +489,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         command: UpdateNodeCommand,
     ) -> Result<NodeUpdateResultData, WorkflowToolError> {
         let _commit = self.store.commit_guard();
+        self.ensure_writable()?;
         let aggregate = self.store.get(&command.workflow_id)?;
         let mut aggregate = aggregate.lock().expect("aggregate lock");
         // Replanning 拒绝是真实语义（D1）；complete 的推进由 #2086 实现。
@@ -858,6 +875,7 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         command: ReplanWorkflowCommand,
     ) -> Result<ReplanResultData, WorkflowToolError> {
         let _commit = self.store.commit_guard();
+        self.ensure_writable()?;
         let aggregate = self.store.get(&command.workflow_id)?;
         let mut aggregate = aggregate.lock().expect("aggregate lock");
         let result = aggregate.replan(command);

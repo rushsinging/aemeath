@@ -8,7 +8,9 @@ use crate::application::InMemoryWorkflowStore;
 use crate::domain::snapshot::WorkflowSnapshotData;
 use crate::domain::tool_data::CreateWorkflowSpec;
 use crate::domain::{NodeKind, Role};
-use crate::ports::{PersistenceError, WorkflowPersistence, WorkflowToolBackend};
+use crate::ports::{
+    PersistenceError, WorkflowPersistence, WorkflowToolBackend, WorkflowTracePort as _,
+};
 
 fn minimal_spec() -> CreateWorkflowSpec {
     CreateWorkflowSpec {
@@ -717,4 +719,167 @@ fn stale_intent_replay_never_downgrades_index_or_resurrects_status() {
     persistence
         .save("session_tx", &next)
         .expect("subsequent write after replay");
+}
+
+/// RRR F2：无 intent 的冲突失败不发布内存候选，内存与磁盘保持原图。
+#[tokio::test]
+async fn supersede_precheck_conflict_does_not_publish_in_memory() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = Arc::new(FileWorkflowPersistence::new(dir.path()));
+    let store = Arc::new(InMemoryWorkflowStore::with_persistence(
+        persistence.clone(),
+        "session_e2",
+    ));
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let backend = crate::application::InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(move || {
+            format!(
+                "wf_{}",
+                next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            )
+        }),
+        Box::new(|| "t".to_owned()),
+    );
+    backend.create(minimal_spec()).await.expect("create old");
+    backend
+        .node_update(crate::domain::tool_data::UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: crate::domain::tool_data::NodeAction::Fail,
+            conclusion: "tail failed".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("fail root");
+
+    // 模拟另一进程推进了旧图磁盘 revision，backend 内存快照过期 → 无 intent 冲突。
+    let mut external = persistence
+        .load_one("session_e2", "wf_1")
+        .expect("load")
+        .expect("old");
+    external.revision += 1;
+    persistence
+        .save("session_e2", &external)
+        .expect("external advance");
+    let error = backend
+        .create_superseding(minimal_spec(), Some("wf_1".to_owned()))
+        .await
+        .expect_err("stale precheck");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::PersistenceFailed { .. }
+    ));
+    assert!(!store.recovery_pending(), "no intent → no recovery block");
+    assert!(
+        store.get("wf_2").is_err(),
+        "candidate must not be published"
+    );
+    let old_arc = store.get("wf_1").expect("old still visible");
+    let old = old_arc.lock().unwrap();
+    assert_eq!(old.status(), crate::domain::WorkflowStatus::Active);
+    assert_eq!(old.superseded_by(), None);
+}
+
+/// RRR F2：有 intent 的失败不发布新图，阻塞写入直到恢复；恢复后可继续推进。
+#[tokio::test]
+async fn supersede_intent_failure_blocks_writes_until_in_process_recovery() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = Arc::new(FileWorkflowPersistence::new(dir.path()));
+    let store = Arc::new(
+        InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_e2b")
+            .with_project_dir("proj_e2"),
+    );
+    let trace = Arc::new(
+        crate::adapters::FileWorkflowTraceStore::new(dir.path()).with_project_dir("proj_e2"),
+    );
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let backend = crate::application::InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(move || {
+            format!(
+                "wf_{}",
+                next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            )
+        }),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_project_dir("proj_e2")
+    .with_trace(trace.clone());
+    backend.create(minimal_spec()).await.expect("create old");
+    backend
+        .node_update(crate::domain::tool_data::UpdateNodeCommand {
+            workflow_id: "wf_1".to_owned(),
+            node_id: nid("root"),
+            action: crate::domain::tool_data::NodeAction::Fail,
+            conclusion: "tail failed".to_owned(),
+            evidence_refs: Vec::new(),
+            successors: Vec::new(),
+            supersedes: Vec::new(),
+            resolved_revision: None,
+        })
+        .await
+        .expect("fail root");
+    persistence.fail_entity_write_for_next("wf_2");
+    let error = backend
+        .create_superseding(minimal_spec(), Some("wf_1".to_owned()))
+        .await
+        .expect_err("new graph write fails");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::PersistenceFailed { .. }
+    ));
+    // 同一进程内：不发布候选、不产生新图 trace、进入待恢复写阻塞。
+    assert!(store.recovery_pending());
+    assert!(store.get("wf_2").is_err());
+    let old_arc = store.get("wf_1").expect("old");
+    let old = old_arc.lock().unwrap();
+    assert_eq!(old.status(), crate::domain::WorkflowStatus::Active);
+    drop(old);
+    assert!(trace.overview("wf_2").expect("trace").is_empty());
+    let blocked = backend
+        .update(crate::domain::tool_data::UpdateWorkflowCommand {
+            workflow_id: "wf_1".to_owned(),
+            action: crate::domain::tool_data::LifecycleAction::Deactivate,
+            summary: None,
+            evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
+        })
+        .await
+        .expect_err("conflicting write blocked");
+    assert!(matches!(
+        blocked,
+        crate::domain::WorkflowToolError::PersistenceFailed { .. }
+    ));
+
+    store.recover_supersessions().expect("in-process recovery");
+    assert!(!store.recovery_pending());
+    assert!(store.get("wf_2").is_ok());
+    let old_arc = store.get("wf_1").unwrap();
+    assert_eq!(
+        old_arc.lock().unwrap().status(),
+        crate::domain::WorkflowStatus::Cancelled
+    );
+    let next_backend = crate::application::InMemoryWorkflowBackend::new(
+        store.clone(),
+        Box::new(|| "wf_unused".to_owned()),
+        Box::new(|| "t2".to_owned()),
+    );
+    next_backend
+        .update(crate::domain::tool_data::UpdateWorkflowCommand {
+            workflow_id: "wf_2".to_owned(),
+            action: crate::domain::tool_data::LifecycleAction::Deactivate,
+            summary: None,
+            evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
+        })
+        .await
+        .expect("revision advances after recovery");
 }

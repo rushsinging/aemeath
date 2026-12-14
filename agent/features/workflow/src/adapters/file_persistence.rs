@@ -581,6 +581,26 @@ impl WorkflowPersistence for FileWorkflowPersistence {
         self.project_workflows(project_dir)
     }
 
+    fn has_pending_supersede(&self, session_id: &str) -> Result<bool, PersistenceError> {
+        let dir = self.transactions_dir();
+        if !dir.exists() {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(&dir).map_err(io(&dir))?.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(io(&path))?;
+            match serde_json::from_slice::<SupersedeIntent>(&bytes) {
+                Ok(intent) if intent.session_id == session_id => return Ok(true),
+                Ok(_) => {}
+                Err(_) => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     fn load_context(&self, session_id: &str) -> Result<SessionWorkflowContext, PersistenceError> {
         self.recover_supersessions(session_id)?;
         let _guard = self.index_lock.lock().expect("index lock");

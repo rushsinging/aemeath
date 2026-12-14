@@ -15,6 +15,8 @@ pub struct InMemoryWorkflowStore {
     persistence: Option<(String, Arc<dyn crate::ports::WorkflowPersistence>)>,
     /// 串行化「生成候选快照 → 持久化提交」；防止并行派发倒序落盘。
     commit_lock: Mutex<()>,
+    /// RRR F2：存在未恢复 supersede intent 时阻塞写操作，恢复后清除。
+    recovery_pending: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryWorkflowStore {
@@ -44,6 +46,7 @@ impl InMemoryWorkflowStore {
             context: Mutex::new(context),
             persistence: Some((session_id.clone(), persistence.clone())),
             commit_lock: Mutex::new(()),
+            recovery_pending: std::sync::atomic::AtomicBool::new(false),
         };
         let mut recovered = Vec::new();
         if let Ok(snapshots) = persistence.load_all(&session_id) {
@@ -93,6 +96,74 @@ impl InMemoryWorkflowStore {
         }
     }
 
+    pub fn recovery_pending(&self) -> bool {
+        self.recovery_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn mark_recovery_pending(&self) {
+        self.recovery_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// RRR F2：恢复未决 supersede intent，并重新加载内存状态；成功后解除写阻塞。
+    pub fn recover_supersessions(&self) -> Result<(), crate::ports::PersistenceError> {
+        let Some((session_id, persistence)) = &self.persistence else {
+            self.recovery_pending
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        };
+        persistence.recover_supersessions(session_id)?;
+        let snapshots = persistence.load_all(session_id)?;
+        let context = persistence.load_context(session_id)?;
+        let mut workflows = self.workflows.lock().expect("store lock");
+        workflows.clear();
+        for snapshot in snapshots {
+            let aggregate = WorkflowAggregate::from_snapshot(snapshot)?;
+            workflows.insert(
+                aggregate.workflow_id.clone(),
+                Arc::new(Mutex::new(aggregate)),
+            );
+        }
+        drop(workflows);
+        if let Ok(mut current) = self.context.lock() {
+            *current = context;
+        }
+        self.recovery_pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 持久化成功后发布新图。
+    pub fn publish_created(&self, aggregate: WorkflowAggregate, revision: u64) {
+        let id = aggregate.workflow_id.clone();
+        let status = aggregate.status();
+        let mut workflows = self.workflows.lock().expect("store lock");
+        workflows.insert(id.clone(), Arc::new(Mutex::new(aggregate)));
+        drop(workflows);
+        if let Ok(mut context) = self.context.lock() {
+            context.register_with_revision(id, status, revision);
+        }
+    }
+
+    /// 持久化成功后原子替换旧图并发布新图（同一内存锁内）。
+    pub fn publish_superseded(&self, old: WorkflowAggregate, new: WorkflowAggregate) {
+        let old_id = old.workflow_id.clone();
+        let old_status = old.status();
+        let old_revision = old.to_snapshot().revision;
+        let new_id = new.workflow_id.clone();
+        let new_status = new.status();
+        let new_revision = new.to_snapshot().revision;
+        let mut workflows = self.workflows.lock().expect("store lock");
+        workflows.insert(old_id.clone(), Arc::new(Mutex::new(old)));
+        workflows.insert(new_id.clone(), Arc::new(Mutex::new(new)));
+        drop(workflows);
+        if let Ok(mut context) = self.context.lock() {
+            context.register_with_revision(old_id, old_status, old_revision);
+            context.register_with_revision(new_id, new_status, new_revision);
+        }
+    }
+
     /// RRR4：设置当前会话的项目标识，使只读轨迹可见性与写作用域分离。
     pub fn with_project_dir(self, project_dir: impl Into<String>) -> Self {
         let project_dir = project_dir.into();
@@ -135,6 +206,11 @@ impl InMemoryWorkflowStore {
         &self,
         snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
     ) -> Result<(), crate::ports::PersistenceError> {
+        if self.recovery_pending() {
+            return Err(crate::ports::PersistenceError::Conflict(
+                "supersede recovery pending; run recovery before writing".to_owned(),
+            ));
+        }
         let Some((session_id, persistence)) = &self.persistence else {
             return Ok(());
         };
@@ -172,6 +248,11 @@ impl InMemoryWorkflowStore {
         old_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
         new_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
     ) -> Result<(), crate::ports::PersistenceError> {
+        if self.recovery_pending() {
+            return Err(crate::ports::PersistenceError::Conflict(
+                "supersede recovery pending; run recovery before writing".to_owned(),
+            ));
+        }
         let Some((session_id, persistence)) = &self.persistence else {
             return Ok(());
         };
@@ -199,6 +280,19 @@ impl InMemoryWorkflowStore {
             context.set_workflow_revision(&new_snapshot.workflow_id, new_snapshot.revision);
         }
         Ok(())
+    }
+
+    pub fn has_pending_supersede(&self) -> bool {
+        let Some((session_id, persistence)) = &self.persistence else {
+            return false;
+        };
+        persistence
+            .has_pending_supersede(session_id)
+            .unwrap_or(true)
+    }
+
+    pub fn mark_recovery_required(&self) {
+        self.mark_recovery_pending();
     }
 
     pub fn supports_supersede_transaction(&self) -> bool {
@@ -316,17 +410,6 @@ impl InMemoryWorkflowStore {
             current = previous.to_owned();
         }
         depth
-    }
-
-    pub(crate) fn replace(&self, aggregate: WorkflowAggregate) {
-        let id = aggregate.workflow_id.clone();
-        let mut workflows = self.workflows.lock().expect("store lock");
-        workflows.insert(id, Arc::new(Mutex::new(aggregate)));
-    }
-
-    pub(crate) fn remove(&self, workflow_id: &str) {
-        let mut workflows = self.workflows.lock().expect("store lock");
-        workflows.remove(workflow_id);
     }
 
     /// 插入新聚合；若已存在同 id 或已有 Active 则拒绝。
