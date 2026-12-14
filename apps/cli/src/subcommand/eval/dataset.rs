@@ -25,6 +25,28 @@ pub(crate) struct SessionSnapshot {
     pub(crate) steps: Vec<SessionStepMeta>,
     /// R5：Trace 工具能力证据；None=未知（历史会话不可推断为 0%）。
     pub(crate) trace_tools_available: Option<bool>,
+    /// F6：真实 loader 的逐引用完整性诊断；手工构造测试为 None。
+    pub(crate) completeness: Option<LoadCompleteness>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct LoadCompleteness {
+    pub(crate) expected_steps: usize,
+    pub(crate) loaded_steps: usize,
+    pub(crate) missing_step_blobs: usize,
+    pub(crate) malformed_references: usize,
+    pub(crate) missing_outcomes: usize,
+    pub(crate) compact_cursor_loaded: bool,
+}
+
+impl LoadCompleteness {
+    pub(crate) fn complete(&self) -> bool {
+        self.expected_steps == self.loaded_steps
+            && self.missing_step_blobs == 0
+            && self.malformed_references == 0
+            && self.missing_outcomes == 0
+            && self.compact_cursor_loaded
+    }
 }
 
 /// 单个 committed step 的元数据（不复制消息，只保留定位与终态）。
@@ -35,6 +57,8 @@ pub(crate) struct SessionStepMeta {
     pub(crate) finalize_cause: Option<String>,
     pub(crate) message_count: usize,
     pub(crate) api_input_tokens: u64,
+    /// F5：该 Step 冻结工具清单是否包含 Trace 查询能力。
+    pub(crate) trace_tools_available: Option<bool>,
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -98,20 +122,32 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
     let mut messages = Vec::new();
     let mut steps = Vec::new();
     let mut trace_capability_flags: Vec<Option<bool>> = Vec::new();
+    let mut expected_steps = 0usize;
+    let mut loaded_steps = 0usize;
+    let mut missing_step_blobs = 0usize;
+    let mut malformed_references = 0usize;
+    let mut missing_outcomes = 0usize;
+    let mut loaded_step_keys = std::collections::BTreeSet::new();
     for reference in &committed {
+        expected_steps += 1;
         let (Some(run_id), Some(step_id)) = (
             reference.get("run_id").and_then(Value::as_str),
             reference.get("step_id").and_then(Value::as_str),
         ) else {
+            malformed_references += 1;
             continue;
         };
         let name = step_member_name(run_id, step_id);
         let Some(blob) = load_blob(dataset, &index, &name)? else {
+            missing_step_blobs += 1;
             continue;
         };
         let Some(outcome) = blob.get("step").and_then(|step| step.get("outcome")) else {
+            missing_outcomes += 1;
             continue;
         };
+        loaded_steps += 1;
+        loaded_step_keys.insert((run_id.to_string(), step_id.to_string()));
         // 用户输入存放在 accepted_input（outcome.messages 只有模型输出与工具结果），
         // 还原压缩前历史时必须把它排在该 step 的最前面。
         let mut step_messages = blob
@@ -129,11 +165,10 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
                 .unwrap_or_default(),
         );
         messages.extend(step_messages.iter().cloned());
-        trace_capability_flags.push(
-            outcome
-                .get("trace_tools_available")
-                .and_then(Value::as_bool),
-        );
+        let step_trace_capability = outcome
+            .get("trace_tools_available")
+            .and_then(Value::as_bool);
+        trace_capability_flags.push(step_trace_capability);
         steps.push(SessionStepMeta {
             run_id: run_id.to_string(),
             step_id: step_id.to_string(),
@@ -146,6 +181,7 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
                 .get("api_input_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
+            trace_tools_available: step_trace_capability,
         });
     }
 
@@ -180,6 +216,9 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
             ))
         });
 
+    let compact_cursor_loaded = compact_start
+        .as_ref()
+        .is_none_or(|cursor| loaded_step_keys.contains(cursor));
     Ok(SessionSnapshot {
         session_id,
         model,
@@ -203,6 +242,14 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
         } else {
             None
         },
+        completeness: Some(LoadCompleteness {
+            expected_steps,
+            loaded_steps,
+            missing_step_blobs,
+            malformed_references,
+            missing_outcomes,
+            compact_cursor_loaded,
+        }),
     })
 }
 

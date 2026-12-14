@@ -184,3 +184,227 @@ fn loader_capability_marker_flows_to_feedback_report() {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+fn write_step_dataset(
+    root: &Path,
+    name: &str,
+    committed: &[(&str, &str)],
+    blobs: &[(&str, &str, serde_json::Value)],
+    compact_start: Option<(&str, &str)>,
+) -> PathBuf {
+    let dataset = root.join("proj").join(format!("{name}.dataset"));
+    let members = dataset.join("members");
+    std::fs::create_dir_all(&members).expect("members");
+    write_json(
+        &members.join("metadata"),
+        &serde_json::json!({ "id": name, "metadata": { "model": "m" } }),
+    );
+    let compact = compact_start.map(|(run, step)| {
+        serde_json::json!({
+            "summary": "s",
+            "start_at": { "run_id": run, "step_id": step }
+        })
+    });
+    let state = serde_json::json!({
+        "id": name,
+        "compact": compact,
+        "committed_steps": committed
+            .iter()
+            .map(|(run, step)| serde_json::json!({ "run_id": run, "step_id": step }))
+            .collect::<Vec<_>>()
+    });
+    write_json(&members.join("state"), &state);
+    let mut evidence = vec![
+        serde_json::json!({ "名称": "metadata.json", "内容摘要": "metadata" }),
+        serde_json::json!({ "名称": "session-state.json", "内容摘要": "state" }),
+    ];
+    for (run, step, blob) in blobs {
+        let digest = format!("blob-{step}");
+        write_json(&members.join(&digest), blob);
+        evidence.push(serde_json::json!({
+            "名称": step_member_name(run, step),
+            "内容摘要": digest
+        }));
+    }
+    write_json(
+        &dataset.join("primary/manifest.json"),
+        &serde_json::json!({ "成员证据": evidence }),
+    );
+    dataset
+}
+
+fn read_message(path: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "tool_use", "id": "c", "name": "Read", "input": { "file_path": path } }]
+    })
+}
+
+fn step_blob(step: &str, messages: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "cursor": { "run_id": "run_a", "step_id": step },
+        "step": {
+            "step_id": step,
+            "outcome": {
+                "finalize_cause": "Completed",
+                "messages": messages,
+                "trace_tools_available": true
+            }
+        }
+    })
+}
+
+/// F6：缺中间 step blob 时完整性被标记，残样不进入全程指标；恢复后重复读取率 1/3。
+#[test]
+fn missing_step_blob_excludes_sample_until_restored() {
+    use crate::subcommand::eval::feedback::{evaluate, summarize};
+    let root = temp_root("missing-step");
+    let committed = [("run_a", "stp_1"), ("run_a", "stp_2"), ("run_a", "stp_3")];
+    let s1 = step_blob(
+        "stp_1",
+        vec![
+            serde_json::json!({"role":"user","content":[{"type":"text","text":"请查看这三个文件"}]}),
+            read_message("A"),
+        ],
+    );
+    let s3 = step_blob("stp_3", vec![read_message("B")]);
+    let dataset = write_step_dataset(
+        &root,
+        "missing",
+        &committed,
+        &[
+            ("run_a", "stp_1", s1.clone()),
+            ("run_a", "stp_3", s3.clone()),
+        ],
+        None,
+    );
+    let session = load_session(&dataset).expect("load");
+    let completeness = session.completeness.as_ref().expect("completeness");
+    assert_eq!(completeness.expected_steps, 3);
+    assert_eq!(completeness.loaded_steps, 2);
+    assert_eq!(completeness.missing_step_blobs, 1);
+    assert!(!completeness.complete());
+    let feedback = evaluate(&session).expect("diagnostic feedback");
+    let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
+    assert_eq!(
+        feedback_json["run_attribution_available"],
+        serde_json::json!(false)
+    );
+    let report = summarize(&[feedback], 1);
+    let report_json = serde_json::to_value(&report).expect("report json");
+    assert_eq!(
+        report_json["full_read_sessions_valid"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        report_json["full_read_sessions_excluded"],
+        serde_json::json!(1)
+    );
+    assert_eq!(report_json["full_reads_total"], serde_json::json!(0));
+    assert_eq!(report_json["full_extra_reads_total"], serde_json::json!(0));
+
+    // 恢复中间 S2 blob 后，完整 3 次读取（A、A、B）→ 重复率 1/3。
+    let s2 = step_blob("stp_2", vec![read_message("A")]);
+    let healed = write_step_dataset(
+        &root,
+        "healed",
+        &committed,
+        &[
+            ("run_a", "stp_1", s1),
+            ("run_a", "stp_2", s2),
+            ("run_a", "stp_3", s3),
+        ],
+        None,
+    );
+    let session = load_session(&healed).expect("load healed");
+    let feedback = evaluate(&session).expect("feedback");
+    let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
+    assert_eq!(
+        feedback_json["run_attribution_available"],
+        serde_json::json!(true)
+    );
+    assert_eq!(feedback_json["full_reads_total"], serde_json::json!(3));
+    assert_eq!(feedback_json["full_extra_reads"], serde_json::json!(1));
+    let rate = feedback_json["full_duplicate_read_rate"]
+        .as_f64()
+        .expect("rate");
+    assert!((rate - 1.0 / 3.0).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// F6：缺 ID/malformed/缺 outcome/缺 Compact 游标分别计入诊断；合法零消息 Step 不误判。
+#[test]
+fn loader_completeness_covers_malformed_missing_outcome_and_zero_messages() {
+    let root = temp_root("completeness");
+    // 缺 outcome
+    let no_outcome = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_2"},
+        "step": { "step_id": "stp_2" }
+    });
+    let zero = step_blob("stp_1", vec![]);
+    let dataset = write_step_dataset(
+        &root,
+        "no-outcome",
+        &[("run_a", "stp_1"), ("run_a", "stp_2")],
+        &[("run_a", "stp_1", zero), ("run_a", "stp_2", no_outcome)],
+        None,
+    );
+    let session = load_session(&dataset).expect("load");
+    let c = session.completeness.as_ref().unwrap();
+    assert_eq!(c.loaded_steps, 1);
+    assert_eq!(c.missing_outcomes, 1);
+
+    // 合法零消息 Step：完整性为 true。
+    let zero_only = step_blob("stp_1", vec![]);
+    let dataset = write_step_dataset(
+        &root,
+        "zero-message",
+        &[("run_a", "stp_1")],
+        &[("run_a", "stp_1", zero_only)],
+        None,
+    );
+    let session = load_session(&dataset).expect("load zero");
+    let c = session.completeness.as_ref().unwrap();
+    assert!(
+        c.complete(),
+        "zero-message legitimate step is complete: {c:?}"
+    );
+
+    // malformed reference（缺 run_id）计入 malformed；Compact 游标对应 step 缺失标记不可测。
+    let blob = step_blob("stp_1", vec![read_message("A")]);
+    let dataset = root.join("proj").join("malformed.dataset");
+    let members = dataset.join("members");
+    std::fs::create_dir_all(&members).unwrap();
+    write_json(
+        &members.join("metadata"),
+        &serde_json::json!({"id":"malformed"}),
+    );
+    write_json(
+        &members.join("state"),
+        &serde_json::json!({
+            "id":"malformed",
+            "compact":{"summary":"s","start_at":{"run_id":"run_a","step_id":"stp_missing"}},
+            "committed_steps":[{"step_id":"stp_1"},{"run_id":"run_a","step_id":"stp_1"}]
+        }),
+    );
+    write_json(&members.join("blob-stp_1"), &blob);
+    write_json(
+        &dataset.join("primary/manifest.json"),
+        &serde_json::json!({"成员证据":[
+            {"名称":"metadata.json","内容摘要":"metadata"},
+            {"名称":"session-state.json","内容摘要":"state"},
+            {"名称":step_member_name("run_a","stp_1"),"内容摘要":"blob-stp_1"}
+        ]}),
+    );
+    let session = load_session(&dataset).expect("load malformed");
+    let c = session.completeness.as_ref().unwrap();
+    assert_eq!(c.malformed_references, 1);
+    assert!(!c.compact_cursor_loaded);
+    let feedback = crate::subcommand::eval::feedback::evaluate(&session).expect("feedback");
+    let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
+    assert_eq!(
+        feedback_json["requery_unmeasurable_reason"],
+        serde_json::json!("compact cursor step missing")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

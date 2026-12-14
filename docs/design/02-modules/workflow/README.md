@@ -55,6 +55,7 @@ Workflow **不**创建、调度、暂停或终止 Run；**不**调用 LLM；**�
 | 2026-10-26 | 目录级说明同步六 Tool、五状态生命周期与 Replanning continuation 口径 | [#2090](https://github.com/rushsinging/aemeath/issues/2090) |
 | 2026-10-29 | 按已落地实现（#2082–#2089）重写：DAG 禁回边自环、六 Tool、五状态、Stopped、continuation、Node Role MVP 不启用 | [#2091](https://github.com/rushsinging/aemeath/issues/2091) |
 | 2026-11-02 | #2160 底层化定稿：真相源新增 §15 与 §4.4 等配套修订，索引同步 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
+| 2026-12-14 | E4 样本归属与完整性：tail 能力归属、loader 完整性、无 Compact 专项隔离（#2245 F5–F7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E3 初始化与索引安全：加载失败传播、空 context 保护、project_dir 合并更新（#2245 F3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E2 候选状态与发布边界：失败不发布、恢复阻塞写入、trace 单次发布（#2245 F2） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E1 事务身份与锁内校验：并发取代单胜者、旧 intent 不回退索引（#2245 F1/F4） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |

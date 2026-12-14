@@ -1601,6 +1601,8 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 **全程 / Compact 专项边界**：无 Compact 会话不再被排除，仍产出 `has_compact=false` 的记录与按 Run 的全程读取指标；Compact 专属指标（重问率、摘要回查率、tail 窗口读取）为 `null` 并标 `no compact`。Run 归属无法恢复（steps 缺失/消息数不一致）的会话不进入全程有效分母，汇总报告 `full_read_sessions_valid/excluded` 与 `full_*` 合计；`full_duplicate_read_rate = full_extra_reads / full_reads_total`，`full_extra_reads_per_path = full_extra_reads / full_first_reads`。旧 Session 级近似字段仅作诊断，不混入全程主指标。
 
+**样本完整性与窗口归属（F5–F7）**：回查能力按 compact 后 step 归属：仅统计 `trace_tools_available=true` 或实际发生 trace 调用的 tail step 的 tool_use；全不可用→`null unavailable`，全未知→`null unknown`，混合只纳入可用 step 并另报排除覆盖，可用但零调用为 `null` 零分母。loader 输出 expected/loaded、missing_step_blobs、malformed_references、missing_outcomes、compact_cursor_loaded；任一缺口使 provenance 不完整、排除出 `full_*` 有效分母，缺 Compact 游标对应 step 时 Compact 专项指标为 `null compact cursor step missing`。无 Compact 会话不进入压缩后错误率/中断/Token 汇总（`has_compact=false` 且字段为 `null/0`），但仍可进入全程读取成本。
+
 **聚合方式**：session 内先按上式求比例；跨 session 用**有效集合**的加权总比（仅 `requery_rate.is_some()` / `summary_trace_rate.is_some()` 的会话纳入分子分母，排除数与原因单列），不能只对每 session 比例求平均，也不能让 `null` 会话的候选数进入分母。失败样本单列，不混入成功均值。缺失值用 `null`，不以 0 代替。
 
 **成功判定**（同一题集、同一模型、≥3 次采样）：
@@ -1632,6 +1634,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | E4 样本归属与完整性：Trace 能力按 tail step 归属；loader 记录缺失 step/blob/outcome/Compact 游标完整性并排除残样；无 Compact 会话不进入压缩后错误率/中断/Token 汇总（F5、F6、F7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E3 初始化与索引安全：严格加载失败向装配层传播；load_failed 禁止覆盖写回；project_dir 在索引锁内合并更新并保留并发新增图，冲突不覆盖（F3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E2 候选状态与发布边界：独立候选聚合、持久化成功后统一发布内存、无 intent 不发布候选、有 intent 阻塞写入直到恢复、trace 在成功边界发布一次（F2） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E1 事务身份与锁内校验：intent v2 记录 transaction_id，双图锁内重验前序版本/归属/新图不存在；并发不同 successor 仅一胜者且失败方无 intent；旧 intent 重放只使用已核验当前实体更新索引，禁止回退 revision/状态（F1、F4） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |

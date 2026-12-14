@@ -23,6 +23,12 @@ use super::telemetry::write_or_print;
 pub(crate) struct SessionFeedback {
     session_id: String,
     has_compact: bool,
+    expected_steps: usize,
+    loaded_steps: usize,
+    missing_step_blobs: usize,
+    malformed_references: usize,
+    missing_outcomes: usize,
+    attribution_complete: bool,
     compacted_messages: usize,
     tail_messages: usize,
     tail_user_turns: usize,
@@ -84,10 +90,17 @@ pub(crate) struct FeedbackReport {
     full_extra_reads_total: usize,
     full_duplicate_read_rate: Option<f64>,
     full_extra_reads_per_path: Option<f64>,
+    steps_expected_total: usize,
+    steps_loaded_total: usize,
+    missing_step_blobs_total: usize,
+    malformed_references_total: usize,
+    missing_outcomes_total: usize,
     error_rate_early: Option<f64>,
     error_rate_tail: Option<f64>,
     interrupted_steps_total: usize,
     dissatisfaction_signals_total: usize,
+    api_input_tokens_early_total: u64,
+    api_input_tokens_tail_total: u64,
     sessions: Vec<SessionFeedback>,
 }
 
@@ -252,8 +265,118 @@ fn is_interrupted(step: &SessionStepMeta) -> bool {
         .is_some_and(|cause| cause != "Completed")
 }
 
+fn is_trace_tool(name: &str) -> bool {
+    matches!(name, "workflow_locate_trace" | "workflow_fetch_trace")
+}
+
+fn tail_trace_metrics(session: &SessionSnapshot, split: usize) -> (usize, usize, Option<String>) {
+    let tail = &session.messages[split.min(session.messages.len())..];
+    if session.steps.is_empty() {
+        let calls = count_summary_trace_calls(tail);
+        let tool_uses = count_tool_uses(tail);
+        if tool_uses == 0 {
+            return (calls, tool_uses, Some("no tail tool calls".to_owned()));
+        }
+        if calls > 0 {
+            return (calls, tool_uses, None);
+        }
+        return match session.trace_tools_available {
+            Some(true) => (calls, tool_uses, None),
+            Some(false) => (calls, tool_uses, Some("trace tools unavailable".to_owned())),
+            None => (
+                calls,
+                tool_uses,
+                Some("trace tool capability unknown".to_owned()),
+            ),
+        };
+    }
+    let mut offset = 0usize;
+    let mut tail_steps = 0usize;
+    let mut capable_tool_uses = 0usize;
+    let mut trace_calls = 0usize;
+    let mut saw_capable = false;
+    let mut saw_unavailable = false;
+    let mut saw_unknown = false;
+    for step in &session.steps {
+        let start = offset;
+        offset += step.message_count;
+        if offset <= split {
+            continue;
+        }
+        tail_steps += 1;
+        let start = start.max(split).min(session.messages.len());
+        let end = offset.min(session.messages.len());
+        let mut step_tool_uses = 0usize;
+        let mut step_trace = 0usize;
+        for message in session
+            .messages
+            .iter()
+            .skip(start)
+            .take(end.saturating_sub(start))
+        {
+            let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                step_tool_uses += 1;
+                if block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_trace_tool)
+                {
+                    step_trace += 1;
+                }
+            }
+        }
+        let actual_trace = step_trace > 0;
+        let capable = step.trace_tools_available == Some(true) || actual_trace;
+        if capable {
+            saw_capable = true;
+            capable_tool_uses += step_tool_uses;
+            trace_calls += step_trace;
+        } else {
+            match step.trace_tools_available {
+                Some(false) => saw_unavailable = true,
+                _ => saw_unknown = true,
+            }
+        }
+    }
+    if capable_tool_uses > 0 {
+        (trace_calls, capable_tool_uses, None)
+    } else if saw_capable {
+        (
+            trace_calls,
+            0,
+            Some("no capable tail tool calls".to_owned()),
+        )
+    } else if tail_steps == 0 {
+        (0, 0, Some("no tail tool calls".to_owned()))
+    } else if saw_unavailable && !saw_unknown {
+        (0, 0, Some("trace tools unavailable".to_owned()))
+    } else if saw_unknown {
+        (0, 0, Some("trace tool capability unknown".to_owned()))
+    } else {
+        (0, 0, Some("no tail tool calls".to_owned()))
+    }
+}
+
 pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
-    let has_compact = session.compact_start.is_some();
+    let raw_has_compact = session.compact_start.is_some();
+    let compact_cursor_loaded = session
+        .completeness
+        .as_ref()
+        .is_none_or(|completeness| completeness.compact_cursor_loaded);
+    let has_compact = raw_has_compact && compact_cursor_loaded;
+    let compact_unmeasurable_reason = if !raw_has_compact {
+        "no compact"
+    } else if !compact_cursor_loaded {
+        "compact cursor step missing"
+    } else {
+        ""
+    };
     let split = if has_compact {
         session.compacted_message_count.min(session.messages.len())
     } else {
@@ -287,7 +410,7 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         }
     }
     let (requery_rate, requery_unmeasurable_reason) = if !has_compact {
-        (None, Some("no compact".to_owned()))
+        (None, Some(compact_unmeasurable_reason.to_owned()))
     } else if early_users.is_empty() {
         (None, Some("no early reference requests".to_owned()))
     } else if candidates.is_empty() {
@@ -325,7 +448,11 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         .count();
 
     let owners = run_owners(&session.steps, session.messages.len());
-    let run_attribution_available = owners.is_some();
+    let completeness_ok = session
+        .completeness
+        .as_ref()
+        .is_none_or(|completeness| completeness.complete());
+    let run_attribution_available = owners.is_some() && completeness_ok;
     let mut full_reads_total = 0usize;
     let mut full_first_reads = 0usize;
     let mut full_extra_reads = 0usize;
@@ -383,40 +510,42 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
     }
     let full_extra_reads_per_path = rate(full_extra_reads, full_first_reads);
     let full_duplicate_read_rate = rate(full_extra_reads, full_reads_total);
-    let summary_trace_calls = count_summary_trace_calls(tail);
-    let summary_trace_tool_uses = count_tool_uses(tail);
-    let (summary_trace_rate, summary_trace_unmeasurable_reason) = if !has_compact {
-        (None, Some("no compact".to_owned()))
-    } else if summary_trace_tool_uses == 0 {
-        (None, Some("no tail tool calls".to_owned()))
-    } else if summary_trace_calls > 0 {
-        (
-            Some(summary_trace_calls as f64 / summary_trace_tool_uses as f64),
-            None,
-        )
+    let (summary_trace_calls, summary_trace_tool_uses, summary_trace_unmeasurable_reason) =
+        if !has_compact {
+            (0, 0, Some(compact_unmeasurable_reason.to_owned()))
+        } else {
+            tail_trace_metrics(session, split)
+        };
+    let summary_trace_rate = if summary_trace_unmeasurable_reason.is_none() {
+        rate(summary_trace_calls, summary_trace_tool_uses)
     } else {
-        match session.trace_tools_available {
-            Some(true) => (Some(0.0), None),
-            Some(false) => (None, Some("trace tools unavailable".to_owned())),
-            None => (None, Some("trace tool capability unknown".to_owned())),
-        }
+        None
     };
-    let (tool_calls_early, tool_errors_early) = count_tool_results(early);
-    let (tool_calls_tail, tool_errors_tail) = count_tool_results(tail);
-
-    let (early_steps, tail_steps) = match session.compact_start.as_ref() {
-        Some(compact_start) => split_steps(&session.steps, compact_start),
-        None => (&session.steps[..0], &session.steps[..]),
+    let (tool_calls_early, tool_errors_early, tool_calls_tail, tool_errors_tail) = if has_compact {
+        let (early_calls, early_errors) = count_tool_results(early);
+        let (tail_calls, tail_errors) = count_tool_results(tail);
+        (early_calls, early_errors, tail_calls, tail_errors)
+    } else {
+        (0, 0, 0, 0)
     };
+    let (early_steps, tail_steps): (&[SessionStepMeta], &[SessionStepMeta]) =
+        match session.compact_start.as_ref() {
+            Some(compact_start) if has_compact => split_steps(&session.steps, compact_start),
+            _ => (&[], &[]),
+        };
 
-    let dissatisfaction_signals = tail_users
-        .iter()
-        .filter(|text| {
-            DISSATISFACTION_MARKERS
-                .iter()
-                .any(|marker| text.contains(marker))
-        })
-        .count();
+    let dissatisfaction_signals = if has_compact {
+        tail_users
+            .iter()
+            .filter(|text| {
+                DISSATISFACTION_MARKERS
+                    .iter()
+                    .any(|marker| text.contains(marker))
+            })
+            .count()
+    } else {
+        0
+    };
 
     let (
         repeated_read_paths,
@@ -439,6 +568,27 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
     Some(SessionFeedback {
         session_id: session.session_id.clone(),
         has_compact,
+        expected_steps: session
+            .completeness
+            .as_ref()
+            .map_or(session.steps.len(), |c| c.expected_steps),
+        loaded_steps: session
+            .completeness
+            .as_ref()
+            .map_or(session.steps.len(), |c| c.loaded_steps),
+        missing_step_blobs: session
+            .completeness
+            .as_ref()
+            .map_or(0, |c| c.missing_step_blobs),
+        malformed_references: session
+            .completeness
+            .as_ref()
+            .map_or(0, |c| c.malformed_references),
+        missing_outcomes: session
+            .completeness
+            .as_ref()
+            .map_or(0, |c| c.missing_outcomes),
+        attribution_complete: run_attribution_available,
         compacted_messages: split,
         tail_messages: tail.len(),
         tail_user_turns: tail_all_users.len(),
@@ -476,8 +626,16 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
             .filter(|step| is_interrupted(step))
             .count(),
         dissatisfaction_signals,
-        api_input_tokens_early: early_steps.iter().map(|step| step.api_input_tokens).sum(),
-        api_input_tokens_tail: tail_steps.iter().map(|step| step.api_input_tokens).sum(),
+        api_input_tokens_early: if has_compact {
+            early_steps.iter().map(|step| step.api_input_tokens).sum()
+        } else {
+            0
+        },
+        api_input_tokens_tail: if has_compact {
+            tail_steps.iter().map(|step| step.api_input_tokens).sum()
+        } else {
+            0
+        },
     })
 }
 
@@ -493,12 +651,20 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
             Some(values.iter().sum::<f64>() / values.len() as f64)
         }
     };
-    let total_errors =
+    let compact_sessions: Vec<&SessionFeedback> =
+        sessions.iter().filter(|item| item.has_compact).collect();
+    let compact_total = |selector: fn(&SessionFeedback) -> usize| {
+        compact_sessions
+            .iter()
+            .map(|item| selector(item))
+            .sum::<usize>()
+    };
+    let all_total =
         |selector: fn(&SessionFeedback) -> usize| sessions.iter().map(selector).sum::<usize>();
-    let early_errors = total_errors(|item| item.tool_errors_early);
-    let early_calls = total_errors(|item| item.tool_calls_early);
-    let tail_errors = total_errors(|item| item.tool_errors_tail);
-    let tail_calls = total_errors(|item| item.tool_calls_tail);
+    let early_errors = compact_total(|item| item.tool_errors_early);
+    let early_calls = compact_total(|item| item.tool_calls_early);
+    let tail_errors = compact_total(|item| item.tool_errors_tail);
+    let tail_calls = compact_total(|item| item.tool_calls_tail);
     let valid_requery: Vec<&SessionFeedback> = sessions
         .iter()
         .filter(|item| item.requery_rate.is_some())
@@ -531,17 +697,17 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
 
     FeedbackReport {
         sessions_considered: considered,
-        sessions_with_compaction: sessions.len(),
+        sessions_with_compaction: compact_sessions.len(),
         requery_rate_mean: mean(&requery),
         requery_hits_total,
         requery_candidates_total,
         requery_rate_weighted: rate(requery_hits_total, requery_candidates_total),
         requery_valid_sessions,
         requery_excluded_sessions: sessions.len().saturating_sub(requery_valid_sessions),
-        repeated_read_paths_total: sessions.iter().map(|item| item.repeated_read_paths).sum(),
-        tail_reads_total: sessions.iter().map(|item| item.tail_reads_total).sum(),
-        tail_reads_unique_total: sessions.iter().map(|item| item.tail_reads_unique).sum(),
-        extra_reads_total: sessions.iter().map(|item| item.extra_reads_total).sum(),
+        repeated_read_paths_total: compact_total(|item| item.repeated_read_paths),
+        tail_reads_total: compact_total(|item| item.tail_reads_total),
+        tail_reads_unique_total: compact_total(|item| item.tail_reads_unique),
+        extra_reads_total: compact_total(|item| item.extra_reads_total),
         summary_trace_calls_total,
         summary_trace_tool_uses_total,
         summary_trace_rate: rate(summary_trace_calls_total, summary_trace_tool_uses_total),
@@ -554,15 +720,22 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
         full_extra_reads_total,
         full_duplicate_read_rate: rate(full_extra_reads_total, full_reads_total),
         full_extra_reads_per_path: rate(full_extra_reads_total, full_first_reads_total),
+        steps_expected_total: all_total(|item| item.expected_steps),
+        steps_loaded_total: all_total(|item| item.loaded_steps),
+        missing_step_blobs_total: all_total(|item| item.missing_step_blobs),
+        malformed_references_total: all_total(|item| item.malformed_references),
+        missing_outcomes_total: all_total(|item| item.missing_outcomes),
         error_rate_early: rate(early_errors, early_calls),
         error_rate_tail: rate(tail_errors, tail_calls),
-        interrupted_steps_total: sessions
+        interrupted_steps_total: compact_total(|item| item.interrupted_steps_tail),
+        dissatisfaction_signals_total: compact_total(|item| item.dissatisfaction_signals),
+        api_input_tokens_early_total: compact_sessions
             .iter()
-            .map(|item| item.interrupted_steps_tail)
+            .map(|item| item.api_input_tokens_early)
             .sum(),
-        dissatisfaction_signals_total: sessions
+        api_input_tokens_tail_total: compact_sessions
             .iter()
-            .map(|item| item.dissatisfaction_signals)
+            .map(|item| item.api_input_tokens_tail)
             .sum(),
         sessions: sessions.to_vec(),
     }

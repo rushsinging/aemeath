@@ -25,6 +25,7 @@ fn step(run: &str, step: &str, cause: &str, messages: usize, tokens: u64) -> Ses
         finalize_cause: Some(cause.to_string()),
         message_count: messages,
         api_input_tokens: tokens,
+        trace_tools_available: None,
     }
 }
 
@@ -115,6 +116,7 @@ fn requery_repeated_reads_errors_and_interruptions_are_counted() {
 fn summary_uses_weighted_error_rates_and_ignores_empty_denominators() {
     let items = vec![
         SessionFeedback {
+            has_compact: true,
             requery_rate: None,
             tool_calls_early: 2,
             tool_errors_early: 1,
@@ -123,6 +125,7 @@ fn summary_uses_weighted_error_rates_and_ignores_empty_denominators() {
             ..Default::default()
         },
         SessionFeedback {
+            has_compact: true,
             requery_rate: Some(0.5),
             ..Default::default()
         },
@@ -520,4 +523,173 @@ fn full_cost_combines_uncompressed_and_compact_runs() {
     assert_eq!(report.full_read_sessions_valid, 0);
     assert_eq!(report.full_read_sessions_excluded, 1);
     assert_eq!(report.full_duplicate_read_rate, None);
+}
+
+/// F5：回查能力按 compact 后 step 归属；不可用/混合不污染主比例。
+#[test]
+fn trace_capability_is_scoped_to_compact_tail_steps() {
+    // 压缩前有能力、压缩后无能力：不是 0/40，是不可测 unavailable。
+    let mut messages = vec![user("压缩前请求")];
+    messages.extend((0..20).map(|_| assistant_tool("Read")));
+    messages.extend((0..40).map(|_| assistant_tool("Read")));
+    let mut steps = vec![
+        step("run_a", "stp_e1", "Completed", 10, 1),
+        step("run_a", "stp_e2", "Completed", 10, 1),
+        step("run_a", "stp_t1", "Completed", 20, 1),
+        step("run_a", "stp_t2", "Completed", 20, 1),
+    ];
+    steps[0].trace_tools_available = Some(true);
+    steps[1].trace_tools_available = Some(true);
+    steps[2].trace_tools_available = Some(false);
+    steps[3].trace_tools_available = Some(false);
+    let session = SessionSnapshot {
+        session_id: "s_f5".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_t1".to_string())),
+        compacted_message_count: 20,
+        messages,
+        steps,
+        ..Default::default()
+    };
+    let feedback = evaluate(&session).expect("feedback");
+    assert_eq!(feedback.summary_trace_rate, None);
+    assert_eq!(
+        feedback.summary_trace_unmeasurable_reason.as_deref(),
+        Some("trace tools unavailable")
+    );
+
+    // 反向：压缩前不可用、压缩后可用且零回查 → 有效 0%。
+    let mut reverse_messages = vec![user("压缩前请求")];
+    reverse_messages.extend((0..100).map(|_| assistant_tool("Read")));
+    let mut reverse_steps = vec![
+        step("run_a", "stp_e", "Completed", 1, 1),
+        step("run_a", "stp_t", "Completed", 100, 1),
+    ];
+    reverse_steps[1].trace_tools_available = Some(true);
+    let reverse = SessionSnapshot {
+        session_id: "s_reverse".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_t".to_string())),
+        compacted_message_count: 1,
+        messages: reverse_messages,
+        steps: reverse_steps,
+        ..Default::default()
+    };
+    let reverse_feedback = evaluate(&reverse).expect("reverse feedback");
+    assert_eq!(reverse_feedback.summary_trace_rate, Some(0.0));
+
+    // 混合：A tail 可用 5/100，B tail 不可用 0/100 → 汇总 5/100，有效 1、排除 1。
+    let make_session = |id: &str, capability: bool, trace_calls: usize| {
+        let mut messages = vec![user("压缩前请求")];
+        for index in 0..100 {
+            messages.push(assistant_tool(if index < trace_calls {
+                "workflow_locate_trace"
+            } else {
+                "Read"
+            }));
+        }
+        let mut steps = vec![
+            step("run_a", "stp_e", "Completed", 1, 1),
+            step("run_a", "stp_t", "Completed", 100, 1),
+        ];
+        steps[1].trace_tools_available = Some(capability);
+        SessionSnapshot {
+            session_id: id.to_string(),
+            compact_start: Some(("run_a".to_string(), "stp_t".to_string())),
+            compacted_message_count: 1,
+            messages,
+            steps,
+            ..Default::default()
+        }
+    };
+    let a = evaluate(&make_session("s_a", true, 5)).expect("a");
+    let b = evaluate(&make_session("s_b", false, 0)).expect("b");
+    assert_eq!(a.summary_trace_rate, Some(5.0 / 100.0));
+    assert_eq!(b.summary_trace_rate, None);
+    let report = summarize(&[a, b], 2);
+    assert_eq!(report.summary_trace_calls_total, 5);
+    assert_eq!(report.summary_trace_tool_uses_total, 100);
+    assert_eq!(report.summary_trace_rate, Some(5.0 / 100.0));
+    assert_eq!(report.summary_trace_valid_sessions, 1);
+    assert_eq!(report.summary_trace_excluded_sessions, 1);
+}
+
+/// F5：locate/fetch 子集都按同一 trace 工具族计；无调用为 0%。
+#[test]
+fn trace_tool_subsets_count_locate_and_fetch_consistently() {
+    for (names, expected) in [
+        (vec!["workflow_locate_trace"], 1.0 / 4.0),
+        (vec!["workflow_fetch_trace"], 1.0 / 4.0),
+        (
+            vec!["workflow_locate_trace", "workflow_fetch_trace"],
+            2.0 / 4.0,
+        ),
+        (vec!["Read"], 0.0),
+    ] {
+        let mut messages = vec![user("压缩前请求")];
+        for index in 0..4 {
+            messages.push(assistant_tool(names.get(index).copied().unwrap_or("Read")));
+        }
+        let mut steps = vec![
+            step("run_a", "stp_e", "Completed", 1, 1),
+            step("run_a", "stp_t", "Completed", 5, 1),
+        ];
+        steps[1].trace_tools_available = Some(true);
+        let session = SessionSnapshot {
+            session_id: "s_subset".to_string(),
+            compact_start: Some(("run_a".to_string(), "stp_t".to_string())),
+            compacted_message_count: 1,
+            messages,
+            steps,
+            ..Default::default()
+        };
+        let feedback = evaluate(&session).expect("feedback");
+        assert_eq!(feedback.summary_trace_rate, Some(expected), "{names:?}");
+    }
+}
+
+/// F7：无 Compact 会话不进入压缩后错误率/中断/Token；A+B 保持 A 的指标。
+#[test]
+fn compact_tail_aggregates_exclude_uncompressed_sessions() {
+    let a = SessionFeedback {
+        has_compact: true,
+        tool_calls_tail: 10,
+        tool_errors_tail: 1,
+        interrupted_steps_tail: 1,
+        api_input_tokens_tail: 100,
+        ..Default::default()
+    };
+    let b = SessionFeedback {
+        has_compact: false,
+        tool_calls_tail: 20,
+        tool_errors_tail: 5,
+        interrupted_steps_tail: 2,
+        api_input_tokens_tail: 200,
+        run_attribution_available: true,
+        full_reads_total: 3,
+        full_first_reads: 2,
+        full_extra_reads: 1,
+        ..Default::default()
+    };
+    let report = summarize(&[a.clone(), b.clone()], 2);
+    assert_eq!(report.sessions_with_compaction, 1);
+    assert_eq!(report.error_rate_tail, Some(0.1));
+    assert_eq!(report.interrupted_steps_total, 1);
+    assert_eq!(report.api_input_tokens_tail_total, 100);
+    assert_eq!(report.full_reads_total, 3, "全程成本包含无 Compact B");
+    let b_only = summarize(&[b], 1);
+    assert_eq!(b_only.error_rate_tail, None);
+    assert_eq!(b_only.interrupted_steps_total, 0);
+    assert_eq!(b_only.api_input_tokens_tail_total, 0);
+    let json = serde_json::to_value(&b_only).expect("json");
+    assert_eq!(json["error_rate_tail"], serde_json::Value::Null);
+    assert_eq!(json["api_input_tokens_tail_total"], serde_json::json!(0));
+    // 有压缩但 tail 零调用：有 compact 标记、错误率 null。
+    let zero_tail = SessionFeedback {
+        has_compact: true,
+        tool_calls_tail: 0,
+        tool_errors_tail: 0,
+        ..Default::default()
+    };
+    let report = summarize(&[zero_tail], 1);
+    assert_eq!(report.sessions_with_compaction, 1);
+    assert_eq!(report.error_rate_tail, None);
 }
