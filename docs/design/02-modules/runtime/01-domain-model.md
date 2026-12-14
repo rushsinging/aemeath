@@ -310,7 +310,7 @@ struct RunSpec {
     workspace: WorkspaceMode,         // Inherit | Snapshot（Composition workspace scope 策略）
     policy:    PolicyMode,            // v0.1.0: AllowAll
     memory:    MemoryMode,            // Enabled | Disabled(不读不写/不 reflection)
-    hooks:     HookMode,              // Full | BoundaryOnly | Disabled
+    hooks:     HookBindingMode,       // Full | Disabled
     reasoning: ReasoningMode,         // Fixed(level) | Inherit：创建时静态冻结，执行期间不变
     task:      TaskMode,              // Shared | Isolated
     finalization: FinalizationSpec,   // deterministic summary / receipt 策略
@@ -341,7 +341,6 @@ enum ContextMode   { SharedSession, Isolated }
 enum WorkspaceMode { Inherit, Snapshot }              // Snapshot: 快照父 frame，改目录不回写
 enum PolicyMode    { AllowAll }                         // CLI --yolo 的领域映射；Future 再扩规则模式
 enum MemoryMode    { Enabled, Disabled }
-enum HookMode      { Full, BoundaryOnly, Disabled }   // BoundaryOnly: 仅 start/stop
 enum ReasoningMode {
     Fixed(ReasoningLevel),      // 配置 / RunSpec / 用户命令声明的固定 requested level
     Inherit,                    // Run 创建时冻结父 Run 的 requested level
@@ -364,8 +363,8 @@ enum ReasoningBindingMode {
 
 /// HookBindingMode 驱动 factory 装配受限 Hook capability adapter。
 enum HookBindingMode {
-    Full,               // per-tool hook dispatch
-    BoundaryOnly,       // 仅 start/stop（需 parent capability）
+    Full,               // 主运行执行用户订阅和子运行通知
+    Disabled,           // 子运行禁止提升 Hook 能力
 }
 ```
 
@@ -387,7 +386,7 @@ struct RuntimeContext {
     memory:    Arc<dyn MemoryPort>,     // Sub(Disabled): NoOpMemory
     reflection: Arc<dyn ReflectionWorkflowPort>, // Memory-owned prompt/parse/apply/history workflow；Provider 调用仍归 Runtime
     task:      Arc<dyn TaskAccess>,     // Sub: 独立实例；NEVER 暴露 TaskPersist
-    hooks:     Arc<dyn HookPort>,       // Full / BoundaryOnly capability adapter
+    hooks:     Arc<dyn HookPort>,       // Full / Disabled
     reasoning: ReasoningLevel,          // Run 创建时冻结的 requested level（配置 / 用户命令 / 父 Run 快照）
     usage:     Arc<dyn UsageSink>,      // 非阻塞；Audit MVP 只记录 metadata
     config:    ConfigSnapshot,          // Main/Sub 共享
@@ -411,7 +410,7 @@ struct RuntimeContext {
 | `workspace` | Inherit | Snapshot | Composition：Main 复用 active-session-slot production scope；Sub 对 parent scope 执行 isolated derivation，并从同一 child wiring 向 Context / Tool backing implementation 分发窄 view；RuntimeContext 无 workspace 字段 |
 | `policy` | AllowAll | AllowAll | v0.1.0 同一 PolicyPort；Future 模式另行设计 |
 | `memory` | Enabled | Disabled | Main 使用 active session slot 的同一 Arc；Sub 为 `NoOpMemory` 或显式共享父 Arc |
-| `hooks` | Full | BoundaryOnly | per-tool / 仅 start-stop |
+| `hooks` | Full | Disabled | 仅主运行执行用户订阅 |
 | `reasoning` | Fixed(level) / Inherit | Fixed(level) / Inherit | 创建时静态冻结 requested level（配置 / 用户命令 / 父 Run 快照）；model clamp 由 Provider resolver 完成 |
 | `task` | Shared | Isolated | 独立 `TaskStore` |
 | `tools` | Main Scope + 完整基线 Profile | Sub Scope + 收缩 Profile | Scope 决定装配资源，Profile 只按 capability 收缩 |
@@ -457,7 +456,7 @@ SubAgent 派生 = 父 Run 给出**子 RunSpec** → 注入 dispatch Tool 的 com
 | **tools** | 🔴 Scope/Profile 固定受限，**不可扩大** | 安全：Scope 只移除资源，Profile capability 集只收缩 |
 | **workspace** | 🔴 固定独立 | 安全：隔离，防改父目录 |
 | **policy** | 🔴 固定继承，**不可放宽** | 安全铁律 |
-| **hooks** | 🔴 固定 BoundaryOnly | 一致性/安全 |
+| **hooks** | 🔴 固定 Disabled | 仅主运行执行 |
 | **task** | 🔴 固定独立 | 防污染父任务 |
 
 ## 8. Main / Sub 差异矩阵（最终）
@@ -469,7 +468,7 @@ SubAgent 派生 = 父 Run 给出**子 RunSpec** → 注入 dispatch Tool 的 com
 | workspace | Inherit | 独立快照（改目录不回写父）|
 | task | 共享 | 独立 |
 | memory | 读写 + reflection | **不读不写**（可由 main 开启注入）|
-| hooks | Full | BoundaryOnly（start/stop）|
+| hooks | Full，含子运行通知 | Disabled |
 | policy | AllowAll | AllowAll |
 | reasoning | 配置 / 用户命令冻结的 level | Fixed(level) / Inherit（创建时冻结，执行期间不变）|
 | provider | 共享不可变 transport；独立 Invocation Scope | 共享不可变 transport；独立 Invocation Scope |

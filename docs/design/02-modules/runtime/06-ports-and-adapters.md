@@ -464,11 +464,11 @@ fn sub_hook_is_boundary_only() {
 }
 ```
 
-测试伪代码要求每个断言绑定一个 IoC 不变量：Composition 实现契约、Factory 执行能力选择、ParentMediated 隔离 identity、Sub Hook 绑定独立 BoundaryOnly adapter；不能只用最终 Loop 测试替代这些相邻契约。
+测试伪代码要求每个断言绑定一个 IoC 不变量：Composition 实现契约、Factory 执行能力选择、ParentMediated 隔离 identity、Sub 绑定 `DisabledHooks` 且不持有用户订阅；不能只用最终 Loop 测试替代这些相邻契约。
 
 Run 准备时，Runtime bootstrap/application 从 `SessionState` 捕获一致的 `SessionSnapshot`；若为派生 Run，只提供受限 `ParentRunCapabilities`。Factory 实现可借助 composition-private wiring 获得 lease、派生 workspace、打开 Context/Memory、构造 Provider/Tool/Hook adapter，但返回给 Runtime 的只有冻结能力。lease 必须由返回 capability 的生命周期守卫持有，调用方不能单独缓存或释放。
 
-`InteractionBindingMode::ParentMediated` 创建独立 child-scoped adapter；Sub Hook capability 创建包装 run-scoped Dispatcher 的 `BoundaryHookPort`。该 adapter 以 Hook-owned `HookPointMetadata.class` 为唯一过滤真相：Boundary point（含 Stop 与 SubRun 生命周期）必须转发，Tool/Notification point 无副作用返回 Proceed。两者都必须在 factory 内完成，不能先返回完整 Port 再要求调用方自律过滤，也不能复制 HookPoint allow-list。
+`InteractionBindingMode::ParentMediated` 创建独立 child-scoped adapter。工厂为子运行直接绑定无订阅的 `DisabledHooks`，子运行无权获得父运行的 Dispatcher，也不能从自己的配置创建执行器。主运行独立发送两次子运行通知。
 
 `reasoning` 装配 **MUST** 在 Run 创建时冻结为静态 `ReasoningLevel`：`Fixed` 使用配置 / RunSpec / 用户命令声明值，`Inherit` 冻结父 Run requested value，`NoOp` 不携带 reasoning 请求。level 一经冻结，执行期间不再变化；装配 **NEVER** 接收具体 Provider client，也 **NEVER** 存在运行期改写 level 的端口。每次 invocation 的 model clamp 由 Loop 在 `build_window` 前经 `LlmInvokePort` 完成。RuntimeContext **不装配 Workflow 查询端口**：每轮上下文按 Session 最新状态组织，如何取得 Active Workflow 与刷新时机待决（见 workflow/01-workflow-design.md）。
 

@@ -1,8 +1,7 @@
 //! HookDispatcher — Hook BC 出站端口。
 //!
 //! 对应设计：`docs/design/02-modules/hook/README.md` §2。
-//! 一个类型化端口——Main 使用 Full；Sub Run 使用 `BoundaryOnly`，过滤由
-//! Hook-owned `HookPointMetadata.class` 完成并保留 Stop 与生命周期 Boundary。
+//! 持有用户订阅的端口仅供主运行使用。主运行负责子运行的开始与结束通知。
 
 #[cfg(test)]
 #[path = "ports_tests.rs"]

@@ -29,7 +29,7 @@ pub struct SubRunRequest {
 /// derived-only metadata and never duplicate Run execution state.
 ///
 /// #1385: holds full [`RuntimeWorkspaceAccess`] (not just [`project::Workspace`]);
-/// all scope/read_access/persist/skill query/hook workspace root come from the
+/// all scope/read_access/persist/skill queries come from the
 /// workspace capability retained by `DerivedRun.instance`.
 pub struct DerivedRun {
     pub instance: RunInstance,
@@ -95,7 +95,8 @@ impl tools::published::execution::CancellationSignal for CombinedCancellationSig
 /// - **interaction**: disabled bridge (sub-agents are non-interactive).
 ///   Returns `InteractionCommandOutcome::NotFound` on any register/reply/cancel attempt.
 /// - **provider**: built fresh from role config via factory; does NOT reuse parent transport.
-/// - **task/hook/reflection/config**: shared from parent.
+/// - **task/reflection/config**: shared from parent.
+/// - **hooks**: disabled. The main run publishes both sub-run notifications.
 /// - **reasoning**: Inherit mode via factory (`workflow::inherited_reasoning`) — independent port.
 /// - **workspace**: isolated via `parent_workspace.derive_isolated()` — used exactly once here;
 ///   all downstream access comes from the returned `DerivedRun.instance`.
@@ -247,7 +248,7 @@ impl AgentRunner for CliAgentRunner {
             }
         };
 
-        // ── #1385: Every value below comes from `derived` or `derived.instance.context()` ──
+        // The child uses its derived capabilities. Only the main run handles lifecycle notifications.
         // No `config_reader` snapshot, no `self.tool_catalog`, no second
         // `derive_isolated()`, no separate `self.policy`/`self.tool_context_binding`.
 
@@ -305,7 +306,8 @@ impl AgentRunner for CliAgentRunner {
                 derived.instance.run().spec().name, agent_name_for_log, model_display, max_tokens
             );
 
-            let hook_port = derived.instance.context().hooks();
+            // 两次通知使用同一份主运行快照，子运行不持有用户 Hook。
+            let main_context = &parent_frame.context;
 
             // #2208：sub 的实际 system 由 context 装配（sub static prompt 按角色 +
             // 内置 tool guidance + model.guidance，见 `specs/3.5-tools.md`）；此处仅
@@ -316,17 +318,10 @@ impl AgentRunner for CliAgentRunner {
                 agent_name_for_log.clone(),
                 derived.instance.run().id().to_string(),
             );
-            // Call SubagentStart hook — workspace root from derived workspace.
-            let workspace_root = derived
-                .instance
-                .workspace()
-                .expect("DerivedRun must retain workspace")
-                .views()
-                .read()
-                .current_workspace_root();
+            let main_workspace_root = self.workspace.views().read().current_workspace_root();
             let hook_dispatch = crate::application::loop_engine::chat::hook_ui::dispatch_hook(
-                &hook_port,
-                derived.instance.context().activities(),
+                main_context.hooks_ref(),
+                main_context.activities(),
                 &sdk::RunStepId::new(format!(
                     "{}:sub-run-start",
                     derived.instance.run().id().as_ref()
@@ -336,8 +331,8 @@ impl AgentRunner for CliAgentRunner {
                     system: system.clone(),
                     model_spec: Some(model_display.clone()),
                 },
-                &workspace_root,
-                derived.instance.context().main_session_id(),
+                &main_workspace_root,
+                main_context.main_session_id(),
                 &tokio_util::sync::CancellationToken::new(),
             )
             .await;
@@ -635,15 +630,6 @@ impl AgentRunner for CliAgentRunner {
                         progress: progress.as_ref(),
                     },
                 );
-            let stop_hook = crate::application::loop_engine::run_services::RuntimeStopHook::new(
-                crate::application::hook::stop_coordination::StopHookExecutionContext::new(
-                    runtime_context.hooks(),
-                    workspace_read.clone(),
-                    session_id.clone(),
-                    language.clone(),
-                ),
-                crate::application::hook::stop_coordination::NoopStopHookObserver,
-            );
             let tool_context = crate::application::tool::coordination::ToolRoundContext {
                 runtime_context: &runtime_context,
                 agent,
@@ -670,8 +656,9 @@ impl AgentRunner for CliAgentRunner {
             let finalizer = super::loop_run::SubRunFinalizer {
                 role_name: agent_name_for_log,
                 model_name: model_name.clone(),
-                runtime_context: runtime_context.clone(),
-                workspace_root: workspace_root.clone(),
+                main_context: Arc::clone(main_context),
+                sub_run_id: run_id.clone(),
+                workspace_root: main_workspace_root,
                 session_id: session_id.clone(),
                 prompt: prompt.to_string(),
                 system: system.clone(),
@@ -689,7 +676,6 @@ impl AgentRunner for CliAgentRunner {
                 persistence,
                 compaction,
                 interaction,
-                stop_hook,
                 tools,
                 stuck,
                 finalizer,

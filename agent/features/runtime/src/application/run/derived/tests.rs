@@ -1796,3 +1796,5 @@ mod sub_context_derivation_tests;
 
 #[path = "tests/runtime_context_wiring.rs"]
 mod derived_wiring_tests;
+
+mod main_hooks;

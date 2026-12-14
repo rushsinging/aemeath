@@ -104,10 +104,11 @@ async fn main_run_uses_hooks_from_its_committed_config_snapshot() {
         dispatch_stop_hook(instance.context()).await,
         "run-scoped Stop hook should block"
     );
+    assert!(dispatch_sub_run_stop_hook(instance.context()).await);
 }
 
 #[tokio::test]
-async fn sub_run_uses_its_committed_hooks_while_parent_hooks_remain_frozen() {
+async fn sub_run_cannot_execute_configured_hooks_or_replace_parent_hooks() {
     use crate::application::run::run_factory_support::derived_run::ParentRunFixture;
 
     let mut parent_fixture = SessionRunFixture::default();
@@ -168,12 +169,13 @@ async fn sub_run_uses_its_committed_hooks_while_parent_hooks_remain_frozen() {
         )
         .expect("create sub run");
 
-    assert!(dispatch_sub_run_stop_hook(sub.context()).await);
     assert!(
-        dispatch_stop_hook(sub.context()).await,
-        "sub run must execute its frozen Stop hook through BoundaryOnly binding"
+        !dispatch_stop_hook(sub.context()).await,
+        "a sub run must never execute the user Stop command"
     );
+    assert!(!dispatch_sub_run_stop_hook(sub.context()).await);
     assert!(!dispatch_stop_hook(parent.context()).await);
+    assert!(!dispatch_sub_run_stop_hook(parent.context()).await);
 }
 
 #[test]

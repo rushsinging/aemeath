@@ -257,9 +257,11 @@ fn p6_9_4_source_directories_expose_only_source_observer_topology_and_mapping() 
         assert!(topology.contains("RuntimeCompaction::new("));
         assert!(topology.contains("RuntimeInteraction::new("));
         assert!(topology.contains("RuntimeModelInvocation::new("));
-        assert!(topology.contains("RuntimeStopHook::new("));
         assert!(topology.contains("RuntimeToolOrchestration::new("));
     }
+    assert!(chat_topology.contains("RuntimeStopHook::new("));
+    assert!(!derived_topology.contains("RuntimeStopHook::new("));
+    assert!(!derived_topology.contains("StopHookExecutionContext::new("));
 }
 
 #[test]
@@ -450,13 +452,14 @@ fn p6_9_3_shared_run_services_delegate_to_role_neutral_owners() {
         );
     }
 
+    assert!(main_topology.contains("RuntimeStopHook::new("));
+    assert!(!sub_topology.contains("RuntimeStopHook::new("));
     for topology in [main_topology, sub_topology] {
         for service in [
             "RuntimeStepPersistence::new(",
             "RuntimeCompaction::new(",
             "RuntimeInteraction::new(",
             "RuntimeModelInvocation::new(",
-            "RuntimeStopHook::new(",
             "RuntimeToolOrchestration::new(",
         ] {
             assert!(
