@@ -592,8 +592,9 @@ system prompt（冻结，缓存命中）
 工具开关、Runtime Policy、Hook、用户审批与执行期复验约束。
 
 Tool Call 不等于状态已修改：只有 Runtime 通用链路和 Workflow Application / Kernel 校验均
-通过后，修改才提交。MVP 不携带 `expected_revision`，不实现 CAS、stale revision conflict、
-自动合并或并发写协调；更新按到达顺序针对当时当前状态校验并提交。
+通过后，修改才提交。并发一致性按四层分开定义（§17.2）：调用协议不要求模型回填通用
+`expected_revision`；业务目标版本由 `resolved_revision` 显式校验；内部提交使用单调 revision、
+前代加一、旧候选 Conflict 与串行化；恢复依赖 `prev` 代与派生索引边界。
 
 字段风格与现有 Tool schema 保持一致：`snake_case`、结构体级默认值、参数说明由字段注释
 生成，不引入 Workflow 私有包装或错误描述约定。所有 Tool 除 `workflow_create` 外都要求
@@ -1110,18 +1111,10 @@ Runtime facts 以引用形式进入 Node 的 `evidence_refs`；Workflow 只校�
 
 ## 9. 一致性与并发边界
 
-Workflow 不向模型暴露通用 `expected_revision`，也不实现分布式事务、自动合并或
-mutation_id；但持久化层已有内部并发一致性协议（§17.2）：
-
-- 每个 Workflow 维护单调 `revision`，一次提交只接受 `previous + 1`；
-- 旧候选、重复 revision → `PersistenceError::Conflict`，不静默覆盖；
-- 实体与索引在同一提交临界区完成，索引失败回滚实体，进程中断按 `prev` 代回退；
-- 跨进程并发写明确不支持，以 workflow 文件锁与 revision 冲突表达；
-- 目标版本仍由业务显式校验：`workflow_update(revise)` 追加 `objective_revisions`，
-  complete 必须携带与当前版本一致的 `resolved_revision`。
-
-这不放松业务校验：每个请求仍必须基于提交时的当前状态通过状态机、冻结历史与 DAG 不变量
-校验；不满足时返回对应 typed business error。
+本节只说明设计动机：调用协议不给模型增加通用并发协调成本，但内部提交不能因此丢失并发
+回写。调用协议、业务目标版本、内部提交与恢复的唯一规则见 §17.2；模型侧不填
+`expected_revision`，业务目标变化由 `resolved_revision` 拒绝旧收口，内部旧候选由 revision
+冲突拒绝。每个请求仍必须基于提交时的当前状态通过状态机、冻结历史与 DAG 不变量校验。
 
 ## 10. MVP 范围
 
@@ -1232,7 +1225,7 @@ Goal），最后 P13、P14。
 18. Replan 不要求逐项决定 Stopped Node 的承接 / 放弃，也不等待旧执行 settled。
 19. `workflow_update`、`workflow_update_node`、`workflow_replan` 职责分离；Tool Call 只有
     校验并提交后才产生状态变化。
-20. Workflow MVP 不做 revision、CAS 或并发写协调。
+20. 并发一致性不在调用协议暴露通用 CAS，但内部提交、冲突检测与恢复遵循 §17.2 分层规范；本项不构成对内部 revision 的否定。
 21. Replanning 的稳定行为规则常驻 system prompt；当前 ActiveMode 属于易变状态，由状态变化
     驱动的 Reminder 注入（复用既有管线），状态未变不重复注入；两者都不携带 Graph 详情。
 22. Node Role 是六元封闭集合，不复用 `agents.roles` 配置身份。
@@ -1544,14 +1537,24 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 - 摘要回查率用于判断摘要是否不足，不以“越低越好”单独判定；
 - 任一项回退必须在验收报告中列出原因与后续项，不得只报平均值。
 
-### 17.6 文档引用规则
+### 17.6 规范归属表与引用规则
 
-同一规则只在本章或对应单一章节规范定义；其他章节引用编号，不再复述参数表、状态表或阈值。新增规则必须先判断归属章节，避免再次形成多份口径。
+| 主题 | 唯一规范位置 | 其他章节职责 |
+|---|---|---|
+| Runtime 状态写入与轨迹事件 | §17.1 | §1 解释职责边界，§15.4 说明草稿管道 |
+| 提交、冲突与恢复 | §17.2 | §2.4 说明落盘布局，§9 说明动机，§12 只引用 |
+| 节点完成及例外 | §17.3 | §3 保留图不变量，§5.5 保留输入输出形状 |
+| 轨迹模式、预算、错误 | §17.4 | §5.8/§5.9 保留输入输出与判据，§15.9 说明索引背景 |
+| 上下文成本和统计判定 | §17.5 | §4.4 解释机制，§15.7 只列分期引用 |
+
+同一规则只在本章或对应单一章节规范定义；其他章节引用编号，不再复述参数表、状态表或阈值。
+新增规则必须先判断归属章节，避免再次形成多份口径。
 
 ## 16. 修改历史
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | B1 规范归位：删除 §5/§12 否定内部 revision 的过时断言，§9 收敛为动机引用，新增 §17.6 规范归属表（R1、R9） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | S7 真相源收敛：新增 §17 唯一规范定义（写入口/trace 边界、持久化分层、节点完成规则表、轨迹检索、指标判定）；§1.1、§2.2、§2.4、§5.5、§5.9、§9、§15.7、§15.9 改为引用；修正并发口径为 S2 revision + prev + 跨进程锁；修正轨迹 `page` 为消息下标与 `next_page` 语义；指标补齐对照条件、统计口径与成功判定 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2222](https://github.com/rushsinging/aemeath/issues/2222) |
 | 2026-11-04 | 节点工作索引定稿：新增 §15.9（过程必留 / 索引派生 / 摘要带指针 / 缺失显式，正向与反向链，trace 落点与重建，职责归属，路线 1 跨 dataset 只读引用）；§5.9 新增 `workflow_locate_trace` / `workflow_fetch_trace`；`workflow_node_update` → `workflow_update_node`（无 alias）；工具六个 → 八个；`EvidenceRef.fact_id` → `EvidenceLocator` 四元组；§2.4 落盘根改 `~/.aemeath/state/workflows/`；§4.4 增补 summary 指针与缓存重建点；§15.6/§15.7 同步回查两跳与 P3/P5 拆分 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
 | 2026-11-02 | #2160 底层化定稿落地：§1.1 Runtime 写入口、§2.1 默认建图、§2.2 Selecting 与 D2 原子收口、§2.3 终态检索放开、§4.4 两级上下文、§6.3 D4 草稿管道、§11.1 D3 固定 Profile、新增 §15（D1–D6、跨 workflow 失真框架、分期与搁置项） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2161](https://github.com/rushsinging/aemeath/issues/2161) |
