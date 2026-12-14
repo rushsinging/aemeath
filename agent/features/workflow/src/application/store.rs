@@ -174,15 +174,16 @@ impl InMemoryWorkflowStore {
         self
     }
 
-    pub(crate) fn project_workflows(
+    pub(crate) fn project_workflow(
         &self,
         project_dir: &str,
-    ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, crate::ports::PersistenceError>
+        workflow_id: &str,
+    ) -> Result<Option<crate::domain::snapshot::WorkflowSnapshotData>, crate::ports::PersistenceError>
     {
         let Some((_, persistence)) = &self.persistence else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        persistence.load_project_workflows(project_dir)
+        persistence.load_project_workflow(project_dir, workflow_id)
     }
 
     pub fn recovery_pending(&self) -> bool {

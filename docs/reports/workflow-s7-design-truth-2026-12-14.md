@@ -67,3 +67,18 @@
 | RRR8 | D5 本提交 | §5.9 仅保留输入形状，§17.4 唯一规范；预算迁移表每行唯一状态；补 9 节点、21 span、21 消息、长消息续读边界用例 | `overview_lists_nine_nodes_without_legacy_cap`、`locate_span_list_is_not_capped_at_20`、page cursor 用例通过 | 原 locator 列表未实现保持登记差距 |
 
 **第四轮关闭边界**：D1–D5 代码、测试与文档已交付；真实进程中断、真实 CLI 数据覆盖、L4/L5 终端证据仍列为待验证，不将静态/L2 结果扩大为整项通过。
+
+## 第五轮 #2245 整改证据（E1–E5）
+
+| 编号 | 交付提交 | 实现 / 契约 | 已执行 L2 | 未验证 / 剩余 |
+|---|---|---|---|---|
+| F1 | `1c123a8d1` | 双图锁内重验前序 revision/归属/新图不存在；intent v2 带 transaction_id；并发不同 successor 仅一胜者、失败方无 intent | `concurrent_supersede_has_single_winner_and_no_loser_intent` | 真实双进程竞争 L4 未执行 |
+| F4 | `1c123a8d1` | 恢复只按已核验当前实体更新索引；索引永不倒退/状态不复活；旧 intent 落后多代安全清理 | `stale_intent_replay_never_downgrades_index_or_resurrects_status` | 提交完成 intent 删除失败后重启对账 L4 未执行 |
+| F2 | `bb700caca` | 独立候选聚合；持久化成功后才发布内存；无 intent 不发布候选；有 intent 标记 recovery_pending 阻塞写入直到恢复；trace 仅成功边界一次 | `supersede_precheck_conflict_does_not_publish_in_memory`、`supersede_intent_failure_blocks_writes_until_in_process_recovery` | 真实进程中断与重启 L4 未执行 |
+| F3 | `091e31efa` | 严格加载失败向装配层传播；lenient load_failed 禁止覆盖写回/项目登记；project_dir 在索引锁内合并，保留并发新增图，冲突不覆盖 | `startup_load_failure_never_overwrites_existing_index`、`project_dir_update_merges_latest_index_and_rejects_conflict` | 真实 CLI 装配隔离副本 L4 未执行 |
+| F5 | `902edb910` | Trace 能力按 compact 后 step 归属；全不可用/全未知/混合/零调用分别给 null 原因；实际 trace 调用作为 step 证据；locate/fetch 子集统一 | `trace_capability_is_scoped_to_compact_tail_steps`、`trace_tool_subsets_count_locate_and_fetch_consistently` | 真实 canonical corpus 覆盖分布未核验 |
+| F6 | `902edb910` | loader 输出 expected/loaded、missing_step_blobs、malformed_references、missing_outcomes、compact_cursor_loaded；残样排除 full 分母；零消息合法 step 不误判 | `missing_step_blob_excludes_sample_until_restored`、`loader_completeness_covers_malformed_missing_outcome_and_zero_messages` | 真实数据缺口分布未执行 |
+| F7 | `902edb910` | 无 Compact 会话不进入压缩后错误率/中断/Token 汇总；has_compact/null/0 可区分；全程成本仍包含 B | `compact_tail_aggregates_exclude_uncompressed_sessions`、`uncompressed_session_keeps_full_cost_metrics_only` | 真实 CLI 展示 L4/L5 未执行 |
+| F8 | E5 本提交 | 项目+ID 定向读取目标实体，不加载同项目其他实体；目标损坏 Unavailable、无关索引损坏隔离、未知/异项目一致、跨 Session 写拒绝 | `project_workflow_lookup_is_targeted_and_preserves_error_semantics` | 双 Session 真实 TUI L4/L5 未执行 |
+
+**第五轮关闭边界**：E1–E5 已完成代码、L2 测试与文档；真实双进程竞争、真实进程中断冷启动、真实 CLI JSON/展示、L4/L5 终端证据仍为待验证项，未将其计为通过。多次 Compact 历史语义与 locate 直接返回 locator 列表仍是已登记差距。

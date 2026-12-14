@@ -367,21 +367,14 @@ impl WorkflowToolBackend for InMemoryWorkflowBackend {
         let Some(project_dir) = self.project_dir.as_deref() else {
             return crate::ports::TraceOverviewAccess::NotFound;
         };
-        match self.store.project_workflows(project_dir) {
-            Ok(snapshots) => {
-                let Some(snapshot) = snapshots
-                    .into_iter()
-                    .find(|snapshot| snapshot.workflow_id == workflow_id)
-                else {
-                    return crate::ports::TraceOverviewAccess::NotFound;
-                };
-                match WorkflowAggregate::from_snapshot(snapshot) {
-                    Ok(aggregate) => crate::ports::TraceOverviewAccess::Visible {
-                        expects_trace: aggregate.has_execution_history(),
-                    },
-                    Err(_) => crate::ports::TraceOverviewAccess::Unavailable,
-                }
-            }
+        match self.store.project_workflow(project_dir, workflow_id) {
+            Ok(Some(snapshot)) => match WorkflowAggregate::from_snapshot(snapshot) {
+                Ok(aggregate) => crate::ports::TraceOverviewAccess::Visible {
+                    expects_trace: aggregate.has_execution_history(),
+                },
+                Err(_) => crate::ports::TraceOverviewAccess::Unavailable,
+            },
+            Ok(None) => crate::ports::TraceOverviewAccess::NotFound,
             Err(_) => crate::ports::TraceOverviewAccess::Unavailable,
         }
     }

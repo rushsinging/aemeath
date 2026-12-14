@@ -1565,7 +1565,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|
 | 关键词（优先级最高） | 非空 `keyword`（`workflow_id`/`node_id` 可为空，当前不按它们过滤） | 跨 Workflow 的命中元数据与分数，默认上限 10、范围 1–50 |
 | 精确节点 | `workflow_id` + `node_id`（`attempt` 可选） | 该 attempt 的 spans / sub run / artifacts / 结论终稿 |
-| 仅 overview | 仅 `workflow_id` | 先确认**项目级**只读可见性与执行历史（同项目其他 Session 的 W 对 trace 查询可见，写操作仍仅当前 Session）：创建 Workflow 会写根节点 `SegmentOpened`，因此正常创建后首次 overview 返回 1 条 Opened 属预期；可见且确实没有任何事件 → 成功空列表；未知/跨项目 → 统一资源不可用（不泄露存在性）；可见且已有执行历史但索引缺失 → `TraceUnavailable`。关键词、精确节点与 overview 使用同一项目范围矩阵。正常条目为 `node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`，按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset` |
+| 仅 overview | 仅 `workflow_id` | 先确认**项目级**只读可见性与执行历史（同项目其他 Session 的 W 对 trace 查询可见，写操作仍仅当前 Session）：创建 Workflow 会写根节点 `SegmentOpened`，因此正常创建后首次 overview 返回 1 条 Opened 属预期；可见且确实没有任何事件 → 成功空列表；未知/跨项目 → 统一资源不可用（不泄露存在性）；可见且已有执行历史但索引缺失 → `TraceUnavailable`。关键词、精确节点与 overview 使用同一项目范围矩阵。跨 Session 只读概览按 `project_dir + workflow_id` 定向读取目标实体：不加载同项目其他实体；目标实体损坏/缺失返回 `Unavailable`（保留本地诊断），无关索引或实体损坏不阻断健康目标；未知 ID 与其他项目统一 NotFound/不可用外部反馈，不泄露存在性；写操作仍只认当前 Session。正常条目为 `node_id/attempt/state/spans/sub_run_ids/artifact_paths/conclusion`，按 `node_id`、`attempt` 升序；`offset` 缺省 0，`limit` 缺省 20/上限 100，超出返回 `truncated` 与 `next_offset` |
 | 输入不足 | 三者均为空 | 显式错误，不扫描全库 |
 
 - `workflow_locate_trace` **NEVER** 返回过程正文；只返回定位元数据与结论终稿。
@@ -1634,6 +1634,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | E5 定向查询与证据收口：project+workflow_id 定向读取、目标损坏 Unavailable/无关损坏隔离、跨 Session 写仍拒绝；补第五轮 F1–F8 分层证据（F8） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E4 样本归属与完整性：Trace 能力按 tail step 归属；loader 记录缺失 step/blob/outcome/Compact 游标完整性并排除残样；无 Compact 会话不进入压缩后错误率/中断/Token 汇总（F5、F6、F7） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E3 初始化与索引安全：严格加载失败向装配层传播；load_failed 禁止覆盖写回；project_dir 在索引锁内合并更新并保留并发新增图，冲突不覆盖（F3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E2 候选状态与发布边界：独立候选聚合、持久化成功后统一发布内存、无 intent 不发布候选、有 intent 阻塞写入直到恢复、trace 在成功边界发布一次（F2） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |

@@ -1426,7 +1426,10 @@ impl WorkflowAggregate {
                     || !record.main_spans.is_empty()
                     || !record.evidence_refs.is_empty()
             })
-        }) || !self.node_evidence.is_empty()
+        }) || self
+            .node_evidence
+            .values()
+            .any(|evidence| !evidence.is_empty())
             || self.node_context.values().any(|state| {
                 state.completion_seq > 0
                     || !state.main_spans.is_empty()

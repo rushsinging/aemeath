@@ -151,12 +151,13 @@ pub trait WorkflowPersistence: Send + Sync {
         Ok(false)
     }
 
-    /// RRR4：按项目列出所有 Session 的可见 Workflow 快照（只读轨迹可见性）。
-    fn load_project_workflows(
+    /// RRR F8：按项目 + workflow_id 定向读取；未命中返回 None，目标实体错误向上传播。
+    fn load_project_workflow(
         &self,
         _project_dir: &str,
-    ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError> {
-        Ok(Vec::new())
+        _workflow_id: &str,
+    ) -> Result<Option<crate::domain::snapshot::WorkflowSnapshotData>, PersistenceError> {
+        Ok(None)
     }
 
     /// RR1：启动/读取前完成未决跨图提交或保持可重试状态。

@@ -835,10 +835,11 @@ async fn supersede_intent_failure_blocks_writes_until_in_process_recovery() {
     // 同一进程内：不发布候选、不产生新图 trace、进入待恢复写阻塞。
     assert!(store.recovery_pending());
     assert!(store.get("wf_2").is_err());
-    let old_arc = store.get("wf_1").expect("old");
-    let old = old_arc.lock().unwrap();
-    assert_eq!(old.status(), crate::domain::WorkflowStatus::Active);
-    drop(old);
+    {
+        let old_arc = store.get("wf_1").expect("old");
+        let old = old_arc.lock().unwrap();
+        assert_eq!(old.status(), crate::domain::WorkflowStatus::Active);
+    }
     assert!(trace.overview("wf_2").expect("trace").is_empty());
     let blocked = backend
         .update(crate::domain::tool_data::UpdateWorkflowCommand {
@@ -860,11 +861,13 @@ async fn supersede_intent_failure_blocks_writes_until_in_process_recovery() {
     store.recover_supersessions().expect("in-process recovery");
     assert!(!store.recovery_pending());
     assert!(store.get("wf_2").is_ok());
-    let old_arc = store.get("wf_1").unwrap();
-    assert_eq!(
-        old_arc.lock().unwrap().status(),
-        crate::domain::WorkflowStatus::Cancelled
-    );
+    {
+        let old_arc = store.get("wf_1").unwrap();
+        assert_eq!(
+            old_arc.lock().unwrap().status(),
+            crate::domain::WorkflowStatus::Cancelled
+        );
+    }
     let next_backend = crate::application::InMemoryWorkflowBackend::new(
         store.clone(),
         Box::new(|| "wf_unused".to_owned()),
@@ -970,4 +973,93 @@ fn project_dir_update_merges_latest_index_and_rejects_conflict() {
     let context = persistence.load_context("session_f3b").expect("context");
     assert_eq!(context.project_dir(), Some("proj_merge"));
     assert_eq!(context.workflow_ids().len(), 2);
+}
+
+/// RRR F8：同项目定向读取目标实体，无关损坏隔离，目标损坏报 Unavailable，写入仍被拒绝。
+#[tokio::test]
+async fn project_workflow_lookup_is_targeted_and_preserves_error_semantics() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = Arc::new(FileWorkflowPersistence::new(dir.path()));
+    persistence
+        .save("session_a", &snapshot("wf_1"))
+        .expect("save wf1");
+    persistence
+        .save("session_a", &snapshot("wf_2"))
+        .expect("save wf2");
+    persistence
+        .set_project_dir("session_a", "proj_p")
+        .expect("project p");
+    // 无关索引损坏不影响健康目标。
+    fs::write(dir.path().join("index/session_corrupt.json"), b"{ broken").expect("corrupt index");
+    persistence.reset_entity_reads();
+    let found = persistence
+        .project_workflow("proj_p", "wf_1")
+        .expect("targeted lookup");
+    assert!(found.is_some());
+    assert_eq!(persistence.entity_read_count(), 1, "只读取目标实体");
+
+    // 目标实体损坏：定向接口传播 Corrupt，backend 返回 Unavailable（不是 NotFound）。
+    fs::write(dir.path().join("entities/wf_2.json"), b"{ broken").expect("corrupt target");
+    assert!(matches!(
+        persistence.project_workflow("proj_p", "wf_2"),
+        Err(PersistenceError::Corrupt(_))
+    ));
+
+    let store_b = Arc::new(
+        InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_b")
+            .with_project_dir("proj_p"),
+    );
+    let backend_b = crate::application::InMemoryWorkflowBackend::new(
+        store_b,
+        Box::new(|| "wf_b".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_project_dir("proj_p");
+    let access_wf1 = backend_b.trace_overview_access("wf_1");
+    assert_eq!(
+        access_wf1,
+        crate::ports::TraceOverviewAccess::Visible {
+            expects_trace: false
+        },
+        "access={access_wf1:?}"
+    );
+    assert_eq!(
+        backend_b.trace_overview_access("wf_2"),
+        crate::ports::TraceOverviewAccess::Unavailable
+    );
+    assert_eq!(
+        backend_b.trace_overview_access("wf_unknown"),
+        crate::ports::TraceOverviewAccess::NotFound
+    );
+    let store_q = Arc::new(
+        InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_c")
+            .with_project_dir("proj_q"),
+    );
+    let backend_q = crate::application::InMemoryWorkflowBackend::new(
+        store_q,
+        Box::new(|| "wf_c".to_owned()),
+        Box::new(|| "t".to_owned()),
+    )
+    .with_project_dir("proj_q");
+    assert_eq!(
+        backend_q.trace_overview_access("wf_1"),
+        crate::ports::TraceOverviewAccess::NotFound
+    );
+    // 跨 Session 只读可见性不放开写权限。
+    let error = backend_b
+        .update(crate::domain::tool_data::UpdateWorkflowCommand {
+            workflow_id: "wf_1".to_owned(),
+            action: crate::domain::tool_data::LifecycleAction::Deactivate,
+            summary: None,
+            evidence_refs: Vec::new(),
+            objective: None,
+            resolved_revision: None,
+            superseded_by: None,
+        })
+        .await
+        .expect_err("cross-session write rejected");
+    assert!(matches!(
+        error,
+        crate::domain::WorkflowToolError::WorkflowNotVisible { .. }
+    ));
 }

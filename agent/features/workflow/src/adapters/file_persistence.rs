@@ -34,6 +34,8 @@ pub struct FileWorkflowPersistence {
     fail_load_context: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_load_all: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    entity_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl FileWorkflowPersistence {
@@ -54,6 +56,8 @@ impl FileWorkflowPersistence {
             fail_load_context: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_load_all: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            entity_reads: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -73,6 +77,17 @@ impl FileWorkflowPersistence {
             .store(skip, std::sync::atomic::Ordering::SeqCst);
         self.fail_index_write
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn reset_entity_reads(&self) {
+        self.entity_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn entity_read_count(&self) -> usize {
+        self.entity_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -174,39 +189,37 @@ impl FileWorkflowPersistence {
         let path = self.index_path(&index.session_id);
         atomic_write(&path, serde_json::to_vec(index).expect("index serde")).map_err(io(&path))
     }
-    /// RRR4：扫描所有 Session 索引，返回同项目 Workflow 快照。
-    pub fn project_workflows(
+    /// RRR F8：按 project + id 定向读取目标实体，不加载同项目其他实体，
+    /// 无关损坏索引不阻断健康目标。
+    pub fn project_workflow(
         &self,
         project_dir: &str,
-    ) -> Result<Vec<WorkflowSnapshotData>, PersistenceError> {
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowSnapshotData>, PersistenceError> {
         let dir = self.root.join("index");
         if !dir.exists() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let mut sessions = Vec::new();
         for entry in fs::read_dir(&dir).map_err(io(&dir))?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else { continue };
-            let Ok(context) = serde_json::from_slice::<SessionWorkflowContext>(&bytes) else {
+            let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
-            if context.project_dir() != Some(project_dir) {
+            let Ok(context) = serde_json::from_slice::<SessionWorkflowContext>(&bytes) else {
+                log::warn!(target: crate::LOG_TARGET, "project_index_corrupt path={}", path.display());
+                continue;
+            };
+            if context.project_dir() != Some(project_dir)
+                || !context.workflow_ids().iter().any(|id| id == workflow_id)
+            {
                 continue;
             }
-            sessions.push(context);
+            return self.load_entity(&context, workflow_id).map(Some);
         }
-        let mut snapshots = Vec::new();
-        for context in sessions {
-            for workflow_id in context.workflow_ids() {
-                if let Ok(snapshot) = self.load_entity(&context, workflow_id) {
-                    snapshots.push(snapshot);
-                }
-            }
-        }
-        Ok(snapshots)
+        Ok(None)
     }
 
     /// 按索引 revision 读取实体；entity 领先 index 说明上次在两次 rename 之间退出，
@@ -216,6 +229,9 @@ impl FileWorkflowPersistence {
         index: &SessionWorkflowContext,
         workflow_id: &str,
     ) -> Result<WorkflowSnapshotData, PersistenceError> {
+        #[cfg(test)]
+        self.entity_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let path = self.entity_path(workflow_id);
         if !path.exists() {
             return Err(corrupt(&path));
@@ -594,11 +610,12 @@ impl WorkflowPersistence for FileWorkflowPersistence {
         self.recover_supersessions_unlocked(session_id)
     }
 
-    fn load_project_workflows(
+    fn load_project_workflow(
         &self,
         project_dir: &str,
-    ) -> Result<Vec<WorkflowSnapshotData>, PersistenceError> {
-        self.project_workflows(project_dir)
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowSnapshotData>, PersistenceError> {
+        self.project_workflow(project_dir, workflow_id)
     }
 
     fn set_project_dir(&self, session_id: &str, project_dir: &str) -> Result<(), PersistenceError> {
