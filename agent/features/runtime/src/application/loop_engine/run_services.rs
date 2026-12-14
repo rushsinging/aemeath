@@ -301,10 +301,8 @@ pub(crate) struct RuntimeReflection<'a> {
     system_prompt: String,
     language: String,
     pre_compact_material: crate::application::loop_engine::chat::reflection::PreCompactMaterialSlot,
-    /// Interval 反思材料槽（#1827 游标增量）：session driver 在 Run 启动时读游标、
-    /// 切片历史增量装入；判定时取出与 Run 内消息拼接。
-    interval_material:
-        crate::application::loop_engine::chat::reflection::IntervalReflectionMaterialSlot,
+    /// 触发时读取当前已提交快照，避免将 Run 启动前的位置和压缩后的消息拼接。
+    session: &'a (dyn Fn() -> Arc<context::session::CanonicalSession> + Sync),
 }
 
 impl<'a> RuntimeReflection<'a> {
@@ -314,7 +312,7 @@ impl<'a> RuntimeReflection<'a> {
         system_prompt: String,
         language: String,
         pre_compact_material: crate::application::loop_engine::chat::reflection::PreCompactMaterialSlot,
-        interval_material: crate::application::loop_engine::chat::reflection::IntervalReflectionMaterialSlot,
+        session: &'a (dyn Fn() -> Arc<context::session::CanonicalSession> + Sync),
     ) -> Self {
         Self {
             runtime_context,
@@ -322,7 +320,7 @@ impl<'a> RuntimeReflection<'a> {
             system_prompt,
             language,
             pre_compact_material,
-            interval_material,
+            session,
         }
     }
 
@@ -356,36 +354,38 @@ impl<'a> RuntimeReflection<'a> {
 
 #[async_trait]
 impl ReflectionPhasePort for RuntimeReflection<'_> {
-    /// Interval 判定与材料组装（#1827 游标增量）：频控命中时取材料槽的历史增量
-    /// 切片，与当前 Run 内消息拼接；游标推进基准 = 装槽时历史总长 + Run 内消息数
-    /// （Run 内消息 commit 后恰好接在历史尾部）。槽空（无游标/失效回退）时退化为
-    /// 仅当前 Run 消息且 coverage_end=None（不推进游标）。
-    fn interval_reflection_messages(
-        &self,
+    /// 频控命中时使用最新已提交消息，包括本 Step 已落盘的输入。
+    /// 只给有持久化位置的消息记进度，避免压缩期间继续使用旧窗口计数。
+    async fn interval_reflection_messages(
+        &mut self,
         step_count: usize,
         messages: &[Message],
     ) -> Option<crate::application::loop_engine::engine::IntervalReflectionMaterial> {
-        let memory_config = self.runtime_context.config_ref().config().memory();
-        if !crate::application::loop_engine::chat::reflection::should_run_turn_reflection(
-            memory_config,
+        use crate::application::loop_engine::chat::reflection::{
+            session_increment, should_run_turn_reflection,
+        };
+        use crate::application::loop_engine::engine::IntervalReflectionMaterial;
+        if !should_run_turn_reflection(
+            self.runtime_context.config_ref().config().memory(),
             step_count,
         ) {
             return None;
         }
-        Some(match self.interval_material.take() {
-            Some(staged) => {
-                let coverage_end = staged.history_len_at_stage + messages.len() as u64;
-                let mut combined = staged.messages;
-                combined.extend_from_slice(messages);
-                crate::application::loop_engine::engine::IntervalReflectionMaterial {
-                    messages: combined,
-                    coverage_end: Some(coverage_end),
-                }
-            }
-            None => crate::application::loop_engine::engine::IntervalReflectionMaterial {
+        let session = (self.session)();
+        if session.id != self.runtime_context.main_session_id() {
+            return None;
+        }
+        let (increment, coverage_end) =
+            session_increment(&session, self.runtime_context.reflection_history_ref()).await;
+        if coverage_end.is_none() {
+            return Some(IntervalReflectionMaterial {
                 messages: messages.to_vec(),
                 coverage_end: None,
-            },
+            });
+        }
+        (!increment.is_empty()).then_some(IntervalReflectionMaterial {
+            messages: increment,
+            coverage_end,
         })
     }
 
@@ -410,7 +410,7 @@ impl ReflectionPhasePort for RuntimeReflection<'_> {
         messages: Vec<Message>,
         run_id: &sdk::RunId,
         run_step_id: Option<&sdk::RunStepId>,
-        coverage_end: Option<u64>,
+        coverage_end: Option<crate::application::loop_engine::chat::reflection::ReflectionCoverage>,
         cancel: CancellationToken,
     ) -> Result<ReflectionRunOutcome, LoopEngineError> {
         // #2002 M2：完成侧副作用（Succeeded usage 记账、memory update notice、
@@ -432,7 +432,7 @@ impl ReflectionPhasePort for RuntimeReflection<'_> {
                     self.runtime_context.provider_ref().model.clone(),
                 )),
                 pre_compact_slot,
-                coverage_end,
+                coverage_end.clone(),
                 trigger,
             );
         let outcome = crate::application::loop_engine::chat::reflection::run(

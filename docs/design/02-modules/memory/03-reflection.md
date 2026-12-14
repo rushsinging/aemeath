@@ -121,13 +121,13 @@ Runtime 对三种来源统一做 enable 判定（等价 `reflection_enabled`：m
 
 ### 反思游标（消息起止点，#1827）
 
-反思消息快照的起止点由**游标**（`ReflectionRecord.coverage_end`，session active 历史的消息计数）驱动：
+三种触发共用 `ReflectionRecord.coverage_position`，由会话 ID、原始 Run ID、Step ID 和 Step 内从零开始的消息序号组成。按当前快照中的顺序选取最远的成功位置，异步完成顺序不影响去重。`coverage_end` 保留为诊断计数。
 
-- **Interval**：Main Run 启动时读游标切片 session 历史增量（`IntervalReflectionMaterialSlot` 装槽），触发时与当前 Run 内消息拼接——覆盖上次反思以来的**所有中间 turn**（修复「只看当前 Run」的覆盖缺口）。Succeeded 后游标推进到「装槽时历史总长 + Run 内消息数」。
-- **Manual**：`/reflect-now` 受理时读游标切片增量（修复全量历史无界的 token 浪费）；**增量为空（上次反思后无新对话）时跳过执行并提示**，NEVER 为空跑支付 token。Succeeded 后游标推进到快照时历史总长。
-- **PreCompact**：保持「被丢弃段」抢救语义，**不读也不推进游标**（被丢弃段不是 session 历史切片）。
-- **游标失效回退**：游标缺失（首次/旧记录）或失效（`cursor > 当前历史长度`，如 compact 截断后位置重排）→ Interval 退化为仅当前 Run 消息（不推进游标）、Manual 回退全量历史。
-- **失败/取消不推进**：只有 `Succeeded` 终态把 `coverage_end` 写入记录；Failed/Cancelled/TimedOut 落盘时游标字段为空。
+- **Interval** 在轮末命中频控后，从当前已提交的会话快照提取增量。只有快照没有持久化消息时才使用本轮消息，此时不推进游标。
+- **Manual** 在受理 `/reflect-now` 时提取当前会话增量。增量为空时仍可审查现有有效记忆，已覆盖的对话不会重复进入。
+- **PreCompact** 仅在压缩提交后处理冻结快照中实际移出的消息。用完整冻结窗口判断已覆盖前缀，避免重复处理保留段之前的消息。压缩期间追加的消息不在本次窗口内。成功位置最多到达移出段末尾。
+- **兼容与恢复** 对于仅有旧计数、来自其他会话或位置已移出当前窗口的记录，跳过去重判定。没有匹配位置时读取当前可见范围。
+- **失败与取消** 只有 `Succeeded` 终态可推进覆盖位置。失败、取消、超时均保留原进度。
 - **消息摘要预算**：`recent_messages_summary` 按字符预算（24,000）截断取最近部分——PreCompact 被丢弃段与 Manual 回退全量的防爆闸，NEVER 无界进入 prompt。
 
 ### Run 状态：`Reflecting`（非终态）

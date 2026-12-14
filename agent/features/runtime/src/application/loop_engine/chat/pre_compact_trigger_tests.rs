@@ -143,7 +143,7 @@ fn build_compact_test_port(
         &harness.runtime_context,
         ChatCompactionObserver {
             pre_compact_material: harness.material_slot.clone(),
-            reflection_history: cursor_history(None),
+            reflection_history: crate::application::reflection::fakes::noop_reflection_history(),
         },
     )
 }
@@ -156,8 +156,7 @@ fn build_reflection_port(harness: &CompactHarness) -> RuntimeReflection<'_> {
         "system prompt text".to_string(),
         "en".to_string(),
         harness.material_slot.clone(),
-        crate::application::loop_engine::chat::reflection::IntervalReflectionMaterialSlot::default(
-        ),
+        &empty_session,
     )
 }
 
@@ -334,6 +333,15 @@ fn committed_outcome() -> CompactOutcome {
     committed_outcome_with(Vec::new())
 }
 
+fn test_position(index: usize) -> share::message::MessagePosition {
+    share::message::MessagePosition {
+        session_id: "session-a".into(),
+        run_id: "run-a".into(),
+        step_id: "step-a".into(),
+        index,
+    }
+}
+
 fn committed_outcome_with(discarded_messages: Vec<Message>) -> CompactOutcome {
     CompactOutcome::Committed(CompactResult {
         summary: "summary".to_string(),
@@ -341,6 +349,7 @@ fn committed_outcome_with(discarded_messages: Vec<Message>) -> CompactOutcome {
         source_revision: SessionRevision::new(7),
         quality: CompactSummaryQuality::LocalOnly,
         metrics: Box::default(),
+        source_positions: (0..discarded_messages.len()).map(test_position).collect(),
         discarded_messages,
     })
 }
@@ -360,7 +369,7 @@ async fn pre_compact_observer_stages_material_only_on_committed() {
     let slot = PreCompactMaterialSlot::default();
     let mut observer = ChatCompactionObserver {
         pre_compact_material: slot.clone(),
-        reflection_history: cursor_history(None),
+        reflection_history: crate::application::reflection::fakes::noop_reflection_history(),
     };
 
     observer
@@ -423,7 +432,9 @@ async fn pre_compact_execution_reports_a_precompact_completion() {
         texts(&snapshot),
         "取出的必须是暂存的被丢弃消息"
     );
-    assert_eq!(material.coverage_end, Some(3), "游标基准 = 丢弃段末位置");
+    let end = material.coverage_end.as_ref().unwrap();
+    assert_eq!(end.count, 3);
+    assert_eq!(end.position, test_position(2));
     assert!(
         harness.material_slot.staged().is_none(),
         "取出后槽位必须清空"
@@ -893,7 +904,16 @@ async fn disabled_reflection_records_no_usage() {
 
 // ── Interval 游标增量材料（#1827）：生产端口的拼接与回退 ──────────
 
-use crate::application::loop_engine::chat::reflection::IntervalReflectionMaterialSlot;
+fn empty_session() -> Arc<context::CanonicalSession> {
+    Arc::new(context::CanonicalSession::empty("session"))
+}
+
+impl PreCompactMaterialSlot {
+    fn stage(&self, messages: Vec<Message>, covered: Option<usize>) {
+        let positions = (0..messages.len()).map(test_position).collect();
+        self.stage_window(messages, positions, covered.unwrap_or_default());
+    }
+}
 
 /// interval=1 的开启配置（频控每 Run 命中，测试只需 1 个 step_count）。
 fn interval_one_config() -> ConfigSnapshot {
@@ -904,121 +924,173 @@ fn interval_one_config() -> ConfigSnapshot {
     ConfigSnapshot::new(config)
 }
 
-/// 装了历史增量的槽：材料 = 增量 + Run 内消息（顺序拼接），
-/// coverage_end = 装槽时历史总长 + Run 内消息数（游标推进基准）。
-#[test]
-fn interval_reflection_messages_merges_staged_increment_with_run_messages() {
+#[tokio::test]
+async fn interval_reflection_reads_committed_snapshot_without_duplicating_the_run() {
     let harness = CompactHarness::with_config(Ok(committed_outcome()), interval_one_config());
-    let interval_slot = IntervalReflectionMaterialSlot::default();
-    interval_slot.stage(
-        vec![
-            share::message::Message::user("history delta 1"),
-            share::message::Message::user("history delta 2"),
-        ],
-        30, // 装槽时 session 历史总长
+    let mut session = context::CanonicalSession::empty("session");
+    super::reflection_trigger_tests::append_messages(
+        &mut session,
+        "first",
+        &["history delta 1", "history delta 2"],
     );
-    let reflection = crate::application::loop_engine::run_services::RuntimeReflection::new(
+    super::reflection_trigger_tests::append_messages(&mut session, "second", &["in-run message"]);
+    let snapshot = Arc::new(session);
+    let read = || snapshot.clone();
+    let mut reflection = RuntimeReflection::new(
         &harness.runtime_context,
         harness.adapter.clone(),
         "system".to_string(),
         "en".to_string(),
         harness.material_slot.clone(),
-        interval_slot,
+        &read,
     );
-
-    let run_messages = [share::message::Message::user("in-run message")];
+    let run_messages = [Message::user("in-run message")];
     let material = reflection
         .interval_reflection_messages(1, &run_messages)
-        .expect("频控命中必须返回材料（step_count=1 × interval=1 的默认配置）");
-
-    assert_eq!(material.messages.len(), 3, "增量 2 条 + Run 内 1 条");
-    assert_eq!(material.messages[0].text_content(), "history delta 1");
-    assert_eq!(material.messages[2].text_content(), "in-run message");
+        .await
+        .unwrap();
     assert_eq!(
-        material.coverage_end,
-        Some(31),
-        "游标推进基准 = 装槽历史总长 30 + Run 内消息数 1"
+        texts(&material.messages),
+        ["history delta 1", "history delta 2", "in-run message"]
     );
+    let end = material.coverage_end.unwrap();
+    assert_eq!(end.count, 3);
+    assert_eq!(end.position, snapshot.message_positions().pop().unwrap());
 }
 
-/// 空槽（无游标回退）：材料 = 仅 Run 内消息，coverage_end=None（不推进游标）。
-#[test]
-fn interval_reflection_messages_empty_slot_falls_back_to_run_messages_only() {
-    let harness = CompactHarness::with_config(Ok(committed_outcome()), interval_one_config());
-    let reflection = crate::application::loop_engine::run_services::RuntimeReflection::new(
-        &harness.runtime_context,
-        harness.adapter.clone(),
-        "system".to_string(),
-        "en".to_string(),
-        harness.material_slot.clone(),
-        IntervalReflectionMaterialSlot::default(),
-    );
+#[tokio::test]
+async fn manual_interval_and_pre_compact_share_only_successful_original_positions() {
+    use super::main_run_port::ChatManualReflection;
+    use super::reflection::session_increment;
+    use super::reflection_trigger_tests::append_messages;
+    use crate::application::loop_engine::ManualReflectionPort;
+    use memory::api::reflection::{ReflectionStatus, ReflectionTrigger};
 
-    let run_messages = [share::message::Message::user("only run message")];
+    let history: Arc<dyn memory::api::ReflectionHistoryStore> =
+        Arc::new(crate::application::reflection::fakes::RecordingHistory::default());
+    let harness = CompactHarness::with_options(
+        Ok(committed_outcome()),
+        interval_one_config(),
+        history.clone(),
+        None,
+    );
+    let mut session = context::CanonicalSession::empty("session");
+    let run_id = RunId::new("reflection-trigger-test");
+    let mut observer = ChatCompactionObserver {
+        pre_compact_material: harness.material_slot.clone(),
+        reflection_history: history.clone(),
+    };
+    for trigger in [
+        ReflectionTrigger::Manual,
+        ReflectionTrigger::Interval,
+        ReflectionTrigger::PreCompact,
+    ] {
+        append_messages(&mut session, &format!("{trigger:?}"), &["same"]);
+        let positions = session.message_positions();
+        let read = || Arc::new(session.clone());
+        let mut port = RuntimeReflection::new(
+            &harness.runtime_context,
+            harness.adapter.clone(),
+            "system".into(),
+            "en".into(),
+            harness.material_slot.clone(),
+            &read,
+        );
+        let cancel = CancellationToken::new();
+        if trigger == ReflectionTrigger::Manual {
+            let (messages, coverage_end) = session_increment(&session, &history).await;
+            assert_eq!(messages.len(), 1);
+            let mut manual = ChatManualReflection {
+                runtime_context: harness.runtime_context.clone(),
+                reflection_tasks: harness.adapter.clone(),
+                system_prompt: "system".into(),
+                language: "en".into(),
+                messages,
+                coverage_end,
+            };
+            manual
+                .run_manual_reflection(&run_id, &cancel)
+                .await
+                .unwrap();
+        } else {
+            let (task, messages, coverage_end) = if trigger == ReflectionTrigger::Interval {
+                let material = port.interval_reflection_messages(1, &[]).await.unwrap();
+                (
+                    ReflectionTaskTrigger::Interval { run_ordinal: 1 },
+                    material.messages,
+                    material.coverage_end,
+                )
+            } else {
+                let mut outcome = committed_outcome_with(session.structured_messages());
+                let CompactOutcome::Committed(result) = &mut outcome else {
+                    unreachable!()
+                };
+                result.source_positions = positions.clone();
+                observer.on_compacted(&outcome).await.unwrap();
+                let material = port.take_pre_compact_messages().unwrap();
+                (
+                    ReflectionTaskTrigger::PreCompact,
+                    material.messages,
+                    material.coverage_end,
+                )
+            };
+            assert_eq!(messages.len(), 1);
+            assert!(matches!(
+                port.run_reflection(task, messages, &run_id, None, coverage_end, cancel)
+                    .await
+                    .unwrap(),
+                ReflectionRunOutcome::Detached
+            ));
+        }
+        // 派发回执不能证明异步任务成功，必须等持久化的成功记录。
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(record) = history.list(1).await.unwrap().first() {
+                    if record.trigger == trigger && record.status == ReflectionStatus::Succeeded {
+                        assert_eq!(record.coverage_position.as_ref(), positions.last());
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("missing successful reflection");
+        assert!(session_increment(&session, &history).await.0.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn interval_without_committed_history_cannot_advance_cursor() {
+    let harness = CompactHarness::with_config(Ok(committed_outcome()), interval_one_config());
+    let mut reflection = build_reflection_port(&harness);
+    let run_messages = [Message::user("only run message")];
     let material = reflection
         .interval_reflection_messages(1, &run_messages)
-        .expect("频控命中必须返回材料");
-
-    assert_eq!(material.messages.len(), 1);
-    assert_eq!(material.messages[0].text_content(), "only run message");
-    assert_eq!(
-        material.coverage_end, None,
-        "回退路径不推进游标（保持现状语义）"
-    );
+        .await
+        .unwrap();
+    assert_eq!(material.messages, run_messages);
+    assert!(material.coverage_end.is_none());
 }
 
 // ── PreCompact 材料游标去重（统一覆盖去重）────────────────────────
 
-/// 可配置游标的 fake history：`list` 返回唯一一条 `Succeeded` 且带
-/// `coverage_end` 的记录，供 `latest_coverage_cursor` 读取。
-struct CursorReflectionHistory {
-    coverage_end: Option<u64>,
-}
-
-#[async_trait]
-impl memory::api::ReflectionHistoryQuery for CursorReflectionHistory {
-    async fn list(
-        &self,
-        _limit: usize,
-    ) -> Result<Vec<memory::api::reflection::ReflectionSafeSummary>, memory::api::MemoryError> {
-        Ok(vec![memory::api::reflection::ReflectionSafeSummary {
-            id: share::ids::new_typed_id("inv"),
-            timestamp: 0,
-            trigger: memory::api::reflection::ReflectionTrigger::Interval,
-            status: memory::api::reflection::ReflectionStatus::Succeeded,
-            deviations: 0,
-            suggestions: 0,
-            outdated: 0,
-            apply_status: memory::api::reflection::ReflectionApplyStatus::Applied,
-            error_category: None,
-            token_usage: None,
-            duration_ms: 1,
-            coverage_end: self.coverage_end,
-            deviation_texts: None,
-            suggested_memories: None,
-        }])
-    }
-}
-
-#[async_trait]
-impl memory::api::ReflectionHistoryStore for CursorReflectionHistory {
-    async fn append(
-        &self,
-        _record: &memory::api::reflection::ReflectionRecord,
-    ) -> Result<(), memory::api::MemoryError> {
-        Ok(())
-    }
-
-    async fn upsert(
-        &self,
-        _record: &memory::api::reflection::ReflectionRecord,
-    ) -> Result<(), memory::api::MemoryError> {
-        Ok(())
-    }
-}
-
-fn cursor_history(coverage_end: Option<u64>) -> Arc<dyn memory::api::ReflectionHistoryStore> {
-    Arc::new(CursorReflectionHistory { coverage_end })
+async fn cursor_history(
+    position: Option<share::message::MessagePosition>,
+) -> Arc<dyn memory::api::ReflectionHistoryStore> {
+    use memory::api::reflection::{ReflectionRecord, ReflectionStatus, ReflectionTrigger};
+    let history: Arc<dyn memory::api::ReflectionHistoryStore> =
+        Arc::new(crate::application::reflection::fakes::RecordingHistory::default());
+    let mut record = ReflectionRecord::running(
+        share::ids::new_typed_id("inv"),
+        1,
+        ReflectionTrigger::Interval,
+    );
+    record.status = ReflectionStatus::Succeeded;
+    record.coverage_end = Some(5);
+    record.coverage_position = position;
+    history.upsert(&record).await.unwrap();
+    history
 }
 
 fn staged_discarded_segment() -> Vec<Message> {
@@ -1046,11 +1118,9 @@ fn pre_compact_take_returns_only_uncovered_residual() {
         vec!["dropped-3".to_string(), "dropped-4".to_string()],
         "材料只含游标之后的未覆盖残余"
     );
-    assert_eq!(
-        material.coverage_end,
-        Some(5),
-        "coverage_end = 丢弃段末位置（压缩前坐标）"
-    );
+    let end = material.coverage_end.unwrap();
+    assert_eq!(end.count, 5);
+    assert_eq!(end.position, test_position(4));
 }
 
 /// 丢弃段整段已被游标覆盖：不派发（已 reflect 的 context 不再进入 reflect）。
@@ -1082,7 +1152,7 @@ fn pre_compact_take_without_cursor_returns_full_segment() {
         .take_for_reflection(&share::config::MemoryConfig::default())
         .expect("无游标回退必须全量派发");
     assert_eq!(material.messages.len(), 5);
-    assert_eq!(material.coverage_end, Some(5));
+    assert_eq!(material.coverage_end.unwrap().position, test_position(4));
 }
 
 /// BusySkipped 回填滞留（D4a）：回填后残余保持绝对坐标语义，
@@ -1103,12 +1173,17 @@ fn pre_compact_restore_defers_residual_with_absolute_coordinates() {
     );
 
     // 游标推进到 4（绝对坐标）：残余中只剩绝对位置 4 的消息。
-    slot.advance_cursor_if_farther(4);
+    slot.advance_cursor_if_farther(&share::message::MessagePosition {
+        session_id: "other-session".into(),
+        ..test_position(4)
+    });
+    assert_eq!(slot.staged().unwrap().len(), 2);
+    slot.advance_cursor_if_farther(&test_position(3));
     let again = slot
         .take_for_reflection(&share::config::MemoryConfig::default())
         .expect("残余仍有未覆盖部分时再次派发");
     assert_eq!(texts(&again.messages), vec!["dropped-4".to_string()]);
-    assert_eq!(again.coverage_end, Some(5));
+    assert_eq!(again.coverage_end.unwrap().position, test_position(4));
 }
 
 /// 槽内已有回填滞留时再 stage：覆盖滞留材料（新丢弃段优先）。
@@ -1127,21 +1202,45 @@ fn pre_compact_stage_overwrites_restored_residual() {
         .take_for_reflection(&share::config::MemoryConfig::default())
         .expect("新丢弃段必须生效");
     assert_eq!(texts(&taken.messages), texts(&fresh));
-    assert_eq!(taken.coverage_end, Some(2));
+    assert_eq!(taken.coverage_end.unwrap().position, test_position(1));
 }
 
-/// compaction observer stage 时读游标并过滤：整段已覆盖时不暂存派发材料。
+/// 纯计数的旧记录没有可比的会话位置。
 #[tokio::test]
-async fn pre_compact_observer_stages_only_uncovered_residual() {
-    let history = cursor_history(Some(5));
+async fn legacy_project_count_cannot_hide_new_session_messages() {
+    let history = cursor_history(None).await;
+    let slot = PreCompactMaterialSlot::default();
+    let mut observer = ChatCompactionObserver {
+        pre_compact_material: slot.clone(),
+        reflection_history: history,
+    };
+    observer
+        .on_compacted(&committed_outcome_with(staged_discarded_segment()))
+        .await
+        .unwrap();
+    let material = slot
+        .take_for_reflection(&share::config::MemoryConfig::default())
+        .expect("没有会话和 Step 位置的旧计数不得吞掉另一会话的材料");
+    assert_eq!(material.messages, staged_discarded_segment());
+}
+
+#[tokio::test]
+async fn pre_compact_observer_skips_discarded_segment_covered_in_retained_tail() {
+    let history = cursor_history(Some(test_position(5))).await;
     let slot = PreCompactMaterialSlot::default();
     let mut observer = ChatCompactionObserver {
         pre_compact_material: slot.clone(),
         reflection_history: history,
     };
 
+    let mut outcome = committed_outcome_with(staged_discarded_segment());
+    let CompactOutcome::Committed(result) = &mut outcome else {
+        unreachable!()
+    };
+    result.recent_messages.push(Message::user("kept"));
+    result.source_positions.push(test_position(5));
     observer
-        .on_compacted(&committed_outcome_with(staged_discarded_segment()))
+        .on_compacted(&outcome)
         .await
         .expect("Committed 不得报错");
     assert!(

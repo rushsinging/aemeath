@@ -66,6 +66,7 @@ impl SessionRepository for BaselineSession {
                     summary: "summary".into(),
                     recent_messages: vec![],
                     discarded_messages: vec![],
+                    source_positions: vec![],
                     source_revision: self.revision,
                     quality: crate::domain::CompactSummaryQuality::LocalOnly,
                     metrics: Box::default(),

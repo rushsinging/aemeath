@@ -634,6 +634,9 @@ pub struct CompactResult {
     /// 切分计划；Runtime 的 PreCompact 反思与记忆取材必须直接消费该段，
     /// NEVER 从压缩后的会话或 Runtime 窗口重算——避免取到压缩期间新追加的消息。
     pub discarded_messages: Vec<ContextMessage>,
+    /// 冻结窗口的完整位置序列。前 discarded_messages.len() 条对应移出段，
+    /// 其余用于识别已覆盖到保留段的反思，不包含压缩期间追加的消息。
+    pub source_positions: Vec<share::message::MessagePosition>,
     pub source_revision: SessionRevision,
     pub quality: CompactSummaryQuality,
     /// 本次压缩的观测指标（#2132）：形状/阶段耗时/降级计数。

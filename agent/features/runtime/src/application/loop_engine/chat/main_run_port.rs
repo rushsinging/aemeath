@@ -254,10 +254,8 @@ impl crate::application::loop_engine::step_persistence::AcceptedInputObserver
     }
 }
 
-/// 自动压缩观察者：不在回调内执行反思（回调拿不到 `&mut Run`，无法驱动状态机），
-/// 仅在 `Committed` 时把将被丢弃的消息暂存进与反思端口共享的材料槽（stage 时读
-/// 最新 `Succeeded` 游标过滤已覆盖段——已 reflect 的 context 不再进入 reflect），
-/// 由 engine 的 reflection phase 在 Compacting 内取出执行；`Skipped` 不动槽位。
+/// 自动压缩提交后，在冻结窗口中寻找最远的成功位置，暂存移出段中的未覆盖消息。
+/// engine 在 Compacting 内取出执行反思，`Skipped` 不动槽位。
 pub(crate) struct ChatCompactionObserver {
     pub pre_compact_material:
         crate::application::loop_engine::chat::reflection::PreCompactMaterialSlot,
@@ -271,14 +269,22 @@ impl crate::application::loop_engine::compaction::CompactionObserver for ChatCom
         outcome: &crate::ports::CompactOutcome,
     ) -> Result<(), LoopEngineError> {
         if let crate::ports::CompactOutcome::Committed(result) = outcome {
-            let cursor = crate::application::loop_engine::chat::reflection::latest_coverage_cursor(
+            let covered = crate::application::loop_engine::chat::reflection::covered_prefix(
                 &self.reflection_history,
+                &result.source_positions,
             )
             .await;
-            // 取材只来自压缩冻结快照的统一计划（#2240 AC-10），不从 Runtime
-            // ContextWindow 重算：后者可能已包含压缩期间新追加的消息。
-            self.pre_compact_material
-                .stage(result.discarded_messages.clone(), cursor);
+            // 保留段的成功位置也能证明整个移出段已覆盖。并发追加不在冻结窗口内。
+            self.pre_compact_material.stage_window(
+                result.discarded_messages.clone(),
+                result
+                    .source_positions
+                    .iter()
+                    .take(result.discarded_messages.len())
+                    .cloned()
+                    .collect(),
+                covered,
+            );
         }
         Ok(())
     }
@@ -396,8 +402,8 @@ pub(crate) struct ChatManualReflection {
     pub system_prompt: String,
     pub language: String,
     pub messages: Vec<Message>,
-    /// 反思游标推进基准（#1827）：装配时快照的 session 历史总长；Succeeded 落盘写入。
-    pub coverage_end: Option<u64>,
+    /// 本次手动反思读取的已提交快照末位置。
+    pub coverage_end: Option<super::reflection::ReflectionCoverage>,
 }
 
 #[async_trait]
@@ -423,7 +429,7 @@ impl crate::application::loop_engine::ManualReflectionPort for ChatManualReflect
                     ),
                 ),
                 None,
-                self.coverage_end,
+                None,
                 crate::application::reflection::ReflectionTaskTrigger::Manual,
             );
         let outcome = crate::application::loop_engine::chat::reflection::run(
@@ -436,7 +442,7 @@ impl crate::application::loop_engine::ManualReflectionPort for ChatManualReflect
             &self.language,
             self.runtime_context.memory_ref(),
             self.runtime_context.reflection_history_ref(),
-            self.coverage_end,
+            self.coverage_end.take(),
             cancel.clone(),
             Some(completion_hook),
         )

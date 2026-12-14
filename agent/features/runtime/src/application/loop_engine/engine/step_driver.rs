@@ -303,9 +303,14 @@ pub(super) async fn execute_step_with_scope(
         && run.spec().intent().allows_auto_reflection()
         && !execution.interval_reflection_started()
     {
-        let interval_material = port.reflection_mut().and_then(|reflection| {
-            reflection.interval_reflection_messages(execution.run_ordinal(), execution.messages())
-        });
+        let interval_material = match port.reflection_mut() {
+            Some(reflection) => {
+                reflection
+                    .interval_reflection_messages(execution.run_ordinal(), execution.messages())
+                    .await
+            }
+            None => None,
+        };
         if let Some(material) = interval_material {
             execution.mark_interval_reflection_started();
             run_reflection_phase(

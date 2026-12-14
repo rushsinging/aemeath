@@ -336,6 +336,10 @@ pub struct ReflectionSafeSummary {
     /// 反思游标（元数据非内容，Safe 边界允许携带）：见 `ReflectionRecord::coverage_end`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_end: Option<u64>,
+    /// 持久化消息坐标，见 `ReflectionRecord::coverage_position`。
+    /// 元数据非内容，Safe 边界允许携带；失败/取消记录为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_position: Option<share::message::MessagePosition>,
     /// 偏差观察文本：仅 `safe_summary_with_content()` 显式投影时携带（本地
     /// /reflect 查询）；默认 `safe_summary()` 为 None（Safe 边界不携带内容）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,10 +388,15 @@ pub struct ReflectionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_usage: Option<ReflectionTokenUsage>,
     pub duration_ms: u64,
-    /// 反思游标：本次反思覆盖到的 session active 历史终点（structured_messages 的
-    /// 消息计数）。仅 Succeeded 终态推进；缺失（旧记录/未推进）时调用方回退。
+    /// 快照内的覆盖消息计数，仅用于诊断及兼容旧记录。跨窗口去重只认原始位置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_end: Option<u64>,
+    /// 持久化消息坐标，本次反思覆盖到的最后一条会话消息的
+    /// （session, run, step, index）。与 `coverage_end` 数值同源写入，供会话
+    /// 恢复/压缩丢弃段与反思去重共享同一坐标系；旧记录缺该字段按 None。
+    /// 仅 Succeeded 终态推进；失败/取消保持 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_position: Option<share::message::MessagePosition>,
     /// 执行编排 sweep_stale 实际归档的失效残留条数（未触达 sweep 的路径
     /// 保持 None）；与 apply_result 的去噪计数相互独立。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,6 +422,7 @@ impl ReflectionRecord {
             token_usage: None,
             duration_ms: 0,
             coverage_end: None,
+            coverage_position: None,
             stale_swept: None,
             error_detail: None,
         }
@@ -436,6 +446,7 @@ impl ReflectionRecord {
             token_usage: None,
             duration_ms,
             coverage_end: None,
+            coverage_position: None,
             stale_swept: None,
             error_detail: None,
         }
@@ -480,6 +491,7 @@ impl ReflectionRecord {
             token_usage: self.token_usage,
             duration_ms: self.duration_ms,
             coverage_end: self.coverage_end,
+            coverage_position: self.coverage_position.clone(),
             deviation_texts: None,
             suggested_memories: None,
         }

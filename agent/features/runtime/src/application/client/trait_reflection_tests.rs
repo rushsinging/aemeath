@@ -18,6 +18,7 @@ fn safe_sdk_view_contains_only_metadata_and_counts() {
         }),
         duration_ms: 30,
         coverage_end: None,
+        coverage_position: None,
         deviation_texts: None,
         suggested_memories: None,
     });
@@ -48,6 +49,7 @@ fn sdk_view_maps_content_projection_with_layer_and_category() {
         token_usage: None,
         duration_ms: 5,
         coverage_end: None,
+        coverage_position: None,
         deviation_texts: Some(vec!["deviation one".into(), "deviation two".into()]),
         suggested_memories: Some(vec![memory::api::MemorySuggestion {
             layer: memory::api::MemoryLayer::Project,
@@ -141,6 +143,7 @@ fn sdk_view_maps_all_reflection_error_category_variants() {
             token_usage: None,
             duration_ms: 0,
             coverage_end: None,
+            coverage_position: None,
             deviation_texts: None,
             suggested_memories: None,
         });

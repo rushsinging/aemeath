@@ -1187,6 +1187,18 @@ async fn finalized_outcome_preserves_accepted_input_and_receipt_metadata() {
     let receipt = repository.append_finalized(&finalized).await.unwrap();
 
     let session = holder.read().unwrap();
+    let positions = session.message_positions();
+    assert_eq!(positions.len(), 2);
+    assert_eq!(positions[0].index, 0);
+    assert_eq!(
+        positions[1],
+        share::message::MessagePosition {
+            index: 1,
+            ..positions[0].clone()
+        }
+    );
+    assert_eq!(positions[0].step_id, accepted.step_id.as_str());
+    assert_eq!(positions[0].run_id, accepted.run_id.as_str());
     let step = &session.run_slices[0].steps[0];
     assert_eq!(
         step.accepted_input.as_ref().unwrap().messages[0].text_content(),
@@ -2478,6 +2490,42 @@ fn message_texts(messages: &[Message]) -> Vec<String> {
     messages.iter().map(Message::text_content).collect()
 }
 
+fn assert_frozen_positions(
+    result: &crate::domain::CompactResult,
+    restored: &CanonicalSession,
+    per_step: usize,
+) {
+    let expected: Vec<_> = (0..10)
+        .flat_map(|step| {
+            (0..per_step).map(move |index| share::message::MessagePosition {
+                session_id: restored.id.clone(),
+                run_id: format!("run-{step}"),
+                step_id: format!("step-{step}"),
+                index,
+            })
+        })
+        .collect();
+    let cut = result.discarded_messages.len();
+    assert_eq!(result.source_positions, expected);
+    let visible = restored.message_positions();
+    assert_eq!(visible.get(..expected.len() - cut), expected.get(cut..));
+    assert!(expected[..cut].iter().all(|pos| !visible.contains(pos)));
+}
+
+#[tokio::test]
+async fn duplicate_text_does_not_alias_frozen_positions() {
+    let id = SessionId::new("same-text");
+    let session = sized_step_session(&id, vec![vec![Message::user("same"); 3]; 10]);
+    let (repository, holder) =
+        repository_with_session(Arc::new(RecordingWriter::default()), session);
+    let crate::CompactOutcome::Committed(result) =
+        compact_with_outcome(&repository, id, 100_000).await
+    else {
+        panic!("expected compact")
+    };
+    assert_frozen_positions(&result, &holder.read().unwrap(), 3);
+}
+
 async fn compact_with_outcome(
     repository: &CanonicalSessionRepository,
     session_id: SessionId,
@@ -2626,6 +2674,7 @@ async fn automatic_compact_discarded_messages_follow_step_aligned_window() {
     .expect("window");
 
     assert_eq!(window.split_point, 6, "Step 边界对齐后的切分点");
+    assert_frozen_positions(&result, &holder.read().unwrap(), 1);
     assert_eq!(
         message_texts(&result.discarded_messages),
         message_texts(&all_messages[..window.split_point]),
@@ -2691,6 +2740,7 @@ async fn automatic_compact_discarded_messages_follow_token_tail_shrink_inside_st
         .flat_map(|(_, messages)| messages)
         .collect();
     assert_eq!(restored.len(), 10, "最后一个 Step 必须完整可恢复");
+    assert_frozen_positions(&result, &holder.read().unwrap(), 10);
     assert_eq!(
         message_texts(&result.recent_messages),
         message_texts(&restored)
@@ -2709,7 +2759,8 @@ async fn automatic_compact_discarded_messages_exclude_appends_during_generation(
 
     let writer = Arc::new(RecordingWriter::default());
     let session_id = SessionId::new("cut-plan-concurrent-append");
-    let (repository, _) = repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
+    let (repository, holder) =
+        repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
     let (started_sender, started_receiver) = oneshot::channel();
     let (release_sender, release_receiver) = mpsc::channel(1);
     let llm = test_llm_binding(
@@ -2762,6 +2813,13 @@ async fn automatic_compact_discarded_messages_exclude_appends_during_generation(
     let crate::CompactOutcome::Committed(result) = outcome else {
         panic!("尾部追加必须 rebase 提交");
     };
+    assert_frozen_positions(&result, &holder.read().unwrap(), 1);
+    let appended_position = holder.read().unwrap().message_positions().pop().unwrap();
+    assert_eq!(appended_position.session_id, appended.session_id.as_str());
+    assert_eq!(appended_position.run_id, appended.run_id.as_str());
+    assert_eq!(appended_position.step_id, appended.step_id.as_str());
+    assert_eq!(appended_position.index, 0);
+    assert!(!result.source_positions.contains(&appended_position));
     assert_eq!(
         result.discarded_messages.len(),
         6,

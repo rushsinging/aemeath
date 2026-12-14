@@ -638,6 +638,15 @@ impl CanonicalSessionRepository {
             summary: generated.summary,
             recent_messages: generated.recent_messages,
             discarded_messages: source.messages[..cut.split_point].to_vec(), // allow unsafe_text_op: Vec slice
+            source_positions: source
+                .visible_steps
+                .iter()
+                .flat_map(|(cursor, messages)| {
+                    cursor
+                        .clone()
+                        .positions(session_id.as_str(), messages.len())
+                })
+                .collect(),
             source_revision: source.revision,
             quality: generated.quality,
             metrics: Box::new(generated.metrics),
@@ -1318,6 +1327,7 @@ mod autocompact_attempt_tests {
             summary: "summary".to_string(),
             recent_messages: Vec::new(),
             discarded_messages: Vec::new(),
+            source_positions: Vec::new(),
             source_revision: SessionRevision::new(1),
             quality: crate::domain::CompactSummaryQuality::LocalOnly,
             metrics: Box::default(),

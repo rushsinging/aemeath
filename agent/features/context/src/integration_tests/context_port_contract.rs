@@ -63,6 +63,7 @@ impl ContextCompactPort for FakeContextPort {
             summary: "summary".into(),
             recent_messages: vec![],
             discarded_messages: vec![],
+            source_positions: vec![],
             source_revision: SessionRevision::new(3),
             quality: crate::domain::CompactSummaryQuality::LocalOnly,
             metrics: Box::default(),
