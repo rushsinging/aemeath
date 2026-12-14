@@ -43,13 +43,31 @@ fn user_text_skips_tool_result_only_messages() {
 }
 
 #[test]
-fn uncompressed_session_yields_no_feedback() {
+fn uncompressed_session_keeps_full_cost_metrics_only() {
     let session = SessionSnapshot {
         session_id: "s1".to_string(),
-        messages: vec![user("hi")],
+        messages: vec![
+            user("请查看这三个文件"),
+            assistant_read("X"),
+            assistant_read("X"),
+            assistant_read("Y"),
+        ],
+        steps: vec![step("run_a", "stp_a", "Completed", 4, 10)],
         ..Default::default()
     };
-    assert!(evaluate(&session).is_none());
+    let feedback = evaluate(&session).expect("full cost feedback for uncompressed");
+    assert!(!feedback.has_compact);
+    assert_eq!(feedback.full_reads_total, 3);
+    assert_eq!(feedback.full_first_reads, 2);
+    assert_eq!(feedback.full_extra_reads, 1);
+    assert_eq!(feedback.full_duplicate_read_rate, Some(1.0 / 3.0));
+    assert_eq!(feedback.requery_rate, None);
+    assert_eq!(
+        feedback.requery_unmeasurable_reason.as_deref(),
+        Some("no compact")
+    );
+    assert_eq!(feedback.summary_trace_rate, None);
+    assert_eq!(feedback.tail_reads_total, 0, "Compact 专属字段不可测");
 }
 
 #[test]
@@ -443,4 +461,63 @@ fn capability_coverage_is_reported_for_weighted_summary() {
     assert_eq!(partial.summary_trace_excluded_sessions, 9);
     assert_eq!(partial.summary_trace_tool_uses_total, 100);
     assert_eq!(partial.summary_trace_rate, Some(1.0 / 100.0));
+}
+
+/// RRR6：无 Compact 1/3 + 压缩 3/6 全程合计 4/9；归属缺失会话不进入全程分母。
+#[test]
+fn full_cost_combines_uncompressed_and_compact_runs() {
+    let uncompressed = SessionSnapshot {
+        session_id: "s_uncompressed".to_string(),
+        messages: vec![
+            user("请查看文件"),
+            assistant_read("X"),
+            assistant_read("X"),
+            assistant_read("Y"),
+        ],
+        steps: vec![step("run_a", "stp_a", "Completed", 4, 10)],
+        ..Default::default()
+    };
+    let compressed = SessionSnapshot {
+        session_id: "s_compressed".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_b".to_string())),
+        compacted_message_count: 5,
+        messages: vec![
+            user("压缩前请求"),
+            assistant_read("A"),
+            assistant_read("A"),
+            assistant_read("A"),
+            assistant_read("B"),
+            assistant_read("A"),
+            assistant_read("C"),
+        ],
+        steps: vec![
+            step("run_a", "stp_a", "Completed", 5, 10),
+            step("run_a", "stp_b", "Completed", 2, 10),
+        ],
+        ..Default::default()
+    };
+    let a = evaluate(&uncompressed).expect("a");
+    let b = evaluate(&compressed).expect("b");
+    assert_eq!(a.full_duplicate_read_rate, Some(1.0 / 3.0));
+    assert_eq!(b.full_duplicate_read_rate, Some(3.0 / 6.0));
+    assert_eq!(b.repeated_read_paths, 1, "历史重读 1/2");
+    assert_eq!(b.tail_within_run_repeated, 0, "tail 内重复 0/2");
+    let report = summarize(&[a, b], 2);
+    assert_eq!(report.full_read_sessions_valid, 2);
+    assert_eq!(report.full_reads_total, 9);
+    assert_eq!(report.full_extra_reads_total, 4);
+    assert_eq!(report.full_duplicate_read_rate, Some(4.0 / 9.0));
+
+    // steps 缺失或消息数量不一致：Run 归属不可恢复，不进入全程有效分母。
+    let missing_steps = SessionSnapshot {
+        session_id: "s_missing".to_string(),
+        messages: vec![user("请求"), assistant_read("X"), assistant_read("X")],
+        ..Default::default()
+    };
+    let invalid = evaluate(&missing_steps).expect("diagnostic feedback");
+    assert!(!invalid.run_attribution_available);
+    let report = summarize(&[invalid], 1);
+    assert_eq!(report.full_read_sessions_valid, 0);
+    assert_eq!(report.full_read_sessions_excluded, 1);
+    assert_eq!(report.full_duplicate_read_rate, None);
 }

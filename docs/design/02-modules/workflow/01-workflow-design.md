@@ -1593,6 +1593,8 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 | 缓存命中率 | `cache_read_tokens / input_tokens`，必须分“正常追加段”与“摘要前缀重建段” | usage 审计；重建点为 compact 后首个 step，其余为 append 段 | 无 cache 字段 → `null` |
 | 延迟 | 每 step `duration_ms` 的均值与 p50/p95，分 early/tail（毫秒） | step 元数据 | 无 duration → `null` |
 
+**全程 / Compact 专项边界**：无 Compact 会话不再被排除，仍产出 `has_compact=false` 的记录与按 Run 的全程读取指标；Compact 专属指标（重问率、摘要回查率、tail 窗口读取）为 `null` 并标 `no compact`。Run 归属无法恢复（steps 缺失/消息数不一致）的会话不进入全程有效分母，汇总报告 `full_read_sessions_valid/excluded` 与 `full_*` 合计；`full_duplicate_read_rate = full_extra_reads / full_reads_total`，`full_extra_reads_per_path = full_extra_reads / full_first_reads`。旧 Session 级近似字段仅作诊断，不混入全程主指标。
+
 **聚合方式**：session 内先按上式求比例；跨 session 用**有效集合**的加权总比（仅 `requery_rate.is_some()` / `summary_trace_rate.is_some()` 的会话纳入分子分母，排除数与原因单列），不能只对每 session 比例求平均，也不能让 `null` 会话的候选数进入分母。失败样本单列，不混入成功均值。缺失值用 `null`，不以 0 代替。
 
 **成功判定**（同一题集、同一模型、≥3 次采样）：
@@ -1624,6 +1626,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | D4a 全程成本口径：无 Compact 会话纳入全程统计、Compact 专项字段标 no compact、Run 归属缺失排除并报告 valid/excluded 与 full 合计（RRR6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D3 轨迹可见性：只读轨迹关系统一为项目级可见性（写仍 Session 级）；创建即写根 SegmentOpened 的真实路径与缺失索引区分，补跨 Session/跨项目/重载/真实空图贯通测试（RRR4、RRR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D2 评测样本偏差：加权汇总只纳入有效会话；RunStep outcome 记录最小 `trace_tools_available` 能力标记并由真实 loader/CLI 贯通，报告有效/排除会话覆盖（RRR2、RRR3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |
 | 2026-12-14 | D1 跨图提交恢复：supersede 引入持久化 intent 日志，写失败/崩溃/二次恢复均收敛到旧图 Cancelled + 新图 Active，补故障注入与恢复后写入测试（RRR1） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |

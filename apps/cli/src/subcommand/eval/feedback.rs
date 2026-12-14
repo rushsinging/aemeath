@@ -22,6 +22,7 @@ use super::telemetry::write_or_print;
 #[derive(Debug, Default, Clone, Serialize)]
 pub(crate) struct SessionFeedback {
     session_id: String,
+    has_compact: bool,
     compacted_messages: usize,
     tail_messages: usize,
     tail_user_turns: usize,
@@ -43,6 +44,7 @@ pub(crate) struct SessionFeedback {
     full_first_reads: usize,
     full_extra_reads: usize,
     full_extra_reads_per_path: Option<f64>,
+    full_duplicate_read_rate: Option<f64>,
     tail_within_run_repeated: usize,
     tool_calls_early: usize,
     tool_errors_early: usize,
@@ -75,6 +77,13 @@ pub(crate) struct FeedbackReport {
     summary_trace_rate: Option<f64>,
     summary_trace_valid_sessions: usize,
     summary_trace_excluded_sessions: usize,
+    full_read_sessions_valid: usize,
+    full_read_sessions_excluded: usize,
+    full_reads_total: usize,
+    full_first_reads_total: usize,
+    full_extra_reads_total: usize,
+    full_duplicate_read_rate: Option<f64>,
+    full_extra_reads_per_path: Option<f64>,
     error_rate_early: Option<f64>,
     error_rate_tail: Option<f64>,
     interrupted_steps_total: usize,
@@ -244,8 +253,12 @@ fn is_interrupted(step: &SessionStepMeta) -> bool {
 }
 
 pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
-    let compact_start = session.compact_start.as_ref()?;
-    let split = session.compacted_message_count.min(session.messages.len());
+    let has_compact = session.compact_start.is_some();
+    let split = if has_compact {
+        session.compacted_message_count.min(session.messages.len())
+    } else {
+        0
+    };
     let early = &session.messages[..split]; // allow unsafe_text_op: Vec slice
     let tail = &session.messages[split..]; // allow unsafe_text_op: Vec slice
 
@@ -273,7 +286,9 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
             requery_hits += 1;
         }
     }
-    let (requery_rate, requery_unmeasurable_reason) = if early_users.is_empty() {
+    let (requery_rate, requery_unmeasurable_reason) = if !has_compact {
+        (None, Some("no compact".to_owned()))
+    } else if early_users.is_empty() {
         (None, Some("no early reference requests".to_owned()))
     } else if candidates.is_empty() {
         (None, Some("no qualified tail requests".to_owned()))
@@ -367,9 +382,12 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         repeated_read_paths = per_run_history;
     }
     let full_extra_reads_per_path = rate(full_extra_reads, full_first_reads);
+    let full_duplicate_read_rate = rate(full_extra_reads, full_reads_total);
     let summary_trace_calls = count_summary_trace_calls(tail);
     let summary_trace_tool_uses = count_tool_uses(tail);
-    let (summary_trace_rate, summary_trace_unmeasurable_reason) = if summary_trace_tool_uses == 0 {
+    let (summary_trace_rate, summary_trace_unmeasurable_reason) = if !has_compact {
+        (None, Some("no compact".to_owned()))
+    } else if summary_trace_tool_uses == 0 {
         (None, Some("no tail tool calls".to_owned()))
     } else if summary_trace_calls > 0 {
         (
@@ -386,7 +404,10 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
     let (tool_calls_early, tool_errors_early) = count_tool_results(early);
     let (tool_calls_tail, tool_errors_tail) = count_tool_results(tail);
 
-    let (early_steps, tail_steps) = split_steps(&session.steps, compact_start);
+    let (early_steps, tail_steps) = match session.compact_start.as_ref() {
+        Some(compact_start) => split_steps(&session.steps, compact_start),
+        None => (&session.steps[..0], &session.steps[..]),
+    };
 
     let dissatisfaction_signals = tail_users
         .iter()
@@ -397,8 +418,27 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         })
         .count();
 
+    let (
+        repeated_read_paths,
+        tail_reads_total,
+        tail_reads_unique,
+        extra_reads_total,
+        tail_within_run_repeated,
+    ) = if has_compact {
+        (
+            repeated_read_paths,
+            tail_reads_total,
+            tail_reads_unique,
+            extra_reads_total,
+            tail_within_run_repeated,
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+
     Some(SessionFeedback {
         session_id: session.session_id.clone(),
+        has_compact,
         compacted_messages: split,
         tail_messages: tail.len(),
         tail_user_turns: tail_all_users.len(),
@@ -423,6 +463,7 @@ pub(crate) fn evaluate(session: &SessionSnapshot) -> Option<SessionFeedback> {
         full_first_reads,
         full_extra_reads,
         full_extra_reads_per_path,
+        full_duplicate_read_rate,
         tail_within_run_repeated,
         tool_calls_early,
         tool_errors_early,
@@ -472,6 +513,13 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
         .iter()
         .filter(|item| item.summary_trace_rate.is_some())
         .collect();
+    let valid_full: Vec<&SessionFeedback> = sessions
+        .iter()
+        .filter(|item| item.run_attribution_available)
+        .collect();
+    let full_reads_total: usize = valid_full.iter().map(|item| item.full_reads_total).sum();
+    let full_first_reads_total: usize = valid_full.iter().map(|item| item.full_first_reads).sum();
+    let full_extra_reads_total: usize = valid_full.iter().map(|item| item.full_extra_reads).sum();
     let summary_trace_calls_total: usize = trace_sessions
         .iter()
         .map(|item| item.summary_trace_calls)
@@ -499,6 +547,13 @@ pub(crate) fn summarize(sessions: &[SessionFeedback], considered: usize) -> Feed
         summary_trace_rate: rate(summary_trace_calls_total, summary_trace_tool_uses_total),
         summary_trace_valid_sessions: trace_sessions.len(),
         summary_trace_excluded_sessions: sessions.len().saturating_sub(trace_sessions.len()),
+        full_read_sessions_valid: valid_full.len(),
+        full_read_sessions_excluded: sessions.len().saturating_sub(valid_full.len()),
+        full_reads_total,
+        full_first_reads_total,
+        full_extra_reads_total,
+        full_duplicate_read_rate: rate(full_extra_reads_total, full_reads_total),
+        full_extra_reads_per_path: rate(full_extra_reads_total, full_first_reads_total),
         error_rate_early: rate(early_errors, early_calls),
         error_rate_tail: rate(tail_errors, tail_calls),
         interrupted_steps_total: sessions

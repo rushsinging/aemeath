@@ -113,6 +113,7 @@ eval/compact/
 | 总 Token / 压缩成本 | Main + 全部 sub 的 input+output token；本反馈表只覆盖主 session，sub 需 usage 按 run_id 汇总 | provider usage |
 | 延迟 / 触发时机比 | step duration p50/p95；early_tokens / 阈值 | step meta / context.log |
 
+全程成本边界（V2 D4a）：无 Compact 会话仍进入反馈输出，`has_compact=false`，仅产出按 Run 的全程读取指标；Compact 专属指标为 `null` 并标 `no compact`。Run 归属无法恢复（steps 缺失/消息数不一致）的会话排除出全程有效分母，报告 `full_read_sessions_valid/excluded`、`full_reads_total/full_first_reads_total/full_extra_reads_total/full_duplicate_read_rate/full_extra_reads_per_path`。
 约束（V2）：全部标注「趋势/代理」，不做单点因果断言；不做 CI 硬门禁，只做周报/版本对比。
 聚合按跨 session 有效集合加权总比（`requery_rate_weighted` / `summary_trace_rate`），只纳入可测会话，报告 `valid_sessions/excluded_sessions` 与排除原因；旧 `requery_rate_mean` 仅作辅助。缺失/零分母/无早期参考/Trace 能力未知输出 `null` 并给原因；能力证据来自 step outcome 的 `trace_tools_available` 最小标记（旧会话缺省 unknown）。单任务退化必须在报告中单列，不能被总体改善掩盖。
 实现细节：重问只比较 ≥8 字符的实质请求（短指令不参与），观察压缩后最近 5 个 user turn，
