@@ -1540,6 +1540,8 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 跨进程并发写**明确不支持**，以文件锁与 revision 冲突表达；普通多图写不提供分布式事务，但显式 `supersede` 由 intent 日志提供**业务级可恢复提交**：读者在 intent 完成前看不到两图同时切换，崩溃后恢复把同一 intent 幂等完成，而不是依赖两次独立保存的恰好成功。
 
+**启动加载与索引保护（F3）**：首次创建（索引不存在）与已有数据加载区分；已有索引/实体加载失败时 `try_with_persistence` 向装配层传播错误，lenient 构造记录 `load_failed` 并禁止任何覆盖写回/项目登记。`project_dir` 更新在索引锁内只改该字段，保留最新 workflow 集合与 revision，已有不同 project_dir 返回 Conflict，不改变旧会话可见范围。
+
 **内存发布边界（F2）**：backend 在独立候选聚合上准备 old/new，持久化成功前不修改 Store；无 intent 失败时内存保持原图，不发布候选新图；有 intent 失败时标记 `recovery_pending`，阻塞所有冲突写入直到 `recover_supersessions` 重载内存并解除；恢复后 revision 可继续推进。trace `SegmentOpened` 只在持久化提交成功后发布一次，失败候选不产生可检索孤立轨迹。
 
 ### 17.3 节点完成规则表
@@ -1630,6 +1632,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | E3 初始化与索引安全：严格加载失败向装配层传播；load_failed 禁止覆盖写回；project_dir 在索引锁内合并更新并保留并发新增图，冲突不覆盖（F3） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E2 候选状态与发布边界：独立候选聚合、持久化成功后统一发布内存、无 intent 不发布候选、有 intent 阻塞写入直到恢复、trace 在成功边界发布一次（F2） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | E1 事务身份与锁内校验：intent v2 记录 transaction_id，双图锁内重验前序版本/归属/新图不存在；并发不同 successor 仅一胜者且失败方无 intent；旧 intent 重放只使用已核验当前实体更新索引，禁止回退 revision/状态（F1、F4） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2245](https://github.com/rushsinging/aemeath/issues/2245) |
 | 2026-12-14 | D5 证据收口：定位预算迁移表逐行唯一决策状态与 8/9 节点、20/21 span、20/21 消息、长消息续读用例；报告补第四轮 RRR1–RRR8 分层证据（RRR8） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2243](https://github.com/rushsinging/aemeath/issues/2243) |

@@ -30,6 +30,10 @@ pub struct FileWorkflowPersistence {
     fail_entity_write_for: Mutex<Option<String>>,
     #[cfg(test)]
     fail_intent_remove: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_load_context: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_load_all: std::sync::atomic::AtomicBool,
 }
 
 impl FileWorkflowPersistence {
@@ -46,6 +50,10 @@ impl FileWorkflowPersistence {
             fail_entity_write_for: Mutex::new(None),
             #[cfg(test)]
             fail_intent_remove: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_load_context: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_load_all: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -64,6 +72,18 @@ impl FileWorkflowPersistence {
         self.fail_index_write_skip
             .store(skip, std::sync::atomic::Ordering::SeqCst);
         self.fail_index_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_load_context(&self) {
+        self.fail_load_context
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_load_all(&self) {
+        self.fail_load_all
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -581,6 +601,20 @@ impl WorkflowPersistence for FileWorkflowPersistence {
         self.project_workflows(project_dir)
     }
 
+    fn set_project_dir(&self, session_id: &str, project_dir: &str) -> Result<(), PersistenceError> {
+        let _guard = self.index_lock.lock().expect("index lock");
+        let mut index = self.load_index(session_id)?;
+        if let Some(existing) = index.project_dir() {
+            if existing != project_dir {
+                return Err(PersistenceError::Conflict(format!(
+                    "session {session_id} project_dir already set to {existing}"
+                )));
+            }
+        }
+        index.set_project_dir(project_dir);
+        self.store_index(&index)
+    }
+
     fn has_pending_supersede(&self, session_id: &str) -> Result<bool, PersistenceError> {
         let dir = self.transactions_dir();
         if !dir.exists() {
@@ -602,6 +636,15 @@ impl WorkflowPersistence for FileWorkflowPersistence {
     }
 
     fn load_context(&self, session_id: &str) -> Result<SessionWorkflowContext, PersistenceError> {
+        #[cfg(test)]
+        if self
+            .fail_load_context
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PersistenceError::Io(
+                "injected load_context failure".to_owned(),
+            ));
+        }
         self.recover_supersessions(session_id)?;
         let _guard = self.index_lock.lock().expect("index lock");
         self.load_index(session_id)
@@ -613,6 +656,13 @@ impl WorkflowPersistence for FileWorkflowPersistence {
     }
 
     fn load_all(&self, session_id: &str) -> Result<Vec<WorkflowSnapshotData>, PersistenceError> {
+        #[cfg(test)]
+        if self
+            .fail_load_all
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PersistenceError::Io("injected load_all failure".to_owned()));
+        }
         self.recover_supersessions(session_id)?;
         let index = self.load_index(session_id)?;
         let mut snapshots = Vec::new();

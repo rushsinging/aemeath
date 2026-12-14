@@ -137,6 +137,15 @@ pub trait WorkflowPersistence: Send + Sync {
         false
     }
 
+    /// RRR F3：在索引锁内只更新 project_dir，保留其他索引字段与最新 workflow 集合。
+    fn set_project_dir(
+        &self,
+        _session_id: &str,
+        _project_dir: &str,
+    ) -> Result<(), PersistenceError> {
+        Ok(())
+    }
+
     /// RRR F2：当前 Session 是否有尚未恢复的 supersede intent。
     fn has_pending_supersede(&self, _session_id: &str) -> Result<bool, PersistenceError> {
         Ok(false)

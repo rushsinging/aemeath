@@ -17,6 +17,8 @@ pub struct InMemoryWorkflowStore {
     commit_lock: Mutex<()>,
     /// RRR F2：存在未恢复 supersede intent 时阻塞写操作，恢复后清除。
     recovery_pending: std::sync::atomic::AtomicBool,
+    /// RRR F3：初始索引/实体加载失败时禁止任何覆盖写回。
+    load_failed: std::sync::atomic::AtomicBool,
 }
 
 impl InMemoryWorkflowStore {
@@ -29,47 +31,97 @@ impl InMemoryWorkflowStore {
         persistence: Arc<dyn crate::ports::WorkflowPersistence>,
         session_id: impl Into<String>,
     ) -> Self {
+        Self::build_with_persistence(persistence, session_id, false)
+            .expect("lenient persistence construction never errors")
+    }
+
+    /// RRR F3：严格构造——已有 Session 索引/实体加载失败会向装配层传播。
+    pub fn try_with_persistence(
+        persistence: Arc<dyn crate::ports::WorkflowPersistence>,
+        session_id: impl Into<String>,
+    ) -> Result<Self, crate::ports::PersistenceError> {
+        Self::build_with_persistence(persistence, session_id, true)
+    }
+
+    fn build_with_persistence(
+        persistence: Arc<dyn crate::ports::WorkflowPersistence>,
+        session_id: impl Into<String>,
+        strict: bool,
+    ) -> Result<Self, crate::ports::PersistenceError> {
         let session_id = session_id.into();
-        let context = persistence
-            .load_context(&session_id)
-            .unwrap_or_else(|error| {
-                // 索引损坏时不静默重置交付可见性：记录并按空上下文继续，
-                // 真实损坏由 load_all 的 fail-closed 路径暴露给调用方。
+        let first_context = persistence.load_context(&session_id);
+        let snapshots = persistence.load_all(&session_id);
+        let mut load_failed = false;
+        let context = match first_context {
+            Ok(context) => context,
+            Err(first_error) => {
+                if snapshots.is_ok() {
+                    match persistence.load_context(&session_id) {
+                        Ok(context) => context,
+                        Err(error) if strict => return Err(error),
+                        Err(error) => {
+                            load_failed = true;
+                            log::warn!(
+                                target: crate::LOG_TARGET,
+                                "workflow_context_load_failed session_id={session_id} error={error}"
+                            );
+                            SessionWorkflowContext::new(session_id.clone())
+                        }
+                    }
+                } else if strict {
+                    return Err(first_error);
+                } else {
+                    load_failed = true;
+                    log::warn!(
+                        target: crate::LOG_TARGET,
+                        "workflow_context_load_failed session_id={session_id} error={first_error}"
+                    );
+                    SessionWorkflowContext::new(session_id.clone())
+                }
+            }
+        };
+        let snapshots = match snapshots {
+            Ok(snapshots) => snapshots,
+            Err(error) if strict => return Err(error),
+            Err(error) => {
+                load_failed = true;
                 log::warn!(
                     target: crate::LOG_TARGET,
-                    "workflow_context_load_failed session_id={session_id} error={error}"
+                    "workflow_snapshots_load_failed session_id={session_id} error={error}"
                 );
-                SessionWorkflowContext::new(session_id.clone())
-            });
+                Vec::new()
+            }
+        };
         let store = Self {
             workflows: Mutex::new(HashMap::new()),
             context: Mutex::new(context),
             persistence: Some((session_id.clone(), persistence.clone())),
             commit_lock: Mutex::new(()),
             recovery_pending: std::sync::atomic::AtomicBool::new(false),
+            load_failed: std::sync::atomic::AtomicBool::new(load_failed),
         };
         let mut recovered = Vec::new();
-        if let Ok(snapshots) = persistence.load_all(&session_id) {
-            if let Ok(mut workflows) = store.workflows.lock() {
-                for snapshot in snapshots {
-                    if let Ok(mut aggregate) = WorkflowAggregate::from_snapshot(snapshot) {
-                        let id = aggregate.workflow_id.clone();
-                        if !aggregate.recover_interrupted_attempts().is_empty() {
-                            recovered.push(aggregate.snapshot_for_commit());
-                        }
-                        workflows.insert(id, Arc::new(Mutex::new(aggregate)));
+        if let Ok(mut workflows) = store.workflows.lock() {
+            for snapshot in snapshots {
+                if let Ok(mut aggregate) = WorkflowAggregate::from_snapshot(snapshot) {
+                    let id = aggregate.workflow_id.clone();
+                    if !aggregate.recover_interrupted_attempts().is_empty() {
+                        recovered.push(aggregate.snapshot_for_commit());
                     }
+                    workflows.insert(id, Arc::new(Mutex::new(aggregate)));
                 }
             }
         }
         for snapshot in recovered {
             store.persist_recovered(&snapshot);
         }
-        store
+        Ok(store)
     }
 
-    /// 启动恢复写回：失败时保留内存恢复结果并退回 revision，让下一次正常提交
-    /// 仍能按磁盘上一代递增；重启会再次幂等尝试恢复。
+    fn load_failed(&self) -> bool {
+        self.load_failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn persist_recovered(&self, snapshot: &crate::domain::snapshot::WorkflowSnapshotData) {
         let Some((session_id, persistence)) = &self.persistence else {
             return;
@@ -94,6 +146,43 @@ impl InMemoryWorkflowStore {
                 }
             }
         }
+    }
+
+    /// RRR F3：只有成功加载的会话才允许登记项目字段；写入交给索引锁内合并，
+    /// 加载失败时绝不写回空 context。已有 project_dir 冲突时不改变可见范围。
+    pub fn with_project_dir(self, project_dir: impl Into<String>) -> Self {
+        let project_dir = project_dir.into();
+        if self.load_failed() {
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "workflow_project_dir_skipped session_load_failed project_dir={project_dir}"
+            );
+            return self;
+        }
+        if let Some((session_id, persistence)) = &self.persistence {
+            if let Err(error) = persistence.set_project_dir(session_id, &project_dir) {
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "workflow_project_dir_persist_failed session_id={session_id} error={error}"
+                );
+                return self;
+            }
+        }
+        if let Ok(mut context) = self.context.lock() {
+            context.set_project_dir(project_dir);
+        }
+        self
+    }
+
+    pub(crate) fn project_workflows(
+        &self,
+        project_dir: &str,
+    ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, crate::ports::PersistenceError>
+    {
+        let Some((_, persistence)) = &self.persistence else {
+            return Ok(Vec::new());
+        };
+        persistence.load_project_workflows(project_dir)
     }
 
     pub fn recovery_pending(&self) -> bool {
@@ -164,33 +253,23 @@ impl InMemoryWorkflowStore {
         }
     }
 
-    /// RRR4：设置当前会话的项目标识，使只读轨迹可见性与写作用域分离。
-    pub fn with_project_dir(self, project_dir: impl Into<String>) -> Self {
-        let project_dir = project_dir.into();
-        if let Ok(mut context) = self.context.lock() {
-            context.set_project_dir(project_dir);
-            if let Some((_, persistence)) = &self.persistence {
-                if let Err(error) = persistence.save_context(&context) {
-                    log::warn!(
-                        target: crate::LOG_TARGET,
-                        "workflow_context_project_persist_failed session_id={} error={error}",
-                        context.session_id
-                    );
-                }
-            }
-        }
-        self
+    pub fn has_pending_supersede(&self) -> bool {
+        let Some((session_id, persistence)) = &self.persistence else {
+            return false;
+        };
+        persistence
+            .has_pending_supersede(session_id)
+            .unwrap_or(true)
     }
 
-    pub(crate) fn project_workflows(
-        &self,
-        project_dir: &str,
-    ) -> Result<Vec<crate::domain::snapshot::WorkflowSnapshotData>, crate::ports::PersistenceError>
-    {
-        let Some((_, persistence)) = &self.persistence else {
-            return Ok(Vec::new());
-        };
-        persistence.load_project_workflows(project_dir)
+    pub fn mark_recovery_required(&self) {
+        self.mark_recovery_pending();
+    }
+
+    pub fn supports_supersede_transaction(&self) -> bool {
+        self.persistence
+            .as_ref()
+            .is_some_and(|(_, persistence)| persistence.supports_supersede_transaction())
     }
 
     /// 串行化一次状态变更从读取到落盘的全过程。
@@ -206,6 +285,11 @@ impl InMemoryWorkflowStore {
         &self,
         snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
     ) -> Result<(), crate::ports::PersistenceError> {
+        if self.load_failed() {
+            return Err(crate::ports::PersistenceError::Io(
+                "session workflow index load failed; refusing overwrite".to_owned(),
+            ));
+        }
         if self.recovery_pending() {
             return Err(crate::ports::PersistenceError::Conflict(
                 "supersede recovery pending; run recovery before writing".to_owned(),
@@ -248,6 +332,11 @@ impl InMemoryWorkflowStore {
         old_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
         new_snapshot: &crate::domain::snapshot::WorkflowSnapshotData,
     ) -> Result<(), crate::ports::PersistenceError> {
+        if self.load_failed() {
+            return Err(crate::ports::PersistenceError::Io(
+                "session workflow index load failed; refusing overwrite".to_owned(),
+            ));
+        }
         if self.recovery_pending() {
             return Err(crate::ports::PersistenceError::Conflict(
                 "supersede recovery pending; run recovery before writing".to_owned(),
@@ -280,25 +369,6 @@ impl InMemoryWorkflowStore {
             context.set_workflow_revision(&new_snapshot.workflow_id, new_snapshot.revision);
         }
         Ok(())
-    }
-
-    pub fn has_pending_supersede(&self) -> bool {
-        let Some((session_id, persistence)) = &self.persistence else {
-            return false;
-        };
-        persistence
-            .has_pending_supersede(session_id)
-            .unwrap_or(true)
-    }
-
-    pub fn mark_recovery_required(&self) {
-        self.mark_recovery_pending();
-    }
-
-    pub fn supports_supersede_transaction(&self) -> bool {
-        self.persistence
-            .as_ref()
-            .is_some_and(|(_, persistence)| persistence.supports_supersede_transaction())
     }
 
     fn rollback_to_persisted(
@@ -367,6 +437,9 @@ impl InMemoryWorkflowStore {
         let mut context = self.context.lock().expect("context lock");
         let mode = context.reconcile(statuses);
         if let Some((_, persistence)) = &self.persistence {
+            if self.load_failed() {
+                return mode;
+            }
             if let Err(error) = persistence.save_context(&context) {
                 log::debug!(
                     target: crate::LOG_TARGET,

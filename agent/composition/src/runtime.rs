@@ -140,40 +140,51 @@ fn wire_runtime_tool_assembly(
         .collect::<Vec<_>>();
     // Workflow 总开关（#2085）：默认关闭，六工具不注册；开启后注入带
     // 持久化的 backend（#2083：Session 索引 + 实体快照 write-through）。
-    let workflow_wiring = snapshot.to_config().workflow.enabled.then(|| {
-        let persistence = std::sync::Arc::new(workflow::FileWorkflowPersistence::new(
-            share::config::paths::global_workflows_dir(),
-        ));
-        let store = std::sync::Arc::new(
-            workflow::InMemoryWorkflowStore::with_persistence(persistence, session_id.to_owned())
+    let workflow_wiring = if snapshot.to_config().workflow.enabled {
+        let built = (|| -> Result<_, sdk::SdkError> {
+            let persistence = std::sync::Arc::new(workflow::FileWorkflowPersistence::new(
+                share::config::paths::global_workflows_dir(),
+            ));
+            let store = std::sync::Arc::new(
+                workflow::InMemoryWorkflowStore::try_with_persistence(
+                    persistence,
+                    session_id.to_owned(),
+                )
+                .map_err(|error| {
+                    sdk::SdkError::Init(format!("workflow session load failed: {error}"))
+                })?
                 .with_project_dir(project_dir.to_string_lossy().into_owned()),
-        );
-        let probe: std::sync::Arc<dyn workflow::WorkflowStateProbe> = store.clone();
-        let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
-        let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =
-            store.clone();
-        let draft_sink: std::sync::Arc<dyn workflow::WorkflowDraftSink> = store.clone();
-        // #2160 D5：把 store 交给 summaries 区（OnceLock 仅首次成功设置）。
-        let _ = workflow_runtime.store_slot.set(store.clone());
-        // 执行轨迹索引（#2160 §15.9）：与实体快照同根，trace/{workflow_id}.jsonl。
-        let trace: std::sync::Arc<dyn workflow::WorkflowTracePort> = std::sync::Arc::new(
-            workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir())
-                .with_project_dir(project_dir.to_string_lossy().into_owned()),
-        );
-        let backend = std::sync::Arc::new(
-            workflow::InMemoryWorkflowBackend::new(
-                store,
-                Box::new(|| share::ids::new_typed_id("wfl")),
-                Box::new(|| chrono::Utc::now().to_rfc3339()),
-            )
-            .with_completion_guard(std::sync::Arc::new(AgentCompletionGuard {
-                background: background_source.clone(),
-            }))
-            .with_project_dir(project_dir.to_string_lossy().into_owned())
-            .with_trace(trace.clone()),
-        ) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
-        (backend, probe, reset, session_context, trace, draft_sink)
-    });
+            );
+            let probe: std::sync::Arc<dyn workflow::WorkflowStateProbe> = store.clone();
+            let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
+            let session_context: std::sync::Arc<dyn workflow::WorkflowSessionContextPort> =
+                store.clone();
+            let draft_sink: std::sync::Arc<dyn workflow::WorkflowDraftSink> = store.clone();
+            // #2160 D5：把 store 交给 summaries 区（OnceLock 仅首次成功设置）。
+            let _ = workflow_runtime.store_slot.set(store.clone());
+            // 执行轨迹索引（#2160 §15.9）：与实体快照同根，trace/{workflow_id}.jsonl。
+            let trace: std::sync::Arc<dyn workflow::WorkflowTracePort> = std::sync::Arc::new(
+                workflow::FileWorkflowTraceStore::new(share::config::paths::global_workflows_dir())
+                    .with_project_dir(project_dir.to_string_lossy().into_owned()),
+            );
+            let backend = std::sync::Arc::new(
+                workflow::InMemoryWorkflowBackend::new(
+                    store,
+                    Box::new(|| share::ids::new_typed_id("wfl")),
+                    Box::new(|| chrono::Utc::now().to_rfc3339()),
+                )
+                .with_completion_guard(std::sync::Arc::new(AgentCompletionGuard {
+                    background: background_source.clone(),
+                }))
+                .with_project_dir(project_dir.to_string_lossy().into_owned())
+                .with_trace(trace.clone()),
+            ) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
+            Ok((backend, probe, reset, session_context, trace, draft_sink))
+        })()?;
+        Some(built)
+    } else {
+        None
+    };
     let workflow_backend = workflow_wiring
         .as_ref()
         .map(|(backend, _, _, _, _, _)| backend.clone());

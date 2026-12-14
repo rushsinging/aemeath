@@ -883,3 +883,91 @@ async fn supersede_intent_failure_blocks_writes_until_in_process_recovery() {
         .await
         .expect("revision advances after recovery");
 }
+
+/// RRR F3：首次加载失败禁止写回空 context；故障解除后可完整恢复，首次读取失败可二次成功。
+#[test]
+fn startup_load_failure_never_overwrites_existing_index() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = Arc::new(FileWorkflowPersistence::new(dir.path()));
+    for id in ["wf_a", "wf_b", "wf_c"] {
+        persistence
+            .save("session_f3", &snapshot(id))
+            .expect("seed workflow");
+    }
+    let before = fs::read(dir.path().join("index/session_f3.json")).expect("index before");
+
+    // 首次 load_context 失败、load_all 失败：lenient store 进入 load_failed，project 登记与写回必须被拒绝。
+    persistence.fail_next_load_context();
+    persistence.fail_next_load_all();
+    let store = InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_f3");
+    let store = store.with_project_dir("proj_must_not_write");
+    let after = fs::read(dir.path().join("index/session_f3.json")).expect("index after");
+    assert_eq!(before, after, "load failure must not overwrite index");
+    let context = persistence.load_context("session_f3").expect("context");
+    assert_eq!(context.workflow_ids().len(), 3);
+    assert_eq!(context.project_dir(), None);
+    assert!(
+        store.persist_snapshot(&snapshot("wf_d")).is_err(),
+        "load-failed store must refuse overwrite writes"
+    );
+
+    // 首次 load_context 失败但 load_all 成功：二次读取 context 成功，不丢 3 张图。
+    persistence.fail_next_load_context();
+    let recovered = InMemoryWorkflowStore::try_with_persistence(persistence.clone(), "session_f3")
+        .expect("second context read recovers");
+    assert!(recovered.get("wf_a").is_ok());
+    assert!(recovered.get("wf_b").is_ok());
+    assert!(recovered.get("wf_c").is_ok());
+
+    // 索引损坏：严格构造报错；lenient 登记项目不得覆盖损坏索引。
+    fs::write(dir.path().join("index/session_f3.json"), b"{ broken").expect("corrupt");
+    assert!(
+        InMemoryWorkflowStore::try_with_persistence(persistence.clone(), "session_f3").is_err()
+    );
+    let corrupt_store = InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_f3")
+        .with_project_dir("proj_after_corrupt");
+    assert!(corrupt_store.get("wf_a").is_err());
+    assert_eq!(
+        fs::read(dir.path().join("index/session_f3.json")).expect("corrupt bytes"),
+        b"{ broken"
+    );
+}
+
+/// RRR F3：project_dir 登记在索引锁内只改项目字段，保留登记期间并发新增的 Workflow。
+#[test]
+fn project_dir_update_merges_latest_index_and_rejects_conflict() {
+    let dir = tempfile::tempdir().expect("dir");
+    let persistence = Arc::new(FileWorkflowPersistence::new(dir.path()));
+    persistence
+        .save("session_f3b", &snapshot("wf_a"))
+        .expect("seed a");
+    let store = InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_f3b");
+    // 模拟登记项目字段期间另一写入者新增 wf_b。
+    persistence
+        .save("session_f3b", &snapshot("wf_b"))
+        .expect("concurrent add b");
+    let store = store.with_project_dir("proj_merge");
+    let context = persistence.load_context("session_f3b").expect("context");
+    assert_eq!(context.project_dir(), Some("proj_merge"));
+    assert_eq!(
+        context.workflow_ids().len(),
+        2,
+        "latest index ids preserved"
+    );
+    assert!(context.workflow_ids().iter().any(|id| id == "wf_b"));
+    assert_eq!(store.context().project_dir(), Some("proj_merge"));
+    let reloaded = InMemoryWorkflowStore::try_with_persistence(persistence.clone(), "session_f3b")
+        .expect("reload");
+    assert!(
+        reloaded.get("wf_b").is_ok(),
+        "concurrent workflow survives reload"
+    );
+
+    // 已有不同 project_dir 时拒绝覆盖，保留原可见范围。
+    let conflicting = InMemoryWorkflowStore::with_persistence(persistence.clone(), "session_f3b")
+        .with_project_dir("proj_other");
+    assert_eq!(conflicting.context().project_dir(), Some("proj_merge"));
+    let context = persistence.load_context("session_f3b").expect("context");
+    assert_eq!(context.project_dir(), Some("proj_merge"));
+    assert_eq!(context.workflow_ids().len(), 2);
+}
