@@ -125,8 +125,8 @@ enum HookClass {
 | HookPoint | Config / PL | 生产 emit | directive / context / input 消费 | message 消费 | 当前状态 |
 |---|---:|---:|---|---|---|
 | PreToolUse | ✅ | ✅ | Block、UpdatedInput、Context；updated input 重新经过 schema/Policy | 仅 Activity 生命周期 | 已接线 |
-| Stop | ✅ | ✅，Main/Sub 共享 Loop | Continue/Block、feedback、per-Run frozen Stop policy | Stop notice + feedback | 已接线 |
-| SubRunStart / SubRunStop | ✅ | ✅ | 非阻塞 point，无控制流 directive | SystemMessage → Sub progress | 已接线 |
+| Stop | ✅ | ✅，仅主运行 | Continue/Block、feedback、冻结的 Stop policy | Stop notice + feedback | 已接线 |
+| SubRunStart / SubRunStop | ✅ | ✅，主运行以主会话 ID 发送 | 非阻塞 point，无控制流 directive | SystemMessage → Sub progress | 已接线 |
 | PostToolUse / PostToolUseFailure / PostToolBatch | ✅ | ✅ | 当前 fire-and-forget，不消费 context | 仅 Activity 生命周期 | 部分接线 |
 | TaskCreated / TaskCompleted / PermissionDenied / InstructionsLoaded | ✅ | ✅ | 当前 fire-and-forget | 仅 Activity 生命周期 | 部分接线 |
 | StopFailure | ✅ | ✅，由 Stop 重试耗尽在 Hook BC 内 best-effort 触发 | 观察事件，不改变既定 Stop Block | 仅 Activity 生命周期 | 已接线观察 |
@@ -285,7 +285,7 @@ hooks.max_attempts = 3
 hooks.max_stop_hook_blocks = 15
 ```
 
-两个默认值均由 committed `ConfigSnapshot` 产生 typed policy。Dispatcher 构造时冻结 `HookExecutionPolicy`；每个 Main/Sub Run 从 `RunConfigSnapshot` 冻结 `StopHookPolicy`。运行期间不重新读取 live Config，两个限制也不进入用户 `HookSubscription`。
+主运行从已提交的 `ConfigSnapshot` 冻结 `HookExecutionPolicy` 和 `StopHookPolicy`。运行期间不重新读取 live Config，两个限制也不进入用户 `HookSubscription`。子运行无用户订阅，无法触发 Stop 阻断或重试。
 
 - 最大尝试次数为 3（含第一次）；
 - 重试执行故障，不重试业务 Block；
@@ -400,6 +400,7 @@ src/
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | 主运行独占用户 Hook，子运行无执行能力。主运行发送子运行开始与结束通知。 | 终端会话恢复 |
 | 2026-08-08 | 对齐当前实现：补全 `dispatch_at`/observer/Outcome Published Language，区分 26-point PL 与 production reachability，明确 frozen policies、non-Unix Unsupported 及 Future Config/触发边界；Sub Run Stop 改由 Boundary metadata 决定 | Hook 实现与 Design 对齐 |
 | 2026-08-09 | SessionStart 生产接线（startup 新会话/`--resume` 与运行期 `/resume` 成功后 emit）；`SessionInput` 增加 `session_id`；dispatch context 携带 session id 并注入 `AEMEATH_SESSION_ID` 环境变量，外部集成（终端会话恢复）据此捕获会话 | cmux 会话恢复适配 |
 | 2026-08-09 | 新增 `hooks.env_passthrough` 可配置透传白名单（glob 模式，默认空保持基础白名单模型）：命中模式的父环境变量透传给 hook 子进程；`AEMEATH_*` 前缀永不透传（按次权威注入）；§11 环境变量与安全条款同步改写 | 终端集成上下文透传 |

@@ -96,9 +96,6 @@ pub(super) async fn launch_sub_run(
     mut interaction: crate::application::loop_engine::run_services::RuntimeInteraction<
         crate::application::loop_engine::run_services::ProgressInteractionPublisher<'_>,
     >,
-    mut stop_hook: crate::application::loop_engine::run_services::RuntimeStopHook<
-        crate::application::hook::stop_coordination::NoopStopHookObserver,
-    >,
     mut tools: crate::application::loop_engine::run_services::RuntimeToolOrchestration<
         '_,
         ProgressToolRoundObserver,
@@ -116,6 +113,7 @@ pub(super) async fn launch_sub_run(
         lifecycle_active_run.as_ref(),
         crate::application::loop_engine::run_ports::StepScopeRegistration::Disabled,
     );
+    let mut stop_hook = crate::application::hook::stop_coordination::NoopStopHookObserver;
     let mut loop_context = crate::application::loop_engine::RunLoop::new(
         &mut input,
         &mut events,
@@ -440,7 +438,8 @@ impl crate::application::loop_engine::StuckHandlingPort for DerivedStuckObserver
 pub(super) struct SubRunFinalizer {
     pub role_name: String,
     pub model_name: String,
-    pub runtime_context: RuntimeContext,
+    pub main_context: Arc<RuntimeContext>,
+    pub sub_run_id: crate::domain::agent_run::RunId,
     pub workspace_root: std::path::PathBuf,
     pub session_id: String,
     pub prompt: String,
@@ -460,15 +459,15 @@ impl SubRunFinalizer {
             Some(self.role_name),
             self.model_name,
             super::finalize::SubRunFinalizationObserver {
-                hook_port: self.runtime_context.hooks(),
-                activities: self.runtime_context.activities(),
+                hook_port: self.main_context.hooks(),
+                activities: self.main_context.activities(),
                 run_step_id: sdk::RunStepId::new(format!(
                     "{}:sub-run-stop",
-                    self.runtime_context.activities().run_id().as_str()
+                    self.sub_run_id.as_ref()
                 )),
                 workspace_root: &self.workspace_root,
                 session_id: &self.session_id,
-                main_session_id: self.runtime_context.main_session_id(),
+                main_session_id: self.main_context.main_session_id(),
                 prompt: &self.prompt,
                 system: &self.system,
                 model_spec: self.model_spec.as_deref(),

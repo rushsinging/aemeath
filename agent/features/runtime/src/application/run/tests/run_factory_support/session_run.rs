@@ -270,6 +270,11 @@ impl SessionRunFixtureBuilder {
         self
     }
 
+    pub(crate) fn with_hooks(mut self, hooks: Arc<dyn hook::HookDispatcher>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
     pub(crate) fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = session_id.into();
         self

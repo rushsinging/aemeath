@@ -54,14 +54,14 @@ pub enum HookBindingMode {
     /// All hooks active (Main run).
     Full,
     /// No Hook capability. Runtime binds a no-op HookDispatcher for this mode.
-    BoundaryOnly,
+    Disabled,
 }
 
 impl HookBindingMode {
     pub fn is_within(&self, ceiling: &Self) -> bool {
         !matches!(
             (self, ceiling),
-            (HookBindingMode::Full, HookBindingMode::BoundaryOnly)
+            (HookBindingMode::Full, HookBindingMode::Disabled)
         )
     }
 }
@@ -331,7 +331,7 @@ impl RunSpec {
             tools: ToolScope::Restricted,
             intent: RunIntent::Conversation,
             interaction_kind: InteractionBindingMode::ParentMediated,
-            hooks: HookBindingMode::BoundaryOnly,
+            hooks: HookBindingMode::Disabled,
             reasoning: ReasoningBindingMode::Inherit,
             policy: CapabilityPolicy::Restricted,
             ceiling: None,
@@ -442,6 +442,7 @@ impl RunSpec {
     }
 
     pub fn with_hooks(mut self, hooks: HookBindingMode) -> Result<Self, RunSpecError> {
+        self.enforce_policy(hooks == HookBindingMode::Disabled)?;
         self.check_ceiling(|c| hooks.is_within(&c.hooks))?;
         self.hooks = hooks;
         Ok(self)
@@ -505,7 +506,7 @@ impl RunSpec {
             && self.tools.is_within(&parent.tools)
             && within_timeout
             && self.interaction_kind.is_within(&parent.interaction_kind)
-            && self.hooks.is_within(&parent.hooks)
+            && self.hooks == HookBindingMode::Disabled
             && self.reasoning.is_within(&parent.reasoning)
         {
             Ok(())
@@ -517,8 +518,8 @@ impl RunSpec {
     /// Restricted policy guard: rejects relaxing the legacy fixed-profile
     /// dimensions independently of run origin or parent presence.
     ///
-    /// The capability-semantic dimensions (interaction binding, hooks and
-    /// reasoning) remain independently configurable up to the parent ceiling.
+    /// Hook execution is exclusive to the main run. Interaction binding and
+    /// reasoning may still be relaxed up to the parent ceiling.
     fn enforce_policy(&self, within_restricted: bool) -> Result<(), RunSpecError> {
         if self.policy == CapabilityPolicy::Restricted && !within_restricted {
             return Err(RunSpecError::CapabilityEscalation);

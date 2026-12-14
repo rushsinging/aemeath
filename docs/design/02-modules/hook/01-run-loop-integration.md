@@ -79,7 +79,7 @@ Hook 执行重试不是 Run 状态迁移；Run 只观察最终 HookOutcome。
 - Stop Continue 后 Run 结束；
 - 不持久化，崩溃后新 Run 从头开始。
 - `Run::record_stop_hook_block()` 使用每个 Run 冻结的 `StopHookPolicy` 返回 typed `StopHookBlockResult`：上限内为 `Blocked { count }`，首个超限及后续调用为 `RetryExhausted { count }`，共享 Loop 随后将 Run 转为 Failed；旧 `StuckGuard` 中的计数逻辑已退役。
-- RuntimeContextFactory 按 `HookBindingMode`（Full / BoundaryOnly）验证并装配 hooks 端口；BoundaryOnly 需 parent。
+- `RuntimeContextFactory` 仅为 `Full` 的主运行构造用户 Dispatcher。子运行固定 `Disabled`。
 
 `max_stop_hook_blocks=15` 的默认值由 ConfigSnapshot 提供，Runtime 应用；用户 HookSubscription 不能覆盖该上限。
 
@@ -100,7 +100,7 @@ Feedback 经 Runtime 的系统输入 lane 在当前 Step 提交后进入下一�
 
 > 状态：#926 已完成 legacy 发送点与 façade 退役；发现来源：[#1106](https://github.com/rushsinging/aemeath/issues/1106)
 >
-> Hook 输出展示链已完成：`HookOutcome.messages → RuntimeStreamEvent::HookMessage → ChatEvent::HookMessage → TUI HookMessage → AppendHookNotice` 覆盖 Main/Sub、工具后置和批处理调用点；TUI 以状态色标题、主文本正文、弱化归因详情展示非空 message，保留 point/source/ordinal/attempt/kind。`HookRunner`、`HookUi`、`emit_json_hook_context` 与通用 `SystemMessage` 兼容链已删除。Runtime 每次 invocation 只传当前 workspace cwd；Hook adapter 使用固定基础环境白名单、按当前 invocation 生成兼容变量，并在 ProcessDriver 创建子进程时清空父环境。Stop block counter、typed `StopHookBlockResult::RetryExhausted` 与 out-of-band 控制由 Runtime 拥有；Hook execution retry policy 来自 Dispatcher 捕获的 committed `ConfigSnapshot`，Stop 上限由每个 Main/Sub Run 的 `RunConfigSnapshot` 冻结。
+> 主运行使用 `HookOutcome.messages → RuntimeStreamEvent::HookMessage → ChatEvent::HookMessage → TUI HookMessage → AppendHookNotice` 展示 Hook 消息。子运行通知由主运行派发，其系统消息经子运行进度展示。Hook adapter 负责环境隔离和当前事件变量，Runtime 传入工作区和主会话 ID。主运行的冻结配置决定执行重试与 Stop 阻断上限。
 
 Hook BC 在 `HookOutcome.messages` 中逐条保留 JSON `additional_context` / `system_message`，字段包含 HookPoint、稳定非秘密来源、execution ordinal、attempt、message kind 与原始文本。Runtime adapter 将其投影为独立 `RuntimeStreamEvent::HookMessage`，SDK 继续结构化透传为 `ChatEvent::HookMessage`；该链路 **NEVER** 复用通用 `SystemMessage`。
 
@@ -119,9 +119,9 @@ Hook BC 在 `HookOutcome.messages` 中逐条保留 JSON `additional_context` / `
 
 ### Sub Run
 
-超过当前 Sub Run 冻结的上限后进入 `Failed`，终态 `RunFailed { error }` 回传父 Run。Sub 不绕过 Stop，也不自动降级成 Completed。
+主、子运行共用 Loop Engine。子运行使用 `Disabled`，不构造用户 Dispatcher，也不提供 Stop 执行上下文。共享 Loop 在此处直接继续，子运行结束不会触发主会话的 `Stop`、写入反馈或消耗阻断次数。工具调用仍受原有 Policy 约束。
 
-Main/Sub 使用同一 Loop Engine 和 Stop 计数规则。Sub 的 `HookBindingMode::BoundaryOnly` 由 `HookPointMetadata.class` 过滤：所有 `HookClass::Boundary` point（包含 Stop 与 SubRun 生命周期）转发到 Sub Run 自己从 committed `RunConfigSnapshot` 构造的 Dispatcher；Tool/Notification class 返回 Proceed。过滤规则 **NEVER** 复制 HookPoint 变体 allow-list，避免 metadata 与装配漂移。
+主运行从同一份冻结订阅发送 `SubRunStart` 和 `SubRunStop`，两次均使用主会话 ID 和主工作区。子运行 ID 只标识对应的活动，子会话 ID 仍用于隔离存储和日志。
 
 ## 7. 与 StuckGuard 的关系
 
@@ -137,7 +137,7 @@ Stop block count 是确定性的协议上限，不并入通用 StuckGuard 计分
 - Stop Hook 的阻断上限必须由 Runtime 配置并守护；
 - Hook 执行重试必须由 Hook BC 配置并守护；
 - 超过上限只允许进入 RunFailed，不允许把未获放行的 Run 标记为 Completed；
-- Main/Sub 必须走同一 Stop Hook 路径；
+- Main/Sub 共用 Loop，只有主运行装配 Stop 执行上下文。
 - 实现差距统一记录在 Migration Governance。
 
 ## 9. 验收场景
@@ -149,7 +149,7 @@ Stop block count 是确定性的协议上限，不并入通用 StuckGuard 计分
 - [x] 默认配置下第 15 次 Block 仍继续；第 16 次进入 `Failed`，错误文本保留阻断次数；显式上限遵循相同首个超限边界。
 - [x] 超限后只发送 `RunFailed { error }`，且不发送 RunCompleted。
 - [x] Main 失败后可由新用户输入创建新 Run。
-- [x] Sub 通过 Boundary metadata 转发 Stop，失败终态回传父 Run。
+- [x] 子运行结束不会执行 Stop。主运行以主会话 ID 收到开始与结束通知，子运行终态独立回传。
 - [x] cancellation 能终止 Hook 子进程及重试等待。
 - [x] 普通 Hook 执行失败重试耗尽后：未配置 failure_policy → Continue；领域/Dispatcher 的 failure_policy=Block → Block；用户 Config surface 仍为 Future。
 
