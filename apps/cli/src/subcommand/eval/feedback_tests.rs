@@ -79,7 +79,10 @@ fn requery_repeated_reads_errors_and_interruptions_are_counted() {
     assert_eq!(feedback.requery_candidates, 2);
     assert_eq!(feedback.requery_hits, 1);
     assert_eq!(feedback.requery_rate, Some(0.5));
-    assert_eq!(feedback.repeated_read_paths, 1);
+    assert_eq!(
+        feedback.repeated_read_paths, 0,
+        "read 在 run_a / run_b 是不同 Run 首读，不跨 Run 计重复"
+    );
     assert_eq!(feedback.tool_calls_early, 1);
     assert_eq!(feedback.tool_errors_early, 1);
     assert_eq!(feedback.tool_calls_tail, 1);
@@ -182,4 +185,203 @@ fn summary_trace_calls_and_zero_denominator() {
         1,
     );
     assert_eq!(report.summary_trace_rate, None, "零分母不可测");
+}
+
+/// RR2：回查率分母是同一窗口全部 tool_use，结果数不影响调用比例上限。
+#[test]
+fn summary_trace_rate_uses_call_denominator() {
+    let session = SessionSnapshot {
+        session_id: "s_rr2".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 1,
+        messages: vec![
+            user("压缩前请求"),
+            assistant_tool("workflow_locate_trace"),
+            assistant_tool("workflow_fetch_trace"),
+            tool_result(false),
+        ],
+        ..Default::default()
+    };
+    let feedback = evaluate(&session).expect("feedback");
+    assert_eq!(feedback.summary_trace_calls, 2);
+    assert_eq!(feedback.summary_trace_tool_uses, 2);
+    assert_eq!(feedback.summary_trace_rate, Some(1.0), "2/2，不得为 2/1");
+
+    // 只有结果没有调用：零调用分母，不可测。
+    let result_only = SessionSnapshot {
+        session_id: "s_result_only".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 1,
+        messages: vec![user("压缩前请求"), tool_result(false)],
+        ..Default::default()
+    };
+    let feedback = evaluate(&result_only).expect("feedback");
+    assert_eq!(feedback.summary_trace_rate, None);
+    assert_eq!(
+        feedback.summary_trace_unmeasurable_reason.as_deref(),
+        Some("no tail tool calls")
+    );
+
+    // 只有调用没有结果：分母仍是调用数。
+    let call_only = SessionSnapshot {
+        session_id: "s_call_only".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 1,
+        messages: vec![
+            user("压缩前请求"),
+            assistant_tool("workflow_locate_trace"),
+            assistant_tool("workflow_fetch_trace"),
+        ],
+        ..Default::default()
+    };
+    let feedback = evaluate(&call_only).expect("feedback");
+    assert_eq!(feedback.summary_trace_rate, Some(1.0));
+}
+
+/// RR5：Trace 工具能力可用 0%、不可用/未知为 null 且原因不同。
+#[test]
+fn summary_trace_zero_hit_requires_observable_capability() {
+    let make = |available: Option<bool>| SessionSnapshot {
+        session_id: "s_cap".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 1,
+        messages: {
+            let mut messages = vec![user("压缩前请求")];
+            for _ in 0..100 {
+                messages.push(assistant_tool("Read"));
+            }
+            messages
+        },
+        trace_tools_available: available,
+        ..Default::default()
+    };
+    let available = evaluate(&make(Some(true))).expect("feedback");
+    assert_eq!(available.summary_trace_tool_uses, 100);
+    assert_eq!(available.summary_trace_rate, Some(0.0));
+    let unavailable = evaluate(&make(Some(false))).expect("feedback");
+    assert_eq!(unavailable.summary_trace_rate, None);
+    assert_eq!(
+        unavailable.summary_trace_unmeasurable_reason.as_deref(),
+        Some("trace tools unavailable")
+    );
+    let unknown = evaluate(&make(None)).expect("feedback");
+    assert_eq!(unknown.summary_trace_rate, None);
+    assert_eq!(
+        unknown.summary_trace_unmeasurable_reason.as_deref(),
+        Some("trace tool capability unknown")
+    );
+}
+
+/// RR3：跨 Session 主指标是加权总比，旧会话均值保留为辅助字段。
+#[test]
+fn requery_summary_is_weighted_and_order_independent() {
+    let session_a = SessionFeedback {
+        requery_hits: 1,
+        requery_candidates: 1,
+        requery_rate: Some(1.0),
+        ..Default::default()
+    };
+    let session_b = SessionFeedback {
+        requery_hits: 0,
+        requery_candidates: 5,
+        requery_rate: Some(0.0),
+        ..Default::default()
+    };
+    let report = summarize(&[session_a.clone(), session_b.clone()], 2);
+    assert_eq!(report.requery_rate_weighted, Some(1.0 / 6.0));
+    assert_eq!(report.requery_rate_mean, Some(0.5));
+    assert_eq!(report.requery_valid_sessions, 2);
+    let reversed = summarize(&[session_b, session_a], 2);
+    assert_eq!(reversed.requery_rate_weighted, report.requery_rate_weighted);
+}
+
+/// RR4：全程重复读取按 Run 归属，跨 Run 首读不算重复。
+#[test]
+fn full_read_metrics_are_run_scoped() {
+    let session = SessionSnapshot {
+        session_id: "s_runs".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_b".to_string())),
+        compacted_message_count: 5,
+        messages: vec![
+            user("压缩前请求"),
+            assistant_read("A"),
+            assistant_read("A"),
+            assistant_read("A"),
+            assistant_read("B"),
+            assistant_read("A"),
+            assistant_read("C"),
+        ],
+        steps: vec![
+            step("run_a", "stp_a", "Completed", 5, 100),
+            step("run_a", "stp_b", "Completed", 2, 100),
+        ],
+        ..Default::default()
+    };
+    let feedback = evaluate(&session).expect("feedback");
+    assert!(feedback.run_attribution_available);
+    assert_eq!(feedback.full_reads_total, 6);
+    assert_eq!(feedback.full_first_reads, 3);
+    assert_eq!(feedback.full_extra_reads, 3);
+    assert_eq!(feedback.full_extra_reads_per_path, Some(1.0));
+    assert_eq!(
+        feedback.repeated_read_paths, 1,
+        "tail 的 A 命中同 Run early"
+    );
+    assert_eq!(feedback.tail_reads_total, 2);
+    assert_eq!(feedback.tail_reads_unique, 2);
+    assert_eq!(feedback.extra_reads_total, 0);
+    assert_eq!(feedback.tail_within_run_repeated, 0);
+
+    // 两个 Run 各自首次读 A：不是重复。
+    let cross_run = SessionSnapshot {
+        session_id: "s_cross_run".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 2,
+        messages: vec![user("请求"), assistant_read("A"), assistant_read("A")],
+        steps: vec![
+            step("run_a", "stp_a", "Completed", 2, 1),
+            step("run_b", "stp_b", "Completed", 1, 1),
+        ],
+        ..Default::default()
+    };
+    let feedback = evaluate(&cross_run).expect("feedback");
+    assert_eq!(feedback.full_reads_total, 2);
+    assert_eq!(feedback.full_first_reads, 2);
+    assert_eq!(feedback.full_extra_reads, 0);
+}
+
+/// RR5：没有早期实质请求或无合格候选时，重问率必须是 null 并给出原因。
+#[test]
+fn requery_is_null_without_comparison_objects() {
+    let no_early = SessionSnapshot {
+        session_id: "s_no_early".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 1,
+        messages: vec![
+            user("好"),
+            user("请实现登录功能并跑测试"),
+            user("请实现登录功能并跑测试"),
+        ],
+        ..Default::default()
+    };
+    let feedback = evaluate(&no_early).expect("feedback");
+    assert_eq!(feedback.requery_rate, None);
+    assert_eq!(
+        feedback.requery_unmeasurable_reason.as_deref(),
+        Some("no early reference requests")
+    );
+
+    let no_candidate = SessionSnapshot {
+        session_id: "s_no_candidate".to_string(),
+        compact_start: Some(("run_a".to_string(), "stp_tail".to_string())),
+        compacted_message_count: 1,
+        messages: vec![user("请实现登录功能并跑测试"), user("好")],
+        ..Default::default()
+    };
+    let feedback = evaluate(&no_candidate).expect("feedback");
+    assert_eq!(feedback.requery_rate, None);
+    assert_eq!(
+        feedback.requery_unmeasurable_reason.as_deref(),
+        Some("no qualified tail requests")
+    );
 }

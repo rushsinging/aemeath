@@ -23,6 +23,8 @@ pub(crate) struct SessionSnapshot {
     pub(crate) compacted_message_count: usize,
     /// 已压缩历史被摘要覆盖的消息数（由 steps 顺序推算，见 `compacted_message_count`）。
     pub(crate) steps: Vec<SessionStepMeta>,
+    /// R5：Trace 工具能力证据；None=未知（历史会话不可推断为 0%）。
+    pub(crate) trace_tools_available: Option<bool>,
 }
 
 /// 单个 committed step 的元数据（不复制消息，只保留定位与终态）。
@@ -184,6 +186,7 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
         messages,
         compact_start,
         steps,
+        trace_tools_available: None,
     })
 }
 

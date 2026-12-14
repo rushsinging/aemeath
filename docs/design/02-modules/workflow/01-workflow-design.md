@@ -1570,7 +1570,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 |---|---|---|---|
 | 压缩后重问率 | 命中相似请求数 / 合格候选数（比例） | 仅 compact 后最近 5 个实质 user turn（≥8 字符，剔除系统注入），与 compact 前任一 ≥8 字符 user 消息按 CJK/字符 bigram Jaccard ≥0.8 匹配；数据源 session messages | 无 compact、候选数为 0、无早期实质请求 → `null` |
 | 重复读取率 | 分三值：全程重复率 = 所有非首次读取 / 全部读取；压缩后历史重读率 = tail 中命中 early 路径集合的读取 / tail 全部读取；每路径平均额外次数 = Σ(max(count-1,0)) / 去重路径数 | tail 读取路径按去重后的 `file_path/path/glob` 计数；路径、区间、内容变更均以 tool_use 参数为准；跨 Run 不合并（同一 Run 内计算） | 无 compact、tail 无读取、去重路径数为 0 → `null` |
-| 摘要回查率 | 调用数 / 全部工具调用（P5 历史口径）或发生回查的 compact 节点数 / compact 节点数（节点口径） | 两种单位不得混用；当前 `eval feedback` 可算调用口径，节点口径需 workflow trace 关联键 `(workflow_id,node_id,attempt)`，缺该键时标不可测 | 无 trace 工具版本、节点未 compact、调用数为 0 → `null` |
+| 摘要回查率 | tail 窗口 `workflow_*_trace` 调用数 / 同一窗口全部 `tool_use` 数（不是 `tool_result`；结果缺失不能超过 100%）；或发生回查的 compact 节点数 / compact 节点数（节点口径） | 两种单位不得混用；当前 `eval feedback` 可算调用口径，节点口径需 workflow trace 关联键 `(workflow_id,node_id,attempt)` | tail 无 tool_use、Trace 工具明确不可用或能力未知、节点未 compact → `null` 并给原因；只有能力已知可用且无命中才是 0% |
 | 总 Token | Main Run + 该 Run 全部 sub run 的 input + output token 之和（token） | provider usage 审计按 run_id 前缀聚合；不遗漏 sub；分 early/tail 时段 | 无 usage 记录 → `null` |
 | 缓存命中率 | `cache_read_tokens / input_tokens`，必须分“正常追加段”与“摘要前缀重建段” | usage 审计；重建点为 compact 后首个 step，其余为 append 段 | 无 cache 字段 → `null` |
 | 延迟 | 每 step `duration_ms` 的均值与 p50/p95，分 early/tail（毫秒） | step 元数据 | 无 duration → `null` |
@@ -1606,6 +1606,7 @@ Runtime 不因写 trace 而获得 Workflow 业务写权限；trace 是过程索�
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | C2 评测统计：回查率改用 tool_use 分母、重问率加权总比、全程读取按 Run 归属、无观测条件输出 null 原因（RR2–RR5） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | C1 节点并发：节点完成按本节点 Running attempt 隔离，仅 workflow 级完成检查全部在途 Agent；补并行节点生产守卫测试 | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2242](https://github.com/rushsinging/aemeath/issues/2242) |
 | 2026-12-14 | B4 评测：补齐六项指标的数据源、窗口、分母、不可测条件、对照与 ±5% 判定，新增 A/B/C 复算样例与零分母/退化样例（R3、R4、R10） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
 | 2026-12-14 | B3 身份和恢复：补 §3.6 跨图接续/原图终态互斥状态表，§5.1 补 supersedes 输入，新增 §5.10 逐工具身份推断契约（R5、R6） | [#2160](https://github.com/rushsinging/aemeath/issues/2160) / [#2233](https://github.com/rushsinging/aemeath/issues/2233) |
