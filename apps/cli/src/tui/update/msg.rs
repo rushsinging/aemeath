@@ -7,9 +7,17 @@ pub enum TuiMsg {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
-    Resize { width: u16, height: u16 },
+    Resize {
+        width: u16,
+        height: u16,
+    },
     SpinnerTick,
-    MermaidFinished(Option<String>),
+    MermaidFinished(
+        Result<
+            crate::tui::render::output::mermaid::MermaidOutput,
+            crate::tui::render::output::mermaid::MermaidFailure,
+        >,
+    ),
     Ui(UiEvent),
     RuntimeBatch(Vec<TuiRuntimeEvent>),
 }

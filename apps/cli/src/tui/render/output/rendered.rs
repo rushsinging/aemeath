@@ -119,6 +119,20 @@ pub struct RenderedLine {
     pub table_row: Option<TableRowRef>,
     /// 当前行是上一源码行的软折行，跨行复制时无须插入换行符。
     pub source_continuation: bool,
+    /// 超宽 Mermaid 的展示元数据；普通行保持 None。
+    pub diagram_display: Option<DiagramDisplay>,
+}
+
+/// 图表行的完整显示宽度及动态提示，供视口按列水平滚动，不改变底层源码与复制文本。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagramDisplay {
+    Graph {
+        width: usize,
+    },
+    Hint {
+        width: usize,
+        adapted_direction: Option<&'static str>,
+    },
 }
 
 /// 把 spans 中的控制字符归一化（issue #1670）；含控制字符的 span 被替换为归一化副本，
@@ -155,6 +169,7 @@ impl RenderedLine {
             animation: None,
             table_row: None,
             source_continuation: false,
+            diagram_display: None,
         }
     }
 
@@ -177,6 +192,7 @@ impl RenderedLine {
             animation: None,
             table_row: None,
             source_continuation: false,
+            diagram_display: None,
         }
     }
 
@@ -194,6 +210,7 @@ impl RenderedLine {
             animation: None,
             table_row: None,
             source_continuation: false,
+            diagram_display: None,
         }
     }
 
@@ -215,6 +232,7 @@ impl RenderedLine {
             animation: None,
             table_row: None,
             source_continuation: false,
+            diagram_display: None,
         }
     }
 
@@ -252,6 +270,12 @@ impl RenderedLine {
     /// 原地设置整行填充样式。
     pub fn set_fill_style(&mut self, style: Style) {
         self.fill_style = Some(style);
+    }
+
+    /// 标记 Mermaid 图行或提示行的完整宽度，供水平视口使用，不改变 plain。
+    pub fn with_diagram_display(mut self, display: DiagramDisplay) -> Self {
+        self.diagram_display = Some(display);
+        self
     }
 }
 

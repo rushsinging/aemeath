@@ -242,7 +242,9 @@ impl App {
                     continue;
                 }
                 Some(result) = diagram_worker.join_next(), if !diagram_worker.is_empty() => {
-                    Some(TuiMsg::MermaidFinished(result.ok().flatten()))
+                    Some(TuiMsg::MermaidFinished(result.unwrap_or(Err(
+                        crate::tui::render::output::mermaid::MermaidFailure::Unavailable,
+                    ))))
                 }
                 ev = runtime_rx.recv() => {
                     ev.map(|first| TuiMsg::RuntimeBatch(collect_runtime_batch(first, &mut runtime_rx)))

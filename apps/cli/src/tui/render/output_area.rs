@@ -20,6 +20,7 @@ pub(crate) mod table_cells;
 pub mod types;
 
 // 重新导出核心类型，方便外部使用
+pub(crate) use constants::HORIZONTAL_SCROLL_COLS;
 pub(crate) use render::SCROLLBAR_RESERVE_COLS;
 pub use types::SpanPart;
 pub(crate) use types::INDENT;
@@ -37,6 +38,10 @@ pub struct OutputArea {
     pub todo_subject_cache: std::collections::HashMap<String, String>,
     /// 新输出渲染管线产物（spans + plain）。
     pub document: RenderedDocument,
+    /// 超宽 Mermaid 图的水平滚动列偏移，只影响视口显示，不改变源码与选区坐标。
+    horizontal_offset: usize,
+    /// 当前可见超宽图允许的最大水平偏移；由每帧按实际内容宽度计算。
+    max_horizontal_offset: usize,
     #[cfg(test)]
     last_document_line_visits: usize,
 }
@@ -61,6 +66,8 @@ impl OutputArea {
             rendered_line_content: HashMap::new(),
             todo_subject_cache: std::collections::HashMap::new(),
             document: RenderedDocument::default(),
+            horizontal_offset: 0,
+            max_horizontal_offset: 0,
             #[cfg(test)]
             last_document_line_visits: 0,
         }
@@ -69,6 +76,28 @@ impl OutputArea {
     pub(crate) fn replace_document(&mut self, mut document: RenderedDocument) {
         document.rebuild_line_index();
         self.document = document;
+        self.max_horizontal_offset = 0;
+    }
+
+    pub(crate) fn reset_horizontal_scroll(&mut self) {
+        self.horizontal_offset = 0;
+        self.max_horizontal_offset = 0;
+    }
+
+    pub(crate) fn horizontal_scroll_active(&self) -> bool {
+        self.max_horizontal_offset > 0
+    }
+
+    pub(crate) fn scroll_horizontal(&mut self, forward: bool, amount: usize) -> bool {
+        let before = self.horizontal_offset;
+        self.horizontal_offset = if forward {
+            before
+                .saturating_add(amount)
+                .min(self.max_horizontal_offset)
+        } else {
+            before.saturating_sub(amount)
+        };
+        self.horizontal_offset != before
     }
 
     pub fn document(&self) -> &RenderedDocument {

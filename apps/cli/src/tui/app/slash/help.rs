@@ -27,6 +27,7 @@ pub(crate) fn command_help_lines(catalog: &dyn sdk::CommandCatalogPort) -> Vec<S
         "  Mouse wheel     - scroll 3 lines".to_string(),
         "  PageUp/PageDown - scroll 10 lines".to_string(),
         "  Shift+Up/Down   - scroll 1 line".to_string(),
+        "  Shift+Left/Right - scroll wide diagram".to_string(),
         "  Shift+Home      - scroll to top".to_string(),
         "  Shift+End       - scroll to bottom".to_string(),
         String::new(),

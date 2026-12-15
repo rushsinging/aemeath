@@ -92,29 +92,58 @@ fn render_code_block(
     let mut output = Vec::new();
     let mermaid = is_mermaid(language);
     if has_closing && mermaid {
-        if let Some(diagram) = ctx
+        if let Some(lookup) = ctx
             .diagrams
-            .and_then(|layouts| layouts.borrow_mut().lookup(block_id, content, width))
+            .map(|layouts| layouts.borrow_mut().lookup(block_id, content, width))
         {
-            if let Some(hint) = ["Mermaid · Ctrl+O 源码", "Ctrl+O"]
-                .into_iter()
-                .find(|text| {
-                    crate::tui::render::display::safe_text::str_display_width(text)
-                        <= usize::from(width)
-                })
-            {
-                output.push(RenderedLine::new(vec![Span::styled(
-                    hint,
-                    Style::default().fg(theme::TEXT_DIM),
-                )]));
+            match lookup {
+                crate::tui::render::output::mermaid::MermaidLookup::Ready(diagram) => {
+                    let mut hints = if let Some(direction) = diagram.adapted_direction {
+                        vec![
+                            format!("Mermaid · {direction} 适配 · Ctrl+O 源码"),
+                            format!("Mermaid · {direction} 适配 · Ctrl+O"),
+                            "Ctrl+O".to_string(),
+                        ]
+                    } else {
+                        vec!["Mermaid · Ctrl+O 源码".to_string(), "Ctrl+O".to_string()]
+                    };
+                    hints.retain(|text| {
+                        crate::tui::render::display::safe_text::str_display_width(text)
+                            <= usize::from(width)
+                    });
+                    if let Some(hint) = hints.into_iter().next() {
+                        output.push(
+                            RenderedLine::new(vec![Span::styled(
+                                hint,
+                                Style::default().fg(theme::TEXT_DIM),
+                            )])
+                            .with_diagram_display(
+                                crate::tui::render::output::rendered::DiagramDisplay::Hint {
+                                    width: diagram.width,
+                                    adapted_direction: diagram.adapted_direction,
+                                },
+                            ),
+                        )
+                    }
+                    // 图中空格和连线共同决定坐标，不再逐行解析 Markdown 或自动折行。
+                    output.extend(diagram.diagram.lines().map(|line| {
+                        RenderedLine::new(vec![Span::styled(line.to_owned(), base_style)])
+                            .with_diagram_display(
+                                crate::tui::render::output::rendered::DiagramDisplay::Graph {
+                                    width: diagram.width,
+                                },
+                            )
+                    }));
+                    return output;
+                }
+                crate::tui::render::output::mermaid::MermaidLookup::Failed(failure) => {
+                    output.push(RenderedLine::new(vec![Span::styled(
+                        format!("Mermaid: {}", failure.message()),
+                        Style::default().fg(theme::WARNING),
+                    )]));
+                }
+                crate::tui::render::output::mermaid::MermaidLookup::Pending => {}
             }
-            // 图中空格和连线共同决定坐标，不再逐行解析 Markdown 或自动折行。
-            output.extend(
-                diagram
-                    .lines()
-                    .map(|line| RenderedLine::new(vec![Span::styled(line.to_owned(), base_style)])),
-            );
-            return output;
         }
     }
 

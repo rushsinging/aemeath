@@ -68,7 +68,10 @@ impl OutputDocumentRenderer {
         self.cache.diagrams.borrow().next_job()
     }
 
-    pub(crate) fn finish_mermaid(&mut self, diagram: Option<String>) {
+    pub(crate) fn finish_mermaid(
+        &mut self,
+        diagram: Result<super::mermaid::MermaidOutput, super::mermaid::MermaidFailure>,
+    ) {
         let blocks = self.cache.diagrams.get_mut().finish(diagram);
         self.cache.invalidate(&blocks);
         self.gutted.retain(|id, _| !blocks.contains(id));

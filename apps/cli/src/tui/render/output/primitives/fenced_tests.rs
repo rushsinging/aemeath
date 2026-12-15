@@ -81,7 +81,7 @@ fn mermaid_only_schedules_a_matching_closer_and_reuses_layout_across_stream_suff
     let fenced = "````MeRmAiD\ngraph LR\nA --> B\n````";
     draw(fenced);
     let diagram = layouts.borrow().next_job().unwrap().render().unwrap();
-    layouts.borrow_mut().finish(Some(diagram));
+    layouts.borrow_mut().finish(Ok(diagram));
     for suffix in ["tail", "tail extended"] {
         let lines = draw(&format!("{fenced}\n{suffix}"));
         assert!(lines.iter().any(|line| line.plain.contains("Ctrl+O")));
@@ -107,7 +107,13 @@ fn mermaid_excess_diagrams_in_one_message_settle_without_an_eviction_loop() {
             assert!(lines.iter().any(|line| line.plain == "┌─┐"));
             return;
         }
-        layouts.borrow_mut().finish(Some("┌─┐".into()));
+        layouts
+            .borrow_mut()
+            .finish(Ok(crate::tui::render::output::mermaid::MermaidOutput {
+                diagram: "┌─┐".into(),
+                width: 3,
+                adapted_direction: None,
+            }));
     }
     panic!("超额图表必须保留源码，不能因逐出布局而无限重新排队");
 }

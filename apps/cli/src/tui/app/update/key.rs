@@ -109,6 +109,7 @@ impl App {
                 if self.model.conversation.ask_user_snapshot().is_none() =>
             {
                 self.output_document_renderer.toggle_mermaid_source();
+                self.output_area.reset_horizontal_scroll();
                 self.view_state.output.clear_selection();
                 self.mark_output_dirty();
                 return UpdateResult::one(Effect::RequestRender);

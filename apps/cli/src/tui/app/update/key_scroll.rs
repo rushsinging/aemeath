@@ -1,10 +1,31 @@
 use crate::tui::app::App;
+use crate::tui::render::output_area::HORIZONTAL_SCROLL_COLS;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub(super) fn handle_scroll_key(app: &mut App, key: KeyEvent, modifiers: KeyModifiers) -> bool {
     // 滚动真相归 view_state；widget 镜像由每帧 `refresh_output_scroll_from_view_state` 写回。
     // 总行数由 widget 的 document 提供（view_state 不持有 document）。
     let total_lines = app.output_area.document().total_lines();
+    if key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Left | KeyCode::Right) {
+        if !app.output_area.horizontal_scroll_active() {
+            return false;
+        }
+        let forward = key.code == KeyCode::Right;
+        let changed = app
+            .output_area
+            .scroll_horizontal(forward, HORIZONTAL_SCROLL_COLS);
+        if changed {
+            app.mark_output_dirty();
+        }
+        crate::tui::log_debug!(
+            "tui.output.horizontal_scroll source=keyboard direction={} amount={} changed={} dirty_output={}",
+            if forward { "right" } else { "left" },
+            HORIZONTAL_SCROLL_COLS,
+            changed,
+            changed
+        );
+        return true;
+    }
     let view = &mut app.view_state.output;
     let before_limit = view.render_line_limit();
     let before_offset = view.scroll_offset;
