@@ -120,6 +120,43 @@ pub(crate) enum HttpFailureKind {
     Client,
 }
 
+impl HttpFailureKind {
+    /// HTTP 响应与流内错误共用分类和重试提示。实际退避由 Runtime 决定。
+    pub(super) fn into_provider_error(self) -> crate::ProviderError {
+        use crate::{ProviderError, ProviderErrorKind};
+        match self {
+            Self::Authentication => ProviderError::fatal(
+                ProviderErrorKind::Authentication,
+                "provider authentication failed",
+            ),
+            Self::PermissionDenied => ProviderError::fatal(
+                ProviderErrorKind::PermissionDenied,
+                "provider permission denied",
+            ),
+            Self::RateLimited => ProviderError::retryable(
+                ProviderErrorKind::RateLimited,
+                "provider rate limit exceeded",
+            ),
+            Self::ContextTooLong => ProviderError::fatal(
+                ProviderErrorKind::ContextTooLong,
+                "provider context limit exceeded",
+            ),
+            Self::ModelUnavailable => ProviderError::fatal(
+                ProviderErrorKind::ModelUnavailable,
+                "provider model unavailable",
+            ),
+            Self::Server => ProviderError::retryable(
+                ProviderErrorKind::UpstreamUnavailable,
+                "provider upstream unavailable",
+            ),
+            Self::Client => ProviderError::fatal(
+                ProviderErrorKind::InvalidRequest,
+                "provider rejected the request",
+            ),
+        }
+    }
+}
+
 pub(crate) fn classify_http_status(status: reqwest::StatusCode) -> HttpFailureKind {
     match status {
         reqwest::StatusCode::UNAUTHORIZED => HttpFailureKind::Authentication,
@@ -158,20 +195,22 @@ fn error_body_indicates_context_exceeded(body_text: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body_text) else {
         return false;
     };
-    if let Some(code) = value
-        .pointer("/error/code")
-        .and_then(serde_json::Value::as_str)
-    {
-        return code == "context_length_exceeded";
+    indicates_context_exceeded(
+        value
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str),
+        value
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    )
+}
+
+pub(super) fn indicates_context_exceeded(code: Option<&str>, message: &str) -> bool {
+    match code {
+        Some(code) => code == "context_length_exceeded",
+        None => message.contains("context window") || message.contains("context length"),
     }
-    value
-        .pointer("/error/message")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|message| {
-            message.contains("context window")
-                || message.contains("context length")
-                || message.contains("maximum context length")
-        })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -304,49 +343,7 @@ impl HttpAttemptFailure {
                 headers,
                 ..
             } => {
-                let (error_kind, retryable, message) = match kind {
-                    HttpFailureKind::Authentication => (
-                        ProviderErrorKind::Authentication,
-                        false,
-                        "provider authentication failed",
-                    ),
-                    HttpFailureKind::PermissionDenied => (
-                        ProviderErrorKind::PermissionDenied,
-                        false,
-                        "provider permission denied",
-                    ),
-                    HttpFailureKind::RateLimited => (
-                        ProviderErrorKind::RateLimited,
-                        // #1951: hint Runtime 可退避；Provider 仍单 attempt。
-                        true,
-                        "provider rate limit exceeded",
-                    ),
-                    HttpFailureKind::ContextTooLong => (
-                        ProviderErrorKind::ContextTooLong,
-                        false,
-                        "provider context limit exceeded",
-                    ),
-                    HttpFailureKind::ModelUnavailable => (
-                        ProviderErrorKind::ModelUnavailable,
-                        false,
-                        "provider model unavailable",
-                    ),
-                    HttpFailureKind::Server => (
-                        ProviderErrorKind::UpstreamUnavailable,
-                        true,
-                        "provider upstream unavailable",
-                    ),
-                    HttpFailureKind::Client => (
-                        ProviderErrorKind::InvalidRequest,
-                        false,
-                        "provider rejected the request",
-                    ),
-                };
-                let mut error = if retryable {
-                    crate::ProviderError::retryable(error_kind, message)
-                } else {
-                    crate::ProviderError::fatal(error_kind, message)
-                };
+                let mut error = kind.into_provider_error();
                 error.provider_code = Some(status.as_u16().to_string());
                 error.retry_after = headers
                     .retry_after_ms()

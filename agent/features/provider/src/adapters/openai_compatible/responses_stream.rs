@@ -78,14 +78,9 @@ pub(crate) async fn parse_responses_stream(
         buf.clear();
         handler.on_raw_line(&line);
 
-        if line.is_empty() {
+        let Some(data) = crate::adapters::stream::sse_data(&line) else {
             continue;
-        }
-        if !line.starts_with("data: ") {
-            continue;
-        }
-
-        let data = &line[6..]; // allow unsafe_text_op: fixed ascii prefix "data: "
+        };
         if data == "[DONE]" {
             break;
         }
@@ -101,6 +96,10 @@ pub(crate) async fn parse_responses_stream(
             }
         };
 
+        if let Some(error) = crate::adapters::wire::ApiError::from_openai_event(&event) {
+            handler.on_diagnostic(&error.message);
+            return Err(crate::LlmError::Api(error));
+        }
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
         match event_type {

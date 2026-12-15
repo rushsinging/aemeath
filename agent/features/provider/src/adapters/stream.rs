@@ -141,9 +141,13 @@ impl InvocationDecoder {
     }
 }
 
-fn json_payload(line: &str) -> Option<&str> {
+pub(super) fn sse_data(line: &str) -> Option<&str> {
     line.strip_prefix("data: ")
         .or_else(|| line.strip_prefix("data:"))
+}
+
+fn json_payload(line: &str) -> Option<&str> {
+    sse_data(line)
         .or(Some(line))
         .filter(|payload| !payload.is_empty() && *payload != "[DONE]")
 }
@@ -474,12 +478,7 @@ pub async fn parse_stream(
 
         handler.on_raw_line(&line);
 
-        // 兼容 "data: {...}" (Anthropic) 和 "data:{...}" (DashScope)
-        let data = if let Some(stripped) = line.strip_prefix("data: ") {
-            stripped
-        } else if let Some(stripped) = line.strip_prefix("data:") {
-            stripped
-        } else {
+        let Some(data) = sse_data(&line) else {
             continue;
         };
         if data == "[DONE]" {
@@ -645,10 +644,7 @@ pub async fn parse_stream(
             }
             StreamEvent::Error { error } => {
                 handler.on_diagnostic(&error.message);
-                return Err(crate::LlmError::Api {
-                    error_type: error.error_type,
-                    message: error.message,
-                });
+                return Err(crate::LlmError::Api(error));
             }
             StreamEvent::MessageStop | StreamEvent::Ping => {}
         }
@@ -674,45 +670,14 @@ mod stream_usage_tests;
 #[path = "stream_contract_tests.rs"]
 mod contract_tests;
 
-/// #1951：流内 Api 信封是否表达 rate limit / empty-turn / quota（含伪 HTTP 429 文案）。
-fn stream_api_looks_rate_limited(error_type: &str, message: &str) -> bool {
-    let error_type = error_type.to_ascii_lowercase();
-    let message = message.to_ascii_lowercase();
-    error_type.contains("rate_limit")
-        || error_type.contains("rate-limit")
-        || message.contains("http 429")
-        || message.contains("(429)")
-        || message.contains("rate limit")
-        || message.contains("rate_limit")
-        || message.contains("empty turn")
-        || message.contains("quota exhausted")
-        || message.contains("usage/quota")
-        || message.contains("too many requests")
-}
-
-/// 流式路径的 LlmError→ProviderError：StreamInterrupted/StreamTruncated 可重试；
-/// #1951 起流内 rate-limit/empty-turn Api → RateLimited+retryable；其余 Api fatal。
-/// 与构造期映射（`From<LlmError>`，全 fatal）语义不同，勿合并。
+/// 只有流内 API 错误和中断需要补充构造期映射所没有的重试提示。
 fn provider_error_from_legacy(error: crate::LlmError) -> ProviderError {
-    let message = error.to_string();
-    match &error {
-        crate::LlmError::Cancelled => ProviderError::fatal(ProviderErrorKind::Cancelled, message),
-        crate::LlmError::Api {
-            error_type,
-            message: api_message,
-        } if stream_api_looks_rate_limited(error_type, api_message) => {
-            ProviderError::retryable(ProviderErrorKind::RateLimited, message)
-        }
-        crate::LlmError::Api { .. } => {
-            ProviderError::fatal(ProviderErrorKind::UpstreamUnavailable, message)
-        }
+    match error {
+        crate::LlmError::Api(api_error) => api_error.into_stream_error(),
         crate::LlmError::StreamInterrupted(_) | crate::LlmError::StreamTruncated { .. } => {
-            ProviderError::retryable(ProviderErrorKind::StreamTruncated, message)
+            ProviderError::retryable(ProviderErrorKind::StreamTruncated, error.to_string())
         }
-        crate::LlmError::Stream(_) => ProviderError::fatal(ProviderErrorKind::Protocol, message),
-        crate::LlmError::Config(_) => {
-            ProviderError::fatal(ProviderErrorKind::Configuration, message)
-        }
+        other => other.into(),
     }
 }
 

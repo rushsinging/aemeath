@@ -17,10 +17,10 @@ fn llm_error_to_provider_error_maps_every_variant_kind() {
     let cases: Vec<(LlmError, ProviderErrorKind)> = vec![
         (LlmError::Cancelled, ProviderErrorKind::Cancelled),
         (
-            LlmError::Api {
-                error_type: "invalid_request_error".to_string(),
-                message: "bad request".to_string(),
-            },
+            LlmError::Api(crate::adapters::wire::ApiError::new(
+                "invalid_request_error",
+                "bad request",
+            )),
             ProviderErrorKind::UpstreamUnavailable,
         ),
         (
