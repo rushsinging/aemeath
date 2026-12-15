@@ -127,6 +127,99 @@ fn streaming_scroll_and_resize_remove_hidden_targets_and_restore_visible_columns
 }
 
 #[test]
+fn streaming_nested_links_match_resumed_markdown_and_ignore_partial_targets() {
+    use crate::tui::adapter::runtime_view::{TuiChatMessage, TuiResumedSessionStep};
+    let mut live = TuiScenarioHarness::new(85, 32);
+    live.runtime_event(TuiRuntimeEvent::TurnStarted { messages: vec![] });
+    let chunks = [
+        "完成，**[查看变更](https://example.org/cha",
+        "nge) 已通过。**\n\n### 结论\n\n",
+        "| 项目 | 结果 |\n|---|---|\n| 库 | **[源码][ref]** |",
+        "\n\n[ref]: https://example.org/source",
+    ];
+    for (index, delta) in chunks.iter().enumerate() {
+        live.runtime_event(TuiRuntimeEvent::AssistantTextDelta {
+            context: context(),
+            delta: (*delta).into(),
+        });
+        live.render();
+        if index == 0 {
+            assert!(
+                live.app.output_area.visible_links.is_empty(),
+                "{:?}",
+                live.app.output_area.visible_links
+            );
+        }
+    }
+    let text = chunks.concat();
+    live.runtime_event(TuiRuntimeEvent::BlockComplete {
+        context: context(),
+        text: text.clone(),
+    });
+    live.runtime_event(TuiRuntimeEvent::Done {
+        context: context(),
+        duration_ms: None,
+    });
+    live.render();
+    let mut resumed = TuiScenarioHarness::new(85, 32);
+    resumed.runtime_event(TuiRuntimeEvent::SessionResumed {
+        display_history: None,
+        steps: vec![TuiResumedSessionStep {
+            run_id: "run-link".into(),
+            step_id: "step-link".into(),
+            messages: vec![TuiChatMessage::assistant_text(text)],
+            finalize_cause: None,
+            duration_ms: None,
+        }],
+        session_id: "session-link".into(),
+        created_at: 0,
+        compacted: false,
+    });
+    resumed.render();
+    let linked = |h: &TuiScenarioHarness| {
+        h.app
+            .output_area
+            .document()
+            .iter_lines()
+            .filter(|line| !line.links.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let rows = linked(&live);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows, linked(&resumed));
+    for h in [&live, &resumed] {
+        assert!(h
+            .app
+            .output_area
+            .document()
+            .iter_lines()
+            .any(|line| line.plain == "完成，查看变更 已通过。"));
+        // 增量绘制只写宽字首格。续格不独立显示，TestBackend 可能仍存着上一帧的符号。
+        let buffer = h.screen_buffer();
+        let row = h.app.output_area.visible_links[0].row;
+        let mut column = 2;
+        for ch in "完成，查看变更 已通过。".chars() {
+            assert_eq!(buffer[(column, row)].symbol(), ch.to_string());
+            column += unicode_width::UnicodeWidthChar::width(ch).unwrap_or_default() as u16;
+        }
+        assert!(!h.screen().contains("###"));
+        assert_eq!(
+            h.app
+                .output_area
+                .visible_links
+                .iter()
+                .map(|link| (link.url.to_string(), link.columns.len()))
+                .collect::<Vec<_>>(),
+            [
+                ("https://example.org/change".into(), 8),
+                ("https://example.org/source".into(), 4)
+            ]
+        );
+    }
+}
+
+#[test]
 fn modified_click_uses_visible_columns_for_file_links() {
     use crate::tui::effect::effect::Effect;
     let uri = "file:///C:/tmp/example%201.png";

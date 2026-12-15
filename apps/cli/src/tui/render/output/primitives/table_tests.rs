@@ -1,6 +1,38 @@
 use super::*;
 use ratatui::style::Style;
 
+fn table(source: &[&str], style: Style, width: usize, table_index: usize) -> Vec<RenderedLine> {
+    use crate::tui::render::output::markdown::parser;
+    layout(
+        table_rows(parser(&source.join("\n")), style),
+        style,
+        width,
+        table_index,
+    )
+}
+
+#[test]
+fn nested_cell_links_keep_visible_columns_on_wide_and_narrow_screens() {
+    use crate::tui::render::output::rendered::RenderCtx;
+    let source = "| 项目 | 目标 |\n|---|---|\n| 甲\\|乙 | **[查看 `文件`][ref]** |\n\n[ref]: https://example.org/table";
+    for width in [80, 34] {
+        let lines = super::super::fenced::render_fenced_markdown(
+            source,
+            Style::default(),
+            "table",
+            &RenderCtx::for_width(width),
+        );
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[2].plain.contains("甲|乙"));
+        assert_eq!(
+            link_covered_text(&lines[2], "https://example.org/table"),
+            "查看 文件"
+        );
+        assert!(!lines[2].plain.contains("[ref]"));
+        assert_eq!(lines[2].table_row.is_some(), width == 80);
+    }
+}
+
 #[test]
 fn test_table_renders_rows_with_aligned_plain() {
     let src = ["| a | bb |", "|---|----|", "| 1 | 2 |"];

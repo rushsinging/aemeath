@@ -97,6 +97,18 @@ fn test_markdown_ordered_list_keeps_number() {
 }
 
 #[test]
+fn ordered_items_preserve_explicit_numbers_and_nested_indent() {
+    let lines = markdown("3. 三\n7. 七\n   - 子项", Style::default(), 80);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.plain.as_str())
+            .collect::<Vec<_>>(),
+        ["3. 三", "7. 七", "   • 子项"]
+    );
+}
+
+#[test]
 fn test_markdown_list_item_keeps_inline_code() {
     let lines = markdown("- use `cargo`", Style::default(), 80);
 

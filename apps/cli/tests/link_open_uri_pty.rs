@@ -33,7 +33,7 @@ use tui_test::Operation;
 fn web_targets_reach_terminal_cells_without_changing_markdown_text() {
     let body = "https://example.org/review?q=42#discussion";
     let table = "http://127.0.0.1:9999/source";
-    let reply = format!("前[PR 标题]({body})后\n\n| 类型 | 目标 |\n|---|---|\n| 库 | [查看源码]({table}) |\n\n链接回放结束");
+    let reply = format!("### 验证结果\n\n完成，**[PR 标题]({body}) 已通过。**\n\n| 类型 | 目标 |\n|---|---|\n| 库 | **[查看`源码`][ref]** |\n\n[ref]: {table}\n\n链接回放结束");
     let mock_port = spawn_mock_llm(move || text_sse_response(&reply));
     let binary = locate_aemeath_binary().expect("当前工作树应有 PTY 二进制");
     let env = prepare_isolated_env(
@@ -51,7 +51,11 @@ fn web_targets_reach_terminal_cells_without_changing_markdown_text() {
     submit(&terminal, "回放网页链接");
     let screen = wait_screen_text(&terminal, "链接回放结束", Duration::from_secs(40));
     assert!(
-        screen.contains("前PR 标题后") && screen.contains("查看源码"),
+        screen.contains("完成，PR 标题 已通过。")
+            && screen.contains("查看源码")
+            && screen.contains("验证结果")
+            && !screen.contains("###")
+            && !screen.contains("**"),
         "{screen}"
     );
     for (target, label, cells) in [

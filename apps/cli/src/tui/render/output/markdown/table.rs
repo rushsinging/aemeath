@@ -15,38 +15,42 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::render::theme;
 
-use super::inline_markdown_spans_with_links;
+use super::{InlineLine as ParsedCell, InlineWriter};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
-/// 检测 Markdown 表格分隔行，如 `|---|---|`、`| :---: | ---: |`
-pub fn is_table_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('|') || !trimmed.ends_with('|') || trimmed.len() <= 2 {
-        return false;
+pub(super) type Row = Vec<ParsedCell>;
+
+/// 单元格使用整条消息解析出的事件，保留引用定义、转义和嵌套样式。
+pub(in crate::tui::render::output) fn table_rows<'a>(
+    events: impl IntoIterator<Item = Event<'a>>,
+    base_style: Style,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut row = Row::new();
+    let mut writer = InlineWriter::new(base_style.add_modifier(Modifier::BOLD));
+    for event in events {
+        match event {
+            Event::Start(Tag::TableHead | Tag::TableRow | Tag::TableCell | Tag::Table(_))
+            | Event::End(TagEnd::Table) => {}
+            Event::End(TagEnd::TableCell) => row.push(writer.finish_line()),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                rows.push(std::mem::take(&mut row));
+                writer.style = base_style;
+            }
+            other => writer.event(other),
+        }
     }
-    let inner = trimmed.get(1..trimmed.len() - 1).unwrap_or("").trim();
-    inner.split('|').all(|seg| {
-        let seg = seg.trim();
-        seg.starts_with(':') || seg.starts_with('-') || seg.is_empty()
-    }) && inner.split('|').any(|seg| seg.trim().contains('-'))
+    rows
 }
 
-/// 检测 Markdown 表格数据行，如 `| hello | world |`
-pub fn is_table_row(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with('|')
-        && trimmed.ends_with('|')
-        && trimmed.len() > 2
-        && !is_table_separator(line)
-}
-
-/// 解析表格行中的单元格内容
-pub fn parse_table_cells(line: &str) -> Vec<&str> {
-    let trimmed = line.trim();
-    if trimmed.len() <= 2 {
-        return vec![];
-    }
-    let trimmed = trimmed.get(1..trimmed.len() - 1).unwrap_or("");
-    trimmed.split('|').map(|s| s.trim()).collect()
+#[cfg(test)]
+pub(super) fn render_table_block_with_rows(
+    lines: &[&str],
+    style: Style,
+    width: usize,
+) -> (Vec<Vec<Span<'static>>>, Vec<Option<TableRowRenderRef>>) {
+    let rows = table_rows(super::parser(&lines.join("\n")), style);
+    render_rows(rows, style, width)
 }
 
 /// 渲染整个表格块为 Vec<Vec<Span>>（每行一组 spans）。
@@ -57,60 +61,30 @@ pub fn parse_table_cells(line: &str) -> Vec<&str> {
 ///
 /// 单元格内容按列宽折行时，一个数据行会产出多个物理行，这些物理行共享同一序号；
 /// 每行同时给出各列字符区间，选区/复制据此把折行片段拼回同一格，无需再反解析 `│`。
-pub fn render_table_block_with_rows(
-    lines: &[&str],
+pub(in crate::tui::render::output) fn render_rows(
+    rows: Vec<Row>,
     base_style: Style,
     available_width: usize,
 ) -> (Vec<Vec<Span<'static>>>, Vec<Option<TableRowRenderRef>>) {
-    if lines.is_empty() {
-        return (vec![], vec![]);
-    }
-
     // 列宽、折行和链接坐标均从同一份可见内容计算，隐藏的 URL 不占用列宽。
-    let mut rows = Vec::with_capacity(lines.len());
-    let mut natural_widths = Vec::new();
-    let mut style = base_style.add_modifier(Modifier::BOLD);
-    for line in lines {
-        if is_table_separator(line) {
-            rows.push(None);
-            style = base_style;
-            continue;
+    let num_cols = rows.first().map_or(0, Vec::len);
+    let mut natural_widths = vec![0; num_cols];
+    for row in &rows {
+        for (width, cell) in natural_widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.spans.iter().map(|span| span.content.width()).sum());
         }
-        let mut cells = Vec::new();
-        for (column, text) in parse_table_cells(line).into_iter().enumerate() {
-            let (spans, links) = inline_markdown_spans_with_links(text, style);
-            let width: usize = spans.iter().map(|span| span.content.width()).sum();
-            if column == natural_widths.len() {
-                natural_widths.push(width);
-            } else {
-                natural_widths[column] = natural_widths[column].max(width);
-            }
-            cells.push(ParsedCell { spans, links });
-        }
-        rows.push(Some((style, cells)));
-    }
-
-    let num_cols = natural_widths.len();
-    if num_cols == 0 {
-        let plain_rows = lines
-            .iter()
-            .map(|l| vec![Span::styled(l.to_string(), base_style)])
-            .collect();
-        return (plain_rows, vec![None; lines.len()]);
     }
 
     let col_widths = constrain_column_widths(&natural_widths, num_cols, available_width);
 
     let mut result = Vec::new();
     let mut row_refs: Vec<Option<TableRowRenderRef>> = Vec::new();
-    let mut data_row_idx = 0;
     let border_style = base_style.fg(theme::BORDER);
-
-    for row in rows {
-        let Some((style, cells)) = row else {
-            result.push(separator_spans(&col_widths, border_style));
-            row_refs.push(None);
-            continue;
+    for (data_row_idx, cells) in rows.into_iter().enumerate() {
+        let style = if data_row_idx == 0 {
+            base_style.add_modifier(Modifier::BOLD)
+        } else {
+            base_style
         };
         for wrapped_line in wrapped_row_spans(cells, &col_widths, style, border_style) {
             row_refs.push(Some(TableRowRenderRef {
@@ -120,36 +94,21 @@ pub fn render_table_block_with_rows(
             }));
             result.push(wrapped_line.spans);
         }
-        data_row_idx += 1;
+        if data_row_idx == 0 {
+            result.push(separator_spans(&col_widths, border_style));
+            row_refs.push(None);
+        }
     }
 
-    // #520 诊断日志：记录表格渲染输入与每行产出宽度，用于排查 CJK 表格错位
     crate::tui::log_debug!(
         "tui.table.render available_width={} num_cols={} col_widths={:?} natural_widths={:?} num_rows={}",
         available_width,
         num_cols,
         col_widths,
         natural_widths,
-        lines.len(),
+        result.len(),
     );
-    for (ri, row) in result.iter().enumerate() {
-        let plain: String = row.iter().map(|s| s.content.as_ref()).collect();
-        let disp_w = plain.width();
-        crate::tui::log_debug!(
-            "tui.table.row idx={} display_width={} plain={:?}",
-            ri,
-            disp_w,
-            plain,
-        );
-    }
-
     (result, row_refs)
-}
-
-#[derive(Default)]
-struct ParsedCell {
-    spans: Vec<Span<'static>>,
-    links: Vec<LinkSpan>,
 }
 
 /// 将列宽约束到可用宽度内。
