@@ -950,3 +950,25 @@ fn blank_objective_fallback_is_ignored() {
 
     assert!(rendered.contains("Waiting for User"));
 }
+
+#[test]
+fn reduce_stats_count_unresolved_constraint_target_conflicts() {
+    let facts = CompactFactBatch::new(vec![CompactFact::constraint(
+        1,
+        CompactFactSource::MainUser,
+        "Lift the PR ban",
+        ConstraintMetadata::new(
+            ConstraintScope::Session,
+            ConstraintLifecycle::Persistent,
+            ConstraintAction::Revoke,
+        ),
+    )
+    .unwrap()]);
+
+    let (checkpoint, stats) =
+        reduce_compact_facts_with_objective_fallback_with_stats(facts, None, Some("Continue work"))
+            .expect("reduce must succeed");
+
+    assert_eq!(stats.constraint_conflicts, 1);
+    assert!(checkpoint.render().contains("missing target"));
+}

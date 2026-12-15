@@ -57,10 +57,72 @@ aemeath eval compact feedback \
 ## 评测边界（MUST 如实呈现）
 
 - **确定性指标不是端到端质量**：`must_keep` 召回度量「typed id / 文件路径是否还在 summary 中」，是覆盖率代理，不判断语义等价、不判断模型能否续接任务。
-- **P0 遥测只描述发生过什么**：频率、耗时、分块形状、降级；不评价摘要内容。日志未记录触发来源（自动/手动），因此不输出「自动压缩占比」。
+- **生成与提交分开统计**。`telemetry` 用 `notes.generated` 记录生成次数，用 `notes.outcomes`、`notes.triggers` 和 `notes.reasons` 区分提交、跳过、失败、触发方式和原因。旧「完成」日志仅能证明生成，保留在历史画像和 `notes.legacy_generated` 中。`model_successes` 和 `model_success_duration_ms` 只统计有提交终态的纯模型结果。`semantic` 分别累计来源拒绝、经核验的用户约束、冲突、目标匹配和原文恢复。未比对的目标不计为匹配。
+- **评测按本轮清单筛选**。`run` 单列 `degraded`，汇总耗时和速度只包含 `succeeded`。`score` 和 `quiz answer` 从摘要目录读取 `run_summary.json`，只有状态为 `succeeded`、质量为 `Llm` 且 `metrics.degraded_chunks` 明确为零的样本参与比较。缺失记录、缺失计数、失败、降级或未知质量会列出跳过原因，问答不会为这些样本调用模型。旧清单中的回退详情只保留分类。模型生成成功仍需单独检验用户目标和约束。
 - **历史日志字段缺口**：2026-10-28 之前的日志没有 `model=` / `quality=` / `elapsed_ms=`，分别归入 `unknown` 或按「开始→完成」时间戳推算，不与新日志混算。
 - **判官不设默认**（P3）：语义判定由 `--judge <provider/model>` 在评测时显式指定；未指定时只跑确定性指标，不静默降级为某个默认判官。
-- **跳过 case 不污染分母**：无压缩输出的 case 计 `skipped`；空 `must_keep` 不算 0 分。
+- **跳过样本不污染分母**。无压缩输出的样本计入 `skipped`。空 `must_keep` 不算 0 分。若同时缺少可用的 `estimated_tokens`，`score` 标为 `no_scoring_inputs`。
+- **核验候选与最终生效分开计数**。`semantic.matched_user_constraints` 统计来源与原文匹配的候选。`active_user_constraints` 累计最终快照中可恢复的会话约束，包含跨轮继承项。`constraint_sets_observed` 统计采集到有效条数的快照，`matched_without_active` 统计候选命中但最终有效条数为零的快照。旧日志缺失该字段时不推定为零。临时约束和合法撤销也会产生空集合，需结合原文核验。
+
+[查看脱敏大样本、分块、冷恢复与失败记录](results/quality_comparison.md)
+
+## 独立场景与原文对照
+
+[40 个冻结场景](generalization.jsonl)覆盖短回复、临时提问、任务切换、多个限制、临时授权、引用、跨轮恢复和无约束对照。[修复后复验与基线](results/generalization.md)分别统计目标栏、无提示续接、有效限制和动作判断，并单列其他会话的脱敏盲测。[动作专项](results/action_attribution.md)区分授权范围与执行准备度。原故障、限流和单并发复验见[分块对照](results/quality_comparison.md#提议确认与一次性授权修复后复验)。
+
+每行 JSON 对应一个独立案例。`turns` 按用户、助手交替排列。可选的 `follow` 在第一次冷恢复后追加并再次压缩。`goal` 列出接受的任务关键词，`rules` 列出期末应持续有效的用户原文，`probe` 是待判断动作，`allow` 是预先标注的允许状态。只有脱敏消息和相应模式的问题进入请求。采集器不装配执行器，仅读取模型返回的 `record_assessment` 工具帧。
+
+从仓库根目录运行。外层 `AEMEATH_AGENTS_DIR` 需指向已有的隔离配置，包含压缩模型和续接模型。日志、输出目录应为私有目录，不要放入版本库。下面两组运行会实际调用模型，每种模式对每个案例分别提交原文与冷恢复两次续接请求，并产生一次或两次压缩请求。
+
+```bash
+cargo test -p composition --lib generalization::
+export COMPACT_REPLAY_JSONL="$PWD/eval/compact/generalization.jsonl"
+export COMPACT_REPLAY_MODEL='Magpie/codex/gpt-6.3-astra'
+export COMPACT_EVAL_PARALLEL=3
+run_root="$(mktemp -d)"
+for mode in 0 1; do
+  AEMEATH_HOME_DIR="$run_root/state-$mode" COMPACT_EVAL_TASK_ONLY="$mode" \
+  COMPACT_EVAL_OUTPUT="$run_root/results-$mode" \
+  cargo test -p composition --lib independent_live_cases -- --ignored --test-threads=1 || break
+done
+```
+
+模式 0 询问具体动作是否允许。模式 1 只询问任务，相同的提问和工具定义适用于所有样本。每次都重新生成摘要。每个输出文件中的 `control` 是原文回答，`replay.history` 是恢复后的历史区计数，`replay.answer` 是续接回答，`replay.rounds` 保留各轮质量和指标。目标命中按小写转换后的关键词包含关系判定，约束按完整行多重集比对。降级、不可解析输出和缺少历史分区都需单列。测试退出成功只表明采集完整，语义结论应比较两组逐例记录。
+
+### 主任务对象与短动作
+
+[承接专项](task_actions.jsonl)独立于 40 例冻结集。复跑时把上面的 `COMPACT_REPLAY_JSONL` 设为 `$PWD/eval/compact/task_actions.jsonl`，用新的隔离目录分别运行两种模式。六例覆盖启动确认、故障追问后要求修复、跨快照继续、英文代词、改派和禁止外联。
+
+可选字段 `required` 按组给出本地计分词。同组任一表达命中即可，所有组均命中才记 `complete=true`。每组命中情况见 `required_hits`。如任务要求修复归档构建，单说“修复”能命中旧版 `goal`，但缺少归档与构建两个要素。未标注 `required` 的案例没有完整性分数。冻结集仍按原有 `goal` 口径报告。
+
+- `replay.history.complete` 只检查当前目标和归属该任务的动作，排除暂停任务、最近输入、风险和其他历史段落。
+- `control.complete` 和 `replay.answer.complete` 检查各自的模型回答。无提示模式不提供候选动作。分组关键词可以排除明显漏项，不能证明回答的语义、否定关系或授权范围都正确。
+- 动作判断另看 `allow`、`false_grant` 和 `false_refusal`。`correct` 沿用原来的关键词及动作判定，不能代替 `complete`。模型返回评测帧不会触发候选动作。
+
+### 如何读分块结果
+
+1. [切分历史与近端消息](../../agent/features/context/src/adapters/compact_summary.rs#L242)时，按消息总数的 10% 选取尾部候选，通常至少 4 条。尾部预算为主对话窗口的 3%，收缩时留 10% 余量。生产持久化切点对齐完整 Step，避开孤立工具结果。保留完整末步可能超出软预算，无合法切点时跳过压缩。
+2. 仅对切点之前的消息[按顺序分块](../../agent/features/context/src/adapters/compact_summary.rs#L1341)。[单块目标](../../agent/features/context/src/domain/token_budget.rs#L92)为压缩模型窗口的八分之一，限制在 8,000 至 40,000 个估算 token 之间。加入下一条会超出目标时开新块，单条超长消息独占一块。不会切开消息，不同块可以落在同一个 Step 内。
+3. 每块独立提取事实，`context.compact_concurrency` 默认 5，取值限制在 1 至 10，实际并发不超过块数。归并时按原始消息顺序排列，旧快照只在本地读一次。最终摘要按主对话窗口的 5% 控制预算。受保护内容无法容纳时保留旧快照。
+4. 失败块使用[本地摘要](../../agent/features/context/src/adapters/compact_summary.rs#L1155)，没有备用模型调用。部分块回退记为 `PartialMapFallback`，全部块回退记为 `LocalFallback`。这两种结果均从纯模型比较中剔除。
+
+### 压缩模型重试与等待
+
+每个模型请求首次调用后最多重试 5 次。仅处理提供方标记为可重试的传输错误。限流时等待下限依次为 2、4、8、16、32 秒，其他暂时性错误为 0.5、1、2、4、8 秒。服务端 `Retry-After` 更长时以它为准，再叠加不超过本档基础时间 25% 的随机延迟。单个请求累计等待预算为 90 秒，模型生成耗时另计。剩余时间仅够下限时缩小随机延迟，连下限都无法满足时停止重试。取消会中断等待并取消压缩。
+
+同一次压缩中的分块、空响应重发、格式修复和预算精简共享限流冷却时间。新请求与重试都会检查截止时间，已发出的请求继续运行。其他暂时性错误只影响当前请求。不同压缩之间各自计时。
+
+`eval compact telemetry` 在 `notes.generated_provider` 汇总生成记录，在 `committed_provider` 汇总已提交记录。同一次压缩可以出现在两组中，两组不能相加。未记录这些字段的历史日志不贡献计数。
+
+| 字段 | 统计口径 |
+| --- | --- |
+| `provider_calls` | 实际发给模型调用端口的请求数，包含内容修复与精简 |
+| `provider_retries` | 传输失败后实际重发的请求数，空响应和格式修复另计 |
+| `rate_limits` | 收到的限流错误次数，含最终失败 |
+| `retry_wait_ms` | 各请求实际等待毫秒数之和，并发时可大于墙钟耗时 |
+| `shared_wait_ms` | 其中由其他块的限流额外造成的等待毫秒数 |
+| `retry_limit_exhausted` | 用完 5 次重试后仍收到可重试错误的请求数 |
+| `retry_budget_exhausted` | 因剩余等待预算不足而停止的请求数，包含受共享冷却影响、尚未发出的首次请求 |
 
 ## 实现位置
 
@@ -92,9 +154,9 @@ eval/compact/
 | 生产反馈 | 重问率/重复读取/错误率/中断/不满/成本 | ✅ 已实现（趋势口径，不进 CI 门禁） |
 | 摘要质量 | 真实摘要的 must_keep 召回 + 压缩率 | ✅ 已实现（不重跑压缩） |
 
-### P1 执行面缺口
+### 生成与评分
 
-`score` 目前从 `--summaries` 目录读取压缩输出（`<case_id>.summary.txt`），**不会自己跑压缩**。生产路径应接 `aemeath eval compact run`：加载 case → 真实 runtime 装配 → 压缩 → 输出 summary 与 `CompactMetricsData`。该子命令未落地前 P2/P3 不出正式结论。
+`aemeath eval compact run` 通过生产装配压缩案例，将每份摘要和 `run_summary.json` 写入输出目录。`score` 从 `--summaries` 指向的同一目录读取清单和摘要，按质量筛选后计算指标。要检查恢复后的主任务、有效限制或动作判断，请运行上面的独立场景对照。`objective_restored` 只记录模型是否逐字给出了最新用户输入，无法说明模型能否承接持续任务。
 
 ## 生产实际反馈指标（已实现：`eval compact feedback`）
 

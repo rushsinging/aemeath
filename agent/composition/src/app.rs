@@ -957,10 +957,9 @@ pub struct EvalCompactOutcome {
     pub context_size: usize,
     pub summary: String,
     pub recent_message_count: usize,
-    /// `CompactSummaryQuality` 的 Debug 投影：`Llm` 为纯 LLM 路径；
-    /// `LocalFallback`/`PartialMapFallback`/`LocalOnly` 表示发生了降级，
-    /// 评测结果 MUST 标注降级，不得当作纯 LLM 基线。
+    /// 无错误正文的稳定分类。模型生成质量与摘要语义分开记录。
     pub quality: String,
+    pub model_success: bool,
     /// 压缩管线指标（#2132 `CompactMetricsData` 的 JSON 投影）：形状、阶段耗时、
     /// 降级块数。序列化失败时降级为 `None`，不影响压缩结果本身。
     pub metrics: Option<serde_json::Value>,
@@ -974,11 +973,12 @@ async fn eval_compact_resolver() -> Result<runtime::CompactModelResolver, String
     let agents_dir = share::config::paths::global_agents_dir();
     let config = config::wire_project_config_with_cli(
         &cwd,
-        wire_config_override_store(&agents_dir).map_err(|error| error.to_string())?,
+        wire_config_override_store(&agents_dir)
+            .map_err(|_| "config_store_unavailable".to_owned())?,
         config::CliConfigInputData::default(),
     )
     .await
-    .map_err(|error| format!("加载配置失败：{error}"))?;
+    .map_err(|_| "config_load_failed".to_owned())?;
     let gateways = FeatureGateways::wire_default(configured_policy(&config));
     let _ = init_logging(
         &config.reader().committed_snapshot(),
@@ -1018,11 +1018,11 @@ pub async fn eval_llm_complete(
     reasoning: &str,
 ) -> Result<EvalCompleteOutcome, String> {
     let reasoning = share::reasoning::ReasoningLevel::parse(reasoning)
-        .ok_or_else(|| format!("非法 reasoning 档位：{reasoning}"))?;
+        .ok_or_else(|| "invalid_reasoning".to_owned())?;
     let resolver = eval_compact_resolver().await?;
     let binding = resolver
         .resolve_explicit_binding(selection)
-        .map_err(|error| format!("解析模型 {selection} 失败：{error}"))?;
+        .map_err(|_| "invalid_model_selection".to_owned())?;
     let mut request = provider::ProviderRequestData::new(
         binding.model.model.clone(),
         vec![share::message::Message::user(user_prompt.to_string())],
@@ -1034,7 +1034,7 @@ pub async fn eval_llm_complete(
         .invoker
         .invoke_text(&binding.model, &request)
         .await
-        .map_err(|error| format!("LLM 调用失败：{error}"))?;
+        .map_err(|error| format!("provider_{:?}", error.kind))?;
     let usage = output
         .token_usage
         .map(|usage| EvalUsageData {
@@ -1061,12 +1061,17 @@ pub async fn run_compact_for_eval(
     selection: Option<&str>,
     reasoning_override: Option<&str>,
 ) -> Result<EvalCompactOutcome, String> {
+    let messages: Vec<share::message::Message> = messages_json
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .map_err(|_| "invalid_message".to_owned())?;
     let resolver = eval_compact_resolver().await?;
     let binding = match selection {
-        // P2 多模型矩阵：显式 selection，失败 MUST 报错（不静默降级）。
+        // 显式指定模型时，解析失败立即返回。
         Some(selection) => resolver
             .resolve_explicit_binding(selection)
-            .map_err(|error| format!("解析模型 {selection} 失败：{error}"))?,
+            .map_err(|_| "invalid_model_selection".to_owned())?,
         None => resolver.to_llm_binding().ok_or_else(|| {
             "未解析到 compact 模型：请配置 context.compact_model 或传 --model 后重试（评测不静默降级为本地压缩）"
                 .to_string()
@@ -1076,17 +1081,11 @@ pub async fn run_compact_for_eval(
     let mut binding = binding;
     if let Some(raw) = reasoning_override {
         let reasoning = share::reasoning::ReasoningLevel::parse(raw)
-            .ok_or_else(|| format!("非法 reasoning 档位：{raw}"))?;
+            .ok_or_else(|| "invalid_reasoning".to_owned())?;
         binding.reasoning = reasoning;
     }
     let model = format!("{}/{}", binding.model.provider, binding.model.model);
     let context_size = binding.model.context_limit.unwrap_or_default();
-
-    let messages: Vec<share::message::Message> = messages_json
-        .iter()
-        .map(|value| serde_json::from_value(value.clone()))
-        .collect::<Result<_, _>>()
-        .map_err(|error| format!("消息反序列化失败：{error}"))?;
 
     let tail = context::compact::CompactTail::from_context(&[], context_size);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1108,7 +1107,8 @@ pub async fn run_compact_for_eval(
         context_size,
         summary: outcome.summary,
         recent_message_count: outcome.recent_messages.len(),
-        quality: format!("{:?}", outcome.quality),
+        quality: outcome.quality.label().to_owned(),
+        model_success: outcome.quality.is_model_success() && outcome.metrics.degraded_chunks == 0,
         metrics,
     })
 }

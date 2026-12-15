@@ -68,6 +68,8 @@ pub enum CompactFactKind {
     Decision,
     WorkingSet,
     Risk,
+    /// 仅待核对一条用户原文的确认或约束更新。与其他风险分开归并。
+    AuthorityReview,
     ResumeCandidate,
     Revalidation,
     Milestone,
@@ -84,9 +86,26 @@ pub struct ConstraintMetadata {
     target: Option<String>,
     #[serde(skip)]
     evidence: Option<u64>,
+    #[serde(skip)]
+    pub(super) revoked_exception: bool,
 }
 
 impl ConstraintMetadata {
+    pub(super) fn session_directive(
+        action: ConstraintAction,
+        target: Option<String>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            scope: ConstraintScope::Session,
+            lifecycle: ConstraintLifecycle::Persistent,
+            action,
+            target,
+            revoked_exception: false,
+            evidence: Some(sequence),
+        }
+    }
+
     #[cfg(test)]
     pub const fn new(
         scope: ConstraintScope,
@@ -98,6 +117,7 @@ impl ConstraintMetadata {
             lifecycle,
             action,
             target: None,
+            revoked_exception: false,
             evidence: None,
         }
     }
@@ -239,6 +259,8 @@ pub struct CompactFact {
     constraint: Option<ConstraintMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     identity: Option<CompactFactIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) intent: Option<super::user_intent::TurnIntent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,6 +272,7 @@ struct CompactFactWire {
     text: String,
     constraint: Option<ConstraintMetadata>,
     identity: Option<CompactFactIdentity>,
+    intent: Option<super::user_intent::TurnIntent>,
 }
 
 impl<'de> Deserialize<'de> for CompactFact {
@@ -270,6 +293,13 @@ impl<'de> Deserialize<'de> for CompactFact {
             wire.constraint,
             wire.identity,
         )
+        .map(|mut fact| {
+            if fact.kind == CompactFactKind::Objective && fact.source == CompactFactSource::MainUser
+            {
+                fact.intent = wire.intent;
+            }
+            fact
+        })
         .map_err(DeserializerType::Error::custom)
     }
 }
@@ -320,6 +350,7 @@ impl CompactFact {
             text,
             constraint,
             identity,
+            intent: None,
         })
     }
 
@@ -384,6 +415,13 @@ impl CompactFact {
 
     pub const fn identity(&self) -> Option<&CompactFactIdentity> {
         self.identity.as_ref()
+    }
+
+    pub(super) fn with_revoked_exception(mut self, revoked: bool) -> Self {
+        if let Some(metadata) = &mut self.constraint {
+            metadata.revoked_exception = revoked;
+        }
+        self
     }
 
     pub(super) fn with_evidence(mut self, verified: bool) -> Self {
@@ -516,16 +554,59 @@ pub fn reduce_compact_facts_with_task_snapshot(
     reduce_compact_facts_with_objective_fallback(batch, task_snapshot, None)
 }
 
+/// 只记录冲突计数及已成功更新的来源序号，不携带事实正文。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CompactReduceStats {
+    pub constraint_conflicts: usize,
+    pub(super) applied_updates: Vec<u64>,
+}
+
+impl CompactReduceStats {
+    pub(super) fn record(
+        &mut self,
+        fact: &CompactFact,
+        result: super::constraint_history::ConstraintApplyStats,
+    ) {
+        self.constraint_conflicts += result.conflicts;
+        if result.conflicts == 0
+            && fact.source() == CompactFactSource::MainUser
+            && fact.constraint_metadata().is_some_and(|meta| {
+                meta.evidence().is_some()
+                    && matches!(
+                        meta.action(),
+                        ConstraintAction::Revoke | ConstraintAction::Supersede
+                    )
+            })
+        {
+            self.applied_updates.push(fact.sequence());
+        }
+    }
+}
+
 /// 将 typed facts 归并为 canonical checkpoint。
 ///
 /// `objective_fallback` 是 facts 中不存在 main-user objective 时的确定性兜底目标，
 /// 由调用方从**原始主用户消息**派生（LLM 分类可能缺失或降级，见 #1623）。
 /// 空白值视为缺失，此时保持既有保守语义（占位符 + `Waiting for User`）。
+#[cfg(test)]
 pub fn reduce_compact_facts_with_objective_fallback(
     batch: CompactFactBatch,
     task_snapshot: Option<&CompactTaskSnapshotData>,
     objective_fallback: Option<&str>,
 ) -> Result<ContinuationCheckpoint, CheckpointError> {
+    reduce_compact_facts_with_objective_fallback_with_stats(
+        batch,
+        task_snapshot,
+        objective_fallback,
+    )
+    .map(|(checkpoint, _)| checkpoint)
+}
+
+pub(crate) fn reduce_compact_facts_with_objective_fallback_with_stats(
+    batch: CompactFactBatch,
+    task_snapshot: Option<&CompactTaskSnapshotData>,
+    objective_fallback: Option<&str>,
+) -> Result<(ContinuationCheckpoint, CompactReduceStats), CheckpointError> {
     let mut indexed_facts = batch
         .into_facts()
         .into_iter()
@@ -556,6 +637,8 @@ pub fn reduce_compact_facts_with_objective_fallback(
     let mut next_action = None;
     let mut revalidation = Vec::new();
     let mut milestones = Vec::new();
+    let mut reduce_stats = CompactReduceStats::default();
+    let mut authority_reviews = Vec::new();
 
     for (original_index, fact) in indexed_facts {
         let fact = fact.normalize_scope();
@@ -582,12 +665,13 @@ pub fn reduce_compact_facts_with_objective_fallback(
                 ) && metadata.scope() == ConstraintScope::Session
                     && metadata.lifecycle() == ConstraintLifecycle::Persistent
                 {
-                    super::constraint_history::apply_constraint(
+                    let application = super::constraint_history::apply_constraint(
                         &mut immutable_constraints,
                         &mut risks,
                         &fact,
                         metadata,
                     );
+                    reduce_stats.record(&fact, application);
                 } else {
                     risks.push(format!(
                         "- scope unverified ({:?}/{:?}): {}",
@@ -643,6 +727,7 @@ pub fn reduce_compact_facts_with_objective_fallback(
             }
             CompactFactKind::WorkingSet => working_set.push(as_fact_bullet(fact.text())),
             CompactFactKind::Risk => risks.push(as_fact_bullet(fact.text())),
+            CompactFactKind::AuthorityReview => authority_reviews.push(fact),
             CompactFactKind::ResumeCandidate
                 if matches!(
                     fact.source(),
@@ -655,6 +740,20 @@ pub fn reduce_compact_facts_with_objective_fallback(
             CompactFactKind::Revalidation => revalidation.push(as_fact_bullet(fact.text())),
             CompactFactKind::Milestone => milestones.push(as_fact_bullet(fact.text())),
         }
+    }
+
+    // 分块提取时看不到此前的快照。只有核验过的同一条指令完成更新才能消解复核。
+    for review in authority_reviews {
+        if review.source() == CompactFactSource::MainUser
+            && reduce_stats.applied_updates.contains(&review.sequence())
+            && super::user_rules::update(review.text()).is_some()
+        {
+            continue;
+        }
+        risks.push(format!(
+            "- Unresolved authority reference: {}",
+            review.text()
+        ));
     }
 
     if let Some(task_snapshot) =
@@ -731,7 +830,7 @@ pub fn reduce_compact_facts_with_objective_fallback(
         ContinuationStatus::Continue
     };
 
-    ContinuationCheckpoint::from_sections(CheckpointSections {
+    let checkpoint = ContinuationCheckpoint::from_sections(CheckpointSections {
         immutable_constraints,
         current_objective: vec![current_objective],
         committed_facts,
@@ -750,7 +849,8 @@ pub fn reduce_compact_facts_with_objective_fallback(
             }
             ContinuationStatus::Completed => unreachable!("fact reducer never infers completion"),
         }),
-    })
+    });
+    checkpoint.map(|checkpoint| (checkpoint, reduce_stats))
 }
 
 fn same_task_working_item(line: &str, item: &CompactTaskItemData) -> bool {

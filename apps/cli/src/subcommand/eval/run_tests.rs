@@ -33,6 +33,43 @@ fn loads_message_jsonl_as_values() {
 }
 
 #[test]
+fn missing_input_does_not_expose_paths_in_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = serde_json::json!({"messages_path": "private-value.jsonl"});
+    assert_eq!(
+        case_messages(&case, dir.path()).unwrap_err(),
+        "messages_read_NotFound"
+    );
+}
+
+#[test]
+fn run_statistics_only_compare_full_model_results() {
+    let mut report = RunReport::default();
+    for (status, elapsed) in [("succeeded", 90), ("degraded", 1100), ("failed", 5000)] {
+        report.cases.push(CaseRun {
+            case_id: status.to_owned(),
+            status: status.to_owned(),
+            message_count: 10,
+            quality: None,
+            summary_chars: None,
+            recent_messages: None,
+            elapsed_ms: Some(elapsed),
+            estimated_input_tokens: None,
+            ms_per_1k_input_tokens: Some(elapsed as f64),
+            metrics: None,
+            error: None,
+        });
+    }
+    report.summarize();
+    assert_eq!(
+        (report.succeeded, report.degraded, report.failed),
+        (1, 1, 1)
+    );
+    assert_eq!(report.elapsed_ms_p95, Some(90));
+    assert_eq!(report.ms_per_1k_input_tokens_mean, Some(90.0));
+}
+
+#[test]
 fn report_counts_succeeded_and_failed() {
     let mut report = RunReport {
         cases_total: 2,

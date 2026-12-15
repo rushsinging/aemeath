@@ -5,6 +5,13 @@ pub(super) const AUTO_COMPACT_RECOVERY_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(30);
 pub(super) const AUTO_COMPACT_RECOVERY_PROBES: u8 = 1;
 
+pub(super) const ONE_USE_PREFIX: &str = "one-use-v1 ";
+pub(super) const CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
+pub(super) const LATEST_INPUT_PREFIX: &str = "Latest user input: ";
+pub(super) const SUSPENDED_TASK_PREFIX: &str = "Suspended task: ";
+pub(super) const TASK_ACTION_PREFIX: &str = "User action for current task: ";
+pub(super) const SUSPENDED_ACTION_PREFIX: &str = "Suspended user action: ";
+
 pub(crate) const EXPLORATORY_TOOLS: &[&str] = &[
     "Read",
     "Grep",

@@ -1,5 +1,55 @@
 use super::*;
 
+#[tokio::test]
+async fn degraded_and_unknown_answers_skip_before_loading_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let ids = ["partial", "budget", "failed", "unknown"];
+    let mut index = String::new();
+    let mut sets = Vec::new();
+    for id in ids {
+        index.push_str(&format!("{{\"case_id\":\"{id}\"}}\n"));
+        sets.push(serde_json::json!({"case_id":id,"items":[]}));
+        std::fs::write(root.join(format!("{id}.summary.txt")), "stale").unwrap();
+    }
+    std::fs::write(root.join("cases.jsonl"), index).unwrap();
+    std::fs::write(
+        root.join("questions.json"),
+        serde_json::to_vec(&sets).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("run_summary.json"),
+        r#"{"cases":[
+        {"case_id":"partial","status":"succeeded","quality":"Llm","metrics":{"degraded_chunks":1}},
+        {"case_id":"budget","status":"succeeded","quality":"LlmWithLocalBudgetDegradation"},
+        {"case_id":"failed","status":"failed","quality":"Llm"}] }"#,
+    )
+    .unwrap();
+    let output = root.join("report.json");
+    answer(
+        root.into(),
+        root.join("questions.json"),
+        root.into(),
+        "unused".into(),
+        "unused".into(),
+        "low".into(),
+        None,
+        4,
+        Some(output.clone()),
+    )
+    .await
+    .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(report["evaluated"], 0);
+    assert_eq!(report["excluded"], 4);
+    assert_eq!(report["cases"][0]["status"], "degraded");
+    assert_eq!(report["cases"][2]["status"], "failed");
+    assert_eq!(report["cases"][3]["status"], "unknown");
+    assert_eq!(report["usage"], serde_json::json!([]));
+}
+
 #[test]
 fn parse_json_items_strips_markdown_fences() {
     let raw = "```json\n[{\"question\":\"目标是什么\",\"gold\":\"修复登录\"}]\n```";

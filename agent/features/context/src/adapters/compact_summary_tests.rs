@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::Arc;
 
+#[path = "user_intent_tests.rs"]
+mod user_intent;
+
 fn assert_latest_objective(result: &CompactResult, messages: &[Message]) {
     let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("canonical checkpoint")
@@ -974,6 +977,17 @@ async fn map_chunk_provider_failure_degrades_locally_and_keeps_other_chunks() {
     .await
     .expect("chunk 级失败不得让整次 compact 失败");
 
+    assert_eq!(
+        result
+            .metrics
+            .degradation_reasons
+            .get("UpstreamUnavailable"),
+        Some(&1)
+    );
+    assert_eq!(
+        result.metrics.degradation_reasons.values().sum::<usize>(),
+        result.metrics.degraded_chunks
+    );
     assert!(
         result.summary.contains("保留的 chunk 事实"),
         "其他 chunk 的 LLM facts 被整体作废：{}",
@@ -1246,7 +1260,7 @@ fn typed_checkpoint_wire_rejects_invalid_schema() {
 
     assert!(matches!(
         error,
-        crate::domain::compact::llm_error::CompactLlmError::InvalidSummary(_)
+        crate::domain::compact::llm_error::CompactLlmError::InvalidJson(_)
     ));
     assert!(error.to_string().contains("reduce compact JSON 无效"));
 }
@@ -1831,6 +1845,266 @@ async fn compact_with_generator_uses_llm_summary() {
     // requests 检查经 mock binding 间接验证（move 后不可直接访问）。
 }
 
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_recovers_on_sixth_call() {
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = times.clone();
+    let port = testkit::provider::scripted_llm(move |_| {
+        let mut calls = observed.lock().unwrap();
+        calls.push(tokio::time::Instant::now());
+        if calls.len() < 6 {
+            Err(provider::ProviderError::retryable(
+                provider::ProviderErrorKind::RateLimited,
+                "temporary failure",
+            ))
+        } else {
+            Ok(text_output(VALID_MAP_FACTS.to_string()))
+        }
+    });
+    let messages = (0..10)
+        .map(|i| Message::user(format!("message-{i}")))
+        .collect::<Vec<_>>();
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&summary_test_binding(port, None)),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact should run");
+    let calls = times.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    let metrics = serde_json::to_value(&result.metrics).unwrap();
+    assert_eq!(metrics["provider_calls"], 6);
+    assert_eq!(metrics["provider_retries"], 5);
+    assert_eq!(metrics["rate_limits"], 5);
+    assert_eq!(
+        metrics["retry_wait_ms"],
+        (calls[5] - calls[0]).as_millis() as u64
+    );
+    assert_eq!(metrics["shared_wait_ms"], 0);
+    assert_eq!(metrics["retry_limit_exhausted"], 0);
+    assert_eq!(metrics["retry_budget_exhausted"], 0);
+    for (window, seconds) in calls.windows(2).zip([2, 4, 8, 16, 32]) {
+        let delay = window[1] - window[0];
+        assert!(delay > std::time::Duration::from_secs(seconds));
+        assert!(delay <= std::time::Duration::from_millis(seconds * 1250 + 1));
+    }
+    assert_eq!(result.quality, CompactSummaryQuality::Llm);
+    assert_eq!(result.metrics.degraded_chunks, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_respects_hint_and_total_wait_budget() {
+    use std::time::Duration;
+    for (hint, expected) in [(Duration::from_secs(50), 2), (Duration::MAX, 1)] {
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = times.clone();
+        let port = testkit::provider::scripted_llm(move |_| {
+            observed.lock().unwrap().push(tokio::time::Instant::now());
+            let mut error = provider::ProviderError::retryable(
+                provider::ProviderErrorKind::RateLimited,
+                "limited",
+            );
+            error.retry_after = Some(hint);
+            Err(error)
+        });
+        let start = tokio::time::Instant::now();
+        let messages = (0..10).map(|_| Message::user("review")).collect::<Vec<_>>();
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            100_000,
+            Some(&summary_test_binding(port, None)),
+            None,
+            None,
+            &CancellationToken::new(),
+            CompactTail::unbounded(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(times.lock().unwrap().len(), expected);
+        assert!(start.elapsed() <= Duration::from_secs(90));
+        if expected == 2 {
+            assert!(start.elapsed() >= hint);
+        } else {
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+        assert_eq!(result.metrics.degradation_reasons["RateLimited"], 1);
+        let metrics = serde_json::to_value(&result.metrics).unwrap();
+        assert_eq!(metrics["provider_calls"], expected);
+        assert_eq!(metrics["provider_retries"], expected - 1);
+        assert_eq!(metrics["retry_limit_exhausted"], 0);
+        assert_eq!(metrics["retry_budget_exhausted"], 1);
+        assert!(matches!(
+            result.quality,
+            CompactSummaryQuality::LocalFallback(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_only_throttles_siblings_on_rate_limit() {
+    use provider::ProviderErrorKind;
+    use std::time::Duration;
+    let messages = (0..100)
+        .map(|index| Message::user(format!("chunk {index} {}", "history ".repeat(100))))
+        .collect::<Vec<_>>();
+    for kind in [
+        ProviderErrorKind::UpstreamUnavailable,
+        ProviderErrorKind::RateLimited,
+    ] {
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = times.clone();
+        let failure = kind.clone();
+        let port = testkit::provider::scripted_llm(move |request| {
+            let mut calls = observed.lock().unwrap();
+            calls.push(tokio::time::Instant::now());
+            if calls.len() == 1 {
+                let mut error = provider::ProviderError::retryable(failure.clone(), "transient");
+                error.retry_after = Some(Duration::from_secs(7));
+                return Err(error);
+            }
+            Ok(text_output(typed_response_for_request(&request.messages)))
+        });
+        let mut binding = summary_test_binding(port, Some(64_000));
+        binding.max_concurrency = 2;
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            100_000,
+            Some(&binding),
+            None,
+            None,
+            &CancellationToken::new(),
+            CompactTail::unbounded(),
+        )
+        .await
+        .unwrap();
+        assert!(result.metrics.chunk_count >= 2);
+        assert_eq!(result.quality, CompactSummaryQuality::Llm);
+        let calls = times.lock().unwrap();
+        let metrics = serde_json::to_value(&result.metrics).unwrap();
+        assert_eq!(metrics["provider_retries"], 1);
+        assert_eq!(metrics["provider_calls"], calls.len());
+        if kind == ProviderErrorKind::RateLimited {
+            assert!(
+                calls[1] - calls[0] >= Duration::from_secs(7),
+                "another chunk bypassed cooldown"
+            );
+            assert!(metrics["shared_wait_ms"].as_u64().unwrap() >= 7000);
+            assert!(metrics["retry_wait_ms"].as_u64().unwrap() >= 14000);
+        } else {
+            assert_eq!(calls[1], calls[0]);
+            assert_eq!(metrics["shared_wait_ms"], 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_separates_retry_exhaustion_from_fatal_errors() {
+    use provider::{ProviderError, ProviderErrorKind};
+    for (kind, calls, exhausted) in [
+        (ProviderErrorKind::Network, 6, 1),
+        (ProviderErrorKind::Authentication, 1, 0),
+    ] {
+        let port = testkit::provider::scripted_llm(move |_| {
+            Err(if kind == ProviderErrorKind::Network {
+                ProviderError::retryable(kind.clone(), "sensitive payload")
+            } else {
+                ProviderError::fatal(kind.clone(), "sensitive payload")
+            })
+        });
+        let messages = (0..10).map(|_| Message::user("review")).collect::<Vec<_>>();
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            100_000,
+            Some(&summary_test_binding(port, None)),
+            None,
+            None,
+            &CancellationToken::new(),
+            CompactTail::unbounded(),
+        )
+        .await
+        .unwrap();
+        let metrics = serde_json::to_value(&result.metrics).unwrap();
+        assert_eq!(metrics["provider_calls"], calls);
+        assert_eq!(metrics["provider_retries"], calls - 1);
+        assert_eq!(metrics["retry_limit_exhausted"], exhausted);
+        assert_eq!(metrics["retry_budget_exhausted"], 0);
+        assert_eq!(metrics["rate_limits"], 0);
+        assert!(!metrics.to_string().contains("sensitive payload"));
+        assert!(matches!(
+            result.quality,
+            CompactSummaryQuality::LocalFallback(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_over_budget_cooldown_never_counts_unsent_requests() {
+    let cancel = CancellationToken::new();
+    let retry = CompactRetry::new(&cancel);
+    let port = testkit::provider::scripted_llm(|_| {
+        let mut error =
+            provider::ProviderError::retryable(provider::ProviderErrorKind::RateLimited, "limited");
+        error.retry_after = Some(std::time::Duration::from_secs(120));
+        Err(error)
+    });
+    let binding = summary_test_binding(port, None);
+    for message in ["first", "sibling"] {
+        let result = llm_generate(&binding, vec![Message::user(message)], &retry).await;
+        assert!(
+            matches!(result, Err(CompactLlmError::Provider(error)) if error.kind == provider::ProviderErrorKind::RateLimited)
+        );
+    }
+    let metrics = retry.into_metrics();
+    assert_eq!(metrics.provider_calls, 1);
+    assert_eq!(metrics.rate_limits, 1);
+    assert_eq!(metrics.provider_retries, 0);
+    assert_eq!(metrics.retry_budget_exhausted, 2);
+    assert_eq!(metrics.retry_wait_ms, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_rechecks_extended_cooldown_and_isolates_runs() {
+    use compact_retry::RequestRetry;
+    use std::time::Duration;
+    let cancel = CancellationToken::new();
+    let first = CompactRetry::new(&cancel);
+    let second = CompactRetry::new(&cancel);
+    let publish = |seconds| {
+        let mut error =
+            provider::ProviderError::retryable(provider::ProviderErrorKind::RateLimited, "limited");
+        error.retry_after = Some(Duration::from_secs(seconds));
+        RequestRetry::default().on_error(error, &first).unwrap();
+    };
+    publish(5);
+    let start = tokio::time::Instant::now();
+    RequestRetry::default().before_send(&second).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    let mut waiting = RequestRetry::default();
+    let (admission, ()) = tokio::join!(waiting.before_send(&first), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        publish(10);
+        publish(2);
+    });
+    admission.unwrap();
+    assert!((Duration::from_secs(11)..Duration::from_secs(12)).contains(&start.elapsed()));
+    publish(30);
+    let (cancelled, ()) = tokio::join!(waiting.before_send(&first), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+    });
+    assert!(matches!(cancelled, Err(CompactLlmError::Provider(error)) if error.is_cancelled()));
+    assert!(start.elapsed() < Duration::from_secs(13));
+}
+
 #[tokio::test]
 async fn compact_cancellation_interrupts_provider_retry_delay() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1852,7 +2126,11 @@ async fn compact_cancellation_interrupts_provider_retry_delay() {
     let binding = summary_test_binding(port, None);
     let result = tokio::time::timeout(
         Duration::from_secs(1),
-        llm_generate(&binding, vec![Message::user("review")], &cancel),
+        llm_generate(
+            &binding,
+            vec![Message::user("review")],
+            &CompactRetry::new(&cancel),
+        ),
     )
     .await
     .expect("cancellation must interrupt Retry-After");
@@ -2284,6 +2562,8 @@ async fn empty_single_map_retries_once_with_original_history() {
     .await
     .expect("empty map should retry with original history");
 
+    assert_eq!(result.metrics.provider.provider_calls, 2);
+    assert_eq!(result.metrics.provider.provider_retries, 0);
     assert_eq!(result.quality, crate::domain::CompactSummaryQuality::Llm);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -2454,6 +2734,10 @@ async fn partial_map_fallback_preserves_previous_constraints() {
     .expect("partial fallback must preserve previous protected semantics");
 
     assert_eq!(first_chunk_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        result.metrics.degradation_reasons.get("empty_response"),
+        Some(&1)
+    );
     assert!(matches!(
         result.quality,
         crate::domain::CompactSummaryQuality::PartialMapFallback {
@@ -2683,6 +2967,17 @@ async fn refresh_repair_provider_failure_degrades_to_bounded_canonical_checkpoin
         result.quality,
         crate::domain::CompactSummaryQuality::LlmWithLocalBudgetDegradation
     );
+    assert_eq!(
+        result
+            .metrics
+            .degradation_reasons
+            .get("UpstreamUnavailable"),
+        Some(&1)
+    );
+    assert_eq!(
+        result.metrics.degradation_reasons.get("budget_convergence"),
+        Some(&1)
+    );
     assert!(calls.load(Ordering::SeqCst) >= 6);
 }
 
@@ -2862,8 +3157,14 @@ async fn exhausted_invalid_output_repair_falls_back_after_one_retry() {
     .await
     .expect("exhausted repair should use local fallback");
 
+    assert_eq!(result.metrics.provider.provider_calls, 2);
+    assert_eq!(result.metrics.provider.provider_retries, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(result.summary.contains("Local text-compaction path"));
+    assert_eq!(
+        result.metrics.degradation_reasons,
+        [("invalid_json".to_owned(), 1)].into()
+    );
     assert_eq!(
         result.quality,
         crate::domain::CompactSummaryQuality::LocalFallback("InvalidSummary".to_string())
@@ -3385,4 +3686,172 @@ async fn same_history_survives_local_degrade_and_normal_recovery() {
         baseline.immutable_constraints
     );
     assert_eq!(recovered_wire.current_objective, baseline.current_objective);
+}
+
+#[tokio::test]
+async fn compact_metrics_capture_verification_conflicts_and_objective_match() {
+    let map_facts = r#"{"facts":[
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Never deploy","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Lift deployment ban","constraint":{"scope":"session","lifecycle":"persistent","action":"revoke"}},
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Invented hidden rule","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+      {"sequence":2,"source":"main_user","kind":"objective","text":"Fix the compact metrics"}
+    ]}"#;
+    let messages = vec![
+        Message::user("Never deploy\nLift deployment ban"),
+        Message::user("Fix the compact metrics"),
+        assistant_text("progress-1"),
+        assistant_text("progress-2"),
+        assistant_text("progress-3"),
+        assistant_text("progress-4"),
+        assistant_text("progress-5"),
+        assistant_text("progress-6"),
+        assistant_text("progress-7"),
+        assistant_text("progress-8"),
+    ];
+    let binding = summary_test_binding(
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(map_facts))),
+        None,
+    );
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&binding),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact must run");
+
+    assert_eq!(result.metrics.source_rejected, 1);
+    assert_eq!(result.metrics.matched_user_constraints, 2);
+    assert_eq!(
+        serde_json::to_value(&result.metrics).unwrap()["active_user_constraints"],
+        1
+    );
+    assert_eq!(result.metrics.constraint_conflicts, 1);
+    assert_eq!(result.metrics.objective_restored, Some(false));
+}
+
+#[tokio::test]
+async fn compact_metrics_distinguish_verified_text_from_persistent_authority() {
+    let facts = r#"{"facts":[
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"禁止部署生产环境。","constraint":{"scope":"session","lifecycle":"until_task_end","action":"restrict"}}
+    ]}"#;
+    let mut messages = vec![Message::user("禁止部署生产环境。")];
+    messages.extend((0..9).map(|_| assistant_text("progress")));
+    let binding = summary_test_binding(
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(facts))),
+        None,
+    );
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&binding),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .unwrap();
+    assert!(result.quality.is_model_success());
+    assert_eq!(result.metrics.matched_user_constraints, 1);
+    assert_eq!(result.metrics.active_user_constraints, Some(0));
+    let history = result.historical_context();
+    assert!(!history.contains("- User: 禁止部署生产环境。"));
+    assert!(history.contains("scope unverified (Session/UntilTaskEnd)"));
+}
+
+#[test]
+fn objective_restoration_metric_distinguishes_match_restore_and_no_comparison() {
+    use crate::domain::compact::{
+        CompactFact, CompactFactBatch, CompactFactKind, CompactFactSource,
+    };
+
+    let messages = [Message::user("Review staging only\nDo not deploy")];
+    let matched = CompactFactBatch::new(vec![CompactFact::new(
+        1,
+        CompactFactSource::MainUser,
+        CompactFactKind::Objective,
+        "Review staging only Do not deploy",
+        None,
+    )
+    .unwrap()]);
+    let (_, objective_restored, constraint_conflicts) =
+        reduce_facts_with_objective_fallback_with_metrics(matched, &messages, None).unwrap();
+    assert_eq!(objective_restored, Some(false));
+    assert_eq!(constraint_conflicts, 0);
+
+    let earlier = CompactFactBatch::new(vec![CompactFact::new(
+        1,
+        CompactFactSource::MainUser,
+        CompactFactKind::Objective,
+        "Earlier objective",
+        None,
+    )
+    .unwrap()]);
+    let (_, objective_restored, _) =
+        reduce_facts_with_objective_fallback_with_metrics(earlier, &messages, None).unwrap();
+    assert_eq!(objective_restored, Some(true));
+
+    let no_main_user = [assistant_text("done")];
+    let facts_without_comparison = CompactFactBatch::new(vec![CompactFact::new(
+        1,
+        CompactFactSource::MainUser,
+        CompactFactKind::Objective,
+        "Invented objective",
+        None,
+    )
+    .unwrap()]);
+    let (_, objective_restored, _) = reduce_facts_with_objective_fallback_with_metrics(
+        facts_without_comparison,
+        &no_main_user,
+        None,
+    )
+    .unwrap();
+    assert_eq!(objective_restored, None);
+}
+
+#[tokio::test]
+async fn compact_metrics_sum_chunk_verification_without_double_counting() {
+    let messages = (0..600)
+        .map(|index| {
+            Message::user(format!(
+                "Never deploy\n这是一个用于触发分块压缩的测试消息编号 {index}。{}",
+                "需要更长的内容来确保 token 估算足够大，从而把消息集拆成多个 chunk。".repeat(4)
+            ))
+        })
+        .collect::<Vec<_>>();
+    let map_facts = r#"{"facts":[
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Never deploy","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Invented per chunk","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}}
+    ]}"#;
+    let binding = summary_test_binding(
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(map_facts))),
+        None,
+    );
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        64_000,
+        Some(&binding),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact must run");
+
+    assert!(result.metrics.chunk_count > 1, "测试必须实际分块");
+    assert_eq!(result.metrics.source_rejected, result.metrics.chunk_count);
+    assert_eq!(
+        result.metrics.matched_user_constraints,
+        result.metrics.chunk_count
+    );
+    assert_eq!(result.metrics.objective_restored, Some(true));
 }

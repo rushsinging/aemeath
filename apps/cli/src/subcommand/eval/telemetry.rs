@@ -3,9 +3,8 @@
 //! 评测边界（MUST 如实呈现）：
 //! - 只描述「发生过什么」——频率、耗时、分块形状、降级与模型标识，
 //!   不评价摘要内容质量。
-//! - 日志不记录触发来源（自动/手动），因此不输出「自动压缩占比」。
-//! - 2026-10-28 之前的日志没有 `model=` / `quality=` / `elapsed_ms=`，
-//!   分别归入 `unknown` 或用「开始→完成」时间戳推算，不与新日志混算。
+//! - 旧日志没有提交终态，单列为历史生成记录。新日志区分触发方式与真实提交。
+//! - 仅可核实的纯模型提交计入模型成功数及其耗时分布。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -48,6 +47,49 @@ pub(crate) struct ChunkShape {
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct Notes {
     unmatched_sessions: usize,
+    generated: usize,
+    generated_provider: ProviderCounts,
+    legacy_generated: usize,
+    outcomes: BTreeMap<String, usize>,
+    reasons: BTreeMap<String, usize>,
+    triggers: BTreeMap<String, usize>,
+}
+
+/// 分开汇总生成与持久化两种日志。同一次压缩可以各有一条，不能相加。
+#[derive(Debug, Default, Serialize)]
+struct ProviderCounts {
+    provider_calls: u64,
+    provider_retries: u64,
+    rate_limits: u64,
+    retry_wait_ms: u64,
+    shared_wait_ms: u64,
+    retry_limit_exhausted: u64,
+    retry_budget_exhausted: u64,
+}
+
+impl ProviderCounts {
+    fn add(&mut self, metrics: &serde_json::Value) {
+        let count = |key: &str| metrics[key].as_u64().unwrap_or_default();
+        self.provider_calls += count("provider_calls");
+        self.provider_retries += count("provider_retries");
+        self.rate_limits += count("rate_limits");
+        self.retry_wait_ms += count("retry_wait_ms");
+        self.shared_wait_ms += count("shared_wait_ms");
+        self.retry_limit_exhausted += count("retry_limit_exhausted");
+        self.retry_budget_exhausted += count("retry_budget_exhausted");
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+struct SemanticCounts {
+    source_rejected: u64,
+    matched_user_constraints: u64,
+    active_user_constraints: u64,
+    constraint_sets_observed: usize,
+    matched_without_active: usize,
+    constraint_conflicts: u64,
+    objective_restored: usize,
+    objective_matched: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -59,6 +101,12 @@ pub(crate) struct Source {
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct TelemetryReport {
     total_compactions: usize,
+    model_successes: usize,
+    model_success_duration_ms: Percentiles,
+    degraded_cases: usize,
+    committed_provider: ProviderCounts,
+    semantic: SemanticCounts,
+    degradation_reasons: BTreeMap<String, u64>,
     per_day: BTreeMap<String, usize>,
     duration_ms: Percentiles,
     early_tokens: Percentiles,
@@ -86,6 +134,8 @@ pub(crate) struct CompactionRecord {
     degraded_chunks: Option<u64>,
     quality: Option<String>,
     elapsed_ms: Option<u64>,
+    committed: bool,
+    metrics: serde_json::Value,
 }
 
 impl CompactionRecord {
@@ -122,16 +172,77 @@ fn parse_time(value: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value).ok()
 }
 
-fn quality_label(raw: &str) -> String {
-    raw.split('{').next().unwrap_or(raw).trim().to_string()
+/// 终态自带本次提交的指标，日志轮转或同会话的重叠请求不会把另一轮的生成当作提交。
+fn terminal_record(message: &str, ts: &str, notes: &mut Notes) -> Option<CompactionRecord> {
+    let (fields, json) = message.split_once(" metrics=").unwrap_or((message, "null"));
+    let field = |key: &str| {
+        fields
+            .split_ascii_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+    };
+    let outcome = field("outcome=")?;
+    if !matches!(outcome, "committed" | "skipped" | "failed") {
+        return None;
+    }
+    *notes.outcomes.entry(outcome.to_owned()).or_default() += 1;
+    if let Some(trigger @ ("manual" | "automatic")) = field("trigger=") {
+        *notes.triggers.entry(trigger.to_owned()).or_default() += 1;
+    }
+    if outcome != "committed" {
+        let reason = field("reason=")
+            .filter(|reason| {
+                matches!(
+                    *reason,
+                    "cancelled"
+                        | "circuit_breaker_open"
+                        | "revision_conflict"
+                        | "resume_protection"
+                        | "hook_blocked"
+                        | "budget_convergence_failed"
+                        | "summary_decode_failed"
+                        | "semantic_validation_failed"
+                        | "session_not_found"
+                        | "session_repository"
+                        | "durable_commit"
+                        | "memory_materialization"
+                        | "prompt_materialization"
+                )
+            })
+            .unwrap_or("unknown");
+        *notes.reasons.entry(reason.to_owned()).or_default() += 1;
+        return None;
+    }
+    let metrics: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let positive = |key: &str| metrics[key].as_u64().filter(|n| *n > 0);
+    Some(CompactionRecord {
+        committed: true,
+        finished_at: parse_time(ts),
+        elapsed_ms: field("elapsed_ms=").and_then(|s| s.parse().ok()),
+        quality: field("quality=").map(|s| super::quality::label(s).to_owned()),
+        model: metrics["model"].as_str().map(str::to_owned),
+        early_tokens: metrics["early_tokens"].as_u64().unwrap_or_default(),
+        chunks: positive("chunk_count"),
+        waves: positive("waves"),
+        chunk_ms_p50: positive("chunk_ms_p50"),
+        map_ms: positive("map_ms"),
+        reduce_ms: positive("reduce_ms"),
+        refresh_rounds: metrics["refresh_rounds"].as_u64().unwrap_or_default() as usize,
+        refresh_ms: metrics["refresh_ms"].as_u64().unwrap_or_default(),
+        degraded_chunks: metrics["degraded_chunks"].as_u64(),
+        metrics,
+        ..Default::default()
+    })
 }
 
-/// 解析日志：按 session 把「开始」与「完成」配对成一次压缩。
+/// 保留旧版生成时长，单独汇总可验证的提交终态。
 pub(crate) fn parse_log(
     lines: impl Iterator<Item = String>,
     since: Option<&str>,
-) -> (Vec<CompactionRecord>, usize) {
+) -> (Vec<CompactionRecord>, Notes) {
+    let mut notes = Notes::default();
     let mut pending: BTreeMap<String, CompactionRecord> = BTreeMap::new();
+    // 兼容旧「完成」紧跟新终态的过渡日志。先暂存，终态优先，绝不双计。
+    let mut legacy = BTreeMap::new();
     let mut records: Vec<CompactionRecord> = Vec::new();
 
     for line in lines {
@@ -158,7 +269,27 @@ pub(crate) fn parse_log(
             .and_then(|v| v.as_str())
             .unwrap_or_default();
 
+        if message.starts_with("[compact] generated ") {
+            notes.generated += 1;
+            if let Some((_, json)) = message.split_once(" metrics=") {
+                if let Ok(metrics) = serde_json::from_str(json) {
+                    notes.generated_provider.add(&metrics);
+                }
+            }
+            continue;
+        }
+        if message.starts_with("[compact] terminal ") {
+            pending.remove(&session);
+            legacy.remove(&session);
+            if let Some(record) = terminal_record(message, ts, &mut notes) {
+                records.push(record);
+            }
+            continue;
+        }
         if let Some(captures) = START_RE.captures(message) {
+            if let Some(previous) = legacy.remove(&session) {
+                records.push(previous);
+            }
             // 同 session 连续压缩：旧未配对记录直接丢弃（日志截断/崩溃）。
             let mut record = CompactionRecord {
                 started_at: parse_time(ts),
@@ -206,7 +337,7 @@ pub(crate) fn parse_log(
         } else if let Some(captures) = DONE_RE.captures(message) {
             record.finished_at = parse_time(ts);
             if let Some(quality) = captures.get(3) {
-                record.quality = Some(quality.as_str().to_string());
+                record.quality = Some(super::quality::label(quality.as_str()).to_owned());
             }
             if record.model.is_none() {
                 record.model = captures.get(4).map(|m| m.as_str().to_string());
@@ -215,11 +346,14 @@ pub(crate) fn parse_log(
                 record.elapsed_ms = elapsed.as_str().parse().ok();
             }
             let finished = pending.remove(&session).unwrap_or_default();
-            records.push(finished);
+            notes.legacy_generated += 1;
+            legacy.insert(session, finished);
         }
     }
 
-    (records, pending.len())
+    records.extend(legacy.into_values());
+    notes.unmatched_sessions = pending.len();
+    (records, notes)
 }
 
 pub(crate) fn summarize(records: &[CompactionRecord]) -> TelemetryReport {
@@ -237,9 +371,15 @@ pub(crate) fn summarize(records: &[CompactionRecord]) -> TelemetryReport {
     let mut by_model: BTreeMap<String, (Vec<u64>, Vec<u64>)> = BTreeMap::new();
     let mut quality: BTreeMap<String, usize> = BTreeMap::new();
     let mut degraded_chunks_total = 0u64;
+    let mut model_successes = 0;
+    let mut model_durations = Vec::new();
+    let mut degraded_cases = 0;
+    let mut degradation_reasons = BTreeMap::<String, u64>::new();
+    let mut semantic = SemanticCounts::default();
+    let mut committed_provider = ProviderCounts::default();
 
     for record in records {
-        if let Some(started) = record.started_at {
+        if let Some(started) = record.started_at.or(record.finished_at) {
             *per_day
                 .entry(started.format("%Y-%m-%d").to_string())
                 .or_default() += 1;
@@ -253,13 +393,68 @@ pub(crate) fn summarize(records: &[CompactionRecord]) -> TelemetryReport {
             bucket.0.push(duration);
         }
         bucket.1.push(record.early_tokens);
-        let label = record
-            .quality
-            .as_deref()
-            .map(quality_label)
-            .unwrap_or_else(|| "unknown".to_string());
-        *quality.entry(label).or_default() += 1;
-        degraded_chunks_total += record.degraded_chunks.unwrap_or_default();
+        let label = super::quality::label(record.quality.as_deref().unwrap_or_default());
+        *quality.entry(label.to_owned()).or_default() += 1;
+        let degraded = record.degraded_chunks.unwrap_or_default();
+        degraded_chunks_total += degraded;
+        match super::quality::classify(Some(label), record.degraded_chunks) {
+            "succeeded" if record.committed => {
+                model_successes += 1;
+                model_durations.extend(record.duration_ms());
+            }
+            "degraded" => degraded_cases += 1,
+            _ => {}
+        }
+        let metrics = &record.metrics;
+        if record.committed {
+            committed_provider.add(metrics);
+        }
+        if let Some(reasons) = metrics["degradation_reasons"].as_object() {
+            for (key, count) in reasons {
+                let reason = match key.as_str() {
+                    "Authentication"
+                    | "PermissionDenied"
+                    | "RateLimited"
+                    | "ContextTooLong"
+                    | "InvalidRequest"
+                    | "ModelUnavailable"
+                    | "UpstreamUnavailable"
+                    | "Network"
+                    | "Timeout"
+                    | "Protocol"
+                    | "StreamTruncated"
+                    | "Configuration"
+                    | "InvalidSummary"
+                    | "empty_response"
+                    | "invalid_json"
+                    | "invalid_summary"
+                    | "budget_convergence" => key.as_str(),
+                    _ => "unknown",
+                };
+                *degradation_reasons.entry(reason.to_owned()).or_default() +=
+                    count.as_u64().unwrap_or_default();
+            }
+        }
+        semantic.source_rejected += metrics["source_rejected"].as_u64().unwrap_or_default();
+        let matched = metrics["matched_user_constraints"]
+            .as_u64()
+            .unwrap_or_default();
+        semantic.matched_user_constraints += matched;
+        if let Some(active) = metrics["active_user_constraints"].as_u64() {
+            semantic.constraint_sets_observed += 1;
+            semantic.active_user_constraints += active;
+            // 临时限制、撤销和证据不完整都可能使最终集合为空，仅记录观测。
+            if matched > 0 && active == 0 {
+                semantic.matched_without_active += 1;
+            }
+        }
+        semantic.constraint_conflicts +=
+            metrics["constraint_conflicts"].as_u64().unwrap_or_default();
+        match metrics["objective_restored"].as_bool() {
+            Some(true) => semantic.objective_restored += 1,
+            Some(false) => semantic.objective_matched += 1,
+            None => {}
+        }
     }
 
     let by_model = by_model
@@ -279,6 +474,12 @@ pub(crate) fn summarize(records: &[CompactionRecord]) -> TelemetryReport {
 
     TelemetryReport {
         total_compactions: records.len(),
+        model_successes,
+        model_success_duration_ms: percentiles(&model_durations),
+        degraded_cases,
+        degradation_reasons,
+        committed_provider,
+        semantic,
         per_day,
         duration_ms: percentiles(&durations),
         early_tokens: percentiles(&early),
@@ -314,9 +515,9 @@ pub(crate) fn run(
         .map_err(|error| format!("打开日志失败 {}: {error}", log.display()))?;
     let lines =
         std::io::BufRead::lines(std::io::BufReader::new(file)).map(|line| line.unwrap_or_default());
-    let (records, unmatched) = parse_log(lines, since.as_deref());
+    let (records, notes) = parse_log(lines, since.as_deref());
     let mut report = summarize(&records);
-    report.notes.unmatched_sessions = unmatched;
+    report.notes = notes;
     report.source = Source {
         log: log.display().to_string(),
         since,

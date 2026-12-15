@@ -15,6 +15,11 @@ fn empty_gold_is_not_zero_score() {
     let (recall, missed) = must_keep_recall(&[], "anything");
     assert!(recall.is_none());
     assert!(missed.is_empty());
+    let empty = evaluate_case(&case("no-metrics", &[], 0), Some("summary"));
+    assert_eq!(empty.skipped_reason.as_deref(), Some("no_scoring_inputs"));
+    let ratio_only = evaluate_case(&case("ratio", &[], 100), Some("summary"));
+    assert!(ratio_only.skipped_reason.is_none());
+    assert!(ratio_only.compression_ratio.is_some());
 }
 
 #[test]
@@ -77,4 +82,73 @@ fn degraded_chunks_mark_case_as_degraded() {
     });
     let report = summarize(&[evaluate_case(&input, Some("mem_abc123"))]);
     assert_eq!(report.degraded_cases, 1);
+    assert_eq!(report.evaluated, 0);
+    assert_eq!(report.must_keep_recall_mean, None);
+}
+
+#[test]
+fn current_run_overrides_dataset_health_and_ignores_stale_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("cases.jsonl"),
+        r#"{"case_id":"ok","must_keep":["hit"]}
+{"case_id":"old","must_keep":["hit"],"structure_health":{"quality":"Llm"}}
+{"case_id":"bad","must_keep":["hit"]}
+{"case_id":"lost","must_keep":["hit"]}"#,
+    )
+    .unwrap();
+    for id in ["ok", "old", "bad", "lost"] {
+        std::fs::write(root.join(format!("{id}.summary.txt")), "hit").unwrap();
+    }
+    std::fs::write(
+        root.join("run_summary.json"),
+        r#"{"cases":[
+        {"case_id":"ok","status":"succeeded","quality":"Llm","metrics":{"degraded_chunks":0}},
+        {"case_id":"old","status":"succeeded","quality":"Llm"},
+        {"case_id":"bad","status":"succeeded","quality":"LocalFallback(private)"},
+        {"case_id":"lost","status":"failed","quality":"Llm"}]}"#,
+    )
+    .unwrap();
+    let output = root.join("report.json");
+    run(root.to_owned(), Some(root.to_owned()), Some(output.clone())).unwrap();
+    let report = std::fs::read_to_string(output).unwrap();
+    assert!(!report.contains("private"));
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["evaluated"], 1);
+    assert_eq!(report["skipped"], 3);
+    assert_eq!(report["degraded_cases"], 1);
+    assert_eq!(report["cases"][3]["skipped_reason"], "failed");
+}
+
+#[test]
+fn zero_degraded_chunks_do_not_prove_model_success() {
+    let results: Vec<_> = [
+        Some("Llm"),
+        Some("LocalOnly"),
+        Some("LocalFallback(\"provider\")"),
+        Some("LlmWithLocalBudgetDegradation"),
+        None,
+    ]
+    .into_iter()
+    .map(|quality| {
+        let mut input = case("sample", &["target"], 1000);
+        input.structure_health = Some(StructureInput {
+            quality: quality.map(str::to_owned),
+            ..Default::default()
+        });
+        evaluate_case(
+            &input,
+            Some(if quality == Some("Llm") {
+                "miss"
+            } else {
+                "target"
+            }),
+        )
+    })
+    .collect();
+    let report = summarize(&results);
+    assert_eq!(report.evaluated, 1);
+    assert_eq!(report.must_keep_recall_mean, Some(0.0));
+    assert_eq!(report.degraded_cases, 3);
 }

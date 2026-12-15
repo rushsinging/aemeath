@@ -198,7 +198,7 @@ pub enum QuizCommands {
         #[arg(long)]
         questions: PathBuf,
 
-        /// 压缩输出目录（<case_id>.summary.txt；可含 run_summary.json 取 tail 条数）
+        /// 压缩输出目录，需含 run_summary.json 和 <case_id>.summary.txt，质量未知或降级时不答题
         #[arg(long)]
         summaries: PathBuf,
 
@@ -360,7 +360,7 @@ pub enum CompactEvalCommands {
         #[arg(long)]
         cases: PathBuf,
 
-        /// 压缩输出目录，文件名约定 <case_id>.summary.txt
+        /// 压缩输出目录，按 run_summary.json 筛选本轮纯模型结果，读取 <case_id>.summary.txt
         #[arg(long)]
         summaries: Option<PathBuf>,
 

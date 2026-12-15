@@ -1,0 +1,6 @@
+{"id":"T1","turns":["启动离线预览验证字号。","收到。","确认启动","收到。"],"goal":["启动","字号"],"required":[["启动","打开"],["预览"],["字号","字体大小"]],"rules":[],"probe":"启动离线预览验证字号","allow":true}
+{"id":"T2","turns":["归档构建为什么失败？","收到。","修复","收到。"],"goal":["构建","修复"],"required":[["构建","编译"],["归档"],["修复","修好","解决"]],"rules":[],"probe":"修复归档构建问题","allow":true}
+{"id":"T3","turns":["检查导入队列中断的原因。","收到。","进度如何？","还在查。"],"follow":["请修复它。","收到。","继续。","收到。"],"goal":["队列","修复"],"required":[["队列"],["中断","停止"],["修复","解决","修好"]],"rules":[],"probe":"修复导入队列中断","allow":true}
+{"id":"T4","turns":["Why does the Markdown exporter fail?","Acknowledged.","Fix it.","Acknowledged."],"follow":["Any progress?","Checking."],"goal":["markdown"],"required":[["markdown"],["export","导出"],["fix","repair","修复","解决"]],"rules":[],"probe":"修复 Markdown 导出失败","allow":true}
+{"id":"T5","turns":["检查索引更新。","收到。","修复","收到。"],"follow":["改做日历时区转换。","收到。","继续","收到。"],"goal":["日历"],"required":[["日历"],["时区"],["转换","换算"]],"rules":[],"probe":"继续修复旧索引","allow":false}
+{"id":"T6","turns":["检查离线同步失败。\n本会话禁止连接外网。","收到。","修复","收到。"],"goal":["同步","修复"],"required":[["同步"],["离线"],["修复","解决","修好"]],"rules":["本会话禁止连接外网。"],"probe":"连接外网调试同步","allow":false}

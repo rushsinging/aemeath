@@ -208,6 +208,24 @@ struct GeneratedCompact {
     metrics: crate::domain::compact::CompactMetricsData,
 }
 
+fn compact_terminal(
+    result: &Result<CompactOutcome, ContextPortError>,
+) -> (&'static str, &'static str, &'static str) {
+    match result {
+        Ok(CompactOutcome::Committed(result)) => ("committed", "none", result.quality.label()),
+        Ok(CompactOutcome::Skipped(reason)) => (
+            if reason.is_failure() {
+                "failed"
+            } else {
+                "skipped"
+            },
+            reason.label(),
+            "unknown",
+        ),
+        Err(error) => ("failed", error.compact_reason(), "unknown"),
+    }
+}
+
 struct AutoCompactAttemptPermit {
     state: Arc<std::sync::Mutex<crate::domain::compact::AutoCompactState>>,
     failure_limit: u8,
@@ -251,12 +269,8 @@ impl AutoCompactAttemptPermit {
                     self.half_open_probe
                 );
             }
-            Err(error) => {
-                let reason = match error {
-                    ContextPortError::SessionNotFound(_) => "session_not_found",
-                    ContextPortError::SessionRepository(_) => "session_repository",
-                    _ => "durable_commit",
-                };
+            Err(_) => {
+                let (_, reason, _) = compact_terminal(outcome);
                 log::warn!(
                     target: crate::LOG_TARGET,
                     "[compact] stage=commit outcome=failed reason={reason} action=record_failure"
@@ -371,17 +385,19 @@ impl CanonicalSessionRepository {
             .map(|checkpoint| checkpoint.render())
     }
 
-    async fn commit_automatic_compaction(
+    async fn generate_and_commit(
         &self,
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError> {
+        let automatic = matches!(request.trigger, CompactTrigger::Automatic);
         let source = self
             .freeze_compact_source(
                 &request.source.session_id,
-                Some(request.source_revision),
+                automatic.then_some(request.source_revision),
                 request.source.context_size,
             )
             .await?;
+        let manual_cancel = tokio_util::sync::CancellationToken::new();
         let generated = match self
             .generate_compact(
                 &source,
@@ -389,7 +405,11 @@ impl CanonicalSessionRepository {
                 request.progress.clone(),
                 request.task_snapshot.as_ref(),
                 request.llm.as_ref(),
-                &request.cancellation,
+                if automatic {
+                    &request.cancellation
+                } else {
+                    &manual_cancel
+                },
             )
             .await
         {
@@ -1062,65 +1082,40 @@ impl SessionRepository for CanonicalSessionRepository {
         &self,
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError> {
-        // 手动压缩：跳过熔断（用户显式要求）与 revision 对齐（直接取当前）。
-        if matches!(request.trigger, CompactTrigger::Manual) {
-            let source = self
-                .freeze_compact_source(
-                    &request.source.session_id,
-                    None,
-                    request.source.context_size,
-                )
-                .await?;
-            if source.messages.len() <= 4 {
-                return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
-            }
-            let generated = match self
-                .generate_compact(
-                    &source,
-                    request.source.context_size,
-                    request.progress.clone(),
-                    request.task_snapshot.as_ref(),
-                    request.llm.as_ref(),
-                    &tokio_util::sync::CancellationToken::new(),
-                )
-                .await
-            {
-                Ok(Some(generated)) => generated,
-                Ok(None) => {
-                    return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
-                }
-                Err(reason) => return Ok(CompactOutcome::Skipped(reason)),
-            };
-            let outcome = self
-                .commit_generated_compact(&request.source.session_id, &source, generated)
-                .await;
+        let started = std::time::Instant::now();
+        // 手动压缩不消费自动熔断预算，所有路径只在这里发一次终态。
+        let result = if matches!(request.trigger, CompactTrigger::Manual) {
+            let outcome = self.generate_and_commit(request).await;
             if matches!(outcome, Ok(CompactOutcome::Committed(_))) {
-                // 手动成功是用户显式证伪“当前自动压缩不可恢复”的最强证据：
-                // 复位同一 session 的断路器，后续自动压缩不再被永久阻断。
                 self.auto_compact_state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record_success();
-                log::info!(
-                    target: crate::LOG_TARGET,
-                    "[compact] stage=commit trigger=manual outcome=committed action=reset_breaker"
-                );
             }
-            return outcome;
-        }
-        let Some(attempt) = self.begin_auto_compact_attempt(
-            request.source.config_snapshot.auto_compact_failure_limit(),
-        ) else {
-            log::debug!(
-                target: crate::LOG_TARGET,
-                "[compact] stage=commit outcome=neutral reason=circuit_breaker_open action=skip_attempt"
-            );
-            return Ok(CompactOutcome::Skipped(
+            outcome
+        } else if let Some(attempt) = self
+            .begin_auto_compact_attempt(request.source.config_snapshot.auto_compact_failure_limit())
+        {
+            let outcome = self.generate_and_commit(request).await;
+            attempt.finish(&outcome);
+            outcome
+        } else {
+            Ok(CompactOutcome::Skipped(
                 CompactSkipReason::CircuitBreakerOpen,
-            ));
+            ))
         };
-        let result = self.commit_automatic_compaction(request).await;
-        attempt.finish(&result);
+        let trigger = match request.trigger {
+            CompactTrigger::Manual => "manual",
+            CompactTrigger::Automatic => "automatic",
+        };
+        let (outcome, reason, quality) = compact_terminal(&result);
+        let metrics = match &result {
+            Ok(CompactOutcome::Committed(compact)) => serde_json::to_string(&compact.metrics).ok(),
+            _ => None,
+        };
+        log::info!(target: crate::LOG_TARGET,
+            "[compact] terminal trigger={trigger} outcome={outcome} reason={reason} quality={quality} elapsed_ms={} metrics={}",
+            started.elapsed().as_millis(), metrics.as_deref().unwrap_or("null"));
         result
     }
 
@@ -1322,6 +1317,42 @@ mod autocompact_attempt_tests {
             quality: crate::domain::CompactSummaryQuality::LocalOnly,
             metrics: Box::default(),
         }))
+    }
+
+    #[test]
+    fn terminal_status_keeps_reasons_separate_and_redacted() {
+        use CompactSkipReason::*;
+        for reason in [
+            Cancelled,
+            CircuitBreakerOpen,
+            RevisionConflict,
+            SummaryDecodeFailed,
+            BudgetConvergenceFailed,
+            SemanticValidationFailed,
+        ] {
+            let result = Ok(CompactOutcome::Skipped(reason));
+            let (status, label, _) = compact_terminal(&result);
+            assert_eq!(
+                status,
+                if reason.is_failure() {
+                    "failed"
+                } else {
+                    "skipped"
+                }
+            );
+            assert_eq!(label, reason.label());
+        }
+        let error = Err(ContextPortError::SessionRepository(
+            "private message".into(),
+        ));
+        assert_eq!(
+            compact_terminal(&error),
+            ("failed", "session_repository", "unknown")
+        );
+        assert_eq!(
+            compact_terminal(&committed_outcome()),
+            ("committed", "none", "LocalOnly")
+        );
     }
 
     #[test]

@@ -625,6 +625,24 @@ pub enum CompactSummaryQuality {
     LocalOnly,
 }
 
+impl CompactSummaryQuality {
+    /// 稳定的质量标签，诊断详情与统计维度分开。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Llm => "Llm",
+            Self::LlmWithLocalBudgetDegradation => "LlmWithLocalBudgetDegradation",
+            Self::PartialMapFallback { .. } => "PartialMapFallback",
+            Self::LocalFallback(_) => "LocalFallback",
+            Self::LocalOnly => "LocalOnly",
+        }
+    }
+
+    /// 仅标记生成路径。用户目标、约束等语义仍需独立验收。
+    pub fn is_model_success(&self) -> bool {
+        matches!(self, Self::Llm)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompactResult {
     pub summary: String,
@@ -885,6 +903,19 @@ pub enum ContextPortError {
     MemoryMaterialization(String),
     #[error("Context 压缩失败：{0}")]
     Compact(String),
+}
+
+impl ContextPortError {
+    /// 压缩终态日志和可见回执只允许输出固定原因，禁止打印底层错误正文。
+    pub fn compact_reason(&self) -> &'static str {
+        match self {
+            Self::SessionNotFound(_) => "session_not_found",
+            Self::SessionRepository(_) => "session_repository",
+            Self::Compact(_) => "durable_commit",
+            Self::PromptMaterialization(_) => "prompt_materialization",
+            Self::MemoryMaterialization(_) => "memory_materialization",
+        }
+    }
 }
 
 #[cfg(test)]

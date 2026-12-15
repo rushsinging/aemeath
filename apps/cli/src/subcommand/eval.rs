@@ -6,6 +6,7 @@ mod cases;
 mod constants;
 mod dataset;
 mod feedback;
+mod quality;
 mod quiz;
 mod recall;
 mod run;
