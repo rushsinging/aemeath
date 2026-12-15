@@ -336,6 +336,20 @@ async fn reducer_value_from_delta_is_protocol_failure() {
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancelling_gateway_backoff_prevents_the_next_attempt() {
+    let mut coordinator = ModelInvocationCoordinator::new();
+    let error = retryable(ProviderErrorKind::UpstreamUnavailable);
+    let cancel = CancellationToken::new();
+    let backoff = coordinator.handle_failure(&error, false, &cancel);
+    tokio::pin!(backoff);
+    tokio::select! {
+        outcome = &mut backoff => panic!("retry completed before cancellation: {outcome:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(1)) => cancel.cancel(),
+    }
+    assert_eq!(backoff.await, RetryStep::Cancelled);
+}
+
 #[test]
 fn context_too_long_requests_compaction_instead_of_retry() {
     let policy = RetryPolicy::default();

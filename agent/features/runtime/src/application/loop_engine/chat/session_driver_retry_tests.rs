@@ -115,9 +115,29 @@ async fn main_empty_completion_retries_and_succeeds() {
 
 #[tokio::test(start_paused = true)]
 async fn main_empty_completion_exhaustion_fails_instead_of_completing() {
-    let provider = Arc::new(ScriptedInvocationProvider::new(
-        (0..11).map(|_| empty_completion()).collect(),
-    ));
+    assert_retry_exhaustion(
+        Arc::new(ScriptedInvocationProvider::new((0..11).map(|_| empty_completion()).collect())),
+        "ApiError:loop adapter error: protocol error: provider completed without assistant text or tool call",
+    ).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn main_gateway_error_exhaustion_preserves_last_failure() {
+    let attempts = (1..=11)
+        .map(|attempt| {
+            vec![ProviderResponseChunk::Error(ProviderError::retryable(
+                ProviderErrorKind::UpstreamUnavailable,
+                format!("attempt {attempt}: EOF (502: you can retry your request)"),
+            ))]
+        })
+        .collect();
+    assert_retry_exhaustion(
+        Arc::new(ScriptedInvocationProvider::new(attempts)),
+        "ApiError:loop adapter error: upstream unavailable: attempt 11: EOF (502: you can retry your request)",
+    ).await;
+}
+
+async fn assert_retry_exhaustion(provider: Arc<ScriptedInvocationProvider>, expected_error: &str) {
     let sink = RecordingSink::default();
     let (input_tx, input_events) = ChannelInputEvents::new();
     input_tx
@@ -128,7 +148,7 @@ async fn main_empty_completion_exhaustion_fails_instead_of_completing() {
     let run = tokio::spawn(run_session_command_driver(ctx));
     for expected_calls in 2..=11 {
         advance_until_retry_condition(
-            "next empty completion retry",
+            "next model invocation retry",
             std::time::Duration::from_secs(121),
             || provider.calls() == expected_calls,
         )
@@ -179,8 +199,8 @@ async fn main_empty_completion_exhaustion_fails_instead_of_completing() {
             .iter()
             .find(|event| event.starts_with("ApiError:"))
             .map(String::as_str),
-        Some("ApiError:loop adapter error: protocol error: provider completed without assistant text or tool call"),
-        "the final ApiError must preserve the last empty-terminal failure: {events:?}"
+        Some(expected_error),
+        "the final ApiError must preserve the last failure: {events:?}"
     );
 }
 

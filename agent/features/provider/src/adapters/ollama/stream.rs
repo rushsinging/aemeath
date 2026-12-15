@@ -80,10 +80,10 @@ pub(crate) async fn parse_ollama_stream(
         // Stream-level error (ollama surfaces errors with an "error" key)
         if let Some(error) = chunk.get("error").and_then(|e| e.as_str()) {
             handler.on_diagnostic(error);
-            return Err(crate::LlmError::Api {
-                error_type: "ollama_error".to_string(),
-                message: error.to_string(),
-            });
+            return Err(crate::LlmError::Api(crate::adapters::wire::ApiError::new(
+                "ollama_error",
+                error,
+            )));
         }
 
         if let Some(message) = chunk.get("message") {
