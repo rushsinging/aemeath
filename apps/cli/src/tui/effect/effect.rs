@@ -6,6 +6,13 @@ use crate::tui::model::conversation::interaction::{
     UiInteractionCancelReason, UiInteractionReply, UiInteractionRequestId,
 };
 
+/// 在按下时固定打开方式，松开时焦点和修饰键都可能已改变。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkOpener {
+    PreferTerminal,
+    System,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     QuitApplication,
@@ -60,9 +67,10 @@ pub enum Effect {
     /// 重置 per-conversation runtime 状态（清空消息/输出/任务/UI 状态）。
     /// 由 SessionReset 事件触发（runtime idle gate 处理 Reset 后回灌）。
     ResetRuntimeState,
-    /// 用系统默认程序打开 URL（Cmd+Click markdown link）。
+    /// 应用收到的修饰点击保留其打开意图。
     OpenUrl {
         url: String,
+        opener: LinkOpener,
     },
     /// 回合完成时向终端发送 OSC 777 桌面通知（cmux 等终端零配置提醒）。
     SendTerminalNotification {

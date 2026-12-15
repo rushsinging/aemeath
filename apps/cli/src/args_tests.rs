@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn cli_supports_disabling_native_links_for_tui_runs() {
+    for args in [
+        vec!["aemeath", "--no-osc8"],
+        vec!["aemeath", "run", "--no-osc8"],
+    ] {
+        Cli::try_parse_from(args).expect("应可独立关闭 OSC 8");
+    }
+}
+
+#[test]
 fn cli_accepts_connect_subcommand_without_run() {
     let cli = Cli::try_parse_from(["aemeath", "connect"]).unwrap();
     assert!(matches!(cli.command, Some(Commands::Connect)));

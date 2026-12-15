@@ -1,4 +1,4 @@
-//! 渲染与点击共用的目标分类。这里只解析文本，文件存在性由点击时的 effect 检查。
+//! 渲染与点击共用的目标分类。这里只解析文本，文件存在性由 effect 检查。
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

@@ -103,6 +103,33 @@ fn external_preference_and_hostname_filter_apply_before_dispatch() {
 }
 
 #[tokio::test]
+async fn system_opener_bypasses_terminal_detection_for_files_and_web() {
+    for target in [
+        web(),
+        OpenTarget::Local {
+            requested: "图片".into(),
+            resolved: "/tmp/空 格 100%.png".into(),
+        },
+    ] {
+        let request = route(&target, LinkOpener::System).await;
+        assert!(request.is_none());
+        let mut calls = 0;
+        dispatch(&target, request, "macos", true, async |command| {
+            calls += 1;
+            assert_eq!(command.as_std().get_program(), "/usr/bin/open");
+            assert_eq!(
+                command.as_std().get_args().collect::<Vec<_>>(),
+                [std::ffi::OsStr::new(&target.spawn_arg())]
+            );
+            Ok(Vec::new())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+}
+
+#[tokio::test]
 async fn failure_or_ambiguous_reply_never_dispatches_again() {
     let source = source();
     let mismatched = json!({"workspace_id":source.surface.to_string(), "surface_id":source.workspace.to_string()});

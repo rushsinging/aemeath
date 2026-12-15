@@ -8,6 +8,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::constants::{CMUX_CLI, OPEN_COMMAND_TIMEOUT};
+use super::effect::LinkOpener;
 use super::open_target::{interpret_open_output, OpenTarget};
 
 #[derive(Clone, Copy)]
@@ -139,7 +140,10 @@ async fn preference(key: &str) -> String {
     String::from_utf8_lossy(&run(command).await.unwrap_or_default()).into_owned()
 }
 
-async fn route(target: &OpenTarget) -> Option<(&'static str, Value)> {
+async fn route(target: &OpenTarget, opener: LinkOpener) -> Option<(&'static str, Value)> {
+    if opener == LinkOpener::System {
+        return None;
+    }
     let request = CmuxSource::detect().await?.request(target)?;
     if let Some(url) = request.1["url"].as_str() {
         let (enabled, hosts) = tokio::join!(
@@ -223,7 +227,7 @@ async fn dispatch(
     execute(command).await.map(|_| ())
 }
 
-pub(super) async fn open(target: &OpenTarget) -> Result<(), String> {
+pub(super) async fn open(target: &OpenTarget, opener: LinkOpener) -> Result<(), String> {
     #[cfg(windows)]
     if cfg!(windows) {
         let arg = target.spawn_arg();
@@ -239,7 +243,7 @@ pub(super) async fn open(target: &OpenTarget) -> Result<(), String> {
         .any(|key| std::env::var(key).is_ok_and(|v| !v.trim().is_empty()));
     dispatch(
         target,
-        route(target).await,
+        route(target, opener).await,
         std::env::consts::OS,
         graphical,
         run,

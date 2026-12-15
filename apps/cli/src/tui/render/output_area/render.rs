@@ -58,7 +58,10 @@ impl OutputArea {
     ) {
         #[cfg(test)]
         let viewport_started = std::time::Instant::now();
-        if area.height == 0 {
+        self.visible_links.clear();
+        if area.is_empty() {
+            self.screen_line_map.clear();
+            self.rendered_line_content.clear();
             return;
         }
 
@@ -127,6 +130,7 @@ impl OutputArea {
         let mut rendered_content = std::collections::HashMap::new();
         let mut display_lines = Vec::new();
         let mut line_fill_styles = Vec::new();
+        let mut has_links = false;
 
         #[cfg(test)]
         {
@@ -137,6 +141,7 @@ impl OutputArea {
             {
                 self.last_document_line_visits += 1;
             }
+            has_links |= !line.links.is_empty();
             let plain = line.plain.clone();
             // #520 诊断日志：对表格行（含 │）记录显示宽度与渲染区域宽度的对比。
             // `plain` / `rendered_content` 是选区锚点与复制文本的唯一真相来源，
@@ -212,10 +217,13 @@ impl OutputArea {
         // 在 paint 背景与 paragraph 渲染之前先把 content_area 整片 reset。
         clear_area(content_area, buf);
         paint_line_fill_styles(content_area, buf, &line_fill_styles);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let paragraph = Paragraph::new(display_lines);
             paragraph.render(content_area, buf);
         }));
+        if has_links && painted.is_ok() {
+            self.collect_visible_links(content_area, buf);
+        }
 
         render_scrollbar(
             area,
