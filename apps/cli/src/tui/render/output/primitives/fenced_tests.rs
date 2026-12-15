@@ -10,6 +10,101 @@ fn render(text: &str, policy: MarkdownSpacingPolicy) -> Vec<RenderedLine> {
 }
 
 #[test]
+fn document_events_resolve_headings_containers_and_shared_targets() {
+    let lines = render("### 验证结果 ###\n\n> - **[查看][dest]**\n\n小结\n===\n\n[dest]: https://example.org/change", MarkdownSpacingPolicy::compact());
+    let text: Vec<_> = lines.iter().map(|line| line.plain.as_str()).collect();
+    assert_eq!(text, ["验证结果", "│ • 查看", "小结"]);
+    assert!(lines[0].spans[0]
+        .style
+        .add_modifier
+        .contains(ratatui::style::Modifier::BOLD));
+    assert_eq!(lines[1].links[0].url, "https://example.org/change");
+    assert_eq!(lines[1].links[0].col_start, 4);
+}
+
+#[test]
+fn document_events_keep_escaped_pipes_and_reference_links_inside_cells() {
+    let lines = render(
+        "名称 | 地址\n--- | ---\n甲\\|乙 | **[入口][dest]**\n\n[dest]: https://example.org/table",
+        MarkdownSpacingPolicy::default(),
+    );
+    assert_eq!(lines.len(), 3);
+    let row = &lines[2];
+    assert!(row.plain.contains("甲|乙"));
+    assert_eq!(row.table_row.as_ref().unwrap().cells.len(), 2);
+    let link = &row.links[0];
+    assert_eq!(link.url, "https://example.org/table");
+    assert_eq!(
+        row.plain
+            .chars()
+            .skip(link.col_start)
+            .take(link.col_end - link.col_start)
+            .collect::<String>(),
+        "入口"
+    );
+}
+
+#[test]
+fn code_events_keep_indentation_and_literal_content_out_of_link_detection() {
+    let lines = render(
+        "    **[原文](https://example.org)**\n    next\n\n~~~rust extra\nlet x = 1;\n~~~\n\n---",
+        MarkdownSpacingPolicy::compact(),
+    );
+    let plain: Vec<_> = lines.iter().map(|line| line.plain.as_str()).collect();
+    assert_eq!(
+        plain,
+        [
+            "**[原文](https://example.org)**",
+            "next",
+            "~~~rust extra",
+            "let x = 1;",
+            "~~~",
+            "---"
+        ]
+    );
+    assert!(lines.iter().all(|line| line.links.is_empty()));
+}
+
+#[test]
+fn html_blocks_are_literal_physical_lines_and_do_not_swallow_the_next_paragraph() {
+    let lines = render(
+        "<div>\n**literal**\n</div>\n\n**正文**",
+        MarkdownSpacingPolicy::default(),
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.plain.as_str())
+            .collect::<Vec<_>>(),
+        ["<div>", "**literal**", "</div>", "", "正文"]
+    );
+}
+
+#[test]
+fn inline_events_keep_styles_across_hard_and_soft_breaks() {
+    let lines = render(
+        "**[第一\n第二](https://example.org)  \n结束**",
+        MarkdownSpacingPolicy::default(),
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.plain.as_str())
+            .collect::<Vec<_>>(),
+        ["第一", "第二", "结束"]
+    );
+    assert!(lines.iter().all(|line| line.spans[0]
+        .style
+        .add_modifier
+        .contains(ratatui::style::Modifier::BOLD)));
+    assert!(lines
+        .iter()
+        .take(2)
+        .all(|line| line.links[0].col_start == 0 && line.links[0].col_end == 2));
+    assert!(lines[2].links.is_empty());
+}
+
+#[test]
 fn normal_preserves_single_source_gap_and_compact_removes_it() {
     let normal = render("one\n\n\ntwo", MarkdownSpacingPolicy::default());
     let compact = render("one\n\n\ntwo", MarkdownSpacingPolicy::compact());

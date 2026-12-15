@@ -1,4 +1,3 @@
-use super::table::parse_table_cells;
 use super::*;
 
 fn base() -> Style {
@@ -71,6 +70,50 @@ fn link() {
 }
 
 #[test]
+fn nested_links_preserve_visible_ranges_and_outer_styles() {
+    let (spans, links) = inline_markdown_spans_with_links(
+        "完成，**[查看变更](https://example.org/change) 已通过。**",
+        base(),
+    );
+    let plain: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    assert_eq!(plain, "完成，查看变更 已通过。");
+    assert_eq!(links.len(), 1);
+    assert_eq!((links[0].col_start, links[0].col_end), (3, 7));
+    assert_eq!(links[0].url, "https://example.org/change");
+    assert!(spans[1]
+        .style
+        .add_modifier
+        .contains(Modifier::BOLD | Modifier::UNDERLINED));
+    assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
+    assert_eq!(spans[2].style.fg, base().fg);
+}
+
+#[test]
+fn nested_label_keeps_one_target_across_styles_and_code() {
+    let (spans, links) = inline_markdown_spans_with_links(
+        r"\*x\* [**粗** *斜* `src/x.rs` ~~旧~~](https://example.org/a(b)?x=1&amp;y=2) 后",
+        base(),
+    );
+    let plain: String = spans.iter().map(|span| span.content.as_ref()).collect();
+    assert_eq!(plain, "*x* 粗 斜 src/x.rs 旧 后");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].url, "https://example.org/a(b)?x=1&y=2");
+    assert_eq!(links[0].col_start, 4);
+    assert_eq!(links[0].col_end, plain.chars().count() - 2);
+    for (text, modifier) in [
+        ("粗", Modifier::BOLD),
+        ("斜", Modifier::ITALIC),
+        ("旧", Modifier::CROSSED_OUT),
+    ] {
+        assert!(spans.iter().any(|span| span.content == text
+            && span
+                .style
+                .add_modifier
+                .contains(modifier | Modifier::UNDERLINED)));
+    }
+}
+
+#[test]
 fn link_with_cjk_text() {
     let spans = inline_markdown_spans("click [你好](https://example.com) now", base());
     assert_eq!(spans.len(), 3);
@@ -100,6 +143,33 @@ fn file_uri_is_clickable_in_prose_code_and_labels() {
         })
         .collect();
     assert_eq!(visible, [uri, uri, "图片"]);
+}
+
+#[test]
+fn only_complete_destinations_are_clickable_during_streaming() {
+    for input in [
+        "[文档](https://example.org/a",
+        "[文档]( https://example.org/a",
+        "[文档](<https://example.org/a",
+        "[文档](file:///tmp/a",
+    ] {
+        assert!(
+            inline_markdown_spans_with_links(input, base()).1.is_empty(),
+            "{input}"
+        );
+    }
+    let (_, links) =
+        inline_markdown_spans_with_links("(https://example.org/a) （file:///tmp/foo）", base());
+    assert_eq!(links.len(), 2);
+}
+
+#[test]
+fn linked_image_uses_outer_destination_and_inline_code_tabs_count_as_spaces() {
+    let (_, links) =
+        inline_markdown_spans_with_links("[![图](img.png)](https://example.org/view)", base());
+    assert_eq!(links[0].url, "https://example.org/view");
+    let (_, links) = inline_markdown_spans_with_links("`a\tb` [后](docs/page.md)", base());
+    assert_eq!(links[0].col_start, 7);
 }
 
 #[test]
@@ -176,30 +246,51 @@ fn code_cells(line: &ratatui::text::Line<'static>) -> String {
 
 #[test]
 fn table_separator_detection() {
-    assert!(is_table_separator("|---|---|"));
-    assert!(is_table_separator("| --- | --- |"));
-    assert!(is_table_separator("|:---|:---:|---:|"));
-    assert!(is_table_separator("| --- | :---: | ---: |"));
-    assert!(!is_table_separator("| hello | world |"));
-    assert!(!is_table_separator("just text"));
+    for (heading, separator) in [
+        ("a|b", "|---|---|"),
+        ("a|b", "| --- | --- |"),
+        ("a|b|c", "|:---|:---:|---:|"),
+        ("a|b|c", "| --- | :---: | ---: |"),
+    ] {
+        let input = format!("{heading}\n{separator}");
+        assert!(matches!(
+            parser(&input).next(),
+            Some(Event::Start(Tag::Table(_)))
+        ));
+    }
 }
 
 #[test]
 fn table_row_detection() {
-    assert!(is_table_row("| hello | world |"));
-    assert!(is_table_row("| a | b | c |"));
-    assert!(!is_table_row("just text"));
-    assert!(!is_table_row("|---|---|"));
+    for text in [
+        "| hello | world |",
+        "| a | b | c |",
+        "just text",
+        "|---|---|",
+    ] {
+        assert!(!matches!(
+            parser(text).next(),
+            Some(Event::Start(Tag::Table(_)))
+        ));
+    }
 }
 
 #[test]
 fn test_parse_table_cells() {
-    assert_eq!(
-        parse_table_cells("| hello | world |"),
-        vec!["hello", "world"]
-    );
-    assert_eq!(parse_table_cells("| a | b | c |"), vec!["a", "b", "c"]);
-    assert_eq!(parse_table_cells("| single |"), vec!["single"]);
+    for (input, expected) in [
+        ("| hello | world |\n|---|---|", vec!["hello", "world"]),
+        ("| a | b | c |\n|---|---|---|", vec!["a", "b", "c"]),
+        ("| single |\n|---|", vec!["single"]),
+    ] {
+        let rows = table_rows(parser(input), base());
+        assert_eq!(
+            rows[0]
+                .iter()
+                .map(|cell| cell.spans[0].content.as_ref())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }
 
 #[test]

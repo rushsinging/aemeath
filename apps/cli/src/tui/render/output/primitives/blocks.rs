@@ -1,138 +1,205 @@
-use crate::tui::render::output::markdown::{is_table_row, is_table_separator};
+//! 一次解析整条消息。保留块内事件，跨段定义的链接也由同一个解析器解析。
+use pulldown_cmark::{CodeBlockKind, Event, Tag, TagEnd};
+
+use super::constants::{BULLET, QUOTE_BAR};
+use crate::tui::render::output::markdown::parser;
 use crate::tui::render::output::spacing::MarkdownElement;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MarkdownBlock<'a> {
+pub(super) struct MarkdownBlock<'a> {
     pub kind: MarkdownElement,
-    pub lines: Vec<&'a str>,
     pub source_gap_before: bool,
+    pub prefix: String,
+    pub continuation: String,
+    pub source: &'a str,
+    pub events: Vec<Event<'a>>,
     pub fence_language: Option<String>,
     pub fence_closed: bool,
+    pub fenced: bool,
 }
 
 pub(super) fn is_mermaid(language: Option<&str>) -> bool {
     language.is_some_and(|name| name.eq_ignore_ascii_case("mermaid"))
 }
 
-pub(crate) fn parse_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
-    let source = text.lines().collect::<Vec<_>>();
-    let mut blocks = Vec::new();
-    let mut index = 0;
-    let mut pending_gap = false;
+#[derive(Default)]
+struct Containers {
+    // 前缀只来自已识别的容器。列表首行显示标记，后续块和折行只显示缩进。
+    levels: Vec<(String, String)>,
+    lists: Vec<Option<u64>>,
+}
 
-    while index < source.len() {
-        if source[index].trim().is_empty() {
-            pending_gap = true;
-            index += 1;
-            continue;
+impl Containers {
+    fn item(&mut self, source: &str) {
+        use crate::tui::text::split_at_ascii;
+        // Item 已由解析器确认，保留模型给出的原序号（可能跳号或含前导零）。
+        let (indent, rest) = split_at_ascii(source, |ch| ch == ' ');
+        let marker = if matches!(self.lists.last(), Some(Some(_))) {
+            let (digits, _) = split_at_ascii(rest, |ch| ch.is_ascii_digit());
+            format!("{digits}. ")
+        } else {
+            BULLET.to_owned()
+        };
+        self.levels.push((
+            format!("{indent}{marker}"),
+            " ".repeat(indent.len() + marker.chars().count()),
+        ));
+    }
+
+    fn prefixes(&mut self) -> (String, String) {
+        let mut first = String::new();
+        let mut rest = String::new();
+        for (marker, pad) in &mut self.levels {
+            first.push_str(marker);
+            rest.push_str(pad);
+            if marker != pad {
+                marker.clone_from(pad);
+            }
         }
+        (first, rest)
+    }
+}
 
-        let start = index;
-        let mut fence_closed = false;
-        let (kind, end, fence_language) = if is_fence_marker(source[index].trim_start()) {
-            let opening = source[index].trim_start();
-            let language = fence_language(opening);
-            let mermaid = is_mermaid(language.as_deref());
-            let ticks = opening.len() - opening.trim_start_matches('`').len();
-            index += 1;
-            while index < source.len() {
-                let line = source[index].trim();
-                index += 1;
-                // 流式图表必须等到足够长的纯反引号行，避免吞掉仍在输入的源码。
-                if is_fence_marker(line)
-                    && (!mermaid || (line.len() >= ticks && line.trim_matches('`').is_empty()))
-                {
-                    fence_closed = true;
-                    break;
+pub(super) fn parse_blocks(text: &str) -> Vec<MarkdownBlock<'_>> {
+    let mut input = parser(text).into_offset_iter().peekable();
+    let mut blocks = Vec::new();
+    let mut containers = Containers::default();
+    let mut previous_end = None;
+    while let Some((event, range)) = input.next() {
+        let source = text.get(range.clone()).unwrap_or_default();
+        let mut fenced = false;
+        let mut fence_language = None;
+        let mut events = Vec::new();
+        let mut end = range.end;
+        let mut content_end = range.start;
+        let kind = match event {
+            Event::Start(Tag::List(start)) => {
+                containers.lists.push(start);
+                continue;
+            }
+            Event::End(TagEnd::List(_)) => {
+                containers.lists.pop();
+                continue;
+            }
+            Event::Start(Tag::Item) => {
+                containers.item(source);
+                continue;
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                containers.levels.push((QUOTE_BAR.into(), QUOTE_BAR.into()));
+                continue;
+            }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
+                containers.levels.pop();
+                continue;
+            }
+            Event::Start(
+                tag @ (Tag::Paragraph
+                | Tag::Heading { .. }
+                | Tag::CodeBlock(_)
+                | Tag::Table(_)
+                | Tag::HtmlBlock),
+            ) => {
+                let closing = tag.to_end();
+                for (child, span) in input.by_ref() {
+                    if child == Event::End(closing) {
+                        break;
+                    }
+                    content_end = span.end;
+                    events.push(child);
+                }
+                match tag {
+                    Tag::Heading { .. } => MarkdownElement::Heading,
+                    Tag::HtmlBlock => {
+                        // HTML 仅作原文显示。每个物理行独立折行，换行符不放入 Ratatui 单元格。
+                        let raw: String = events
+                            .iter()
+                            .filter_map(|event| match event {
+                                Event::Html(raw) => Some(raw.as_ref()),
+                                _ => None,
+                            })
+                            .collect();
+                        events.clear();
+                        for (index, line) in raw.lines().enumerate() {
+                            if index != 0 {
+                                events.push(Event::SoftBreak);
+                            }
+                            events.push(Event::Html(line.to_owned().into()));
+                        }
+                        MarkdownElement::Paragraph
+                    }
+                    Tag::Table(_) => MarkdownElement::Table,
+                    Tag::CodeBlock(code) => {
+                        if let CodeBlockKind::Fenced(info) = code {
+                            fenced = true;
+                            fence_language = info.split_whitespace().next().map(str::to_owned);
+                        }
+                        MarkdownElement::CodeBlock
+                    }
+                    _ => MarkdownElement::Paragraph,
                 }
             }
-            (MarkdownElement::CodeBlock, index, language)
-        } else if is_table_start(&source, index) {
-            index += 2;
-            while index < source.len() && is_table_row(source[index]) {
-                index += 1;
+            Event::Rule => {
+                events.push(Event::Text(source.trim_end().into()));
+                MarkdownElement::Paragraph
             }
-            (MarkdownElement::Table, index, None)
-        } else {
-            let kind = classify_line(source[index]);
-            index += 1;
-            while index < source.len()
-                && !source[index].trim().is_empty()
-                && !is_fence_marker(source[index].trim_start())
-                && !is_table_start(&source, index)
-                && classify_line(source[index]) == kind
-            {
-                index += 1;
+            // 紧凑列表项没有 Paragraph 包装，保留整段行内事件，遇到子容器再分块。
+            _ => {
+                events.push(event);
+                while let Some((child, span)) = input.next_if(|(next, _)| {
+                    !matches!(
+                        next,
+                        Event::End(TagEnd::Item)
+                            | Event::Rule
+                            | Event::Start(
+                                Tag::List(_)
+                                    | Tag::BlockQuote(_)
+                                    | Tag::CodeBlock(_)
+                                    | Tag::Table(_)
+                                    | Tag::Heading { .. }
+                                    | Tag::HtmlBlock
+                                    | Tag::Paragraph
+                            )
+                    )
+                }) {
+                    end = span.end;
+                    events.push(child);
+                }
+                MarkdownElement::Paragraph
             }
-            (kind, index, None)
         };
-
+        let (prefix, continuation) = containers.prefixes();
+        let kind = match kind {
+            MarkdownElement::Paragraph if !containers.lists.is_empty() => MarkdownElement::List,
+            MarkdownElement::Paragraph if !prefix.is_empty() => MarkdownElement::Blockquote,
+            other => other,
+        };
+        let source = text.get(range.start..end).unwrap_or_default();
+        // EOF 也会产生 End(CodeBlock)。真正的闭合符必须在最后一个代码事件之外，
+        // 因而缩进过深、过短、异种围栏或含尾注的源码行都不能触发布局。
+        let fence_closed = fenced
+            && source.contains('\n')
+            && text.get(content_end..end).is_some_and(|tail| {
+                let marker = source.chars().next().unwrap_or_default();
+                tail.trim_end().ends_with(marker)
+                    && (content_end > range.start || tail.lines().count() > 1)
+            });
+        let source_gap_before = previous_end
+            .and_then(|start| text.get(start..range.start))
+            .is_some_and(|gap| gap.bytes().filter(|byte| *byte == b'\n').nth(1).is_some());
+        previous_end = Some(range.start + source.trim_end().len());
         blocks.push(MarkdownBlock {
             kind,
-            lines: source[start..end].to_vec(), // allow unsafe_text_op: Vec slice
-            source_gap_before: !blocks.is_empty() && pending_gap,
+            prefix,
+            continuation,
+            source,
+            source_gap_before,
+            events,
             fence_language,
             fence_closed,
+            fenced,
         });
-        pending_gap = false;
     }
-
     blocks
-}
-
-fn classify_line(line: &str) -> MarkdownElement {
-    let trimmed = line.trim_start();
-    if is_atx_heading(trimmed) {
-        MarkdownElement::Heading
-    } else if is_list_item(trimmed) || line.starts_with(char::is_whitespace) {
-        MarkdownElement::List
-    } else if trimmed.starts_with('>') {
-        MarkdownElement::Blockquote
-    } else {
-        MarkdownElement::Paragraph
-    }
-}
-
-fn is_atx_heading(line: &str) -> bool {
-    let hashes = line.chars().take_while(|ch| *ch == '#').count();
-    (1..=6).contains(&hashes)
-        && line
-            .get(hashes..)
-            .and_then(|suffix| suffix.chars().next())
-            .is_none_or(char::is_whitespace)
-}
-
-fn is_list_item(line: &str) -> bool {
-    if ["- ", "* ", "+ "]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
-    {
-        return true;
-    }
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    digits > 0
-        && line.get(digits..).is_some_and(|suffix| {
-            suffix
-                .strip_prefix(". ")
-                .or_else(|| suffix.strip_prefix(") "))
-                .is_some()
-        })
-}
-
-fn is_table_start(source: &[&str], index: usize) -> bool {
-    is_table_row(source[index])
-        && source
-            .get(index + 1)
-            .is_some_and(|line| is_table_separator(line))
-}
-
-pub(crate) fn is_fence_marker(line: &str) -> bool {
-    line.starts_with("```")
-}
-
-pub(crate) fn fence_language(line: &str) -> Option<String> {
-    let language = line.trim_start_matches('`').trim();
-    (!language.is_empty()).then(|| language.to_string())
 }
 
 #[cfg(test)]

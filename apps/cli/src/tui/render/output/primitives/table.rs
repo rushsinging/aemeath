@@ -1,25 +1,78 @@
-//! table 原语：复用现有 render_table_block(产出 Vec<Vec<Span>>) 转 RenderedLine。
-
-use crate::tui::render::output::markdown::render_table_block_with_rows;
+//! 从文档事件取得可见单元格。宽屏沿用列宽和选区布局，窄屏按普通文字折行。
+use super::blocks::MarkdownBlock;
+use super::wrap::{wrap_styled_text, wrap_with_links};
+use crate::tui::render::output::constants::NARROW_DISABLE_TABLE_THRESHOLD;
+use crate::tui::render::output::markdown::{render_rows, table_rows, InlineLine};
 use crate::tui::render::output::rendered::{RenderedLine, TableRowRef};
 use ratatui::style::Style;
+use ratatui::text::Span;
 
-/// 渲染一个表格块。
-///
-/// `table_index` 是该表格在所属消息块内的实例序号：同一消息可有多个表格，
-/// 其数据行号都从 0 开始，选区/复制分组必须带上它才能区分表格实例。
-pub fn table(
-    src_lines: &[&str],
-    base_style: Style,
+pub(super) fn table(
+    block: &mut MarkdownBlock<'_>,
+    style: Style,
     width: u16,
     table_index: usize,
 ) -> Vec<RenderedLine> {
-    let (rows, row_refs) = render_table_block_with_rows(src_lines, base_style, width as usize);
+    let rows = table_rows(block.events.drain(..), style);
+    if width < NARROW_DISABLE_TABLE_THRESHOLD {
+        let separator = block
+            .source
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .trim_start_matches([' ', '>']);
+        return narrow(rows, separator, style, usize::from(width));
+    }
+    layout(rows, style, usize::from(width), table_index)
+}
+
+fn narrow(
+    rows: Vec<Vec<InlineLine>>,
+    separator: &str,
+    style: Style,
+    width: usize,
+) -> Vec<RenderedLine> {
+    let mut output = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let mut spans = vec![Span::styled("|", style)];
+        let mut links = Vec::new();
+        let mut offset = 1;
+        for cell in row {
+            spans.push(Span::styled(" ", style));
+            offset += 1;
+            links.extend(cell.links.into_iter().map(|mut link| {
+                link.col_start += offset;
+                link.col_end += offset;
+                link
+            }));
+            offset += cell
+                .spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+                + 2;
+            spans.extend(cell.spans);
+            spans.push(Span::styled(" |", style));
+        }
+        output.extend(wrap_with_links(spans, width, links));
+        if index == 0 {
+            output.extend(wrap_styled_text(separator, style, width));
+        }
+    }
+    output
+}
+
+fn layout(
+    rows: Vec<Vec<InlineLine>>,
+    style: Style,
+    width: usize,
+    table_index: usize,
+) -> Vec<RenderedLine> {
+    let (rows, row_refs) = render_rows(rows, style, width);
     rows.into_iter()
         .zip(row_refs)
         .map(|(spans, table_row)| match table_row {
-            // 折行产生的多个物理行共享同一数据行序号，供单元格选区/复制拼回同一格。
-            // 单元格内 markdown 链接的偏移由渲染期给出，随 plain 一同落到 RenderedLine。
+            // 同一消息可有多张表格，选区需按表格实例和逻辑行号分组。
             Some(row) => {
                 let plain: String = spans.iter().map(|span| span.content.as_ref()).collect();
                 RenderedLine::with_plain_and_links(spans, plain, row.links).with_table_row_ref(

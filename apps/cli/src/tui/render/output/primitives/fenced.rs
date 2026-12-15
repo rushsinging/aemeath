@@ -2,7 +2,7 @@
 
 use crate::tui::render::output::primitives::{
     blocks::{is_mermaid, parse_blocks, MarkdownBlock},
-    markdown::markdown,
+    markdown::{paragraph, prepend_marker},
     table::table,
     unified_diff::render_unified_diff,
     wrap::wrap_spans_to_rendered_lines,
@@ -30,14 +30,21 @@ pub fn render_fenced_markdown(
     // 每块最多提交一队图表。避免一条长消息的图表互相逐出，完成后又无限排队。
     let mut diagram_slots = crate::tui::render::output::constants::MERMAID_QUEUE_CAPACITY;
     let mut ctx = *ctx;
-    for (index, block) in blocks.iter().enumerate() {
-        let gap = if index == 0 {
-            policy.leading_gap(block.kind)
-        } else {
-            policy.boundary_gap(blocks[index - 1].kind, block.kind, block.source_gap_before)
+    let mut previous = None;
+    for mut block in blocks {
+        let gap = match previous {
+            None => policy.leading_gap(block.kind),
+            Some(left) => policy.boundary_gap(left, block.kind, block.source_gap_before),
         };
+        previous = Some(block.kind);
         output.extend(std::iter::repeat_with(RenderedLine::default).take(gap as usize));
-        output.extend(render_block(block, base_style, block_id, &ctx, table_index));
+        output.extend(render_block(
+            &mut block,
+            base_style,
+            block_id,
+            &ctx,
+            table_index,
+        ));
         if is_mermaid(block.fence_language.as_deref()) && diagram_slots > 0 {
             diagram_slots -= 1;
             if diagram_slots == 0 {
@@ -49,32 +56,43 @@ pub fn render_fenced_markdown(
         }
     }
 
-    if let Some(last) = blocks.last() {
+    if let Some(last) = previous {
         output.extend(
-            std::iter::repeat_with(RenderedLine::default)
-                .take(policy.trailing_gap(last.kind) as usize),
+            std::iter::repeat_with(RenderedLine::default).take(policy.trailing_gap(last) as usize),
         );
     }
     output
 }
 
 fn render_block(
-    block: &MarkdownBlock<'_>,
+    block: &mut MarkdownBlock<'_>,
     base_style: Style,
     block_id: &str,
     ctx: &RenderCtx,
     table_index: usize,
 ) -> Vec<RenderedLine> {
     let width = ctx.text_width;
-    match block.kind {
-        MarkdownElement::Table
-            if width >= crate::tui::render::output::constants::NARROW_DISABLE_TABLE_THRESHOLD =>
-        {
-            table(&block.lines, base_style, width, table_index)
-        }
-        MarkdownElement::CodeBlock => render_code_block(block, base_style, block_id, ctx),
-        _ => markdown(&block.lines.join("\n"), base_style, width),
+    let mut inner = *ctx;
+    inner.text_width = width
+        .saturating_sub(block.prefix.chars().count().min(usize::from(width)) as u16)
+        .max(1);
+    let mut lines = match block.kind {
+        MarkdownElement::Table => table(block, base_style, inner.text_width, table_index),
+        MarkdownElement::CodeBlock => render_code_block(block, base_style, block_id, &inner),
+        _ => return paragraph(block, base_style, width),
+    };
+    for (index, line) in lines.iter_mut().enumerate() {
+        prepend_marker(
+            if index == 0 {
+                &block.prefix
+            } else {
+                &block.continuation
+            },
+            line,
+            base_style,
+        );
     }
+    lines
 }
 
 fn render_code_block(
@@ -87,14 +105,21 @@ fn render_code_block(
     let language = block.fence_language.as_deref();
     let hide_markers = language == Some("text");
     let has_closing = block.fence_closed;
-    let content_end = block.lines.len().saturating_sub(usize::from(has_closing));
-    let content = &block.lines[1.min(block.lines.len())..content_end];
+    let code: String = block
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            pulldown_cmark::Event::Text(text) => Some(text.as_ref()),
+            _ => None,
+        })
+        .collect();
+    let content = code.lines().collect::<Vec<_>>();
     let mut output = Vec::new();
     let mermaid = is_mermaid(language);
     if has_closing && mermaid {
         if let Some(lookup) = ctx
             .diagrams
-            .map(|layouts| layouts.borrow_mut().lookup(block_id, content, width))
+            .map(|layouts| layouts.borrow_mut().lookup(block_id, &content, width))
         {
             match lookup {
                 crate::tui::render::output::mermaid::MermaidLookup::Ready(diagram) => {
@@ -147,18 +172,33 @@ fn render_code_block(
         }
     }
 
-    if !hide_markers {
-        if let Some(opening) = block.lines.first() {
+    if block.fenced && !hide_markers {
+        if let Some(opening) = block.source.lines().next() {
             output.push(RenderedLine::new(vec![Span::styled(
-                (*opening).to_string(),
+                opening.to_string(),
                 Style::default().fg(theme::TEXT_DIM),
             )]));
         }
     }
 
-    for line in content {
+    for line in &content {
         if hide_markers {
-            output.extend(markdown(line, base_style, width));
+            // text 围栏沿用逐行排版和空行，禁止递归展开嵌套围栏。
+            let mut blocks = parse_blocks(line);
+            if blocks.is_empty() {
+                output.push(RenderedLine::default());
+            }
+            for nested in &mut blocks {
+                if nested.kind == MarkdownElement::CodeBlock {
+                    output.extend(super::wrap::wrap_styled_text(
+                        line,
+                        base_style,
+                        usize::from(width),
+                    ));
+                } else {
+                    output.extend(paragraph(nested, base_style, width));
+                }
+            }
         } else if language == Some("diff") {
             output.extend(render_unified_diff(line, None, width));
         } else {
@@ -182,7 +222,13 @@ fn render_code_block(
 
     if !hide_markers && has_closing {
         output.push(RenderedLine::new(vec![Span::styled(
-            block.lines.last().unwrap().to_string(),
+            block
+                .source
+                .lines()
+                .next_back()
+                .unwrap_or_default()
+                .trim_start_matches([' ', '>'])
+                .to_owned(),
             Style::default().fg(theme::TEXT_DIM),
         )]));
     }
