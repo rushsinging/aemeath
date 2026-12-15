@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/visual/aemeath-icon-circle.png" alt="aemeath" width="160" />
+  <img src="docs/visual/aemeath-icon-avatar.png" alt="aemeath" width="160" />
 </p>
 <h1 align="center">aemeath</h1>
 <p align="center">Rust 原生的终端 CLI agent，让自主编程可观察、可控制、可扩展。</p>

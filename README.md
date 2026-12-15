@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/visual/aemeath-icon-circle.png" alt="aemeath" width="160" />
+  <img src="docs/visual/aemeath-icon-avatar.png" alt="aemeath" width="160" />
 </p>
 <h1 align="center">aemeath</h1>
 <p align="center">A Rust-native CLI agent for observable, controllable, and extensible coding in your terminal.</p>

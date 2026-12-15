@@ -11,6 +11,6 @@
   "scripts": { "test": "bun test magpie" },
   "magpie": {
     "agent": "./magpie/aemeath.agent.js",
-    "icon": "https://raw.githubusercontent.com/rushsinging/aemeath/main/docs/visual/aemeath-icon-circle.png"
+    "icon": "https://raw.githubusercontent.com/rushsinging/aemeath/main/docs/visual/aemeath-icon-avatar.png"
   }
 }

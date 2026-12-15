@@ -26,7 +26,7 @@ To uninstall the plugin, run `magpie plugin remove`.
 
 ## Icon
 
-The repository is public. `agent.icon` in the agent definition inlines a 64×64 PNG data URI because the Agents row only reads `agent.icon` and falls back to the resource-less `generic` icon when it is missing. The plugin card icon, `package.json` under `magpie.icon`, uses the 512×512 circular icon from the repository's `main` branch as a raw GitHub URL.
+The repository is public. `agent.icon` in the agent definition inlines a 96×96 PNG data URI because the Agents row only reads `agent.icon` and falls back to the resource-less `generic` icon when it is missing; the image is a tight head crop so the face fills small icon slots. The plugin card icon, `package.json` under `magpie.icon`, uses the 512×512 circular head-cropped avatar (`docs/visual/aemeath-icon-avatar.png`) from the repository's `main` branch as a raw GitHub URL.
 
 ## Use
 
