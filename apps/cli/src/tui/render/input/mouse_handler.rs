@@ -1,3 +1,4 @@
+use crate::tui::effect::effect::{Effect, LinkOpener};
 use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 use std::time::Instant;
 
@@ -5,10 +6,14 @@ use std::time::Instant;
 #[path = "mouse_handler_tests.rs"]
 mod tests;
 
-fn should_open_link(modifiers: KeyModifiers) -> bool {
-    // Cmd/Super 是首选，但终端鼠标协议不保留 Super bit（只有 Shift/Meta/Control），
-    // 因此同时接受 Control 和 Alt 作为备选触发键。
-    modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL | KeyModifiers::ALT)
+fn link_opener(modifiers: KeyModifiers) -> Option<LinkOpener> {
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        Some(LinkOpener::System)
+    } else if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::ALT) {
+        Some(LinkOpener::PreferTerminal)
+    } else {
+        None
+    }
 }
 
 /// 判断点 (row, col) 是否在 rect 内
@@ -99,12 +104,11 @@ impl crate::tui::app::App {
 
         match mouse.kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                // 仅 Cmd/Ctrl/Alt+Click 打开链接，普通点击进入选区流程。
-                // 终端鼠标协议不保留 Super(Cmd) bit，因此同时接受 Control 和 Alt。
-                if should_open_link(mouse.modifiers) && point_in_rect(row, col, &output_area) {
+                if let Some(opener) = link_opener(mouse.modifiers) {
                     if let Some(url) = self.output_area.link_at(row, col, &output_area) {
-                        return vec![crate::tui::effect::effect::Effect::OpenUrl {
+                        return vec![Effect::OpenUrl {
                             url: url.to_string(),
+                            opener,
                         }];
                     }
                 }

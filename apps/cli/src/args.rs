@@ -47,6 +47,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub no_markdown: bool,
 
+    /// Disable OSC 8 terminal hyperlinks while keeping application mouse shortcuts
+    #[arg(long = "no-osc8")]
+    pub no_osc8: bool,
+
     /// Context window size in tokens (0 = auto-resolve from provider model config)
     #[arg(long, default_value = "0")]
     pub context_size: usize,
@@ -427,6 +431,7 @@ pub struct Args {
     pub verbose: bool,
     pub quiet: bool,
     pub no_markdown: bool,
+    pub no_osc8: bool,
     pub context_size: usize,
     pub resume: Option<String>,
     pub allow_all: bool,
@@ -446,6 +451,7 @@ impl From<RunArgs> for Args {
             verbose: r.verbose,
             quiet: r.quiet,
             no_markdown: r.no_markdown,
+            no_osc8: r.no_osc8,
             context_size: r.context_size,
             resume: r.resume,
             allow_all: r.allow_all,

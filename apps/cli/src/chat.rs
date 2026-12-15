@@ -66,6 +66,7 @@ where
 /// 主聊天逻辑 — 瘦身入口（CLI 通过 composition 装配 runtime）。
 pub(crate) async fn run_chat(args: Args) {
     let startup_connect = args.startup_connect;
+    let no_osc8 = args.no_osc8;
     let quiet = args.quiet;
     let interactive = !quiet && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     match composition::app::prepare_first_chat(interactive).await {
@@ -261,7 +262,7 @@ pub(crate) async fn run_chat(args: Args) {
         run_frontend_with_audit_drain(
             client,
             audit_drain,
-            move |client| async move { app.run(client).await },
+            move |client| async move { app.run(client, no_osc8).await },
         )        .await
         .unwrap_or_else(|error| {
             crate::tui::log_error!("TUI error: {error}");

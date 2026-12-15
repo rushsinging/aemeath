@@ -148,7 +148,7 @@ impl App {
             Effect::CopyToClipboard { text } => self.copy_to_clipboard_effect(&text),
             Effect::RunSelfUpdate => self.run_self_update_effect(ui_tx).await,
             Effect::ResetRuntimeState => self.reset_runtime_state(),
-            Effect::OpenUrl { url } => self.open_url_effect(&url).await,
+            Effect::OpenUrl { url, opener } => self.open_url_effect(&url, opener).await,
             Effect::SendTerminalNotification { title, body } => {
                 self.send_terminal_notification_effect(&title, &body)
             }
@@ -583,8 +583,8 @@ impl App {
         });
     }
 
-    /// 仅在点击时检查本机文件，再由终端或系统打开器确认派发结果。
-    async fn open_url_effect(&mut self, url: &str) {
+    /// 应用内点击独立复核当前路径，终端链接缓存不参与派发。
+    async fn open_url_effect(&mut self, url: &str, opener: super::effect::LinkOpener) {
         let process_cwd = std::env::current_dir().ok();
         let target = {
             let provider = &self.model.workspace_provider;
@@ -625,7 +625,7 @@ impl App {
             }
         };
 
-        match open_dispatch::open(&target).await {
+        match open_dispatch::open(&target, opener).await {
             Ok(()) => {
                 self.set_transient_notice(StatusNotice::success(format!("已打开: {url}")));
             }

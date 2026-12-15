@@ -5,7 +5,7 @@ use ratatui::{layout::Rect, text::Span};
 
 use crate::tui::{
     app::App,
-    effect::effect::Effect,
+    effect::effect::{Effect, LinkOpener},
     render::output::rendered::{LinkSpan, RenderedBlock, RenderedDocument, RenderedLine},
 };
 
@@ -33,7 +33,13 @@ fn app_with_link() -> App {
         root_group_block_counts: Vec::new(),
         block_line_ends: Vec::new(),
     });
-    app.output_area.screen_line_map = vec![(0, sdk::CharIdx::new(0), sdk::CharIdx::new(4))];
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    let view = crate::tui::view_state::OutputViewState {
+        last_visible_height: area.height as usize,
+        ..Default::default()
+    };
+    app.output_area
+        .render(area, &mut buffer, &view, &Default::default());
     app
 }
 
@@ -131,9 +137,20 @@ fn super_click_on_link_opens_url_without_starting_selection() {
         effects,
         vec![Effect::OpenUrl {
             url: "https://example.com/docs".into(),
+            opener: LinkOpener::PreferTerminal,
         }]
     );
     assert!(!app.view_state.output.is_selecting());
+}
+
+#[test]
+fn control_click_preserves_a_distinct_open_intent_even_with_alt() {
+    let click = |modifiers| {
+        app_with_link().handle_mouse_event(left_click(modifiers), Rect::new(0, 0, 80, 10))
+    };
+    let system = click(KeyModifiers::CONTROL);
+    assert_ne!(system, click(KeyModifiers::ALT));
+    assert_eq!(system, click(KeyModifiers::CONTROL | KeyModifiers::ALT));
 }
 
 #[test]
@@ -146,6 +163,7 @@ fn control_click_on_link_opens_url_without_starting_selection() {
         effects,
         vec![Effect::OpenUrl {
             url: "https://example.com/docs".into(),
+            opener: LinkOpener::System,
         }]
     );
     assert!(!app.view_state.output.is_selecting());
@@ -160,6 +178,7 @@ fn alt_click_on_link_opens_url_without_starting_selection() {
         effects,
         vec![Effect::OpenUrl {
             url: "https://example.com/docs".into(),
+            opener: LinkOpener::PreferTerminal,
         }]
     );
     assert!(!app.view_state.output.is_selecting());

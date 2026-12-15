@@ -79,32 +79,10 @@ impl super::OutputArea {
 
     /// 屏幕坐标 → link URL（如果点击位置在 link 范围内）。
     pub fn link_at(&self, row: u16, col: u16, rect: &ratatui::layout::Rect) -> Option<&str> {
-        let rel_row = row.saturating_sub(rect.y) as usize;
-        let rel_col = col.saturating_sub(rect.x) as usize;
-        if rel_row >= self.screen_line_map.len() {
+        if !rect.contains((col, row).into()) {
             return None;
         }
-        let (logic_idx, _, _) = self.screen_line_map.get(rel_row).copied()?;
-        let line = self.document.line_at(logic_idx)?;
-        let gutter = line.gutter_cols;
-        // gutter 是 chrome，不参与 plain：点在 gutter 上不能补偿成 plain 字符 0 而误命中行首 link。
-        if rel_col < gutter {
-            return None;
-        }
-        let content_col = rel_col - gutter;
-        // plain 只含 content 部分，link 偏移也基于 content。直接对 plain 做坐标转换。
-        let char_col = crate::tui::render::output_area::display::screen_col_to_char_idx(
-            &line.plain,
-            content_col,
-        );
-        let char_idx = char_col.as_usize();
-        line.links.iter().find_map(|ls| {
-            if char_idx >= ls.col_start && char_idx < ls.col_end {
-                Some(ls.url.as_str())
-            } else {
-                None
-            }
-        })
+        super::ScreenLink::target_at(&self.visible_links, row, col)
     }
 
     /// 屏幕坐标 → 整词边界 `(逻辑行, word_start, word_end)`（半开区间）的纯换算。

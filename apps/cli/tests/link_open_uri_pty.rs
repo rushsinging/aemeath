@@ -28,6 +28,148 @@ use support::{
 };
 use tui_test::Operation;
 
+#[test]
+#[ignore = "L5 slow test: run via scripts/check-slow-test-matrix.sh"]
+fn web_targets_reach_terminal_cells_without_changing_markdown_text() {
+    let body = "https://example.org/review?q=42#discussion";
+    let table = "http://127.0.0.1:9999/source";
+    let reply = format!("前[PR 标题]({body})后\n\n| 类型 | 目标 |\n|---|---|\n| 库 | [查看源码]({table}) |\n\n链接回放结束");
+    let mock_port = spawn_mock_llm(move || text_sse_response(&reply));
+    let binary = locate_aemeath_binary().expect("当前工作树应有 PTY 二进制");
+    let env = prepare_isolated_env(
+        &format!("aemeath-web-home-{}", std::process::id()),
+        mock_port,
+    );
+    let terminal = support::launch_terminal_with_env(
+        format!("aemeath-web-{}", std::process::id()),
+        &env,
+        &binary,
+        110,
+        40,
+        &[("TERM_PROGRAM", "ghostty")],
+    );
+    submit(&terminal, "回放网页链接");
+    let screen = wait_screen_text(&terminal, "链接回放结束", Duration::from_secs(40));
+    assert!(
+        screen.contains("前PR 标题后") && screen.contains("查看源码"),
+        "{screen}"
+    );
+    for (target, label, cells) in [
+        (body, "PR 标题", "PR 标 题 "),
+        (table, "查看源码", "查 看 源 码 "),
+    ] {
+        assert!(!screen.contains(target));
+        let link = terminal.get_by_link(target);
+        assert_eq!(
+            link.count().unwrap(),
+            1,
+            "{label} 缺少唯一终端链接 {target}"
+        );
+        // PTY 定位器对每个中文字符返回一个首格和一个空的续格。
+        // 逐格核对，不能 trim 掉误挂到链接上的单元格补白。
+        let location = link.location().unwrap();
+        assert_eq!(location.text, cells, "{label}");
+        assert_eq!(
+            location.spans,
+            terminal.get_by_text(cells).location().unwrap().spans
+        );
+    }
+    let _ = terminal.close();
+}
+
+#[test]
+#[ignore = "L5 slow test: run via scripts/check-slow-test-matrix.sh"]
+fn native_file_targets_appear_after_resolution_only_for_existing_local_files() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let path = directory.path().join("100% 空格 #1.png");
+    std::fs::write(&path, b"fixture").unwrap();
+    let uri = url::Url::from_file_path(&path).unwrap().to_string();
+    let missing = url::Url::from_file_path(directory.path().join("missing.png")).unwrap();
+    let reply = format!("[本机文件]({uri})\n\n[缺失图片]({missing})\n\n文件回放结束");
+    let port = spawn_mock_llm(move || text_sse_response(&reply));
+    let env = prepare_isolated_env(&format!("file-link-home-{}", std::process::id()), port);
+    let terminal = support::launch_terminal_with_env(
+        format!("file-link-{}", std::process::id()),
+        &env,
+        &locate_aemeath_binary().unwrap(),
+        110,
+        40,
+        &[("TERM_PROGRAM", "ghostty")],
+    );
+    submit(&terminal, "验证本机链接");
+    let screen = wait_screen_text(&terminal, "文件回放结束", Duration::from_secs(40));
+    assert!(screen.contains("本机文件") && screen.contains("缺失图片"));
+    let link = terminal.get_by_link(uri.as_str());
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while link.count().unwrap() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(link.count().unwrap(), 1, "缺少本机文件链接 {uri}");
+    assert_eq!(link.location().unwrap().text, "本 机 文 件 ");
+    assert_eq!(terminal.get_by_link(missing.as_str()).count().unwrap(), 0);
+    let _ = terminal.close();
+}
+
+#[test]
+#[ignore = "L5 slow test: run via scripts/check-slow-test-matrix.sh"]
+fn disabled_multiplexed_and_remote_terminals_preserve_application_clicks() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let file = dir.path().join("present.png");
+    std::fs::write(&file, b"fixture").unwrap();
+    let uri = url::Url::from_file_path(&file).unwrap();
+    let missing = url::Url::from_file_path(dir.path().join("absent.png")).unwrap();
+    let web = "https://example.org/page";
+    for (name, extra, flags, web_count) in [
+        ("off", None, vec!["--no-osc8"], 0),
+        ("tmux", Some(("TMUX", "test")), vec![], 0),
+        ("ssh", Some(("SSH_TTY", "/dev/pts/1")), vec![], 1),
+        (
+            "cmux-ssh",
+            Some(("CMUX_SSH_ATTEMPT_ID", "remote")),
+            vec![],
+            1,
+        ),
+        (
+            "cmux-pty",
+            Some(("CMUX_REMOTE_PTY_SESSION_ID", "remote")),
+            vec![],
+            1,
+        ),
+    ] {
+        let reply = format!("[Web]({web}) [File]({uri}) [Missing]({missing})\n\n回放完毕");
+        let port = spawn_mock_llm(move || text_sse_response(&reply));
+        let env = prepare_isolated_env(&format!("links-{name}-home-{}", std::process::id()), port);
+        let mut vars = vec![("TERM_PROGRAM", "ghostty")];
+        vars.extend(extra);
+        let terminal = support::launch_terminal_with_options(
+            format!("links-{name}-{}", std::process::id()),
+            &env,
+            &locate_aemeath_binary().unwrap(),
+            110,
+            40,
+            &vars,
+            &flags,
+        );
+        submit(&terminal, "检查降级");
+        let screen = wait_screen_text(&terminal, "回放完毕", Duration::from_secs(40));
+        let (row, col) = locate_text(&screen, "Missing");
+        write_mouse(&terminal, press(col, row, 16));
+        write_mouse(&terminal, release(col, row, 16));
+        wait_screen_text(&terminal, "absent.png", Duration::from_secs(5));
+        assert_eq!(
+            terminal.get_by_link(web).count().unwrap(),
+            web_count,
+            "{name}"
+        );
+        assert_eq!(
+            terminal.get_by_link(uri.as_str()).count().unwrap(),
+            0,
+            "{name}"
+        );
+        let _ = terminal.close();
+    }
+}
+
 /// 状态栏「文件不存在」提示的前缀。
 const NOT_FOUND_HINT: &str = "文件不存在: ";
 

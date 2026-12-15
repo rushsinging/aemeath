@@ -1,6 +1,7 @@
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::tui::adapter::tui_runtime_event::{TuiRunContext, TuiRuntimeEvent};
+use crate::tui::effect::effect::LinkOpener;
 
 use super::super::testing::TuiScenarioHarness;
 
@@ -40,6 +41,88 @@ fn markdown_link_in_assistant_message_produces_clickable_linkspan() {
     assert!(
         has_link,
         "document should contain a LinkSpan with url https://example.com"
+    );
+    let visible = harness.app.output_area.visible_links.clone();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].columns.len(), "example".len());
+    harness.app.layout.active_dialog = Some(crate::tui::render::dialog::Dialog::select(
+        "选项",
+        vec!["关闭".into()],
+    ));
+    harness.render();
+    assert!(harness.app.output_area.visible_links.is_empty());
+    harness.app.layout.clear_dialog();
+    harness.render();
+    assert_eq!(harness.app.output_area.visible_links, visible);
+    harness.resize(12, 5);
+    harness.render();
+    assert!(harness.app.output_area.visible_links.is_empty());
+    harness.resize(100, 30);
+    harness.render();
+    assert_eq!(harness.app.output_area.visible_links, visible);
+}
+
+#[test]
+fn streaming_scroll_and_resize_remove_hidden_targets_and_restore_visible_columns() {
+    let mut harness = TuiScenarioHarness::new(84, 16);
+    harness.runtime_event(TuiRuntimeEvent::TurnStarted { messages: vec![] });
+    let first = "[开头](https://example.com/start)\n\n";
+    harness.runtime_event(TuiRuntimeEvent::AssistantTextDelta {
+        context: context(),
+        delta: first.into(),
+    });
+    harness.render();
+    let targets = |h: &TuiScenarioHarness| {
+        h.app
+            .output_area
+            .visible_links
+            .iter()
+            .map(|link| link.url.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets(&harness), ["https://example.com/start"]);
+    let rest = format!("{}[结尾](docs/end.md)", "下一行\n\n".repeat(20));
+    harness.runtime_event(TuiRuntimeEvent::AssistantTextDelta {
+        context: context(),
+        delta: rest.clone(),
+    });
+    harness.runtime_event(TuiRuntimeEvent::BlockComplete {
+        context: context(),
+        text: format!("{first}{rest}"),
+    });
+    harness.runtime_event(TuiRuntimeEvent::Done {
+        context: context(),
+        duration_ms: None,
+    });
+    harness.render();
+    assert_eq!(targets(&harness), ["docs/end.md"]);
+    let area = harness.app.layout.output_area_rect;
+    let end = harness.app.output_area.visible_links[0].clone();
+    for _ in 0..24 {
+        harness.app.handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: area.x + 2,
+                row: area.y + 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            area,
+        );
+    }
+    harness.render();
+    assert!(targets(&harness).iter().all(|url| url != "docs/end.md"));
+    assert_ne!(
+        harness
+            .app
+            .output_area
+            .link_at(end.row, end.columns.start, &area),
+        Some("docs/end.md")
+    );
+    harness.resize(96, 72);
+    harness.render();
+    assert_eq!(
+        targets(&harness),
+        ["https://example.com/start", "docs/end.md"]
     );
 }
 
@@ -88,8 +171,13 @@ fn modified_click_uses_visible_columns_for_file_links() {
                 modifiers,
             };
             let effects = harness.app.handle_mouse_event(mouse, area);
+            let expected = if modifiers == KeyModifiers::CONTROL {
+                LinkOpener::System
+            } else {
+                LinkOpener::PreferTerminal
+            };
             assert!(
-                matches!(effects.as_slice(), [Effect::OpenUrl { url }] if url == uri),
+                matches!(effects.as_slice(), [Effect::OpenUrl { url, opener }] if url == uri && *opener == expected),
                 "marker={marker}, effects={effects:?}"
             );
         }
@@ -174,7 +262,7 @@ fn cmd_click_on_markdown_link_opens_url_after_full_render() {
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            crate::tui::effect::effect::Effect::OpenUrl { url } if url == "https://example.com"
+            crate::tui::effect::effect::Effect::OpenUrl { url, opener: LinkOpener::PreferTerminal } if url == "https://example.com"
         )),
         "Cmd+Click on link should produce OpenUrl effect, got: {:?}",
         effects
@@ -234,7 +322,7 @@ fn inline_code_markdown_path_produces_clickable_linkspan() {
     assert!(
         effects.iter().any(|e| matches!(
             e,
-            crate::tui::effect::effect::Effect::OpenUrl { url } if url == PLAN
+            crate::tui::effect::effect::Effect::OpenUrl { url, opener: LinkOpener::PreferTerminal } if url == PLAN
         )),
         "Cmd+Click on inline code path should produce OpenUrl effect, got: {effects:?}"
     );
