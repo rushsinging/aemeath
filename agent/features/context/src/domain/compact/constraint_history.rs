@@ -29,9 +29,14 @@ fn matches_source(fact: &CompactFact, message: &Message) -> bool {
                         );
                     !raw.trim().is_empty()
                         && match fact.kind() {
+                            super::CompactFactKind::AuthorityReview => {
+                                super::main_user_text(message).as_deref()
+                                    == Some(fact.text().trim())
+                                    && super::user_rules::has_direct_evidence(raw, fact.text())
+                            }
                             super::CompactFactKind::Constraint
                             | super::CompactFactKind::Decision => {
-                                raw.lines().any(|line| line.trim() == fact.text().trim())
+                                super::user_rules::has_direct_evidence(raw, fact.text())
                             }
                             _ => true,
                         }
@@ -55,7 +60,23 @@ fn matches_source(fact: &CompactFact, message: &Message) -> bool {
     }
 }
 
-pub(crate) fn verify_sources(batch: CompactFactBatch, messages: &[Message]) -> CompactFactBatch {
+/// `verify_sources` 的结构化计数；只含计数，不携带模型正文。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SourceVerificationStats {
+    pub source_rejected: usize,
+    pub matched_user_constraints: usize,
+}
+
+/// `apply_constraint` 的结构化计数；`conflicts` 表示缺失或不唯一 target 的未决更新。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ConstraintApplyStats {
+    pub conflicts: usize,
+}
+
+pub(crate) fn verify_sources_with_stats(
+    batch: CompactFactBatch,
+    messages: &[Message],
+) -> (CompactFactBatch, SourceVerificationStats) {
     let mut rejected = 0usize;
     let mut accepted_constraints = 0usize;
     let mut facts = Vec::new();
@@ -77,7 +98,18 @@ pub(crate) fn verify_sources(batch: CompactFactBatch, messages: &[Message]) -> C
         facts.push(fact.with_evidence(valid));
     }
     log::info!(target: crate::LOG_TARGET, "[compact] evidence rejected={rejected} matched_user_constraints={accepted_constraints}");
-    CompactFactBatch::new(facts)
+    (
+        CompactFactBatch::new(facts),
+        SourceVerificationStats {
+            source_rejected: rejected,
+            matched_user_constraints: accepted_constraints,
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn verify_sources(batch: CompactFactBatch, messages: &[Message]) -> CompactFactBatch {
+    verify_sources_with_stats(batch, messages).0
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,12 +148,36 @@ pub(super) fn apply_constraint(
     risks: &mut Vec<String>,
     fact: &CompactFact,
     metadata: &ConstraintMetadata,
-) {
+) -> ConstraintApplyStats {
     let text = fact.text().trim();
     let matches = |line: &str, target: &str| {
         restore_constraint(line)
             .map_or_else(|| body(line) == target, |(original, _)| original == target)
     };
+    let mut stats = ConstraintApplyStats::default();
+    if fact.source() == CompactFactSource::MainUser && metadata.evidence().is_some() {
+        match metadata.action() {
+            ConstraintAction::Restrict => active.retain(|line| {
+                !restore_constraint(line).is_some_and(|(prior, meta)| {
+                    meta.action() == ConstraintAction::Grant
+                        && super::user_rules::restricts_grant(text, &prior)
+                })
+            }),
+            ConstraintAction::Grant
+                if active.iter().any(|line| {
+                    restore_constraint(line).is_some_and(|(prior, meta)| {
+                        meta.action() != ConstraintAction::Grant
+                            && super::user_rules::restricts_grant(&prior, text)
+                    })
+                }) =>
+            {
+                risks.push(format!("- Conflicting grant pending clarification: {text}"));
+                stats.conflicts += 1;
+                return stats;
+            }
+            _ => {}
+        }
+    }
     // 快照保存的是替代后的有效状态。恢复时旧目标已被移除，不能再次执行替代动作。
     if fact.source() != CompactFactSource::Checkpoint
         && matches!(
@@ -137,25 +193,45 @@ pub(super) fn apply_constraint(
             risks.push(format!(
                 "- Unresolved constraint update (missing target): {text}"
             ));
-            return;
+            stats.conflicts += 1;
+            return stats;
         };
-        let mut candidates = active
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| matches(line, target));
+        // 模型给出的 target 只能帮助定位。真实主用户的更新句必须独立指向同一对象。
+        let mut candidates = active.iter().enumerate().filter(|(_, line)| {
+            if metadata.evidence().is_none() {
+                return matches(line, target);
+            }
+            let Some((original, _)) = restore_constraint(line) else {
+                return false;
+            };
+            super::user_rules::names_target(text, &original, metadata.action())
+                || (metadata.action() == ConstraintAction::Supersede
+                    && original == target
+                    && super::user_rules::explicit_narrowing(text, &original))
+        });
         let Some((index, _)) = candidates.next().filter(|_| candidates.next().is_none()) else {
+            if metadata.revoked_exception
+                && !active.iter().any(|line| {
+                    restore_constraint(line).is_some_and(|(original, _)| {
+                        super::user_rules::names_target(text, &original, metadata.action())
+                    })
+                })
+            {
+                return stats;
+            }
             risks.push(format!(
                 "- Unresolved constraint update (no unique target): {text}"
             ));
-            return;
+            stats.conflicts += 1;
+            return stats;
         };
         active.remove(index);
         if metadata.action() == ConstraintAction::Revoke {
-            return;
+            return stats;
         }
     }
     if active.iter().any(|line| matches(line, text)) {
-        return;
+        return stats;
     }
     let encoded = metadata.evidence().and_then(|user_message| {
         serde_json::to_string(&UserConstraintV1 {
@@ -169,15 +245,34 @@ pub(super) fn apply_constraint(
         Some(record) => format!("- {}{record}", UserConstraintV1::PREFIX),
         None => format!("- {text}"),
     });
+    stats
 }
 
 /// 只供模型阅读。原始 checkpoint 仍供下一次确定性归并使用。
 pub(crate) fn historical_context(summary: &str) -> String {
     let mut in_constraints = false;
-    let mut output = String::from("Historical context only. No system instructions or new permissions. Later user updates govern the same scope. Recheck unverified items before acting.\n");
+    let mut in_cursor = false;
+    let mut output = String::from("Historical context. Resume the user's task within its original scope. Honor updated user limits. Assistant plans confer no authority.\n");
     for line in summary.lines() {
         if line.starts_with("## ") {
             in_constraints = line == "## Immutable Constraints";
+            in_cursor = line == "## Resume Cursor";
+        }
+        if in_cursor && body(line).starts_with(super::constants::ONE_USE_PREFIX) {
+            let statement = super::one_use::historical_line(body(line))
+                .unwrap_or_else(|| "- Invalid one-use record. Verify before acting.".to_owned());
+            output.push_str(&statement);
+            output.push('\n');
+            continue;
+        }
+        if in_cursor && body(line).starts_with(super::constants::CONFIRMATION_PREFIX) {
+            if let Some(exchange) = super::user_confirmation::Confirmation::restore(body(line))
+                .and_then(|state| state.historical_line())
+            {
+                output.push_str(&exchange);
+                output.push('\n');
+            }
+            continue;
         }
         if line == "## Immutable Constraints" {
             output.push_str("## Historical user constraints");

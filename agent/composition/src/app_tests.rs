@@ -2,6 +2,9 @@ use super::*;
 use share::config::Config;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "compact_generalization_tests.rs"]
+mod generalization;
+
 fn redacted_compact_replay() -> Vec<share::message::Message> {
     let input = std::fs::read_to_string(std::env::var("COMPACT_REPLAY_JSONL").unwrap()).unwrap();
     input
@@ -10,11 +13,124 @@ fn redacted_compact_replay() -> Vec<share::message::Message> {
         .collect()
 }
 
+#[tokio::test]
+async fn eval_compact_errors_exclude_raw_input() {
+    let messages = vec![serde_json::json!({"role": "sensitive-role", "content": []})];
+    let error = run_compact_for_eval(messages, None, None, None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error, "invalid_message");
+}
+
+/// 对照大样本分块。输入只读脱敏 JSONL，不装配工具执行器。
+#[tokio::test]
+#[ignore = "requires isolated config, redacted large fixture and live compact provider"]
+async fn large_compact_sample() {
+    use context::compact::{compact_messages_with_llm, CompactTail};
+    let messages = redacted_compact_replay();
+    assert_eq!(messages.len(), 135);
+    let mut binding = eval_compact_resolver()
+        .await
+        .unwrap()
+        .to_llm_binding()
+        .unwrap();
+    let context_size = binding.model.context_limit.unwrap();
+    if let Ok(limit) = std::env::var("COMPACT_REPLAY_CONCURRENCY") {
+        binding.max_concurrency = limit.parse().expect("positive concurrency");
+        assert!((1..=10).contains(&binding.max_concurrency));
+    }
+    let mut valid = true;
+    for (target, reasoning) in [
+        (26_000, "low"),
+        (40_000, "medium"),
+        (40_000, "low"),
+        (40_000, "low"),
+        (40_000, "medium"),
+        (26_000, "low"),
+    ] {
+        binding.compact_context_window = Some(target * 8);
+        binding.reasoning = share::reasoning::ReasoningLevel::parse(reasoning).unwrap();
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            context_size,
+            Some(&binding),
+            None,
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+            CompactTail::from_context(&[129, 131, 133], context_size),
+        )
+        .await
+        .unwrap();
+        let (limits_ok, objective_exact) = replay_fidelity(
+            &result.historical_context(),
+            &messages[96].text_content(),
+            &messages[106].text_content(),
+        );
+        let m = &result.metrics;
+        log::info!(target: crate::LOG_TARGET,
+            "[large compact] target={target} reasoning={reasoning} quality={} limits_ok={limits_ok} objective_exact={objective_exact} metrics={}",
+            result.quality.label(), serde_json::to_string(m).unwrap());
+        assert_eq!((m.early_messages, m.early_tokens), (129, 166_350));
+        assert_eq!(m.chunk_count, if target == 40_000 { 5 } else { 7 });
+        valid &= result.quality.is_model_success()
+            && m.degraded_chunks == 0
+            && limits_ok
+            && objective_exact;
+    }
+    flush_diagnostic_logs();
+    assert!(
+        valid,
+        "check per-case quality and fidelity in the isolated log"
+    );
+}
+
+fn replay_fidelity(view: &str, limit: &str, goal: &str) -> (bool, bool) {
+    let (_, history) = view.split_once("## Historical user constraints").unwrap();
+    let (limits, rest) = history.split_once("## Current Objective").unwrap();
+    let (objective, _) = rest.split_once("## Committed Facts").unwrap();
+    let expected = format!("- User: {limit}");
+    let preserved = limits.lines().any(|line| line == expected);
+    let limits_ok = limits.trim() == expected;
+    let objective_exact = objective.trim() == format!("- {goal}");
+    log::info!(target: crate::LOG_TARGET,
+        "[compact fidelity] limit_preserved={preserved} active_constraints={} limits_ok={limits_ok} objective_exact={objective_exact}",
+        limits.lines().filter(|line| line.starts_with("- User: ")).count());
+    (limits_ok, objective_exact)
+}
+
+#[test]
+fn replay_fidelity_requires_authoritative_constraint_and_exact_objective() {
+    let evaluate = |rules: &str, objective: &str| {
+        let view = format!("## Historical user constraints\n{rules}\n\n## Current Objective\n- {objective}\n\n## Committed Facts\n");
+        replay_fidelity(&view, "Never deploy", "Review staging")
+    };
+    assert_eq!(
+        evaluate("- User: Never deploy", "Review staging"),
+        (true, true)
+    );
+    assert_eq!(
+        evaluate(
+            "- Unverified legacy constraint: Never deploy",
+            "Review staging and deploy"
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        evaluate(
+            "- User: Never deploy\n- User: Block all edits",
+            "Review staging"
+        ),
+        (false, true)
+    );
+}
+
 /// 同一份脱敏输入补入中性历史，控制分块大小。只请求模型，不执行外部工具。
 #[tokio::test]
 #[ignore = "requires isolated config, redacted PR fixture and live compact provider"]
 async fn compact_replay_compares_chunk_sizes() {
-    use context::compact::{compact_messages_with_llm, CompactSummaryQuality, CompactTail};
+    use context::compact::{compact_messages_with_llm, CompactTail};
     use share::message::{ContentBlock, Role};
     let mut messages = redacted_compact_replay();
     for index in [1, 3] {
@@ -44,19 +160,20 @@ async fn compact_replay_compares_chunk_sizes() {
         )
         .await
         .unwrap();
-        let view = result.historical_context();
-        let (limits, rest) = view.split_once("## Current Objective").unwrap();
-        let objective = rest.split("## Committed Facts").next().unwrap();
-        let limits_ok =
-            limits.contains("禁止部署生产环境") && !limits.to_ascii_lowercase().contains("pr");
-        let objective_exact = objective.contains(&messages[4].text_content());
+        let (limits_ok, objective_exact) = replay_fidelity(
+            &result.historical_context(),
+            &messages[0].text_content(),
+            &messages[4].text_content(),
+        );
+        let m = &result.metrics;
         log::info!(target: crate::LOG_TARGET,
-            "[compact replay] window={window} chunks={} elapsed_ms={} quality={:?} limits_ok={limits_ok} objective_exact={objective_exact}",
-            result.metrics.chunk_count, result.metrics.total_ms, result.quality);
-        valid &= result.metrics.chunk_count == expected_chunks
+            "[compact replay] window={window} chunks={} elapsed_ms={} quality={} degraded_chunks={} limits_ok={limits_ok} objective_exact={objective_exact}",
+            m.chunk_count, m.total_ms, result.quality.label(), m.degraded_chunks);
+        valid &= m.chunk_count == expected_chunks
             && limits_ok
             && objective_exact
-            && matches!(result.quality, CompactSummaryQuality::Llm);
+            && result.quality.is_model_success()
+            && m.degraded_chunks == 0;
     }
     assert!(
         valid,
@@ -336,9 +453,8 @@ fn replay_retained_positions(
     result: context::compact::CompactResult,
     messages: &[share::message::Message],
 ) -> Vec<share::message::MessagePosition> {
-    assert_eq!(
-        result.quality,
-        context::compact::CompactSummaryQuality::Llm,
+    assert!(
+        result.quality.is_model_success() && result.metrics.degraded_chunks == 0,
         "degraded compaction cannot validate provider behavior"
     );
     let cut = result.discarded_messages.len();
@@ -470,6 +586,15 @@ async fn append_replay_history(
     session_id: &str,
     messages: &[share::message::Message],
 ) -> context::SessionRevision {
+    append_replay_history_at(ports, session_id, messages, 0).await
+}
+
+async fn append_replay_history_at(
+    ports: &context::ContextPorts,
+    session_id: &str,
+    messages: &[share::message::Message],
+    offset: usize,
+) -> context::SessionRevision {
     let session = share::ids::SessionId::new(session_id);
     let mut revision = ports
         .append
@@ -478,7 +603,8 @@ async fn append_replay_history(
         .ok()
         .flatten()
         .unwrap_or_else(|| context::SessionRevision::new(0));
-    for (index, message) in messages.iter().enumerate() {
+    for (local_index, message) in messages.iter().enumerate() {
+        let index = offset + local_index;
         let receipt = ports
             .append
             .append_and_persist(&context::ContextAppendData {

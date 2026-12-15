@@ -1,4 +1,4 @@
-//! `ContextConfig.compact_model` 的解析、别名与合并语义。
+//! 上下文配置的解析、别名、分层合并与快照语义。
 
 use crate::config::domain::config::Config;
 use crate::config::domain::merge::{apply_patch, ConfigPatch};
@@ -7,6 +7,57 @@ use crate::config::domain::snapshot::ConfigSnapshot;
 fn snapshot_from_json(source: &str) -> ConfigSnapshot {
     let config: Config = serde_json::from_str(source).expect("config must parse");
     ConfigSnapshot::new(config)
+}
+
+#[test]
+fn compact_settings_patch_accepts_every_serialized_context_field() {
+    let mut expected = Config::default().context;
+    expected.compact_concurrency = Some(2);
+    expected.compact_reasoning = Some("medium".into());
+    expected.compact_max_output_tokens = Some(2048);
+    let context = serde_json::to_value(expected).unwrap();
+    let patch: ConfigPatch =
+        serde_json::from_value(serde_json::json!({"context":context})).unwrap();
+    let merged = apply_patch(Config::default(), patch);
+    assert_eq!(serde_json::to_value(merged.context).unwrap(), context);
+}
+
+#[test]
+fn compact_settings_normalize_only_when_read_from_snapshot() {
+    use crate::reasoning::ReasoningLevel;
+
+    let defaults = ConfigSnapshot::new(Config::default());
+    assert_eq!(defaults.context_compact_concurrency(), 5);
+    assert_eq!(defaults.context_compact_reasoning(), ReasoningLevel::Low);
+    assert_eq!(defaults.context_compact_max_output_tokens(), 65_536);
+    for (raw, effective) in [(0, 1), (12, 10)] {
+        let patch = serde_json::from_value(serde_json::json!({"context": {
+            "compactConcurrency":raw, "compactReasoning":"invalid", "compactMaxOutputTokens":0
+        }}))
+        .unwrap();
+        let merged = apply_patch(Config::default(), patch);
+        assert_eq!(merged.context.compact_concurrency, Some(raw));
+        assert_eq!(merged.context.compact_reasoning.as_deref(), Some("invalid"));
+        assert_eq!(merged.context.compact_max_output_tokens, Some(0));
+        let snapshot = ConfigSnapshot::new(merged);
+        assert_eq!(snapshot.context_compact_concurrency(), effective);
+        assert_eq!(snapshot.context_compact_reasoning(), ReasoningLevel::Low);
+        assert_eq!(snapshot.context_compact_max_output_tokens(), 65_536);
+    }
+}
+
+#[test]
+fn compact_settings_patch_rejects_typos_and_invalid_types() {
+    for context in [
+        serde_json::json!({"compact_concurency":2}),
+        serde_json::json!({"compact_concurrency":-1}),
+        serde_json::json!({"compact_reasoning":true}),
+        serde_json::json!({"compact_max_output_tokens":"2048"}),
+    ] {
+        assert!(
+            serde_json::from_value::<ConfigPatch>(serde_json::json!({"context":context})).is_err()
+        );
+    }
 }
 
 #[test]

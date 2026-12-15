@@ -350,20 +350,9 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
             .await
         {
             Ok(crate::ports::CompactOutcome::Committed(result)) => {
-                use context::compact::CompactSummaryQuality;
-                let notice = match result.quality {
-                    CompactSummaryQuality::Llm => "✓ 上下文压缩完成".to_string(),
-                    CompactSummaryQuality::LocalOnly => "✓ 上下文压缩完成（本地摘要）".to_string(),
-                    CompactSummaryQuality::LocalFallback(_) => {
-                        "上下文压缩已回退到本地摘要".to_string()
-                    }
-                    CompactSummaryQuality::PartialMapFallback {
-                        degraded_chunks, ..
-                    } => format!("上下文压缩完成，{degraded_chunks} 个分块回退到本地摘要"),
-                    CompactSummaryQuality::LlmWithLocalBudgetDegradation => {
-                        "上下文压缩完成，摘要已按预算在本地精简".to_string()
-                    }
-                };
+                let notice = crate::application::loop_engine::compaction::compact_committed_notice(
+                    &result.quality,
+                );
                 self.runtime_context
                     .event_sink()
                     .send_event(RuntimeStreamEvent::CompactOperationCompleted {
@@ -374,12 +363,8 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Committed)
             }
             Ok(crate::ports::CompactOutcome::Skipped(reason)) => {
-                let notice = match reason {
-                    context::compact::CompactSkipReason::ResumeProtection => {
-                        "Not enough messages to compact.".to_string()
-                    }
-                    _ => format!("上下文压缩未提交（{}），保留原会话。", reason.label()),
-                };
+                let notice =
+                    crate::application::loop_engine::compaction::compact_skipped_notice(reason);
                 self.runtime_context
                     .event_sink()
                     .send_event(RuntimeStreamEvent::SystemMessage(notice))
@@ -387,7 +372,8 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Skipped)
             }
             Err(error) => Err(LoopEngineError::Adapter(format!(
-                "Session compact 失败：{error}"
+                "上下文压缩失败（{}）",
+                error.compact_reason()
             ))),
         }
     }

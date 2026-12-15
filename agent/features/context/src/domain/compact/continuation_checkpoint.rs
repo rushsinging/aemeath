@@ -223,6 +223,14 @@ pub struct ContinuationCheckpoint {
 }
 
 impl ContinuationCheckpoint {
+    /// 按历史视图的证据规则计数，旧快照里无法核验的文本不计入有效约束。
+    pub(crate) fn active_user_constraint_count(&self) -> usize {
+        self.sections[0]
+            .iter()
+            .filter(|line| super::constraint_history::restore_constraint(line).is_some())
+            .count()
+    }
+
     pub fn to_wire(&self) -> ContinuationCheckpointWire {
         let status_line = self.sections[9]
             .iter()
@@ -506,7 +514,19 @@ impl ContinuationCheckpoint {
             uncommitted_working_set: patch.uncommitted_working_set,
             open_decisions_and_risks: protected_wire.open_decisions_and_risks,
             resume_cursor: ResumeCursorWire {
-                context: patch.resume_context,
+                context: protected_wire
+                    .resume_cursor
+                    .context
+                    .into_iter()
+                    .filter(|line| super::TaskIntent::is_state_line(line))
+                    .chain(
+                        patch
+                            .resume_context
+                            .into_iter()
+                            .map(|line| normalize_control_text(&line))
+                            .filter(|line| !super::TaskIntent::is_state_line(line)),
+                    )
+                    .collect(),
                 next_action: protected_wire.resume_cursor.next_action,
                 prohibited_actions: protected_wire.resume_cursor.prohibited_actions,
             },
@@ -528,6 +548,12 @@ impl ContinuationCheckpoint {
     #[cfg(test)]
     pub fn resume_cursor(&self) -> &ResumeCursor {
         &self.resume_cursor
+    }
+
+    pub(crate) fn with_user_context(mut self, context: Vec<String>) -> Self {
+        self.sections[5].retain(|line| !super::TaskIntent::is_state_line(line));
+        self.sections[5].extend(context.into_iter().map(|line| as_bullet(&line)));
+        self
     }
 
     pub fn merge_fallback_update(mut self, current: Self) -> Self {

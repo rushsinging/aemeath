@@ -262,8 +262,8 @@ impl CompactModelResolver {
 }
 
 /// `CompactModelTarget` → `CompactLlmBinding` 唯一投影（与生产同构造）。
-/// `reasoning` 来自 `context.compact_reasoning`（默认 Max）；
-/// `compact_output_budget` 来自 `context.compact_max_output_tokens`（默认 64K）。
+/// 读取 `context.compact_reasoning`（默认 Low）和
+/// `context.compact_max_output_tokens`（默认 65,536），再按模型上限收敛输出预算。
 fn project_to_llm_binding(
     target: &CompactModelTarget,
     reasoning: share::reasoning::ReasoningLevel,

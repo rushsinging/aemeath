@@ -9,6 +9,66 @@ use crate::application::run::context::{RunUsageTracker, RuntimeContext};
 use crate::application::run::execution_state::RunExecutionState;
 use crate::ports::CompactOutcome;
 
+#[cfg(test)]
+#[path = "compaction_tests.rs"]
+mod compaction_tests;
+
+/// 压缩提交后的用户可见文案（手动 `/compact` 与自动压缩降级回执同源）。
+///
+/// 仅使用稳定的质量分类与降级分块计数；不携带摘要正文，也不透出
+/// `LocalFallback` / `PartialMapFallback` 内部的 provider 原始错误。
+pub(crate) fn compact_committed_notice(
+    quality: &context::compact::CompactSummaryQuality,
+) -> String {
+    use context::compact::CompactSummaryQuality;
+    match quality {
+        CompactSummaryQuality::Llm => "✓ 上下文压缩完成".to_string(),
+        CompactSummaryQuality::LocalOnly => "✓ 上下文压缩完成（本地摘要）".to_string(),
+        CompactSummaryQuality::LocalFallback(_) => "上下文压缩已回退到本地摘要".to_string(),
+        CompactSummaryQuality::PartialMapFallback {
+            degraded_chunks, ..
+        } => format!("上下文压缩完成，{degraded_chunks} 个分块回退到本地摘要"),
+        CompactSummaryQuality::LlmWithLocalBudgetDegradation => {
+            "上下文压缩完成，摘要已按预算在本地精简".to_string()
+        }
+    }
+}
+
+/// 压缩未提交的用户可见文案（手动 `/compact` 与自动压缩异常回执同源）。
+///
+/// 仅使用稳定的 `CompactSkipReason::label()`，不携带 provider 原始错误。
+pub(crate) fn compact_skipped_notice(reason: context::compact::CompactSkipReason) -> String {
+    use context::compact::CompactSkipReason;
+    match reason {
+        CompactSkipReason::ResumeProtection => "Not enough messages to compact.".to_string(),
+        _ => format!("上下文压缩未提交（{}），保留原会话。", reason.label()),
+    }
+}
+
+/// 自动压缩终态返回用户可见回执（`None` = 不刷屏）。
+///
+/// 正常成功（LLM 摘要）与预期中性跳过（恢复保护、Hook 阻止、结构版本冲突）
+/// 不回执；真实失败、真实熔断、取消、部分/全量回退或本地精简才回执，
+/// 文案与手动路径同源且已脱敏。
+pub(crate) fn automatic_compact_receipt(outcome: &CompactOutcome) -> Option<String> {
+    use context::compact::CompactSkipReason;
+    match outcome {
+        CompactOutcome::Committed(result) => {
+            if result.quality.is_model_success() {
+                None
+            } else {
+                Some(compact_committed_notice(&result.quality))
+            }
+        }
+        CompactOutcome::Skipped(reason) => {
+            let notify = reason.is_failure()
+                || reason.is_circuit_breaker()
+                || matches!(reason, CompactSkipReason::Cancelled);
+            notify.then(|| compact_skipped_notice(*reason))
+        }
+    }
+}
+
 #[async_trait]
 pub(crate) trait CompactionObserver: Send {
     /// 压缩终态回调。取材只消费 `CompactOutcome::Committed` 携带的冻结快照
@@ -104,9 +164,23 @@ impl CompactionCoordinator {
                 cancellation,
             )
             .await
-            .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
+            .map_err(|error| {
+                LoopEngineError::Adapter(format!("上下文压缩失败（{}）", error.compact_reason()))
+            })?;
         apply_automatic_compact_outcome(&outcome, &self.usage, execution.context_window_mut());
-        observer.on_compacted(&outcome).await
+        observer.on_compacted(&outcome).await?;
+        // 自动压缩终态回执走既有可见通道（SystemMessage）；不发送会改变手动
+        // `/compact` 状态的 `CompactOperationCompleted` / `RolledBack`。
+        if let Some(notice) = automatic_compact_receipt(&outcome) {
+            self.event_sink
+                .send_event(
+                    crate::application::loop_engine::chat::RuntimeStreamEvent::SystemMessage(
+                        notice,
+                    ),
+                )
+                .await;
+        }
+        Ok(())
     }
 }
 

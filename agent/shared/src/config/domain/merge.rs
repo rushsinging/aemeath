@@ -181,6 +181,12 @@ pub struct ContextConfigPatch {
     /// `Some("")`（或纯空白）表示清除已配置的 compact 模型。
     #[serde(default, alias = "compactModel")]
     pub compact_model: Option<String>,
+    #[serde(default, alias = "compactReasoning")]
+    pub compact_reasoning: Option<String>,
+    #[serde(default, alias = "compactMaxOutputTokens")]
+    pub compact_max_output_tokens: Option<u32>,
+    #[serde(default, alias = "compactConcurrency")]
+    pub compact_concurrency: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -645,6 +651,11 @@ pub(crate) fn apply_context_patch(
     if let Some(value) = patch.compact_model {
         base.compact_model = crate::config::context::normalize_compact_model_selection(value);
     }
+    base.compact_reasoning = patch.compact_reasoning.or(base.compact_reasoning);
+    base.compact_max_output_tokens = patch
+        .compact_max_output_tokens
+        .or(base.compact_max_output_tokens);
+    base.compact_concurrency = patch.compact_concurrency.or(base.compact_concurrency);
     base
 }
 
