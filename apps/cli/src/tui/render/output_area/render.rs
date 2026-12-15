@@ -6,7 +6,8 @@ mod selection;
 
 use ratatui::{
     layout::Rect,
-    text::Line,
+    style::Style,
+    text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
 use sdk::CharIdx;
@@ -86,6 +87,22 @@ impl OutputArea {
             view.auto_scroll,
             view.scroll_offset,
         );
+        self.max_horizontal_offset = self
+            .document
+            .lines_in_range(start..end)
+            .filter_map(|(_, line)| match line.diagram_display {
+                Some(
+                    crate::tui::render::output::rendered::DiagramDisplay::Graph { width }
+                    | crate::tui::render::output::rendered::DiagramDisplay::Hint { width, .. },
+                ) => {
+                    let available = (content_area.width as usize).saturating_sub(line.gutter_cols);
+                    Some(width.saturating_sub(available))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.horizontal_offset = self.horizontal_offset.min(self.max_horizontal_offset);
 
         clear_area(area, buf);
 
@@ -143,7 +160,7 @@ impl OutputArea {
             }
             has_links |= !line.links.is_empty();
             let plain = line.plain.clone();
-            // #520 诊断日志：对表格行（含 │）记录显示宽度与渲染区域宽度的对比。
+            // #520 诊断日志：对表格行（含 │）记录显示宽度与渲染区域宽度的比对。
             // `plain` / `rendered_content` 是选区锚点与复制文本的唯一真相来源，
             // 任何“归一化后更好看”的二次视图都不得写回这里（历史上因此产生滚动漂移）。
             if plain.contains('│') {
@@ -158,20 +175,57 @@ impl OutputArea {
                 );
             }
             let char_end = CharIdx::new(plain.chars().count());
-            screen_map.push((idx, CharIdx::ZERO, char_end));
-            rendered_content.insert(idx, plain);
+            let mut screen_start = CharIdx::ZERO;
+            let mut screen_end = char_end;
+            let mut content_plain = plain.clone();
             let frame = live_status
                 .spinner
                 .as_ref()
                 .map(|spinner| spinner.frame)
                 .unwrap_or(0);
             let animated_line = animate_visible_line(line, frame);
-            // 字符选区优先；无字符选区时才折算单元格矩形（两者互斥）。
+            // 字符选区优先；无选区时才折算单元格矩形（两者互斥）。
             let selection = sel_range_for_line(view, line, idx).or_else(|| {
                 self.cell_selection_span_for_line(view, idx, &cell_selected_lines)
                     .map(|(start, end)| SelRange { start, end })
             });
-            let spans = apply_selection_overlay(animated_line.as_ref().unwrap_or(line), selection);
+            let mut spans =
+                apply_selection_overlay(animated_line.as_ref().unwrap_or(line), selection);
+            let available = (content_area.width as usize).saturating_sub(line.gutter_cols);
+            match line.diagram_display {
+                Some(crate::tui::render::output::rendered::DiagramDisplay::Graph { width })
+                    if width > available =>
+                {
+                    let offset = self.horizontal_offset.min(width.saturating_sub(available));
+                    if offset > 0 {
+                        let (visible, start_char, end_char) =
+                            clip_diagram_spans(&spans, line.gutter_cols, offset, available);
+                        spans = visible;
+                        screen_start = CharIdx::new(start_char);
+                        screen_end = CharIdx::new(end_char);
+                    }
+                }
+                Some(crate::tui::render::output::rendered::DiagramDisplay::Hint {
+                    width,
+                    adapted_direction,
+                }) if width > available => {
+                    let (visible, hint) = dynamic_diagram_hint(
+                        &spans,
+                        line.gutter_cols,
+                        available,
+                        width,
+                        self.horizontal_offset,
+                        adapted_direction,
+                    );
+                    spans = visible;
+                    content_plain = hint;
+                    screen_start = CharIdx::ZERO;
+                    screen_end = CharIdx::new(content_plain.chars().count());
+                }
+                _ => {}
+            }
+            screen_map.push((idx, screen_start, screen_end));
+            rendered_content.insert(idx, content_plain);
             line_fill_styles.push(line.fill_style);
             display_lines.push(Line::from(spans).style(line.style));
         }
@@ -240,4 +294,121 @@ impl OutputArea {
             viewport_started.elapsed(),
         );
     }
+}
+
+fn append_styled(out: &mut Vec<Span<'static>>, style: Style, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        if last.style == style {
+            last.content.to_mut().push_str(text);
+            return;
+        }
+    }
+    out.push(Span::styled(text.to_owned(), style));
+}
+
+fn split_gutter(spans: &[Span<'static>], gutter_cols: usize) -> (Vec<Span<'static>>, Style) {
+    let mut out = Vec::new();
+    let mut remaining = gutter_cols;
+    let mut content_style = None;
+    for span in spans {
+        let mut gutter = String::new();
+        for ch in span.content.chars() {
+            if remaining > 0 {
+                gutter.push(ch);
+                remaining -= 1;
+            } else if content_style.is_none() {
+                content_style = Some(span.style);
+            }
+        }
+        append_styled(&mut out, span.style, &gutter);
+    }
+    (out, content_style.unwrap_or_default())
+}
+
+fn clip_diagram_spans(
+    spans: &[Span<'static>],
+    gutter_cols: usize,
+    offset: usize,
+    width: usize,
+) -> (Vec<Span<'static>>, usize, usize) {
+    let mut out = Vec::new();
+    let mut remaining_gutter: usize = gutter_cols;
+    let mut plain_index: usize = 0;
+    let mut display_col: usize = 0;
+    let mut first: Option<usize> = None;
+    let mut last: usize = 0;
+    let end_col = offset.saturating_add(width);
+    for span in spans {
+        for ch in span.content.chars() {
+            if remaining_gutter > 0 {
+                remaining_gutter -= 1;
+                append_styled(&mut out, span.style, &ch.to_string());
+                continue;
+            }
+            let char_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            let char_start = display_col;
+            let char_end = char_start.saturating_add(char_width);
+            if char_width == 0 {
+                if char_start >= offset && char_start < end_col {
+                    append_styled(&mut out, span.style, &ch.to_string());
+                }
+                plain_index += 1;
+                continue;
+            }
+            display_col = char_end;
+            if char_end <= offset || char_start >= end_col {
+                plain_index += 1;
+                continue;
+            }
+            if first.is_none() {
+                first = Some(plain_index);
+            }
+            if char_start < offset || char_end > end_col {
+                let left = char_start.max(offset);
+                let right = char_end.min(end_col);
+                let pad = right.saturating_sub(left);
+                if pad > 0 {
+                    append_styled(&mut out, span.style, &" ".repeat(pad));
+                }
+            } else {
+                append_styled(&mut out, span.style, &ch.to_string());
+            }
+            last = plain_index + 1;
+            plain_index += 1;
+        }
+    }
+    let start = first.unwrap_or(plain_index);
+    (out, start, last.max(start))
+}
+
+fn dynamic_diagram_hint(
+    spans: &[Span<'static>],
+    gutter_cols: usize,
+    available: usize,
+    width: usize,
+    offset: usize,
+    adapted_direction: Option<&'static str>,
+) -> (Vec<Span<'static>>, String) {
+    let (mut out, style) = split_gutter(spans, gutter_cols);
+    let start = offset.saturating_add(1).min(width);
+    let end = offset.saturating_add(available).min(width);
+    let prefix = adapted_direction
+        .map(|direction| format!("Mermaid {direction} · "))
+        .unwrap_or_else(|| "Mermaid · ".to_string());
+    let candidates = [
+        format!("{prefix}列 {start}-{end}/{width} · Shift+←/→ · Ctrl+O 源码"),
+        format!("{prefix}列 {start}/{width} · Shift+←/→ · Ctrl+O"),
+        format!("{prefix}Ctrl+O 源码"),
+        "Ctrl+O".to_string(),
+        String::new(),
+    ];
+    let hint = candidates
+        .into_iter()
+        .find(|text| str_display_width(text) <= available)
+        .unwrap_or_default();
+    append_styled(&mut out, style, &hint);
+    (out, hint)
 }

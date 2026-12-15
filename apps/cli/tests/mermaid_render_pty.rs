@@ -67,6 +67,10 @@ fn mermaid_renders_diagram_and_ctrl_o_toggles_source() {
     wait_screen_text(&terminal, NODE_DONE, Duration::from_secs(20));
     let screen = wait_screen_text(&terminal, INVALID_SOURCE, Duration::from_secs(20));
     assert!(
+        screen.contains("Mermaid:"),
+        "解析失败时必须显示回退原因；当前屏幕：\n{screen}"
+    );
+    assert!(
         screen.lines().any(|line| line.contains(NODE_START)
             && line.contains(NODE_DONE)
             && line.contains('─')),
@@ -103,6 +107,50 @@ fn mermaid_renders_diagram_and_ctrl_o_toggles_source() {
         "恢复图形模式不影响无效图源码；当前屏幕：\n{restored}"
     );
 
+    terminal
+        .execute(tui_test::Operation::Signal {
+            name: "SIGINT".into(),
+        })
+        .expect("send first Ctrl+C");
+    std::thread::sleep(Duration::from_millis(300));
+    terminal
+        .execute(tui_test::Operation::Signal {
+            name: "SIGINT".into(),
+        })
+        .expect("send second Ctrl+C");
+    let _ = terminal.close();
+}
+
+const SHIFT_RIGHT: &str = "\u{1b}[1;2C";
+const SHIFT_LEFT: &str = "\u{1b}[1;2D";
+
+#[test]
+#[ignore = "L5 slow test: run via scripts/check-slow-test-matrix.sh"]
+fn mermaid_wide_diagram_scrolls_with_shift_arrows_in_pty() {
+    let markdown = "```mermaid\nflowchart TB\n  subgraph Left[左侧子系统较长的分区标题]\n    A[Alpha 输入服务端点] --> C[共享处理公共层]\n    B[Beta 输入服务端点] --> C\n  end\n  subgraph Right[右侧子系统较长的分区标题]\n    D[Gamma 输出服务端点] --> E[Delta 输出服务端点]\n  end\n  C --> D\n```\n";
+    let mock_port = spawn_mock_llm(move || text_sse_response(markdown));
+    let binary = locate_aemeath_binary().expect("PTY test requires a built binary");
+    let env = prepare_isolated_env(
+        &format!("aemeath-l5-mermaid-wide-{}", std::process::id()),
+        mock_port,
+    );
+    let terminal = launch_terminal(
+        format!("aemeath-mermaid-wide-{}", std::process::id()),
+        &env,
+        &binary,
+        55,
+        60,
+    );
+    submit(&terminal, "draw wide diagram");
+    wait_screen_text(&terminal, "1-51/67", Duration::from_secs(40));
+    send_key(&terminal, SHIFT_RIGHT);
+    wait_screen_text(&terminal, "5-55/67", Duration::from_secs(20));
+    send_key(&terminal, SHIFT_LEFT);
+    wait_screen_text(&terminal, "1-51/67", Duration::from_secs(20));
+    send_key(&terminal, CTRL_O);
+    wait_screen_text(&terminal, "flowchart TB", Duration::from_secs(20));
+    send_key(&terminal, CTRL_O);
+    wait_screen_text(&terminal, "1-51/67", Duration::from_secs(20));
     terminal
         .execute(tui_test::Operation::Signal {
             name: "SIGINT".into(),

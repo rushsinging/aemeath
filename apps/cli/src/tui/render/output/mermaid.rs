@@ -1,12 +1,16 @@
 //! 文档实例内共享图表布局。只在后台线程执行 Merman，渲染路径只查缓存和登记请求。
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use merman::ascii::{
-    AsciiLayoutProfile, AsciiOutputOutcome, AsciiRenderOptions, AsciiResourceLimitId,
+    AsciiError, AsciiLayoutProfile, AsciiOutputOutcome, AsciiRenderOptions, AsciiResourceLimitId,
     AsciiResourcePolicy, AsciiViewportPolicy, OverflowPolicy,
 };
-use merman::{AsciiRequest, OperationControl, ParseOptions, RenderOutput, RenderRequest, Renderer};
+use merman::{
+    AsciiRequest, OperationControl, ParseOptions, RenderError, RenderOutput, RenderRequest,
+    Renderer,
+};
 use unicode_width::UnicodeWidthStr;
 
 use super::bounded_lru::BoundedLruMap;
@@ -15,6 +19,46 @@ use super::constants::{
     MERMAID_OUTPUT_BYTES, MERMAID_QUEUE_CAPACITY, MERMAID_SOURCE_BYTES,
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MermaidFailure {
+    Empty,
+    Parse,
+    Unsupported,
+    TooLarge,
+    LayoutLimit,
+    TimedOut,
+    WidthOverflow,
+    Unavailable,
+}
+
+impl MermaidFailure {
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Empty => "Mermaid 无可显示图形（已保留源码）",
+            Self::Parse => "Mermaid 语法无法解析（已保留源码）",
+            Self::Unsupported => "当前图种暂不支持字符图（已保留源码）",
+            Self::TooLarge => "Mermaid 图过大（已保留源码）",
+            Self::LayoutLimit => "Mermaid 布局计算量达到上限（已保留源码）",
+            Self::TimedOut => "Mermaid 布局超时（已保留源码）",
+            Self::WidthOverflow | Self::Unavailable => "Mermaid 无法生成可靠图形（已保留源码）",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MermaidOutput {
+    pub diagram: String,
+    pub width: usize,
+    pub adapted_direction: Option<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MermaidLookup {
+    Pending,
+    Ready(Arc<MermaidOutput>),
+    Failed(MermaidFailure),
+}
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct MermaidJob {
     source: Arc<str>,
@@ -22,58 +66,187 @@ pub(crate) struct MermaidJob {
 }
 
 impl MermaidJob {
-    pub(crate) fn render(self) -> Option<String> {
+    pub(crate) fn render(self) -> Result<MermaidOutput, MermaidFailure> {
         self.render_with_timeout(MERMAID_LAYOUT_TIMEOUT)
     }
 
-    fn render_with_timeout(self, timeout: std::time::Duration) -> Option<String> {
-        let mut resources = AsciiResourcePolicy::default();
-        for (limit, value) in [
-            (AsciiResourceLimitId::MaxGridCells, MERMAID_GRID_CELLS),
-            (AsciiResourceLimitId::MaxDocumentCells, MERMAID_GRID_CELLS),
-            (
-                AsciiResourceLimitId::MaxLayoutWorkUnits,
-                MERMAID_LAYOUT_WORK,
-            ),
-            (AsciiResourceLimitId::MaxOutputBytes, MERMAID_OUTPUT_BYTES),
-        ] {
-            resources.apply_limit(limit, value).ok()?;
-        }
+    fn render_with_timeout(self, timeout: Duration) -> Result<MermaidOutput, MermaidFailure> {
+        let started = Instant::now();
         let width = usize::from(self.width);
-        let mut options = AsciiRenderOptions::unicode();
-        // 仅这些图种接受 Auto。其余图种使用各自的默认布局。
-        if matches!(
-            self.source.split_whitespace().next()?,
-            "flowchart" | "graph" | "sequenceDiagram" | "swimlane"
-        ) {
-            options = options.with_layout_profile(AsciiLayoutProfile::Auto);
+        match render_candidate(&self.source, width, OverflowPolicy::Error, timeout) {
+            Ok(diagram) => return Ok(make_output(diagram, None)),
+            Err(MermaidFailure::WidthOverflow) => {}
+            Err(error) => return Err(error),
         }
-        let request = RenderRequest::ascii(
-            &self.source,
-            OperationControl::new().with_deadline(timeout),
-            AsciiRequest {
-                options,
-                resources,
-                viewport: AsciiViewportPolicy::with_max_width(width)
-                    .overflow(OverflowPolicy::Error),
-                ..Default::default()
-            },
-        );
-        let renderer = Renderer::new().with_parse_options(ParseOptions::strict());
-        let RenderOutput::Ascii(Some(report)) = renderer.render(request).ok()? else {
-            return None;
-        };
-        if report.outcome != AsciiOutputOutcome::Primary
-            || report.text.trim().is_empty()
-            || report
-                .text
-                .lines()
-                .any(|line| line.width() > width || line.contains(char::is_control))
-        {
-            return None;
+
+        if let Some((alternative, direction)) = alternate_flowchart_source(&self.source) {
+            let remaining = remaining_timeout(started, timeout)?;
+            match render_candidate(&alternative, width, OverflowPolicy::Error, remaining) {
+                Ok(diagram) => return Ok(make_output(diagram, Some(direction))),
+                Err(MermaidFailure::WidthOverflow) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Some(report.text)
+
+        // Both directions overflow (or this family has no alternate direction):
+        // retain the full diagram so the viewport can scroll it horizontally.
+        let remaining = remaining_timeout(started, timeout)?;
+        let diagram = render_candidate(&self.source, width, OverflowPolicy::Allow, remaining)?;
+        Ok(make_output(diagram, None))
     }
+}
+
+fn remaining_timeout(started: Instant, timeout: Duration) -> Result<Duration, MermaidFailure> {
+    timeout
+        .checked_sub(started.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(MermaidFailure::TimedOut)
+}
+
+fn make_output(diagram: String, adapted_direction: Option<&'static str>) -> MermaidOutput {
+    let width = diagram
+        .lines()
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0);
+    MermaidOutput {
+        diagram,
+        width,
+        adapted_direction,
+    }
+}
+
+fn render_candidate(
+    source: &str,
+    width: usize,
+    overflow: OverflowPolicy,
+    timeout: Duration,
+) -> Result<String, MermaidFailure> {
+    if timeout.is_zero() {
+        return Err(MermaidFailure::TimedOut);
+    }
+    let mut resources = AsciiResourcePolicy::default();
+    for (limit, value) in [
+        (AsciiResourceLimitId::MaxGridCells, MERMAID_GRID_CELLS),
+        (AsciiResourceLimitId::MaxDocumentCells, MERMAID_GRID_CELLS),
+        (
+            AsciiResourceLimitId::MaxLayoutWorkUnits,
+            MERMAID_LAYOUT_WORK,
+        ),
+        (AsciiResourceLimitId::MaxOutputBytes, MERMAID_OUTPUT_BYTES),
+    ] {
+        resources
+            .apply_limit(limit, value)
+            .map_err(|_| MermaidFailure::Unavailable)?;
+    }
+    let mut options = AsciiRenderOptions::unicode();
+    // 仅这些图种接受 Auto。其余图种使用各自的默认布局。
+    if matches!(
+        source.split_whitespace().next(),
+        Some("flowchart" | "graph" | "sequenceDiagram" | "swimlane")
+    ) {
+        options = options.with_layout_profile(AsciiLayoutProfile::Auto);
+    }
+    let request = RenderRequest::ascii(
+        source,
+        OperationControl::new().with_deadline(timeout),
+        AsciiRequest {
+            options,
+            resources,
+            viewport: AsciiViewportPolicy::with_max_width(width).overflow(overflow),
+            ..Default::default()
+        },
+    );
+    let renderer = Renderer::new().with_parse_options(ParseOptions::strict());
+    let report = match renderer.render(request) {
+        Ok(RenderOutput::Ascii(Some(report))) => report,
+        Ok(_) => return Err(MermaidFailure::Empty),
+        Err(error) => return Err(classify_error(error)),
+    };
+    let text = report.text;
+    if !matches!(
+        report.outcome,
+        AsciiOutputOutcome::Primary | AsciiOutputOutcome::WideAllowed
+    ) || text.trim().is_empty()
+        || text.lines().any(|line| line.contains(char::is_control))
+    {
+        return Err(MermaidFailure::Unavailable);
+    }
+    if overflow == OverflowPolicy::Error && text.lines().any(|line| line.width() > width) {
+        return Err(MermaidFailure::WidthOverflow);
+    }
+    Ok(text)
+}
+
+fn classify_error(error: RenderError) -> MermaidFailure {
+    match error {
+        RenderError::Ascii(
+            AsciiError::WidthOverflow { .. } | AsciiError::PrimaryViewportOverflow { .. },
+        ) => MermaidFailure::WidthOverflow,
+        RenderError::Ascii(AsciiError::UnsupportedDiagram { .. }) => MermaidFailure::Unsupported,
+        RenderError::Ascii(AsciiError::UnsupportedFeature { .. }) => MermaidFailure::Unsupported,
+        RenderError::Ascii(AsciiError::ResourceLimitExceeded(error)) => match error.limit {
+            AsciiResourceLimitId::MaxLayoutWorkUnits => MermaidFailure::LayoutLimit,
+            _ => MermaidFailure::TooLarge,
+        },
+        RenderError::Ascii(AsciiError::Cancelled(error))
+            if error.reason.as_str() == "deadline_exceeded" =>
+        {
+            MermaidFailure::TimedOut
+        }
+        RenderError::Cancelled(error) if error.reason.as_str() == "deadline_exceeded" => {
+            MermaidFailure::TimedOut
+        }
+        RenderError::ResourceLimitExceeded(error) if error.id.contains("layout_work") => {
+            MermaidFailure::LayoutLimit
+        }
+        RenderError::ResourceLimitExceeded(_) => MermaidFailure::TooLarge,
+        RenderError::Parse(_) => MermaidFailure::Parse,
+        RenderError::NoDiagram => MermaidFailure::Empty,
+        _ => MermaidFailure::Unavailable,
+    }
+}
+
+fn alternate_flowchart_source(source: &str) -> Option<(String, &'static str)> {
+    let mut replaced = String::with_capacity(source.len() + 2);
+    let mut selected = None;
+    for segment in source.split_inclusive('\n') {
+        if selected.is_some() {
+            replaced.push_str(segment);
+            continue;
+        }
+        let (line, newline) = if let Some(line) = segment.strip_suffix("\r\n") {
+            (line, "\r\n")
+        } else if let Some(line) = segment.strip_suffix('\n') {
+            (line, "\n")
+        } else if let Some(line) = segment.strip_suffix('\r') {
+            (line, "\r")
+        } else {
+            (segment, "")
+        };
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("%%") {
+            replaced.push_str(segment);
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let keyword = parts.next()?;
+        if keyword != "flowchart" && keyword != "graph" {
+            return None;
+        }
+        let direction = parts.next()?.trim_end_matches(';');
+        let fallback = match direction {
+            "TB" | "TD" => "LR",
+            "BT" => "RL",
+            "LR" => "TB",
+            "RL" => "BT",
+            _ => return None,
+        };
+        replaced.push_str(&line.replacen(direction, fallback, 1));
+        replaced.push_str(newline);
+        selected = Some(fallback);
+    }
+    selected.map(|direction| (replaced, direction))
 }
 
 struct PendingDiagram {
@@ -82,7 +255,7 @@ struct PendingDiagram {
 }
 
 pub(crate) struct MermaidLayouts {
-    ready: BoundedLruMap<MermaidJob, Option<Arc<str>>>,
+    ready: BoundedLruMap<MermaidJob, Result<Arc<MermaidOutput>, MermaidFailure>>,
     pending: VecDeque<PendingDiagram>,
 }
 
@@ -96,23 +269,27 @@ impl Default for MermaidLayouts {
 }
 
 impl MermaidLayouts {
-    pub(super) fn lookup(
-        &mut self,
-        block_id: &str,
-        lines: &[&str],
-        width: u16,
-    ) -> Option<Arc<str>> {
+    pub(super) fn lookup(&mut self, block_id: &str, lines: &[&str], width: u16) -> MermaidLookup {
         let bytes =
             lines.iter().map(|line| line.len()).sum::<usize>() + lines.len().saturating_sub(1);
-        if width == 0 || bytes == 0 || bytes > MERMAID_SOURCE_BYTES {
-            return None;
+        if width == 0 {
+            return MermaidLookup::Failed(MermaidFailure::Unavailable);
+        }
+        if bytes == 0 {
+            return MermaidLookup::Failed(MermaidFailure::Empty);
+        }
+        if bytes > MERMAID_SOURCE_BYTES {
+            return MermaidLookup::Failed(MermaidFailure::TooLarge);
         }
         let job = MermaidJob {
             source: lines.join("\n").into(),
             width,
         };
         if let Some(result) = self.ready.get(&job) {
-            return result.clone();
+            return match result.clone() {
+                Ok(output) => MermaidLookup::Ready(output),
+                Err(failure) => MermaidLookup::Failed(failure),
+            };
         }
         if let Some(pending) = self.pending.iter_mut().find(|item| item.job == job) {
             pending.blocks.insert(block_id.to_owned());
@@ -122,7 +299,7 @@ impl MermaidLayouts {
                 blocks: HashSet::from([block_id.to_owned()]),
             });
         }
-        None
+        MermaidLookup::Pending
     }
 
     // 单个后台作业占据队首直至返回，期间新到的同图块仍能加入等待集合。
@@ -130,11 +307,14 @@ impl MermaidLayouts {
         self.pending.front().map(|item| item.job.clone())
     }
 
-    pub(super) fn finish(&mut self, result: Option<String>) -> HashSet<String> {
+    pub(super) fn finish(
+        &mut self,
+        result: Result<MermaidOutput, MermaidFailure>,
+    ) -> HashSet<String> {
         let Some(pending) = self.pending.pop_front() else {
             return HashSet::new();
         };
-        self.ready.insert(pending.job, result.map(Arc::from));
+        self.ready.insert(pending.job, result.map(Arc::new));
         pending.blocks
     }
 }

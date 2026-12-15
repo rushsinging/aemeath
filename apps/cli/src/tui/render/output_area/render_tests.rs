@@ -1,7 +1,7 @@
 use super::render::content_area_for_scrollbar;
 use super::OutputArea;
 use crate::tui::render::output::rendered::{
-    LineAnimation, RenderedBlock, RenderedDocument, RenderedLine,
+    DiagramDisplay, LineAnimation, RenderedBlock, RenderedDocument, RenderedLine,
 };
 use crate::tui::render::output::status_line::{
     live_status_spinner_fixture, live_status_spinner_fixture_with_frame,
@@ -627,4 +627,56 @@ fn cell_selection_highlights_wrapped_continuation_rows() {
     assert_eq!(buffer[(1, 1)].bg, theme::SELECTION_BG);
     // 另一数据行不受影响。
     assert_ne!(buffer[(1, 2)].bg, theme::SELECTION_BG);
+}
+
+#[test]
+fn wide_diagram_horizontal_scroll_clips_columns_but_keeps_plain_text() {
+    let mut output = OutputArea::new();
+    output.replace_document(RenderedDocument::new(vec![RenderedBlock {
+        block_id: "diagram".to_string(),
+        lines: Rc::new(vec![
+            RenderedLine::new(vec![Span::raw("Mermaid · Ctrl+O 源码")]).with_diagram_display(
+                DiagramDisplay::Hint {
+                    width: 120,
+                    adapted_direction: None,
+                },
+            ),
+            RenderedLine::new(vec![Span::raw("0123456789".repeat(12))])
+                .with_diagram_display(DiagramDisplay::Graph { width: 120 }),
+            RenderedLine::from_plain("ordinary text stays at the left"),
+        ]),
+    }]));
+    let rect = Rect::new(0, 0, 80, 6);
+    let view = OutputViewState {
+        last_visible_height: 6,
+        ..Default::default()
+    };
+    let mut buffer = Buffer::empty(rect);
+    output.render(rect, &mut buffer, &view, &no_live_status());
+    assert_eq!(buffer[(0, 1)].symbol(), "0");
+    assert!(output.horizontal_scroll_active());
+    assert!(output.scroll_horizontal(true, 4));
+
+    output.render(rect, &mut buffer, &view, &no_live_status());
+    let row: String = (0..rect.width).map(|x| buffer[(x, 1)].symbol()).collect();
+    assert!(row.starts_with("4567890123"), "{row}");
+    let hint: String = (0..rect.width).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(hint.contains("5-") && hint.contains("/120"), "{hint}");
+    let ordinary: String = (0..rect.width).map(|x| buffer[(x, 2)].symbol()).collect();
+    assert!(ordinary.starts_with("ordinary text"), "{ordinary}");
+    assert_eq!(
+        output.document.line_at(1).unwrap().plain,
+        "0123456789".repeat(12)
+    );
+    assert_eq!(output.screen_line_map[1].1.as_usize(), 4);
+    assert_eq!(
+        output
+            .screen_to_anchor(1, 0, &rect, &no_live_status())
+            .unwrap()
+            .1
+            .as_usize(),
+        4
+    );
+    assert!(output.scroll_horizontal(false, 4));
+    assert!(!output.scroll_horizontal(false, 4));
 }
