@@ -248,23 +248,11 @@ impl ContextApplicationService {
                             "active_summary 超出预算且无法解析为 canonical checkpoint：{error}"
                         ))
                     })?;
-                let task_state_companion = decoded.task_state_companion().map(str::to_string);
-                let bounded_checkpoint = decoded
-                    .into_checkpoint()
-                    .degrade_to_budget(budget)
-                    .map_err(|error| {
-                        ContextPortError::Compact(format!(
-                            "active_summary 超出预算且无法安全降级：{error}"
-                        ))
-                    })?;
-                let bounded_summary = match task_state_companion {
-                    Some(companion) => format!(
-                        "{}{}{companion}",
-                        bounded_checkpoint.render(),
-                        crate::domain::compact::TASK_STATE_HEADING
-                    ),
-                    None => bounded_checkpoint.render(),
-                };
+                let bounded_summary = decoded.render_within_budget(budget).map_err(|error| {
+                    ContextPortError::Compact(format!(
+                        "active_summary 超出预算且无法安全降级：{error}"
+                    ))
+                })?;
                 let bounded_tokens = crate::domain::token_budget::estimate_tokens(&bounded_summary);
                 if bounded_tokens > budget {
                     return Err(ContextPortError::Compact(format!(

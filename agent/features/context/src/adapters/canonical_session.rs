@@ -354,21 +354,11 @@ impl CanonicalSessionRepository {
         let mut item_limit = snapshot.items().len();
         loop {
             let companion = snapshot.render_companion_with_limit(item_limit);
-            let companion_tokens = crate::domain::token_budget::estimate_tokens(&format!(
-                "{}{companion}",
-                crate::domain::compact::TASK_STATE_HEADING
-            ));
-            if companion_tokens < budget {
-                if let Ok(bounded_checkpoint) = checkpoint
-                    .clone()
-                    .degrade_to_budget(budget - companion_tokens)
-                {
-                    return Ok(format!(
-                        "{}{}{companion}",
-                        bounded_checkpoint.render(),
-                        crate::domain::compact::TASK_STATE_HEADING
-                    ));
-                }
+            if let Some(rendered) = checkpoint
+                .clone()
+                .render_with_companion_within_budget(&companion, budget)
+            {
+                return Ok(rendered);
             }
             if item_limit == 0 {
                 break;
