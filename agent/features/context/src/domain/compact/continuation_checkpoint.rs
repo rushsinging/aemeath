@@ -191,8 +191,27 @@ impl<'a> CanonicalCompactSummary<'a> {
         self.checkpoint
     }
 
+    #[cfg(test)]
     pub fn task_state_companion(&self) -> Option<&'a str> {
         self.task_state_companion
+    }
+
+    /// 将 checkpoint 与 companion 收敛到同一预算（注入侧与压缩生成侧共用口径）：
+    /// 优先为 companion 预留开销后在剩余预算内降级 checkpoint；companion 放不下
+    /// 则丢弃 companion 再降级 checkpoint。返回值估算不超过 `budget`。
+    pub fn render_within_budget(self, budget: usize) -> Result<String, CheckpointError> {
+        if let Some(companion) = self.task_state_companion {
+            if let Some(rendered) = self
+                .checkpoint
+                .clone()
+                .render_with_companion_within_budget(companion, budget)
+            {
+                return Ok(rendered);
+            }
+        }
+        self.checkpoint
+            .degrade_to_budget(budget)
+            .map(|checkpoint| checkpoint.render())
     }
 }
 
@@ -565,6 +584,26 @@ impl ContinuationCheckpoint {
 
     pub fn normalize_to_budget(self, budget: usize) -> Result<Self, CheckpointError> {
         self.degrade_to_budget(budget)
+    }
+
+    /// 为 companion（含分隔 heading）预留 token 开销后，把 checkpoint 降级进剩余预算。
+    /// companion 本身放不下或受保护段无法再压缩时返回 `None`。
+    pub(crate) fn render_with_companion_within_budget(
+        self,
+        companion: &str,
+        budget: usize,
+    ) -> Option<String> {
+        let companion_tokens =
+            estimate_checkpoint_tokens_for_text(&format!("{TASK_STATE_HEADING}{companion}"));
+        if companion_tokens >= budget {
+            return None;
+        }
+        let bounded = self.degrade_to_budget(budget - companion_tokens).ok()?;
+        Some(format!(
+            "{}{}{companion}",
+            bounded.render(),
+            TASK_STATE_HEADING
+        ))
     }
 
     fn move_dynamic_facts_to_revalidation(&mut self) {

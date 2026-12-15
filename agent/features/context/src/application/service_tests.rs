@@ -270,6 +270,36 @@ async fn build_window_structurally_degrades_oversized_summary_without_losing_obj
     assert!(!summary.contains("historical evidence"));
 }
 
+/// 回归：active_summary 带 Task State companion 且超预算时，降级必须把 companion
+/// 的开销计入同一预算，不得因 checkpoint 降级后拼回 companion 再次超预算而让窗口构建失败。
+#[tokio::test]
+async fn build_window_budgets_task_companion_with_active_summary() {
+    let summary = format!(
+        "{}\n\n## Current Task State\n■ [task:1] 保持 companion 预算对账\n□ [task:2] 回归测试",
+        oversized_checkpoint_summary()
+    );
+    let context = service_with_summary(vec![Message::user("history")], 42, summary);
+
+    let window = context
+        .build_window(&request(None))
+        .await
+        .expect("companion must share active_summary budget instead of failing window build");
+    let summary = window
+        .system_blocks
+        .iter()
+        .find(|block| block.kind == "active_summary")
+        .map(|block| block.content.as_str())
+        .expect("active summary block must remain present");
+
+    assert!(
+        crate::domain::token_budget::estimate_tokens(summary)
+            <= crate::domain::token_budget::summary_budget(128_000)
+    );
+    assert!(summary.contains("## Current Task State"));
+    assert!(summary.contains("■ [task:1] 保持 companion 预算对账"));
+    assert!(summary.contains("## Current Objective"));
+}
+
 /// #1626 L2：request 携带的 heuristic 校准系数贯穿 application service，
 /// 体现在 window.compaction_decision（HeuristicFallback 路径按系数缩放）。
 #[tokio::test]

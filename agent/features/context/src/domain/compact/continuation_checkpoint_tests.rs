@@ -774,3 +774,39 @@ fn legacy_summary_control_lines_round_trip_without_becoming_sections() {
     );
     assert!(rendered.contains("来源与身份"));
 }
+
+/// 预算对账回归：注入降级必须把末尾 Task State companion 计入同一预算，
+/// 不允许出现「checkpoint 已压到预算内、拼回 companion 后再次超预算」的假收敛。
+#[test]
+fn render_within_budget_counts_task_companion_into_shared_budget() {
+    let companion = "■ [task:1] 保持 companion 预算对账\n□ [task:2] 回归测试";
+    let source = format!("{COMPLETE_CHECKPOINT}\n\n## Current Task State\n{companion}");
+    let budget = crate::domain::token_budget::estimate_tokens(&source) - 1;
+
+    let rendered = CanonicalCompactSummary::decode(&source)
+        .expect("canonical summary decodes")
+        .render_within_budget(budget)
+        .expect("checkpoint must shrink to make room for companion");
+
+    assert!(crate::domain::token_budget::estimate_tokens(&rendered) <= budget);
+    assert!(rendered.contains("## Current Task State"));
+    assert!(rendered.contains(companion));
+    assert!(rendered.contains("## Current Objective"));
+}
+
+#[test]
+fn render_within_budget_drops_companion_when_it_cannot_fit() {
+    let checkpoint = ContinuationCheckpoint::parse(COMPLETE_CHECKPOINT).unwrap();
+    let budget = estimate_checkpoint_tokens(&checkpoint) + 4;
+    let companion = format!("■ {}", "任务清单项 ".repeat(2_000));
+    let source = format!("{COMPLETE_CHECKPOINT}\n\n## Current Task State\n{companion}");
+
+    let rendered = CanonicalCompactSummary::decode(&source)
+        .expect("canonical summary decodes")
+        .render_within_budget(budget)
+        .expect("checkpoint must still fit after dropping companion");
+
+    assert!(crate::domain::token_budget::estimate_tokens(&rendered) <= budget);
+    assert!(!rendered.contains("Current Task State"));
+    assert!(rendered.contains("## Current Objective"));
+}
