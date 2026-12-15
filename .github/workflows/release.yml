@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -28,41 +28,37 @@ jobs:
     timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Resolve existing release tag and commit
+        id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: bash scripts/resolve-release.sh
+
+      - name: Test release metadata resolver
+        run: bash scripts/tests/test-release-metadata.sh
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.version.outputs.commit }}
+          fetch-depth: 0
+
+      - name: Verify pinned release commit
+        run: test "$(git rev-parse HEAD)" = "${{ steps.version.outputs.commit }}"
 
       # @stable 仅是 action 版本 ref；实际安装的 channel 由仓库根
       # rust-toolchain.toml（pin 1.97.0）决定，与本地开发工具链一致。
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Resolve release version
-        id: version
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-
-          # 从触发来源提取版本号（git tag 或 workflow_dispatch 输入）
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="$INPUT_VERSION"
-          else
-            VERSION="${GITHUB_REF#refs/tags/v}"
-          fi
-
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release version: $VERSION" >&2
-            exit 1
-          fi
-
-          echo "Release version: $VERSION"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: cargo fmt --check
         run: cargo fmt --check
 
@@ -87,9 +83,9 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            runner: macos-14          # Apple Silicon runner (native)
+            runner: macos-latest      # Apple Silicon runner (native)
           - target: x86_64-apple-darwin
-            runner: macos-14          # Apple Silicon runner (cross-compile)
+            runner: macos-latest      # Apple Silicon runner (cross-compile)
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
@@ -99,6 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
 
       # channel 与全部发版 targets 均由 rust-toolchain.toml 声明：
@@ -162,6 +159,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.validate.outputs.commit }}
           fetch-depth: 0
 
       - name: Download all artifacts
@@ -177,27 +175,12 @@ jobs:
           echo "=== checksums.txt ==="
           cat ../checksums.txt
 
-      - name: Determine tag name
-        id: tag
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          VERSION: ${{ needs.validate.outputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: ${{ steps.tag.outputs.tag }}
+          tag_name: ${{ needs.validate.outputs.tag }}
+          target_commitish: ${{ needs.validate.outputs.commit }}
+          name: ${{ needs.validate.outputs.tag }}
           generate_release_notes: true
           files: |
             artifacts/aemeath-*.tar.gz
