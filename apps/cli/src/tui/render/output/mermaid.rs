@@ -23,6 +23,10 @@ pub(crate) struct MermaidJob {
 
 impl MermaidJob {
     pub(crate) fn render(self) -> Option<String> {
+        self.render_with_timeout(MERMAID_LAYOUT_TIMEOUT)
+    }
+
+    fn render_with_timeout(self, timeout: std::time::Duration) -> Option<String> {
         let mut resources = AsciiResourcePolicy::default();
         for (limit, value) in [
             (AsciiResourceLimitId::MaxGridCells, MERMAID_GRID_CELLS),
@@ -46,7 +50,7 @@ impl MermaidJob {
         }
         let request = RenderRequest::ascii(
             &self.source,
-            OperationControl::new().with_deadline(MERMAID_LAYOUT_TIMEOUT),
+            OperationControl::new().with_deadline(timeout),
             AsciiRequest {
                 options,
                 resources,

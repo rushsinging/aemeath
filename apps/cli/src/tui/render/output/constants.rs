@@ -19,7 +19,7 @@ pub(super) const MERMAID_CACHE_CAPACITY: usize = 64;
 pub(super) const MERMAID_QUEUE_CAPACITY: usize = 16;
 pub(super) const MERMAID_LAYOUT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(500);
-pub(super) const MERMAID_LAYOUT_WORK: usize = 2_000_000;
+pub(super) const MERMAID_LAYOUT_WORK: usize = 10_000_000;
 pub(super) const MERMAID_GRID_CELLS: usize = 64 * 1024;
 pub(super) const MERMAID_OUTPUT_BYTES: usize = 64 * 1024;
 

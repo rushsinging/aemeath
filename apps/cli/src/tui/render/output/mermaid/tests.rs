@@ -32,6 +32,29 @@ fn mermaid_renders_unicode_diagrams_within_display_width() {
 }
 
 #[test]
+fn mermaid_renders_cyclic_flowchart_with_cross_links() {
+    let mut source = String::from("flowchart TB");
+    for index in 0..8 {
+        let next = (index + 1) % 8;
+        source.push_str(&format!("\nP{index}[Page {index}] --> P{next}"));
+    }
+    for index in 0..8 {
+        let target = (index + 3) % 8;
+        source.push_str(&format!("\nP{index} -->|route {index}| P{target}"));
+    }
+
+    // 只验证布局工作量上限，给调试构建留出计时余量。
+    let job = MermaidJob {
+        source: source.into(),
+        width: 227,
+    };
+    let diagram = job
+        .render_with_timeout(std::time::Duration::from_secs(10))
+        .expect("cross-linked cycle should fit the layout budget");
+    assert!(diagram.contains("Page 0") && diagram.contains("Page 7"));
+}
+
+#[test]
 fn mermaid_rejects_incomplete_unknown_oversized_and_overflowing_diagrams() {
     for source in [
         "",
