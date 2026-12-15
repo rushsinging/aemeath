@@ -106,6 +106,16 @@ done
 3. 每块独立提取事实，`context.compact_concurrency` 默认 5，取值限制在 1 至 10，实际并发不超过块数。归并时按原始消息顺序排列，旧快照只在本地读一次。最终摘要按主对话窗口的 5% 控制预算。受保护内容无法容纳时保留旧快照。
 4. 失败块使用[本地摘要](../../agent/features/context/src/adapters/compact_summary.rs#L1155)，没有备用模型调用。部分块回退记为 `PartialMapFallback`，全部块回退记为 `LocalFallback`。这两种结果均从纯模型比较中剔除。
 
+### 压缩模型配置
+
+全局和项目的 `aemeath.json` 在 `context` 下逐项合并。项目只指定并发时，会沿用全局的推理档和输出预算。以下字段也接受表中的驼峰别名。
+
+| 配置字段 | 别名 | 默认值和生效方式 |
+| --- | --- | --- |
+| `compact_concurrency` | `compactConcurrency` | 默认 5，读取时限制在 1 至 10，实际并发不超过块数 |
+| `compact_reasoning` | `compactReasoning` | 默认 `low`，无效档位回退到 `low`。`eval compact run --reasoning` 可覆盖本次评测 |
+| `compact_max_output_tokens` | `compactMaxOutputTokens` | 默认 65,536，0 使用默认值，实际预算受模型输出上限约束 |
+
 ### 压缩模型重试与等待
 
 每个模型请求首次调用后最多重试 5 次。仅处理提供方标记为可重试的传输错误。限流时等待下限依次为 2、4、8、16、32 秒，其他暂时性错误为 0.5、1、2、4、8 秒。服务端 `Retry-After` 更长时以它为准，再叠加不超过本档基础时间 25% 的随机延迟。单个请求累计等待预算为 90 秒，模型生成耗时另计。剩余时间仅够下限时缩小随机延迟，连下限都无法满足时停止重试。取消会中断等待并取消压缩。

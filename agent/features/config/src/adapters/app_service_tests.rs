@@ -279,6 +279,47 @@ async fn cli_permission_override_remains_highest_after_dynamic_update() {
 }
 
 #[tokio::test]
+async fn compact_settings_load_from_files_and_merge_per_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.json");
+    std::fs::write(
+        &global,
+        r#"{"context":{"compact_model":"local/summary","compact_reasoning":"medium","compact_max_output_tokens":2048,"compact_concurrency":4}}"#,
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join(".agents")).unwrap();
+    let local = project.join(".agents/aemeath.json");
+    std::fs::write(&local, r#"{"context":{"compactConcurrency":2}}"#).unwrap();
+    let service = ConfigAppService::with_global_path(Some(&project), global)
+        .with_env_source(std::sync::Arc::new(FakeEnv(Default::default())));
+    service.load().await.unwrap();
+    let snapshot = service.committed_snapshot();
+    assert_eq!(snapshot.context_compact_model(), Some("local/summary"));
+    assert_eq!(
+        snapshot.context_compact_reasoning(),
+        share::reasoning::ReasoningLevel::Medium
+    );
+    assert_eq!(snapshot.context_compact_max_output_tokens(), 2048);
+    assert_eq!(snapshot.context_compact_concurrency(), 2);
+
+    std::fs::write(
+        local,
+        r#"{"context":{"compactReasoning":"high","compactMaxOutputTokens":1024}}"#,
+    )
+    .unwrap();
+    service.load().await.unwrap();
+    let reloaded = service.committed_snapshot();
+    assert_eq!(
+        reloaded.context_compact_reasoning(),
+        share::reasoning::ReasoningLevel::High
+    );
+    assert_eq!(reloaded.context_compact_max_output_tokens(), 1024);
+    assert_eq!(reloaded.context_compact_concurrency(), 4);
+    assert_eq!(snapshot.context_compact_concurrency(), 2);
+}
+
+#[tokio::test]
 async fn complete_priority_contract_uses_cli_over_env_over_local_over_global() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("global.json");
