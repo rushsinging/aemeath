@@ -18,7 +18,7 @@ description: Use when auditing or cleaning Git worktrees, local branches left af
 - NEVER 仅靠 ancestry 判断 squash merge；也不得把相同标题当作充分证据。
 - NEVER 对证据不足的分支执行 `git branch -D` 或 `git worktree remove --force`。
 - MUST 先成功移除 worktree，再删除其本地分支；不得手工 `rm -rf` worktree。
-- MUST 使用仓库脚本清理构建缓存，NEVER 直接删除活跃 worktree 的缓存。
+- MUST 使用仓库脚本清理与瘦身构建缓存；NEVER 手工删除活跃 worktree 的缓存。活跃缓存瘦身一律走 `clean-worktree-targets.sh --slim`（只清可重建产物）。
 
 ## Workflow
 
@@ -95,7 +95,28 @@ scripts/clean-worktree-targets.sh --dry-run --max-size-gb 20
 scripts/clean-worktree-targets.sh --yes --max-size-gb 20
 ```
 
-脚本标记为 active 的缓存必须保留。若仍超预算，报告对应活跃 worktree，不手工删除。
+脚本标记为 active 的缓存必须保留（不整删对应 worktree 缓存）。若仍超预算，进入 5.1 瘦身而不是手工删除。
+
+#### 5.1 活跃缓存瘦身（通用流程）
+
+适用于共享缓存超预算，或某个活跃 worktree 缓存异常大（典型成因：`build/*/incremental` 累积 + `deps/` 里同一 crate 保留多个历史哈希版本，cargo 不会主动清理）。
+
+```bash
+scripts/clean-worktree-targets.sh --slim --dry-run
+scripts/clean-worktree-targets.sh --slim --yes --max-size-gb 20
+```
+
+脚本对所有活跃 worktree 缓存执行以下可重建产物清理：
+
+1. 删除 `build/*/incremental`（增量编译缓存，下次冷增编自动重建）。
+2. 对 `build/*/deps` 按 `crate-<16位哈希>` 分组（含 `lib` 前缀、`.rlib` / `.rmeta` / `.o` / `.d` / dylib / 测试二进制），每个 crate 只保留最新 mtime 的哈希组，删除其余历史哈希产物；不匹配分组规则的文件保持不动。
+
+约束与预期：
+
+- 只删「可重建产物」，绝不删 worktree、源码、dirty 改动；脚本在 `--dry-run` 下只报告每个缓存可释放的体积。
+- 瘦身后首次构建若发现 fingerprint 仍引用被清产物，cargo 会自动重编对应 crate，属预期代价；不得为此恢复旧产物。
+- 瘦身后必须重新运行 `--dry-run` 或常规清理确认总量回到预算内，并在报告中列出每个缓存瘦身前后的体积。
+- 若瘦身后仍超预算：报告活跃 worktree 清单及其体积，交由用户决定移除哪些 worktree，不手工删缓存。
 
 ### 6. 最终验证
 
@@ -119,5 +140,5 @@ gh pr list --repo rushsinging/aemeath --state open --limit 100
 | PR closed 就删除 | `mergedAt == null` 默认保留 |
 | 直接 `rm -rf .worktrees/x` | 使用 `git worktree remove` |
 | dirty worktree 也用 `--force` | 停止并报告未提交内容 |
-| 手工删 `~/.cache/aemeath-target/*` | 使用 `scripts/clean-worktree-targets.sh` |
+| 手工删 `~/.cache/aemeath-target/*` | 使用 `scripts/clean-worktree-targets.sh`（orphan 用 `--yes`，活跃缓存放不下/体积异常大用 `--slim --yes`） |
 | 把 `.claude/worktrees` 当 Git worktree 根 | 以 `git worktree list --porcelain` 为唯一 worktree 清单 |
