@@ -48,7 +48,7 @@ test("lists every available model and omits unknown or zero limits", () => {
 })
 
 test("filters ultra and chooses reasoning efforts in aemeath priority order", () => {
-  const priority = ["medium", "high", "low", "max", "xhigh", "minimal", "off"]
+  const priority = ["medium", "high", "low", "max", "xhigh", "minimal", "off", "none"]
   for (let index = 0; index < priority.length; index++) {
     const efforts = ["ultra", ...priority.slice(index)]
     efforts[1] = efforts[1].toUpperCase()
@@ -60,6 +60,16 @@ test("filters ultra and chooses reasoning efforts in aemeath priority order", ()
 test("omits reasoning_effort when ultra is the only offered level", () => {
   const result = connect({ gateway, model: { id: "ultra-only", efforts: ["ultra"] }, models: [] })
   expect(provider(result).models[0]).not.toHaveProperty("reasoning_effort")
+})
+
+test("falls back to none when none is the only offered level", () => {
+  const result = connect({ gateway, model: { id: "none-only", efforts: ["none"] }, models: [] })
+  expect(provider(result).models[0].reasoning_effort).toBe("none")
+})
+
+test("prefers medium over none when both are offered", () => {
+  const result = connect({ gateway, model: { id: "none-and-medium", efforts: ["none", "medium"] }, models: [] })
+  expect(provider(result).models[0].reasoning_effort).toBe("medium")
 })
 
 test("declares image input only for models that explicitly support images", () => {
@@ -93,15 +103,16 @@ test("handles empty input and a non-array model list without throwing", () => {
   expect(provider(connect()).models).toEqual([])
 })
 
-test("publishes a declarative package with an inline plugin icon", async () => {
+test("publishes a declarative package with an inline 64x64 agent icon and a raw URL plugin icon", async () => {
   const pkg = await Bun.file(new URL("../package.json", import.meta.url)).json()
   expect(pkg.magpie.agent).toBe("./magpie/aemeath.agent.js")
-  expect(pkg.magpie.icon.startsWith("data:image/png;base64,")).toBe(true)
-  expect(pkg.magpie.icon.length).toBeLessThan(1_000_000)
-  // The Agents row only reads agent.icon, so it must carry the same inline icon.
+  expect(pkg.magpie.icon).toBe(
+    "https://raw.githubusercontent.com/rushsinging/aemeath/main/docs/visual/aemeath-icon-circle.png",
+  )
+  // The Agents row only reads agent.icon, so it carries a 64x64 inline icon.
   expect(agent.icon.startsWith("data:image/png;base64,")).toBe(true)
-  expect(agent.icon.length).toBeLessThan(1_000_000)
-  expect(agent.icon).toBe(pkg.magpie.icon)
+  expect(agent.icon.length).toBeGreaterThan(1_000)
+  expect(agent.icon.length).toBeLessThan(30_000)
   expect(pkg).not.toHaveProperty("main")
   expect(pkg).not.toHaveProperty("dependencies")
 })
