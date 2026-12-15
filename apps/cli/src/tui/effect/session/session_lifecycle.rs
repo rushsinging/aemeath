@@ -7,13 +7,17 @@ use std::sync::Arc;
 impl App {
     /// Run the TUI event loop.
     /// `agent_client` 是唯一的 runtime 注入点；`resume_id` 由 CLI 启动参数决定。
-    pub async fn run(&mut self, _agent_client: Arc<dyn sdk::AgentClient>) -> io::Result<()> {
+    pub async fn run(
+        &mut self,
+        _agent_client: Arc<dyn sdk::AgentClient>,
+        no_osc8: bool,
+    ) -> io::Result<()> {
         // #567/#740：list_sessions / list_models 走事件流（ManageSession /
         // ListModels），启动时经 run_loop::cache_warmup_events 异步预热，
         // 不做同步拉取。
 
         // 进入 TUI：RAII guard 保证任何退出路径（正常 / ? / panic 展开）都恢复终端。
-        let mut guard = TerminalGuard::enter()?;
+        let mut guard = TerminalGuard::enter(no_osc8)?;
 
         // catch_unwind 包裹主循环：panic 不再 abort 进程，捕获后仍可 auto-save。
         let loop_result = std::panic::AssertUnwindSafe(self.run_loop(guard.terminal_mut()))

@@ -3,11 +3,12 @@ use super::App;
 use crate::tui::adapter::tui_runtime_event::TuiRuntimeEvent;
 use crate::tui::app::event::UiEvent;
 use crate::tui::effect::effect::Effect;
+use crate::tui::effect::session::link_backend::LinkBackend;
 use crate::tui::effect::session::processing;
 use crate::tui::update::msg::TuiMsg;
 use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::Terminal;
 use std::io;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ impl App {
     /// 边界由 ConfigReader 指纹刷新生效（ConfigReloaded 事件）。
     pub(crate) async fn run_connect_wizard(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        terminal: &mut Terminal<LinkBackend<io::Stdout>>,
     ) {
         let Some(forms) = self.connect_forms.clone() else {
             self.append_error_notice("Connect 向导未装配（forms 缺失）".to_string());
@@ -26,8 +27,9 @@ impl App {
         // 挂起主 TUI：恢复终端到普通模式，交由表单循环接管。
         let suspend_result = (|| -> io::Result<()> {
             crossterm::terminal::disable_raw_mode()?;
+            terminal.backend_mut().reset_link();
             crossterm::execute!(
-                terminal.backend_mut(),
+                terminal.backend_mut().writer_mut(),
                 crossterm::event::DisableMouseCapture,
                 crossterm::event::DisableBracketedPaste,
                 crossterm::terminal::LeaveAlternateScreen,
@@ -48,7 +50,7 @@ impl App {
         let resume_result = (|| -> io::Result<()> {
             crossterm::terminal::enable_raw_mode()?;
             crossterm::execute!(
-                terminal.backend_mut(),
+                terminal.backend_mut().writer_mut(),
                 crossterm::terminal::EnterAlternateScreen,
                 crossterm::event::EnableBracketedPaste,
                 crossterm::event::EnableMouseCapture,
@@ -140,7 +142,7 @@ impl App {
 
     pub(crate) async fn run_loop(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        terminal: &mut Terminal<LinkBackend<io::Stdout>>,
     ) -> io::Result<()> {
         let (ui_tx, mut ui_rx) = mpsc::channel::<UiEvent>(256);
         let (runtime_tx, mut runtime_rx) = mpsc::channel::<TuiRuntimeEvent>(256);
@@ -231,9 +233,14 @@ impl App {
                 }
             }
 
+            terminal.backend_mut().start_file_checks();
             // --- TEA event collection: produce a TuiMsg ---
             let msg: Option<TuiMsg> = tokio::select! {
                 biased;
+                _ = terminal.backend_mut().receive_file_checks() => {
+                    // 原生地址仅影响下一帧的终端元数据，无需改写会话或重建 Markdown。
+                    continue;
+                }
                 Some(result) = diagram_worker.join_next(), if !diagram_worker.is_empty() => {
                     Some(TuiMsg::MermaidFinished(result.ok().flatten()))
                 }

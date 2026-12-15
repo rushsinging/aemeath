@@ -63,7 +63,6 @@ impl WorkspaceProvider {
         self.kind
     }
 
-    #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }

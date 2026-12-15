@@ -8,6 +8,8 @@ use crate::tui::render::output_area::types::DEFAULT_WIDTH;
 pub(crate) mod constants;
 pub mod content;
 pub mod display;
+mod links;
+pub(crate) use links::ScreenLink;
 pub mod render;
 #[cfg(test)]
 mod render_tests;
@@ -27,6 +29,8 @@ pub struct OutputArea {
     pub term_width: usize,
     /// 屏幕行到逻辑行的映射：每项是 (逻辑行索引, chunk内的char起始偏移, chunk内的char结束偏移)
     pub screen_line_map: Vec<(usize, CharIdx, CharIdx)>,
+    /// 最后一次绘制的可见链接，按屏幕行和起始列排序。
+    pub(crate) visible_links: Vec<ScreenLink>,
     /// 渲染后的逻辑行文本覆盖
     pub rendered_line_content: HashMap<usize, String>,
     /// todo id -> subject 缓存
@@ -53,6 +57,7 @@ impl OutputArea {
         Self {
             term_width,
             screen_line_map: Vec::new(),
+            visible_links: Vec::new(),
             rendered_line_content: HashMap::new(),
             todo_subject_cache: std::collections::HashMap::new(),
             document: RenderedDocument::default(),

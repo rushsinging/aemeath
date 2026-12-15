@@ -9,6 +9,7 @@ pub mod state;
 
 use super::constants::{RSS_SAMPLE_INTERVAL, SLOW_FRAME_LOG_COOLDOWN, SLOW_FRAME_THRESHOLD};
 use crate::tui::app::state::{ChatState, InputState, SessionState, UiLayout};
+use crate::tui::effect::session::link_backend::FrameBackend;
 use crate::tui::frame_diagnostics::{
     FrameDiagnosticContext, FrameDiagnosticEvent, FrameDiagnosticKind, FrameDiagnostics,
     FrameTiming,
@@ -27,7 +28,6 @@ use crate::tui::render::output_area::OutputArea;
 use crate::tui::render::status::StatusBar;
 use crate::tui::view_state::AppViewState;
 use ratatui::{
-    backend::Backend,
     layout::{Constraint, Direction, Layout, Rect},
     Terminal,
 };
@@ -282,15 +282,22 @@ impl App {
     }
 
     /// Draw the TUI frame.
-    pub(crate) fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    pub(crate) fn draw<B: FrameBackend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<(), B::Error> {
         let draw_start = Instant::now();
         let mut output_rect = Rect::default();
         let mut input_rect = Rect::default();
         let mut status_rect = Rect::default();
-        terminal.draw(|f| {
+        // 与 Terminal::draw 同步尺寸，在提交差分前将本帧链接交给后端。
+        terminal.autoresize()?;
+        self.output_area.visible_links.clear();
+        'paint: {
+            let mut f = terminal.get_frame();
             let size = f.area();
             if size.height < 8 || size.width < 20 {
-                return;
+                break 'paint;
             }
 
             let suggestions_height = self
@@ -323,7 +330,7 @@ impl App {
             input_rect = chunks[1];
             status_rect = chunks[3];
             if chunks.iter().any(|c| c.height == 0 && c.width == 0) {
-                return;
+                break 'paint;
             }
 
             // #2196：frame 宽度是 document 宽度的唯一真相源。宽度变化时在本帧、
@@ -374,11 +381,19 @@ impl App {
             self.status_bar
                 .draw(chunks[3], buf, &self.view_state.status_sel, &status_view);
             if let Some(dialog_vm) = self.dialog_view_model() {
+                self.output_area.visible_links.clear();
                 crate::tui::render::dialog::render_dialog_vm(&dialog_vm, size, buf);
             } else if let Some(dialog) = self.layout.active_dialog() {
+                self.output_area.visible_links.clear();
                 dialog.render(size, buf);
             }
-        })?;
+        }
+        B::stage_links(
+            terminal,
+            &self.output_area.visible_links,
+            &self.model.workspace_provider,
+        );
+        terminal.apply_buffer()?;
         self.layout
             .update_areas(output_rect, input_rect, status_rect);
         let draw_duration = draw_start.elapsed();

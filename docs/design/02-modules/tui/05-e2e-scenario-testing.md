@@ -49,7 +49,10 @@ crossterm Event
 当前统一迁移的入口为：
 
 - `apps/cli/tests/connect_wizard_tui.rs`：真实 CLI 向导流程，使用 `RunOptions`、`get_by_text` 和分类 timeout；长探测用例由进程内 `TcpListener` 慢探测服务同步控制；
-- `apps/cli/tests/pty_smoke.rs`：真实 binary 的 alternate screen、Ctrl+C、退出码、光标恢复和 legacy 目录隔离；与向导测试同属 L5 慢测，统一经 `scripts/check-slow-test-matrix.sh` 串行执行。
+- `apps/cli/tests/pty_smoke.rs` 验证真实进程的 alternate screen、Ctrl+C、退出码、光标恢复和 legacy 目录隔离。
+- `apps/cli/tests/link_open_uri_pty.rs` 回放 Markdown，用 `get_by_link` 核对正文和表格的目标、可见文字与本机文件解析结果。分别检查 `--no-osc8`、tmux 和远程会话的链接范围，用 SGR 鼠标输入验证缺失文件提示。以上 L5 测试统一经 `scripts/check-slow-test-matrix.sh` 串行执行。
+
+原生 Command 点击需在聚焦的真实终端另验。按 [TUI 链接规范](../../../../specs/3.3-tui-cli.md#3381-markdown-链接与打开行为) 对照终端页面、系统应用、实际地址和打开次数。PTY 中注入的鼠标事件只能证明应用收到了输入。
 
 该框架的终端断言是仿真后的语义状态（例如 `alternate_screen` 和 `cursor_visible`），不等价于原始 ANSI 字节顺序或真实 Unix signal 投递。若未来出现这两类专门需求，只增加最小低层 PTY 兜底，不将 TestBackend 场景测试迁移到进程级。
 
@@ -342,6 +345,7 @@ CI 使用 `CI=1` 与 `INSTA_UPDATE=no`，并检查不存在 `.snap.new` 和 `.pe
 | resize | 重排、wrap、scroll max、status 降级 |
 | 长输出滚动 | follow-tail、PageUp/PageDown、Home/End |
 | 鼠标选择与复制 | hit test、gutter 跳过、Copy Effect payload |
+| Markdown 链接 | `app/scenario_tests/links.rs` 验证流式追加、滚动、缩放和弹窗开关后的可见范围，核对正文、列表、引用、行内代码及表格的修饰点击目标。`effect/session/link_backend_tests.rs` 单独检查换址、撤销与稳定帧输出字节。 |
 | paste | 文本、多行、空 paste、图片路径分类 |
 | narrow/tiny | 不 panic、不越界、不产生非法 Rect |
 | 错误与重试 | warning/error 显示、spinner 收敛、可重试提示 |

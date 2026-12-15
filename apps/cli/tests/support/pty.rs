@@ -69,11 +69,37 @@ pub fn launch_terminal(
     cols: u16,
     rows: u16,
 ) -> Session {
+    launch_terminal_with_env(session_name, env, binary, cols, rows, &[])
+}
+
+/// 为单个场景指定终端能力，保留其余用例的隔离环境。
+pub fn launch_terminal_with_env(
+    session_name: String,
+    env: &IsolatedEnv,
+    binary: &std::path::Path,
+    cols: u16,
+    rows: u16,
+    extra: &[(&str, &str)],
+) -> Session {
+    launch_terminal_with_options(session_name, env, binary, cols, rows, extra, &[])
+}
+
+pub fn launch_terminal_with_options(
+    session_name: String,
+    env: &IsolatedEnv,
+    binary: &std::path::Path,
+    cols: u16,
+    rows: u16,
+    extra: &[(&str, &str)],
+    options: &[&str],
+) -> Session {
     let mut args = vec!["-i".to_string()];
     for (name, value) in env.env_pairs() {
         args.push(format!("{name}={value}"));
     }
+    args.extend(extra.iter().map(|(name, value)| format!("{name}={value}")));
     args.push(binary.to_string_lossy().into_owned());
+    args.extend(options.iter().map(|option| (*option).to_owned()));
 
     let terminal = Session::new(session_name);
     terminal
