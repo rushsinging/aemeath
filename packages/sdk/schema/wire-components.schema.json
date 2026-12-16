@@ -1919,6 +1919,17 @@
           ],
           "default": null
         },
+        "has_agent_call": {
+          "default": false,
+          "description": "最新 Agent 即使没有可信回执也要阻止下钻到更早的卡片。",
+          "type": "boolean"
+        },
+        "last_agent_sub_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "member_name": {
           "type": "string"
         },
@@ -2649,6 +2660,13 @@
     "ResumedSessionStep": {
       "description": "会话恢复时由 Context 发布的完整用户可见 RunStep 历史投影。\ncompact 仅影响 Runtime active context，不过滤此展示投影。",
       "properties": {
+        "agent_sub_sessions": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "本步中可信 Agent 回执的调用 ID 与子会话对应关系，旧档缺省为空。",
+          "type": "object"
+        },
         "duration_ms": {
           "default": null,
           "format": "uint64",
