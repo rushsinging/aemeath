@@ -80,7 +80,6 @@ impl SessionRunBindings {
 /// 不持有 RuntimeServices、RuntimeContext 或 per-Run execution state。
 pub struct SessionState {
     session_id: String,
-    workspace_root: PathBuf,
     model_key: String,
     config: ConfigSnapshot,
     revision: u64,
@@ -89,13 +88,11 @@ pub struct SessionState {
 impl SessionState {
     pub fn new(
         session_id: impl Into<String>,
-        workspace_root: PathBuf,
         model_key: impl Into<String>,
         config: ConfigSnapshot,
     ) -> Self {
         Self {
             session_id: session_id.into(),
-            workspace_root,
             model_key: model_key.into(),
             config,
             revision: 0,
@@ -125,15 +122,11 @@ impl SessionState {
         );
     }
 
-    pub fn update_workspace(&mut self, workspace_root: PathBuf) {
-        self.workspace_root = workspace_root;
-        self.revision = self.revision.saturating_add(1);
-    }
-
-    pub fn snapshot_for_run(&self) -> SessionItem {
+    /// 工作区只在创建本轮快照时从 Project 取得，后续切换不改变已创建的 Run。
+    pub fn snapshot_for_run(&self, workspace_root: PathBuf) -> SessionItem {
         SessionItem {
             session_id: self.session_id.clone(),
-            workspace_root: self.workspace_root.clone(),
+            workspace_root,
             model_key: self.model_key.clone(),
             config: self.config.clone(),
             revision: self.revision,

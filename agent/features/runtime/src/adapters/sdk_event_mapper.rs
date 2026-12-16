@@ -538,13 +538,9 @@ pub(crate) fn map_stream_event(
                 event: crate::application::client::skill_snapshot_to_sdk(snapshot),
             }
         }
-        crate::application::loop_engine::chat::RuntimeStreamEvent::WorkingDirectoryChanged {
-            path_base,
-            workspace_root,
-            workspace,
-        } => ChatEvent::WorkingDirectoryChanged {
-            path_base,
-            workspace_root,
+        crate::application::loop_engine::chat::RuntimeStreamEvent::WorkingDirectoryChanged { workspace } => ChatEvent::WorkingDirectoryChanged {
+            path_base: workspace.path_base.clone(),
+            workspace_root: workspace.workspace_root.clone(),
             workspace: crate::application::client::workspace_context_to_sdk(workspace),
         },
         crate::application::loop_engine::chat::RuntimeStreamEvent::ConfigReloaded {
@@ -603,12 +599,14 @@ pub(crate) fn map_stream_event(
             is_error,
         } => ChatEvent::CommandResultText { text, is_error },
         crate::application::loop_engine::chat::RuntimeStreamEvent::SessionResumed {
+            workspace,
             steps,
             display_history,
             session_id,
             created_at,
             compacted,
         } => ChatEvent::SessionResumed {
+            workspace: crate::application::client::workspace_context_to_sdk(workspace),
             steps: steps
                 .into_iter()
                 .map(|step| sdk::ResumedSessionStep {

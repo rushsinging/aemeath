@@ -1,12 +1,9 @@
 //! 会话元数据状态
 
-use std::path::PathBuf;
-
 /// 会话相关信息（不含基础设施引用）
 #[derive(Debug, Default)]
 pub(crate) struct SessionState {
     pub session_id: String,
-    pub cwd: PathBuf,
     pub session_created_at: Option<String>,
     pub current_model_display: String,
     /// 当前绑定模型的稳定身份 `(provider, id)`；显示名变更时靠它纠正 `current_model_display`。

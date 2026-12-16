@@ -835,7 +835,7 @@ pub struct AgentClientBootstrap {
     pub display_history_query: DisplayHistoryQueryHandle,
     pub session_id: String,
     pub startup_resume: Option<sdk::LocalSessionResumeBacking>,
-    pub cwd: PathBuf,
+    pub workspace: sdk::WorkspaceContextView,
     pub model_display: String,
     pub allow_all: bool,
     pub context_size: usize,
@@ -1438,7 +1438,6 @@ pub async fn build_agent_bootstrap(args: AgentArgs) -> Result<AgentClientBootstr
     let run_control_client: RunControlClientHandle = Arc::new(runtime_client.client.clone());
     let client = agent_client_from_runtime(runtime_client.client);
     let session_audit = runtime_client.audit;
-    let cwd = launch.cwd.clone();
 
     Ok(AgentClientBootstrap {
         client,
@@ -1449,7 +1448,7 @@ pub async fn build_agent_bootstrap(args: AgentArgs) -> Result<AgentClientBootstr
         display_history_query,
         session_id: launch.session_id,
         startup_resume,
-        cwd,
+        workspace: launch.workspace,
         model_display: launch.model_display,
         allow_all,
         context_size,

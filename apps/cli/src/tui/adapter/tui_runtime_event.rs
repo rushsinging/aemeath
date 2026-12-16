@@ -756,6 +756,7 @@ pub(crate) enum TuiRuntimeEvent {
         message_count: usize,
     },
     SessionResumed {
+        workspace: TuiWorkspaceSnapshot,
         steps: Vec<super::runtime_view::TuiResumedSessionStep>,
         display_history: Option<super::runtime_view::TuiDisplayHistoryIndex>,
         session_id: String,

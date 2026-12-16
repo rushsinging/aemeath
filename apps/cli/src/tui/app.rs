@@ -33,6 +33,7 @@ use ratatui::{
 };
 #[cfg(test)]
 use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -175,7 +176,26 @@ pub(crate) fn display_status_path(path: &Path) -> String {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(session_id: String, cwd: PathBuf, model: String) -> Self {
+        Self::from_workspace(
+            session_id,
+            sdk::WorkspaceContextView {
+                path_base: cwd.clone(),
+                workspace_root: cwd,
+                context_stack: Vec::new(),
+            },
+            model,
+        )
+    }
+
+    pub(crate) fn from_workspace(
+        session_id: String,
+        workspace: sdk::WorkspaceContextView,
+        model: String,
+    ) -> Self {
+        let workspace =
+            crate::tui::adapter::tui_runtime_event::TuiWorkspaceSnapshot::from(workspace);
         let status_bar = StatusBar::new();
         let output_area = OutputArea::new();
 
@@ -198,10 +218,7 @@ impl App {
         );
         crate::tui::update::root_reducer::reduce_intent(
             &mut model_state,
-            crate::tui::update::intent::AgentIntent::Workspace(WorkspaceIntent::SetCurrent {
-                cwd: cwd.display().to_string(),
-                worktree: None,
-            }),
+            crate::tui::update::intent::AgentIntent::Workspace(WorkspaceIntent::from(&workspace)),
         );
         // 启动横幅纳入单一真相源 ConversationModel，经 document 渲染。
         model_state.conversation.seed_banner();
@@ -225,7 +242,6 @@ impl App {
             input: InputState::default(),
             session: SessionState {
                 session_id,
-                cwd,
                 current_model_display: model,
                 ..SessionState::default()
             },

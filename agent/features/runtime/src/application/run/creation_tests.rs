@@ -92,16 +92,10 @@ fn config_snapshot(revision: u64) -> ConfigSnapshot {
 
 #[test]
 fn snapshot_is_not_changed_by_later_session_updates() {
-    let mut session = SessionState::new(
-        "session-1",
-        PathBuf::from("/workspace/one"),
-        "model-a",
-        config_snapshot(1),
-    );
-    let captured = session.snapshot_for_run();
+    let mut session = SessionState::new("session-1", "model-a", config_snapshot(1));
+    let captured = session.snapshot_for_run(PathBuf::from("/workspace/one"));
 
     session.update_model("model-b", config_snapshot(2));
-    session.update_workspace(PathBuf::from("/workspace/two"));
 
     assert_eq!(captured.session_id(), "session-1");
     assert_eq!(captured.workspace_root(), PathBuf::from("/workspace/one"));
@@ -109,26 +103,21 @@ fn snapshot_is_not_changed_by_later_session_updates() {
     assert_eq!(captured.config().revision(), ConfigRevision::new(1));
     assert_eq!(captured.revision(), 0);
 
-    let latest = session.snapshot_for_run();
+    let latest = session.snapshot_for_run(PathBuf::from("/workspace/two"));
     assert_eq!(latest.workspace_root(), PathBuf::from("/workspace/two"));
     assert_eq!(latest.model_key(), "model-b");
     assert_eq!(latest.config().revision(), ConfigRevision::new(2));
-    assert_eq!(latest.revision(), 2);
+    assert_eq!(latest.revision(), 1);
 }
 
 #[test]
 fn session_state_tracks_production_binding_model_identity() {
     let binding = crate::application::model::fakes::test_binding(vec!["response"]);
-    let mut session = SessionState::new(
-        "session-1",
-        PathBuf::from("/workspace"),
-        "stale-model",
-        config_snapshot(1),
-    );
+    let mut session = SessionState::new("session-1", "stale-model", config_snapshot(1));
 
     session.update_provider_binding(&binding, config_snapshot(2));
 
-    let snapshot = session.snapshot_for_run();
+    let snapshot = session.snapshot_for_run(PathBuf::from("/workspace"));
     assert_eq!(
         snapshot.model_key(),
         format!("{}/{}", binding.model.provider, binding.model.model)
@@ -138,12 +127,7 @@ fn session_state_tracks_production_binding_model_identity() {
 
 #[test]
 fn creation_request_contains_spec_snapshot_and_parent_but_no_input() {
-    let session = SessionState::new(
-        "session-1",
-        PathBuf::from("/workspace"),
-        "model-a",
-        config_snapshot(1),
-    );
+    let session = SessionState::new("session-1", "model-a", config_snapshot(1));
     let parent_spec = RunSpec::main();
     let child_spec = parent_spec
         .derive_sub("research", Duration::from_secs(30))
@@ -152,7 +136,7 @@ fn creation_request_contains_spec_snapshot_and_parent_but_no_input() {
 
     let request = RunCreationRequest::new(
         child_spec.clone(),
-        session.snapshot_for_run(),
+        session.snapshot_for_run(PathBuf::from("/workspace")),
         Some(parent.clone()),
     )
     .unwrap();
@@ -164,12 +148,7 @@ fn creation_request_contains_spec_snapshot_and_parent_but_no_input() {
 
 #[test]
 fn creation_rejects_child_capability_above_parent_ceiling() {
-    let session = SessionState::new(
-        "session-1",
-        PathBuf::from("/workspace"),
-        "model-a",
-        config_snapshot(1),
-    );
+    let session = SessionState::new("session-1", "model-a", config_snapshot(1));
     let parent = ParentRunFacts::new(
         crate::domain::agent_run::RunId::new_v7(),
         RunSpec::sub("restricted-parent", Duration::from_secs(30)),
@@ -178,7 +157,11 @@ fn creation_rejects_child_capability_above_parent_ceiling() {
         .with_interaction_kind(InteractionBindingMode::Client)
         .unwrap();
 
-    let result = RunCreationRequest::new(elevated, session.snapshot_for_run(), Some(parent));
+    let result = RunCreationRequest::new(
+        elevated,
+        session.snapshot_for_run(PathBuf::from("/workspace")),
+        Some(parent),
+    );
 
     assert!(matches!(
         result,

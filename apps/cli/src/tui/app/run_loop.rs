@@ -168,8 +168,19 @@ impl App {
         let mut sig_hup =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
+        // 工作区在 App 构造时已就绪。此时才有 UI 通道可以接收异步分支信息。
+        let workspace = &self.model.workspace_provider;
+        if let Some(root) = workspace.workspace_root() {
+            self.execute_effect(
+                Effect::ResolveWorkspaceMetadata {
+                    root: root.to_owned(),
+                    revision: workspace.revision(),
+                },
+                &ui_tx,
+            )
+            .await;
+        }
         // 首帧渲染先建立 layout 尺寸，再按真实宽度刷新启动横幅 document。
-        self.update_project_context().await;
         self.draw(terminal)?;
         if let Some(effect) = self.refresh_output_document_from_model() {
             self.execute_effect(effect, &ui_tx).await;

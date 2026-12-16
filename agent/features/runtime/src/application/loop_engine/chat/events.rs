@@ -193,8 +193,6 @@ pub enum RuntimeStreamEvent {
         snapshot: tools::published::skill::SkillCatalogSnapshot,
     },
     WorkingDirectoryChanged {
-        path_base: String,
-        workspace_root: String,
         workspace: PersistedWorkspaceContext,
     },
     /// 配置/指令/guidance 文件变更通知。
@@ -226,6 +224,7 @@ pub enum RuntimeStreamEvent {
     },
     /// 会话恢复完成通知（#497）。
     SessionResumed {
+        workspace: PersistedWorkspaceContext,
         steps: Vec<RuntimeResumedSessionStep>,
         display_history: Option<context::api::DisplayHistoryStepIndexData>,
         session_id: String,

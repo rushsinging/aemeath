@@ -73,9 +73,9 @@ pub(crate) fn resolve_open_target(
     cwd: Option<&str>,
     process_cwd: Option<&Path>,
 ) -> Result<OpenTarget, OpenTargetError> {
-    let path = match parse_link(raw) {
+    let (path, fragment) = match parse_link(raw) {
         Some(LinkTarget::Web(url)) => return Ok(OpenTarget::Url(url.to_owned())),
-        Some(LinkTarget::Local(path)) => path,
+        Some(LinkTarget::Local { path, fragment }) => (path, fragment),
         None => return Err(OpenTargetError::Unrecognized(raw.to_owned())),
     };
     let candidates = if path.is_absolute() {
@@ -83,22 +83,37 @@ pub(crate) fn resolve_open_target(
     } else {
         let process_cwd = process_cwd.map(|path| path.to_string_lossy());
         local_path_candidates(
-            raw,
+            path.to_str()
+                .ok_or_else(|| OpenTargetError::Unrecognized(raw.to_owned()))?,
             &[workspace_root, path_base, cwd, process_cwd.as_deref()],
         )
     };
 
-    match candidates.iter().find(|candidate| candidate.exists()) {
-        Some(resolved) => Ok(OpenTarget::Local {
-            requested: raw.to_string(),
-            resolved: std::path::absolute(resolved)
-                .map_err(|_| OpenTargetError::Unrecognized(raw.to_string()))?,
-        }),
-        None => Err(OpenTargetError::NotFound {
-            requested: raw.to_string(),
-            candidates,
-        }),
+    // 同一基准下优先保留真实含 # 的文件名，不能让更低优先级的目录抢走链接。
+    for candidate in &candidates {
+        let literal = fragment.map(|suffix| {
+            let mut name = candidate.as_os_str().to_owned();
+            name.push("#");
+            name.push(suffix);
+            PathBuf::from(name)
+        });
+        if let Some(resolved) = literal
+            .as_ref()
+            .into_iter()
+            .chain(std::iter::once(candidate))
+            .find(|path| path.exists())
+        {
+            return Ok(OpenTarget::Local {
+                requested: raw.to_owned(),
+                resolved: std::path::absolute(resolved)
+                    .map_err(|_| OpenTargetError::Unrecognized(raw.to_owned()))?,
+            });
+        }
     }
+    Err(OpenTargetError::NotFound {
+        requested: raw.to_owned(),
+        candidates,
+    })
 }
 
 /// 把系统打开器的退出状态翻译成用户可见结论（#2196）。

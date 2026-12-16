@@ -93,9 +93,6 @@ fn apply_workspace_change(
         .effects
         .extend(crate::tui::update::coordinator::effects_for_workspace_change(&change));
     match change {
-        crate::tui::model::workspace_provider::WorkspaceChange::CurrentChanged => {
-            result.dirty.mark_status();
-        }
         crate::tui::model::workspace_provider::WorkspaceChange::SnapshotApplied { .. } => {
             result.dirty.mark_status();
             result.dirty.mark_output();

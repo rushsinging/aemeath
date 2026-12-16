@@ -348,6 +348,23 @@ fn prepare_restore_success_does_not_mutate_live_state() {
 }
 
 #[test]
+fn restored_snapshot_uses_project_fallback_when_subdirectory_becomes_a_file() {
+    let root = unique_temp_dir("restore_replaced_base");
+    let sub = root.join("gone");
+    let common = "/repo/.git";
+    let dto = valid_git_dto(&root, &sub, common);
+    std::fs::write(&sub, b"file").unwrap();
+    let mut live = st("/repo");
+    let prepared =
+        WorkspaceState::prepare_restore(&live, &dto, &git_ops_for(&root, common)).unwrap();
+    live.commit_restore(prepared);
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.workspace_root, root.to_string_lossy());
+    assert_eq!(snapshot.path_base, snapshot.workspace_root);
+    assert!(snapshot.context_stack.is_empty());
+}
+
+#[test]
 fn commit_restore_replaces_state_in_one_shot() {
     // #894: commit_restore MUST 无失败地一次全量替换 state（签名无 Result）。
     let root = unique_temp_dir("commit_root");

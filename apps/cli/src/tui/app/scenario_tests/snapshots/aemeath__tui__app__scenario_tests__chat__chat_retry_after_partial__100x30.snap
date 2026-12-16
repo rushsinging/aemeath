@@ -31,4 +31,4 @@ expression: normalize_completed_terminal_verb(&screen)
 │ 输 入 消 息 ...                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 Ready  scenario-model  high  in 0  out 0  v0.0.0
-  main  Ask  session scenario-session
+/workspace  main  Ask  session scenario-session

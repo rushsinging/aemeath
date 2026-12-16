@@ -90,7 +90,6 @@ impl RuntimeCoreDependenciesData {
 }
 
 pub struct SessionBootstrapAssemblyData {
-    pub cwd: std::path::PathBuf,
     pub context_size: usize,
     pub allow_all: bool,
     pub verbose: bool,
@@ -99,14 +98,12 @@ pub struct SessionBootstrapAssemblyData {
 
 impl SessionBootstrapAssemblyData {
     pub fn new(
-        cwd: std::path::PathBuf,
         context_size: usize,
         allow_all: bool,
         verbose: bool,
         resume: Option<String>,
     ) -> Self {
         Self {
-            cwd,
             context_size,
             allow_all,
             verbose,
@@ -343,7 +340,6 @@ pub async fn wire_agent_client_from_args(
     let config_writer = coordinator.gate_aware_config_writer();
 
     let SessionBootstrapAssemblyData {
-        cwd,
         context_size,
         allow_all,
         verbose,
@@ -388,7 +384,7 @@ pub async fn wire_agent_client_from_args(
     // 生命周期点非闸门：hook 失败不阻断启动。
     crate::application::hook::session_start::emit_session_start(
         &runtime_context_factory.services().hooks,
-        &cwd,
+        &workspace.read().current_workspace_root(),
         &session_id,
     )
     .await;
@@ -444,7 +440,6 @@ pub async fn wire_agent_client_from_args(
         Arc::new(std::sync::RwLock::new(
             crate::application::run::creation::SessionState::new(
                 session_id.clone(),
-                cwd.clone(),
                 format!("{}/{}", binding.model.provider, binding.model.model),
                 snapshot.clone(),
             ),
