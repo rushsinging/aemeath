@@ -31,6 +31,25 @@ fn session_with_steps(id: &str, revision: u64, steps: &[(&str, &str, &str)]) -> 
 }
 
 #[test]
+fn persisted_revision_zero_reuses_state_during_metadata_update() {
+    let before = session_with_steps("legacy", 0, &[]);
+    let manifest = SessionGenerationManifest::new(before.id.clone(), 0, vec![]).unwrap();
+    let mut after = before.clone();
+    after.metadata.model = Some("updated-model".into());
+    after.revision += 1;
+    let changes =
+        SessionCommitPlan::between_preserving_unloaded_steps(&before, &after, &manifest).unwrap();
+    assert!(changes
+        .reused_members()
+        .iter()
+        .any(|name| name == super::SESSION_STATE_MEMBER_NAME));
+    assert!(SessionCommitPlan::initial(&before)
+        .unwrap()
+        .reused_members()
+        .is_empty());
+}
+
+#[test]
 fn preserving_unloaded_history_never_infers_removal_from_partial_after_state() {
     let before = session_with_steps(
         "session",
@@ -472,6 +491,75 @@ fn session_incremental_change_set_release_workload() {
         changed_bytes,
         elapsed.as_secs_f64() * 1_000.0
     );
+}
+
+#[test]
+fn history_index_retains_only_the_last_agent_receipt_until_clear() {
+    use crate::domain::{ToolCallIdentityData, ToolCallReceiptData};
+    use share::message::{ContentBlock, Role};
+    let cursor = RunStepCursor {
+        run_id: "run".into(),
+        step_id: "step".into(),
+    };
+    let identity = ToolCallIdentityData {
+        session_id: crate::domain::SessionId::new("session"),
+        run_id: sdk::RunId::new("run"),
+        step_id: sdk::RunStepId::new("step"),
+        runtime_call_id: "runtime".into(),
+        provider_call_id: Some("last".into()),
+        tool_name: "Agent".into(),
+        call_index: 1,
+        agent: true,
+    };
+    let receipt = ToolCallReceiptData::pending(identity, "{}");
+    let child = receipt.sub_session_id.as_ref().unwrap().to_string();
+    let message = Message {
+        role: Role::Assistant,
+        metadata: None,
+        content: ["first", "last"]
+            .into_iter()
+            .map(|id| ContentBlock::ToolUse {
+                id: id.into(),
+                name: "Agent".into(),
+                input: serde_json::json!({"prompt":"private-input"}),
+            })
+            .collect(),
+    };
+    let mut ambiguous = CommittedRunStep::compatibility_outcome_only(
+        "step",
+        vec![message.clone(), message.clone()],
+    );
+    ambiguous.tool_receipts.push(receipt.clone());
+    let manifest = SessionGenerationManifest::new("session", 1, vec![cursor.clone()])
+        .unwrap()
+        .with_step_metadata(&[SessionStepMember::new(cursor.clone(), ambiguous).unwrap()])
+        .unwrap();
+    let index = DisplayHistoryStepIndexData::from_manifest(&manifest);
+    assert!(index.steps()[0].has_agent_call());
+    assert_eq!(index.steps()[0].last_agent_sub_session_id(), None);
+
+    let mut step = CommittedRunStep::compatibility_outcome_only("step", vec![message]);
+    for count in 0..=2 {
+        step.tool_receipts = vec![receipt.clone(); count];
+        let manifest = SessionGenerationManifest::new("session", 1, vec![cursor.clone()])
+            .unwrap()
+            .with_step_metadata(&[SessionStepMember::new(cursor.clone(), step.clone()).unwrap()])
+            .unwrap();
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        assert!(!encoded.contains("private-input"));
+        let persisted = serde_json::from_str(&encoded).unwrap();
+        let index = DisplayHistoryStepIndexData::from_manifest(&persisted);
+        assert!(index.steps()[0].has_agent_call());
+        assert_eq!(
+            index.steps()[0].last_agent_sub_session_id(),
+            (count == 1).then_some(child.as_str())
+        );
+        assert!(
+            DisplayHistoryStepIndexData::from_manifest_after_clear(&persisted, Some(&cursor))
+                .steps()
+                .is_empty()
+        );
+    }
 }
 
 #[test]

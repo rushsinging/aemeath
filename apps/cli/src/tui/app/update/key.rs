@@ -81,6 +81,9 @@ impl App {
             return UpdateResult::none();
         }
 
+        if key.code == KeyCode::Esc {
+            self.model.display_history.cancel_drilldown();
+        }
         if self.layout.has_active_dialog() {
             return handle_dialog_key(self, key).unwrap_or_else(UpdateResult::none);
         }
@@ -105,6 +108,21 @@ impl App {
         let completion_visible = self.model.input.completion.visible;
 
         match (key.modifiers, key.code) {
+            (KeyModifiers::CONTROL, KeyCode::Char('g'))
+                if self.model.conversation.ask_user_snapshot().is_none() =>
+            {
+                self.model.display_history.cancel_drilldown();
+                if let Some(sub_run_id) = self.model.conversation.latest_sub_run_session_id(|| {
+                    self.model.display_history.latest_sub_run_session_id()
+                }) {
+                    let request = self.model.display_history.begin_drilldown(sub_run_id);
+                    return UpdateResult::one(Effect::LoadSubRunHistory { request });
+                }
+                self.set_transient_notice(StatusNotice::warning(
+                    "No sub-agent run available for drill-down",
+                ));
+                return UpdateResult::none();
+            }
             (KeyModifiers::CONTROL, KeyCode::Char('o'))
                 if self.model.conversation.ask_user_snapshot().is_none() =>
             {

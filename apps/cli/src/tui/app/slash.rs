@@ -263,6 +263,7 @@ Build info:
     /// `SessionReset` 事件回来后经 `Effect::ResetRuntimeState` 再做完整清理
     ///（sync agent_client + clear_tasks）；loop 不再被 drop，保持存活。
     fn clear_conversation(&mut self) -> Option<Effect> {
+        self.model.display_history.cancel_drilldown();
         self.handle_input_intent(crate::tui::model::input::intent::InputIntent::Clear);
         self.output_area.clear();
         if self.chat.input_event_tx.is_some() {

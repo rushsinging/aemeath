@@ -28,6 +28,8 @@ pub enum InvocationSource {
 pub struct ExecutionScope {
     run_id: String,
     parent_run_id: Option<String>,
+    /// 仅由当前 Agent 的持久化调用回执分配，不接受工具输入覆盖。
+    sub_session_id: Option<share::ids::SessionId>,
     workspace_id: WorkspaceId,
     workspace_root: PathBuf,
     invocation_source: InvocationSource,
@@ -49,6 +51,7 @@ impl ExecutionScope {
         ExecutionScopeBuilder(Self {
             run_id: run_id.into(),
             parent_run_id: None,
+            sub_session_id: None,
             workspace_id,
             workspace_root,
             invocation_source: InvocationSource::MainRun,
@@ -63,6 +66,13 @@ impl ExecutionScope {
     }
     pub fn parent_run_id(&self) -> Option<&str> {
         self.parent_run_id.as_deref()
+    }
+    pub fn sub_session_id(&self) -> Option<&share::ids::SessionId> {
+        self.sub_session_id.as_ref()
+    }
+    pub fn with_sub_session_id(mut self, id: share::ids::SessionId) -> Self {
+        self.sub_session_id = Some(id);
+        self
     }
     pub fn workspace_id(&self) -> &WorkspaceId {
         &self.workspace_id
@@ -271,6 +281,11 @@ impl ToolExecutionContext {
     /// 输出直绑路径注入（#1890）：per-call clone 后调用。
     pub fn with_background_log_path(mut self, path: std::path::PathBuf) -> Self {
         self.background_log_path = Some(path);
+        self
+    }
+
+    pub fn with_sub_session_id(mut self, id: share::ids::SessionId) -> Self {
+        self.scope = self.scope.with_sub_session_id(id);
         self
     }
 

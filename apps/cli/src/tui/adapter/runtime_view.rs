@@ -181,6 +181,7 @@ pub(crate) enum TuiResumedStepFinalizeCause {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TuiResumedSessionStep {
+    pub(crate) agent_sub_sessions: std::collections::BTreeMap<String, String>,
     pub(crate) run_id: String,
     pub(crate) step_id: String,
     pub(crate) messages: Vec<TuiChatMessage>,
@@ -195,6 +196,8 @@ pub(crate) struct TuiDisplayHistoryStepReference {
     pub(crate) member_name: String,
     pub(crate) estimated_lines: usize,
     pub(crate) user_input_history: Vec<String>,
+    pub(crate) has_agent_call: bool,
+    pub(crate) last_agent_sub_session_id: Option<String>,
     pub(crate) finalize_cause: Option<TuiResumedStepFinalizeCause>,
     pub(crate) duration_ms: Option<u64>,
 }

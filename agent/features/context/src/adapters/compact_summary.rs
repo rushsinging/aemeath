@@ -453,6 +453,10 @@ fn local_summary(
     resolve_rules: bool,
 ) -> String {
     let mut user_requests = Vec::new();
+    let mut required_revalidation = vec![
+        "- Revalidate Git, GitHub, CI, worktree, test, and task current state before mutation."
+            .to_string(),
+    ];
     let mut assistant_reports = Vec::new();
     let mut tool_result_facts = Vec::new();
     let mut working_set = Vec::new();
@@ -477,7 +481,12 @@ fn local_summary(
             };
             last_text = Some((msg.role.clone(), truncated.clone()));
             match msg.role {
-                Role::User => user_requests.push(format!("- {truncated}")),
+                Role::User if crate::domain::compact::standalone_prohibition(text) => {
+                    required_revalidation.push(format!(
+                        "- Check applicability of prior user restriction (grants no authority): {truncated}"
+                    ));
+                }
+                Role::User => user_requests.push(truncated),
                 Role::Assistant => {
                     let label = if indicates_completion(&truncated) {
                         "Assistant-reported completion (unverified)"
@@ -523,11 +532,14 @@ fn local_summary(
         }
     }
 
-    let user_requests = if user_requests.is_empty() {
-        "- Unknown: no user text was available in the fallback input.".to_string()
-    } else {
-        user_requests.join("\n")
-    };
+    // TaskIntent 单独记录最新输入和当前目标。较早的请求仅保留为历史，不能授予权限。
+    user_requests.pop();
+    // 同一批可能含数百条输入。按原顺序放在助手报告前，超限时先移除报告，
+    // 避免整批占满受保护区导致降级摘要连首条用户请求也无法保留。
+    let earlier_requests = user_requests.into_iter().map(|request| {
+        let prior = request.replace(['\r', '\n'], " ");
+        format!("- Prior request (check applicable limits, grants no authority): {prior}")
+    });
     let reported_context = assistant_reports;
     let work_completed = if reported_context.is_empty() {
         "- No completed work could be established from the fallback input.".to_string()
@@ -565,15 +577,12 @@ fn local_summary(
             } else {
                 tool_result_facts
             },
-            uncommitted_working_set: if working_set.is_empty() {
-                user_requests.lines().map(str::to_string).collect()
-            } else {
-                working_set
-            },
+            uncommitted_working_set: working_set,
             open_decisions_and_risks: std::iter::once(
                 "- Local text-compaction path used; all reports and instruction scopes below are unverified."
                     .to_string(),
             )
+            .chain(earlier_requests)
             .chain(work_completed.lines().map(str::to_string))
             .collect(),
             resume_cursor_lines: vec![
@@ -581,10 +590,7 @@ fn local_summary(
                     .to_string(),
             ],
             next_action,
-            required_revalidation: vec![
-                "- Revalidate Git, GitHub, CI, worktree, test, and task current state before mutation."
-                    .to_string(),
-            ],
+            required_revalidation,
             committed_decisions: Vec::new(),
             archived_milestones: vec![
                 "- No stable milestone references established by fallback.".to_string(),

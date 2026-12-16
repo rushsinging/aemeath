@@ -233,12 +233,25 @@ impl ToolExecutionSupervisor {
             .ok_or_else(|| {
                 ToolExecutionSupervisorError::ToolUnavailable(call.invocation.tool_name.to_string())
             })?;
-        self.context
+        let pending = self
+            .context
             .advance_tool_receipt(ToolReceiptMutationData::pending(
                 call.identity.clone(),
                 call.input_preview.clone(),
             ))
             .await?;
+        if call.identity.agent {
+            // 同一调用只有首次提交 Pending 的执行者可以派发，重放不能共用子档。
+            if !pending.changed {
+                return Err(context::ToolReceiptMutationError::InvalidTransition.into());
+            }
+            let child = pending
+                .receipt
+                .sub_session_id
+                .ok_or(context::ToolReceiptMutationError::IdentityMismatch)?;
+            call.context = call.context.with_sub_session_id(child);
+            call.invocation.execution_scope = call.context.scope().clone();
+        }
         log::debug!(
             target: crate::LOG_TARGET,
             "tool dispatch accepted: run_id={} step_id={} call_id={} tool={} index={}",

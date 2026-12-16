@@ -155,8 +155,6 @@ enum TuiRunStatus {
 
 控制链只使用 typed target identity：TUI 在 `RunStepStarted` 时缓存当前 Main `(run_id, step_id)`，Esc / Ctrl+C 仅在 identity 可用时发出 `CancelRunStep`；identity 尚不可用时不再回退到无 identity 的 `CancelCurrentRun`。`CancelRunStepOutcome` 仅是 command ACK：`Accepted / AlreadyCancelling` 可更新 cancelling 提示，但不得停止 processing、追加 terminal notice 或生成取消内容。Step 取消终态只消费 Runtime 发布的 `RunStepCancellationTerminal::{Cancelled, CancellationUnconfirmed}`；Live 与 Resume 均以 Context finalized Step 中同一 typed receipt 事实为输入。
 
-Workflow 是 Session 级独立 Graph 聚合：Workflow 状态与 Graph 阶段语义 **NEVER** 进入 `RunStatus` / Conversation lifecycle，TUI 也不为 Workflow Graph 建立 projection。
-
 ### 3.3 RunStep 投影与 RunStepStatus 状态机
 
 ```rust

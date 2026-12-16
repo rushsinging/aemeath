@@ -229,7 +229,7 @@ ChatRuntimeContext (port.rs)
                                                                  └─ trait_chat.rs: chat_impl()  ──手动拷 25 字段──▶  ChatLoopContext (loop_runner.rs)
 ```
 
-每加一个 runtime 配置字段（如 `reasoning_graph`），要改 3-4 处 struct + 2 处构造代码 + N 处测试。当前重叠字段 15+ 个。
+每加一个 runtime 配置字段，要改 3-4 处 struct + 2 处构造代码 + N 处测试。当前重叠字段 15+ 个。
 
 ### 其他问题
 
@@ -311,16 +311,12 @@ pub struct RuntimeResources {
     pub context_size: usize,
     pub allow_all: bool,
     pub language: String,
-
-    // ── Reasoning Graph 配置（session 级，loop 时实例化）──
-    pub reasoning_graph_config: Option<GraphRuntimeConfig>,
 }
 ```
 
 > **不含的字段**（因不属于"不变共享件"）：
 > - `verbose: bool` — 启动期参数，移到 `AgentClientImpl` 字段，不在 context 链传递
 > - `resume: Option<String>` — 启动期参数，构造完 loop 即丢弃
-> - `reasoning_graph: Option<ReasoningGraph>` — loop 级实例（从 config 构造），不是共享件
 
 ### Step 2: `ChatRuntimeContext` 瘦身为端口入参
 
@@ -388,7 +384,6 @@ pub struct ChatLoopContext<S, Q, I> {
     pub cancel: Arc<Mutex<CancellationToken>>,
     pub frozen_chats: Arc<Mutex<Vec<ChatSegment>>>,
     pub active_summary: Arc<Mutex<Option<String>>>,
-    pub reasoning_graph: Option<ReasoningGraph>,
 }
 ```
 
@@ -450,7 +445,6 @@ pub struct ToolExecutionContext {
 |---|---|---|
 | client, registry, task_store, hook_runner, agent_runner, agent_semaphore | `RuntimeResources` | Arc 共享件 |
 | system_blocks, system_prompt_text, user_context, memory_config, skills_map, context_size, allow_all, language | `RuntimeResources` | 值类型配置 |
-| reasoning_graph_config | `RuntimeResources` | session 级配置（loop 实例化） |
 | verbose | `AgentClientImpl` 字段 | 启动期参数，不进 context 链 |
 | resume | `ChatRuntimeContext` 保留 | 启动后丢弃 |
 | workspace | 各 context 各自持有 | 非"不变"——loop 内可变 |
@@ -458,7 +452,6 @@ pub struct ToolExecutionContext {
 | cancel | `ChatLoopContext` / `ToolExecutionContext` 保留 | 生命周期不同 |
 | session_id | 各 context 各自持有 | 标识用途 |
 | read_files, session_reminders, frozen_chats, active_summary | `ChatLoopContext` 保留 | loop 专属可变状态 |
-| reasoning_graph (instance) | `ChatLoopContext` 保留 | loop 级实例 |
 | cwd | **移除** | 从 `workspace` 读取 |
 | max_tool/agent_concurrency | `AgentClientImpl` 字段 | 启动期参数 |
 

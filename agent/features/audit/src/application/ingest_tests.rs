@@ -288,6 +288,63 @@ async fn flush_failure_continues_with_next_record() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn empty_shutdown_finishes_immediately_with_live_sender_clones() {
+    let (store, _started, _dropped) = ControlledStore::new(false, false);
+    let client = start_test_client_with_store(store.clone(), 2, Duration::from_secs(5));
+    let writers = [client.clone(), client.clone()];
+    let start = tokio::time::Instant::now();
+    client.shutdown().await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    for writer in writers {
+        assert_eq!(
+            writer.try_record(record("session-a", "late")),
+            UsageEmitOutcomeData::Dropped(UsageDropReasonData::WorkerUnavailable)
+        );
+    }
+    assert!(store.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_closes_admission_before_draining_without_waiting_for_timeout() {
+    let (store, mut append_started, _append_dropped) = ControlledStore::new(false, false);
+    let client = start_test_client_with_store(store.clone(), 2, Duration::from_secs(5));
+    let sender = client.clone();
+    for id in ["writing", "queued"] {
+        assert_eq!(
+            sender.try_record(record("session-a", id)),
+            UsageEmitOutcomeData::Accepted
+        );
+    }
+    append_started.recv().await.expect("first append starts");
+
+    let start = tokio::time::Instant::now();
+    let shutdown = client.shutdown();
+    tokio::pin!(shutdown);
+    tokio::select! {
+        biased;
+        () = &mut shutdown => panic!("shutdown skipped a blocked append"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        sender.try_record(record("session-a", "late")),
+        UsageEmitOutcomeData::Dropped(UsageDropReasonData::WorkerUnavailable)
+    );
+    store.release_append();
+    store.release_append();
+    shutdown.await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(matches!(
+        store.calls().as_slice(),
+        [
+            StoreCall::Append { .. },
+            StoreCall::Flush { .. },
+            StoreCall::Append { .. },
+            StoreCall::Flush { .. }
+        ]
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn shutdown_timeout_aborts_blocked_worker_and_closes_sender() {
     let (store, mut append_started, mut append_dropped) = ControlledStore::new(false, false);
     let client = start_test_client_with_store(store, 2, Duration::from_secs(1));
@@ -299,7 +356,9 @@ async fn shutdown_timeout_aborts_blocked_worker_and_closes_sender() {
     );
     append_started.recv().await.expect("append starts");
 
+    let start = tokio::time::Instant::now();
     client.shutdown().await;
+    assert!(start.elapsed() >= Duration::from_secs(1));
 
     append_dropped
         .recv()
@@ -322,10 +381,12 @@ async fn cancelling_shutdown_aborts_worker_instead_of_detaching_it() {
     );
     append_started.recv().await.expect("append starts");
 
-    let shutdown_task = tokio::spawn(async move { client.shutdown().await });
-    tokio::task::yield_now().await;
-    shutdown_task.abort();
-    let _ = shutdown_task.await;
+    // 先轮询 shutdown 到等待阻塞写入的位置，再丢弃它，排除任务尚未启动的情况。
+    tokio::select! {
+        biased;
+        () = client.shutdown() => panic!("shutdown skipped a blocked append"),
+        () = std::future::ready(()) => {}
+    }
 
     append_dropped
         .recv()

@@ -94,6 +94,16 @@ pub struct PersistedWorkspaceContext {
     pub context_stack: Vec<PersistedWorkspaceFrame>,
 }
 
+impl ProjectIdentityData {
+    /// 会话目录使用的稳定项目身份，不随关联工作树切换而变化。
+    pub fn stable_key(&self) -> String {
+        match self.git_common_dir.as_deref() {
+            Some(common_dir) => format!("git:{common_dir}"),
+            None => format!("cwd:{}", self.initial_cwd),
+        }
+    }
+}
+
 /// An entry in the persisted workspace context stack (for nested worktrees).
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub struct PersistedWorkspaceFrame {

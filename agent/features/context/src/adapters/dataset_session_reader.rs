@@ -13,14 +13,15 @@ use crate::adapters::{
 };
 use crate::application::{SessionLoadError, SessionPersistenceService};
 use crate::domain::session::{
-    CanonicalSession, CommittedRunSlice, DisplayHistoryStepIndexData, DisplayHistoryStepWindowData,
-    RunStepCursor, SessionGenerationCodec, SessionGenerationManifest, SessionGenerationWireError,
-    SessionHistory, SessionStepMember, SessionStepReference,
+    session_project_dir, CanonicalSession, CommittedRunSlice, DisplayHistoryStepIndexData,
+    DisplayHistoryStepWindowData, RunStepCursor, SessionGenerationCodec, SessionGenerationManifest,
+    SessionGenerationWireError, SessionHistory, SessionStepMember, SessionStepReference,
 };
 
 pub struct PreparedDatasetResume {
     pub active_session: CanonicalSession,
     pub display_history: DisplayHistoryStepIndexData,
+    pub(crate) parent_run_cleared: bool,
 }
 
 /// dataset 读取候选 key：project 目录段存在时先探测 scoped 两段 key，
@@ -78,9 +79,19 @@ fn parse_blob_segments(raw_key: &str) -> Vec<String> {
 pub(crate) struct DatasetSessionReader {
     dataset: Arc<dyn AtomicDatasetPort>,
     legacy_blob: Option<Arc<dyn storage::AtomicBlobPort>>,
+    parent_run: Option<String>,
 }
 
 impl DatasetSessionReader {
+    /// 只读当前代历史索引，校验子会话归属时不加载父运行正文。
+    pub(crate) fn for_parent_run(&self, run_id: &str) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            legacy_blob: self.legacy_blob.clone(),
+            parent_run: Some(run_id.to_owned()),
+        }
+    }
+
     pub fn new(
         dataset: Arc<dyn AtomicDatasetPort>,
         legacy_blob: Option<Arc<dyn storage::AtomicBlobPort>>,
@@ -88,6 +99,7 @@ impl DatasetSessionReader {
         Self {
             dataset,
             legacy_blob,
+            parent_run: None,
         }
     }
 
@@ -101,12 +113,48 @@ impl DatasetSessionReader {
             .map(|prepared| prepared.active_session)
     }
 
+    /// 按已知 dataset key 精确读取（sub run 子空间回查用；不参与 session 枚举）。
+    pub(crate) async fn inspect_key(
+        &self,
+        dataset_key: &DatasetKeyData,
+    ) -> Result<PreparedDatasetResume, SessionGenerationWireError> {
+        let manifest_name = safe_member_name(SessionGenerationManifest::manifest_member_name())?;
+        let primary_manifest = self
+            .dataset
+            .read_consistent(dataset_key, std::slice::from_ref(&manifest_name))
+            .await
+            .map_err(storage_error)?;
+        if matches!(primary_manifest, DatasetReadOutcomeData::NotFound) {
+            return Err(SessionGenerationWireError::NotFound);
+        }
+        self.decode_with_previous_fallback(dataset_key, primary_manifest, &manifest_name)
+            .await
+    }
+
     /// 按 project 分目录布局加载：优先探测 `<project-dir>/<id>.dataset`，
     /// 未命中再退回平铺 `<id>.dataset`，最后回退 legacy blob（兼容迁移期）。
     pub async fn load_for_resume(
         &self,
         project_dir: Option<&SafePathSegmentData>,
         session_id: &str,
+    ) -> Result<PreparedDatasetResume, SessionGenerationWireError> {
+        self.read_resume(project_dir, session_id, true).await
+    }
+
+    /// 只读检查父会话，不迁移旧版存档。
+    pub(crate) async fn inspect_for_resume(
+        &self,
+        project_dir: Option<&SafePathSegmentData>,
+        session_id: &str,
+    ) -> Result<PreparedDatasetResume, SessionGenerationWireError> {
+        self.read_resume(project_dir, session_id, false).await
+    }
+
+    async fn read_resume(
+        &self,
+        project_dir: Option<&SafePathSegmentData>,
+        session_id: &str,
+        migrate: bool,
     ) -> Result<PreparedDatasetResume, SessionGenerationWireError> {
         let started = Instant::now();
         let manifest_name = safe_member_name(SessionGenerationManifest::manifest_member_name())?;
@@ -129,12 +177,17 @@ impl DatasetSessionReader {
                 session_id,
                 started.elapsed().as_secs_f64() * 1000.0
             );
-            return self
+            let prepared = self
                 .decode_with_previous_fallback(dataset_key, primary_manifest, &manifest_name)
-                .await;
+                .await?;
+            if project_dir.is_some_and(|dir| {
+                session_project_dir(&prepared.active_session).as_ref() != Some(dir)
+            }) {
+                continue;
+            }
+            return Ok(prepared);
         }
-        // 全部候选位置都未命中：回退 legacy blob（加载并升格到新布局）。
-        self.load_and_migrate_legacy(project_dir, session_id).await
+        self.read_legacy(project_dir, session_id, migrate).await
     }
 
     /// primary 解码失败时回退 previous generation；future version 直接上抛。
@@ -152,6 +205,8 @@ impl DatasetSessionReader {
             Err(primary_error @ SessionGenerationWireError::UnsupportedFutureVersion { .. }) => {
                 Err(primary_error)
             }
+            // 当前代的清空边界无法验证时，历史回查不能退到清空前的旧代。
+            Err(primary_error) if self.parent_run.is_some() => Err(primary_error),
             Err(primary_error) => {
                 let previous_manifest = self
                     .dataset
@@ -187,16 +242,22 @@ impl DatasetSessionReader {
             if matches!(manifest_outcome, DatasetReadOutcomeData::NotFound) {
                 continue;
             }
-            return self
+            return match self
                 .decode_display_history_steps(
                     dataset_key,
+                    project_dir,
                     session_id,
                     generation_revision,
                     member_names,
                     manifest_outcome,
                     &manifest_name,
                 )
-                .await;
+                .await
+            {
+                Ok(window) => Ok(window),
+                Err(SessionGenerationWireError::NotFound) => continue,
+                Err(error) => Err(error),
+            };
         }
         Err(SessionGenerationWireError::InvalidManifest(
             "Session generation 不存在".to_string(),
@@ -206,6 +267,7 @@ impl DatasetSessionReader {
     async fn decode_display_history_steps(
         &self,
         dataset_key: &DatasetKeyData,
+        project_dir: Option<&SafePathSegmentData>,
         session_id: &str,
         generation_revision: u64,
         member_names: &[String],
@@ -224,17 +286,47 @@ impl DatasetSessionReader {
                 "Session generation identity 与请求不一致".to_string(),
             ));
         }
+        if let Some(project_dir) = project_dir {
+            let owner = super::dataset_session_writer::dataset_project_dir(
+                &self.dataset,
+                dataset_key,
+                session_id,
+                manifest.state_member_name(),
+                manifest.metadata_member_name(),
+            )
+            .await
+            .map_err(SessionGenerationWireError::InvalidManifest)?;
+            if owner.as_ref() != Some(project_dir) {
+                return Err(SessionGenerationWireError::NotFound);
+            }
+        }
         // metadata-only bump（如 session.metadata.model）会推进 generation；
-        // 请求 revision 落后时跟随 latest，而不是当损坏丢弃历史窗口。
+        // 请求 revision 落后时仅允许跟随内容未变的元数据更新，clear/compact/
+        // append 等可见语义变化必须报 stale，避免把旧窗口漂移到新代。
         let resolved_revision = if manifest.revision() == generation_revision {
             generation_revision
         } else if generation_revision < manifest.revision() {
-            log::info!(
-                target: crate::LOG_TARGET,
-                "display history follows newer generation: session={session_id} expected={generation_revision} actual={}",
+            if self
+                .generation_change_is_metadata_only(
+                    dataset_key,
+                    session_id,
+                    generation_revision,
+                    &manifest,
+                )
+                .await?
+            {
+                log::info!(
+                    target: crate::LOG_TARGET,
+                    "display history follows newer generation: session={session_id} expected={generation_revision} actual={}",
+                    manifest.revision()
+                );
                 manifest.revision()
-            );
-            manifest.revision()
+            } else {
+                return Err(SessionGenerationWireError::StaleDisplayHistory {
+                    expected_revision: generation_revision,
+                    actual_revision: manifest.revision(),
+                });
+            }
         } else {
             return Err(SessionGenerationWireError::StaleDisplayHistory {
                 expected_revision: generation_revision,
@@ -296,10 +388,67 @@ impl DatasetSessionReader {
         ))
     }
 
-    async fn load_and_migrate_legacy(
+    /// 判断 requested → current 是否仅为紧随一次的 metadata-only generation bump：
+    /// manifest steps 与 state 成员字节均未变化。clear/compact/append 会改变
+    /// state 或 steps，必须返回 false。
+    async fn generation_change_is_metadata_only(
+        &self,
+        dataset_key: &DatasetKeyData,
+        session_id: &str,
+        requested_revision: u64,
+        manifest: &SessionGenerationManifest,
+    ) -> Result<bool, SessionGenerationWireError> {
+        let Some(previous_revision) = requested_revision.checked_add(1) else {
+            return Ok(false);
+        };
+        if manifest.revision() != previous_revision {
+            return Ok(false);
+        }
+        let manifest_name = safe_member_name(SessionGenerationManifest::manifest_member_name())?;
+        let previous_outcome = self
+            .dataset
+            .read_previous(dataset_key, std::slice::from_ref(&manifest_name))
+            .await
+            .map_err(storage_error)?;
+        let DatasetReadOutcomeData::Found(previous_read) = previous_outcome else {
+            return Ok(false);
+        };
+        let previous_manifest =
+            SessionGenerationCodec::decode_manifest(only_member_bytes(previous_read.members())?)?;
+        if previous_manifest.session_id() != session_id
+            || previous_manifest.revision() != requested_revision
+            || previous_manifest.steps() != manifest.steps()
+        {
+            return Ok(false);
+        }
+        let previous_state_name = safe_member_name(previous_manifest.state_member_name())?;
+        let current_state_name = safe_member_name(manifest.state_member_name())?;
+        let previous_state_outcome = self
+            .dataset
+            .read_previous(dataset_key, std::slice::from_ref(&previous_state_name))
+            .await
+            .map_err(storage_error)?;
+        let current_state_outcome = self
+            .dataset
+            .read_consistent(dataset_key, std::slice::from_ref(&current_state_name))
+            .await
+            .map_err(storage_error)?;
+        let (
+            DatasetReadOutcomeData::Found(previous_state),
+            DatasetReadOutcomeData::Found(current_state),
+        ) = (previous_state_outcome, current_state_outcome)
+        else {
+            return Ok(false);
+        };
+        Ok(only_member_bytes(previous_state.members())?
+            == only_member_bytes(current_state.members())?)
+    }
+
+    async fn read_legacy(
         &self,
         project_dir: Option<&SafePathSegmentData>,
         session_id: &str,
+        migrate: bool,
     ) -> Result<PreparedDatasetResume, SessionGenerationWireError> {
         let Some(blob) = &self.legacy_blob else {
             // dataset 全部候选未命中且没有 legacy 存储可回退：会话不存在，
@@ -313,6 +462,11 @@ impl DatasetSessionReader {
         for persistence in candidates {
             match persistence.load().await {
                 Ok(session) => {
+                    if project_dir
+                        .is_some_and(|dir| session_project_dir(&session).as_ref() != Some(dir))
+                    {
+                        continue;
+                    }
                     loaded_session = Some(session);
                     break;
                 }
@@ -329,10 +483,12 @@ impl DatasetSessionReader {
                 });
             }
         };
-        DatasetCanonicalSessionWriter::new(Arc::clone(&self.dataset))
-            .save_initial(&session)
-            .await
-            .map_err(SessionGenerationWireError::InvalidManifest)?;
+        if migrate {
+            DatasetCanonicalSessionWriter::new(Arc::clone(&self.dataset))
+                .save_initial(&session)
+                .await
+                .map_err(SessionGenerationWireError::InvalidManifest)?;
+        }
         let manifest = SessionGenerationManifest::new(
             session.id.clone(),
             session.revision,
@@ -367,9 +523,23 @@ impl DatasetSessionReader {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         )?;
+        let mut session = session;
+        let display_history = if self.parent_run.is_some() {
+            visible_steps_after_boundaries(&manifest, None, session.cleared_after.as_ref())?;
+            session.run_slices = SessionHistory::from_slices(Vec::new());
+            DisplayHistoryStepIndexData::from_manifest_after_clear(
+                &manifest,
+                session.cleared_after.as_ref(),
+            )
+        } else {
+            DisplayHistoryStepIndexData::from_session_and_manifest(&session, &manifest)
+        };
         Ok(PreparedDatasetResume {
-            display_history: DisplayHistoryStepIndexData::from_session_and_manifest(
-                &session, &manifest,
+            display_history,
+            parent_run_cleared: parent_run_cleared(
+                &manifest,
+                session.cleared_after.as_ref(),
+                self.parent_run.as_deref(),
             ),
             active_session: session,
         })
@@ -446,10 +616,17 @@ impl DatasetSessionReader {
                 "Session state 与 generation manifest 不一致".to_string(),
             ));
         }
-        let active_start = state.compact_start_at();
         let cleared_after = state.cleared_after();
-        let (visible_steps, _) =
+        let active_start = if self.parent_run.is_none() {
+            state.compact_start_at()
+        } else {
+            None
+        };
+        let (mut visible_steps, placement) =
             visible_steps_after_boundaries(&manifest, active_start, cleared_after)?;
+        if self.parent_run.is_some() {
+            visible_steps.clear();
+        }
         let active_names = visible_steps
             .iter()
             .map(|step| safe_member_name(step.member_name()))
@@ -470,8 +647,16 @@ impl DatasetSessionReader {
                 "Session active step member 缺失".to_string(),
             ));
         };
-        let mut members = base_members.to_vec();
-        members.extend_from_slice(active_read.members());
+        if self.parent_run.is_some()
+            && (manifest_read.revision() != base_read.revision()
+                || base_read.revision() != active_read.revision())
+        {
+            return Err(SessionGenerationWireError::InvalidManifest(
+                "回查期间会话已更新，请重新读取".to_owned(),
+            ));
+        }
+        let display_history =
+            DisplayHistoryStepIndexData::from_manifest_after_clear(&manifest, cleared_after);
         log::debug!(
             target: crate::LOG_TARGET,
             "session_resume members_requested session_id={} generation={:?} steps={} active_steps={} members={}",
@@ -479,10 +664,22 @@ impl DatasetSessionReader {
             generation,
             manifest.steps().len(),
             active_names.len(),
-            members.len()
+            base_members.len() + active_read.members().len()
         );
-        let mut active_session = assemble_session(&manifest, &members)?;
-        if let Some(blob) = &self.legacy_blob {
+        let history = assemble_history(visible_steps, active_read.members())?;
+        let parent_run_cleared =
+            parent_run_cleared(&manifest, cleared_after, self.parent_run.as_deref());
+        let mut active_session = state.into_session(metadata, history);
+        if placement == ClearBoundaryPlacement::TrimmedAway {
+            // 全量重写已裁剪旧边界，下一次正常提交将移除失效的游标。
+            log::warn!(target: crate::LOG_TARGET, "session_resume_clear_boundary_trimmed session_id={}", active_session.id);
+            active_session.cleared_after = None;
+        }
+        if let Some(blob) = self
+            .legacy_blob
+            .as_ref()
+            .filter(|_| self.parent_run.is_none())
+        {
             crate::adapters::accepted_input_ledger::AtomicBlobAcceptedInputLedger::new(
                 Arc::clone(blob),
                 manifest.session_id(),
@@ -494,12 +691,29 @@ impl DatasetSessionReader {
         }
         Ok(PreparedDatasetResume {
             active_session,
-            display_history: DisplayHistoryStepIndexData::from_manifest_after_clear(
-                &manifest,
-                cleared_after,
-            ),
+            display_history,
+            parent_run_cleared,
         })
     }
+}
+
+fn parent_run_cleared(
+    manifest: &SessionGenerationManifest,
+    cleared_after: Option<&RunStepCursor>,
+    target: Option<&str>,
+) -> bool {
+    let (Some(boundary), Some(target)) = (cleared_after, target) else {
+        return false;
+    };
+    let matches = |cursor: &RunStepCursor| cursor.run_id == target;
+    if matches(boundary) {
+        return true;
+    }
+    let steps = manifest.steps();
+    steps
+        .iter()
+        .position(|step| step.cursor() == boundary)
+        .is_some_and(|end| steps.iter().take(end).any(|step| matches(step.cursor())))
 }
 
 /// clear 边界相对当前 generation manifest 的位置。
@@ -573,46 +787,17 @@ fn visible_steps_after_boundaries<'a>(
     Ok((visible, placement))
 }
 
-fn assemble_session(
-    manifest: &SessionGenerationManifest,
+fn assemble_history(
+    visible_steps: Vec<&SessionStepReference>,
     members: &[DatasetMemberData],
-) -> Result<CanonicalSession, SessionGenerationWireError> {
+) -> Result<SessionHistory, SessionGenerationWireError> {
     let members_by_name = members
         .iter()
         .map(|member| (member.name().as_str(), member.bytes()))
         .collect::<HashMap<_, _>>();
-    let state_bytes = members_by_name
-        .get(manifest.state_member_name())
-        .ok_or_else(|| {
-            SessionGenerationWireError::InvalidManifest("Session state member 缺失".to_string())
-        })?;
-    let metadata_bytes = members_by_name
-        .get(manifest.metadata_member_name())
-        .ok_or_else(|| {
-            SessionGenerationWireError::InvalidManifest("Session metadata member 缺失".to_string())
-        })?;
-    let metadata = SessionGenerationCodec::decode_metadata(metadata_bytes)?;
-
-    let state = SessionGenerationCodec::decode_state(state_bytes)?;
-    if state.session_id() != manifest.session_id()
-        || metadata.session_id() != manifest.session_id()
-        || metadata.revision() != manifest.revision()
-    {
-        return Err(SessionGenerationWireError::InvalidManifest(
-            "Session state 与 generation manifest 不一致".to_string(),
-        ));
-    }
-
-    let active_start = state.compact_start_at();
-    let (visible_steps, clear_boundary_placement) =
-        visible_steps_after_boundaries(manifest, active_start, state.cleared_after())?;
-    let mut active = active_start.is_none();
     let mut slices = Vec::<CommittedRunSlice>::new();
     for reference in visible_steps {
         let Some(bytes) = members_by_name.get(reference.member_name()) else {
-            if !active {
-                continue;
-            }
             return Err(SessionGenerationWireError::InvalidManifest(format!(
                 "Session step member 缺失：{}",
                 reference.member_name()
@@ -623,12 +808,6 @@ fn assemble_session(
             return Err(SessionGenerationWireError::InvalidManifest(
                 "Session step reference 与 member identity 不一致".to_string(),
             ));
-        }
-        if !active && active_start.is_some_and(|cursor| cursor == reference.cursor()) {
-            active = true;
-        }
-        if !active {
-            continue;
         }
         if let Some(slice) = slices
             .last_mut()
@@ -642,22 +821,7 @@ fn assemble_session(
             ));
         }
     }
-    let mut session = state.into_session(metadata, SessionHistory::from_slices(slices));
-    match clear_boundary_placement {
-        // 自愈：磁盘 state 引用的 clear 边界已被裁剪出 manifest steps。该边界对
-        // 活动会话不可表达，就地归一为无边界——后续任一次提交都会把对齐后的
-        // 边界落盘，使磁盘 primary manifest 重新自洽（step 成员不删）。
-        ClearBoundaryPlacement::TrimmedAway => {
-            log::warn!(
-                target: crate::LOG_TARGET,
-                "session_resume_clear_boundary_trimmed session_id={}",
-                session.id
-            );
-            session.cleared_after = None;
-        }
-        ClearBoundaryPlacement::Absent | ClearBoundaryPlacement::Hit => {}
-    }
-    Ok(session)
+    Ok(SessionHistory::from_slices(slices))
 }
 
 fn only_member_bytes(members: &[DatasetMemberData]) -> Result<&[u8], SessionGenerationWireError> {

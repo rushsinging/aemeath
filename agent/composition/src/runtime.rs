@@ -69,10 +69,6 @@ struct RuntimeToolAssembly {
     execution: Arc<dyn tools::published::execution::ToolExecutionPort>,
     tool_result_materializer: Arc<runtime::ToolResultMaterializer>,
     active_run: Arc<runtime::ActiveRunRegistry>,
-    /// Workflow 状态查询端口（#2088）：开关关闭时为 None。
-    workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
-    /// Workflow Session reset 端口（#2089）：开关关闭时为 None。
-    workflow_reset: Option<Arc<dyn workflow::WorkflowSessionReset>>,
 }
 
 /// 装配层聚合注入：端口依赖逐项平铺（对齐 `wire_builtin_catalog_execution`
@@ -87,7 +83,6 @@ fn wire_runtime_tool_assembly(
     background_source: Arc<dyn tools::BackgroundProcessAccessSource>,
     snapshot: &share::config::domain::snapshot::ConfigSnapshot,
     agents_dir: &std::path::Path,
-    session_id: &str,
     context_size: usize,
 ) -> Result<RuntimeToolAssembly, sdk::SdkError> {
     // 合并内置与 config 定义的角色（config 同名整条覆盖），编译为
@@ -98,30 +93,6 @@ fn wire_runtime_tool_assembly(
         .into_iter()
         .filter_map(|(role, config)| config.policy.map(|policy| (role, policy)))
         .collect::<Vec<_>>();
-    // Workflow 总开关（#2085）：默认关闭，六工具不注册；开启后注入带
-    // 持久化的 backend（#2083：Session 索引 + 实体快照 write-through）。
-    let workflow_wiring = snapshot.to_config().workflow.enabled.then(|| {
-        let persistence = std::sync::Arc::new(workflow::FileWorkflowPersistence::new(
-            share::config::paths::global_workflows_dir(),
-        ));
-        let store = std::sync::Arc::new(workflow::InMemoryWorkflowStore::with_persistence(
-            persistence,
-            session_id.to_owned(),
-        ));
-        let probe: std::sync::Arc<dyn workflow::WorkflowStateProbe> = store.clone();
-        let reset: std::sync::Arc<dyn workflow::WorkflowSessionReset> = store.clone();
-        let backend = std::sync::Arc::new(workflow::InMemoryWorkflowBackend::new(
-            store,
-            Box::new(|| share::ids::new_typed_id("wfl")),
-            Box::new(|| chrono::Utc::now().to_rfc3339()),
-        )) as std::sync::Arc<dyn workflow::WorkflowToolBackend>;
-        (backend, probe, reset)
-    });
-    let workflow_backend = workflow_wiring
-        .as_ref()
-        .map(|(backend, _, _)| backend.clone());
-    let workflow_probe = workflow_wiring.as_ref().map(|(_, probe, _)| probe.clone());
-    let workflow_reset = workflow_wiring.as_ref().map(|(_, _, reset)| reset.clone());
     let tools = tools::composition::wire_builtin_catalog_execution(
         task_access,
         memory_source,
@@ -129,7 +100,6 @@ fn wire_runtime_tool_assembly(
         skill_loader,
         skill_catalog.clone(),
         background_source,
-        workflow_backend,
         role_policies,
     )
     .map_err(|error| sdk::SdkError::Init(error.to_string()))?;
@@ -145,8 +115,6 @@ fn wire_runtime_tool_assembly(
     Ok(RuntimeToolAssembly {
         catalog: tools.catalog(),
         execution: tools.execution(),
-        workflow_probe,
-        workflow_reset,
         tool_result_materializer: Arc::new(runtime::ToolResultMaterializer::new(
             blobs,
             runtime::ToolResultMaterializationPolicyData::new(
@@ -426,7 +394,6 @@ pub(crate) async fn from_args_with_gateways(
         }),
         &config.reader().committed_snapshot(),
         agents_dir,
-        wiring.committed_session().id.as_str(),
         context_size,
     )?;
 
@@ -464,10 +431,8 @@ pub(crate) async fn from_args_with_gateways(
                 .for_policy_triage
                 .clone()
                 .map(|scoring| std::sync::Arc::new(runtime::PolicyTriage::new(scoring))),
-            tool_assembly.workflow_probe.clone(),
-            tool_assembly.workflow_reset.clone(),
         )
-        // #2163 P2：sub run 全程 canonical 落盘（与 workflow 开关无关）。
+        // 子会话全程使用 canonical 存档。
         .with_sub_run_context_factory(sub_run_context_factory)
         // #2142：装配 compact 模型解析器——主 Run 的 manual/自动压缩经它按轮
         // 解析 LLM 绑定（未配置跟随会话模型；解析失败回退本地压缩并 warn）。

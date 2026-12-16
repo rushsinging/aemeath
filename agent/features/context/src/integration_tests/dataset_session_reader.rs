@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use crate::{
-    AcceptedInputRecord, CanonicalSession, CommittedRunSlice, CommittedRunStep,
+    AcceptedInputRecord, CanonicalSession, CommittedRunSlice, CommittedRunStep, SessionCommitPlan,
     SessionGenerationCodec, SessionGenerationManifest,
 };
 use crate::{DatasetCanonicalSessionWriter, DatasetSessionReader};
 use share::message::Message;
 use storage::{
-    DatasetKeyData, DatasetMemberData, DatasetReadOutcomeData, DurabilityData, SafePathSegmentData,
-    StorageNamespaceData, WriteOptionsData,
+    DatasetChangeSetData, DatasetKeyData, DatasetMemberChangeData, DatasetMemberData,
+    DatasetReadOutcomeData, DurabilityData, SafePathSegmentData, StorageNamespaceData,
+    WriteOptionsData,
 };
 
 fn session_with_step(id: &str, revision: u64, text: &str) -> CanonicalSession {
@@ -46,6 +47,70 @@ fn scoped_dataset_key(project_dir: &SafePathSegmentData, session_id: &str) -> Da
         ],
     )
     .expect("scoped dataset key")
+}
+
+fn session_with_project(
+    id: &str,
+    revision: u64,
+    project: &share::session_types::ProjectIdentityData,
+    root: &str,
+) -> CanonicalSession {
+    let mut session = CanonicalSession::fixture(id);
+    session.revision = revision;
+    session.workspace = crate::domain::session::SessionSnapshotState::Captured(
+        share::session_types::PersistedWorkspaceContext {
+            workspace_id: share::session_types::WorkspaceId::derive(project, root),
+            project_identity: project.clone(),
+            path_base: root.to_string(),
+            workspace_root: root.to_string(),
+            worktree_kind: share::session_types::WorktreeKind::Primary,
+            context_stack: Vec::new(),
+        },
+    );
+    session
+}
+
+/// 绕过 writer 的 key 解析直接落盘到指定 key，模拟旧版本留下的平铺档案。
+async fn commit_session_at_key(
+    dataset: &Arc<dyn storage::AtomicDatasetPort>,
+    key: &DatasetKeyData,
+    session: &CanonicalSession,
+) {
+    let plan = SessionCommitPlan::initial(session).expect("initial commit plan");
+    let manifest = dataset
+        .read_manifest(key)
+        .await
+        .expect("read target manifest");
+    let changes = plan
+        .changed_members()
+        .iter()
+        .map(|member| {
+            DatasetMemberChangeData::Replace(DatasetMemberData::new(
+                member
+                    .name()
+                    .parse::<SafePathSegmentData>()
+                    .expect("safe member name"),
+                member.bytes().to_vec(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let change_set = DatasetChangeSetData::new(manifest.revision().clone(), changes, Vec::new())
+        .expect("dataset change set");
+    dataset
+        .commit_incremental(
+            key,
+            &change_set,
+            WriteOptionsData::new(DurabilityData::ProcessCrashSafe),
+        )
+        .await
+        .expect("commit session at key");
+}
+
+fn project_identity(cwd: &str) -> share::session_types::ProjectIdentityData {
+    share::session_types::ProjectIdentityData {
+        initial_cwd: cwd.to_string(),
+        git_common_dir: None,
+    }
 }
 
 #[tokio::test]
@@ -152,6 +217,14 @@ async fn dataset_reader_falls_back_to_previous_when_primary_domain_manifest_is_i
         .expect("publish invalid domain generation");
 
     let reader = DatasetSessionReader::new(dataset, None);
+    assert!(
+        reader
+            .for_parent_run("run")
+            .inspect_for_resume(None, "recover")
+            .await
+            .is_err(),
+        "回查不能使用无法验证清空边界的保留代"
+    );
     let loaded = reader
         .load(None, "recover")
         .await
@@ -235,6 +308,14 @@ async fn dataset_reader_resumes_with_empty_active_history_after_clear_boundary()
         .expect("save generation");
 
     let reader = DatasetSessionReader::new(dataset, None);
+    for run in ["run-1", "run-2"] {
+        let parent = reader
+            .for_parent_run(run)
+            .inspect_for_resume(None, "cleared")
+            .await
+            .unwrap();
+        assert!(parent.parent_run_cleared);
+    }
     let prepared = reader
         .load_for_resume(None, "cleared")
         .await
@@ -763,4 +844,345 @@ async fn dataset_session_management_maps_missing_session_to_not_found() {
         Err(crate::SessionManagementError::NotFound(id)) => assert_eq!(id, "never-persisted"),
         other => panic!("期望 NotFound，实际 {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn dataset_writer_updates_existing_flat_key_and_preserves_compacted_history() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let dataset = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
+    let project = project_identity("/flat-project");
+    let project_dir = crate::project_dir_segment(&project);
+    let mut session = session_with_project("flat-compacted", 5, &project, "/flat-project");
+    session.run_slices = vec![
+        CommittedRunSlice::new(
+            "run-1",
+            vec![CommittedRunStep::accepted_only(
+                "step-1",
+                AcceptedInputRecord::new(vec![Message::user("hidden before compact")], "fp-1", 1),
+            )],
+        ),
+        CommittedRunSlice::new(
+            "run-2",
+            vec![CommittedRunStep::accepted_only(
+                "step-2",
+                AcceptedInputRecord::new(vec![Message::user("active after compact")], "fp-2", 5),
+            )],
+        ),
+    ]
+    .into();
+    session.compact = Some(crate::ActiveCompactMarker {
+        summary: "compact summary".to_string(),
+        start_at: Some(crate::RunStepCursor {
+            run_id: "run-2".to_string(),
+            step_id: "step-2".to_string(),
+        }),
+        source_revision: 4,
+    });
+    let flat_key = dataset_key("flat-compacted");
+    commit_session_at_key(&dataset, &flat_key, &session).await;
+
+    let reader = DatasetSessionReader::new(dataset.clone(), None);
+    let prepared = reader
+        .load_for_resume(Some(&project_dir), "flat-compacted")
+        .await
+        .expect("load old flat archive");
+    assert_eq!(
+        prepared.active_session.run_slices[0].steps[0].step_id,
+        "step-2"
+    );
+    assert_eq!(
+        prepared
+            .display_history
+            .steps()
+            .iter()
+            .map(|step| step.step_id())
+            .collect::<Vec<_>>(),
+        ["step-1", "step-2"]
+    );
+
+    let before = prepared.active_session.clone();
+    let mut after = before.clone();
+    after.revision = 6;
+    after.metadata.model = Some("OmniRoute/test-model".to_string());
+    after.updated_at = share::time::now_iso();
+    let writer = DatasetCanonicalSessionWriter::new(dataset.clone());
+    writer
+        .save_incremental(&before, &after)
+        .await
+        .expect("incremental write must update existing flat dataset");
+
+    assert!(
+        dataset
+            .read_manifest(&scoped_dataset_key(&project_dir, "flat-compacted"))
+            .await
+            .expect("scoped manifest")
+            .members()
+            .is_empty(),
+        "不得按项目键新建仅含活动快照的 dataset 遮蔽平铺旧档"
+    );
+    let flat_manifest = dataset
+        .read_manifest(&flat_key)
+        .await
+        .expect("flat manifest");
+    assert_eq!(
+        flat_manifest
+            .members()
+            .iter()
+            .filter(|name| name.as_str().starts_with("step-"))
+            .count(),
+        2,
+        "更新平铺真实键必须保留完整 manifest"
+    );
+
+    let reloaded = reader
+        .load_for_resume(Some(&project_dir), "flat-compacted")
+        .await
+        .expect("reload after flat update");
+    assert_eq!(reloaded.active_session, after);
+    assert_eq!(reloaded.display_history.generation_revision(), 6);
+    assert_eq!(
+        reloaded
+            .display_history
+            .steps()
+            .iter()
+            .map(|step| step.step_id())
+            .collect::<Vec<_>>(),
+        ["step-1", "step-2"]
+    );
+}
+
+#[tokio::test]
+async fn dataset_reader_and_writer_isolate_flat_archive_by_project_owner() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let dataset = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
+    let project_a = project_identity("/owner-project-a");
+    let project_b = project_identity("/owner-project-b");
+    let project_dir_a = crate::project_dir_segment(&project_a);
+    let project_dir_b = crate::project_dir_segment(&project_b);
+    let mut session_a = session_with_step("owned", 3, "owned history");
+    session_a.workspace =
+        session_with_project("owned", 3, &project_a, "/owner-project-a").workspace;
+    let flat_key = dataset_key("owned");
+    commit_session_at_key(&dataset, &flat_key, &session_a).await;
+
+    let reader = DatasetSessionReader::new(dataset.clone(), None);
+    let foreign = reader
+        .load_for_resume(Some(&project_dir_b), "owned")
+        .await
+        .err()
+        .expect("foreign project must not read flat archive");
+    assert!(
+        matches!(foreign, crate::SessionGenerationWireError::NotFound),
+        "跨项目平铺档必须按不存在隔离，实际 {foreign:?}"
+    );
+    let owned_prepared = reader
+        .load_for_resume(Some(&project_dir_a), "owned")
+        .await
+        .expect("owner project loads flat archive");
+    let display_member = owned_prepared.display_history.steps()[0]
+        .member_name()
+        .to_string();
+    let foreign_window = reader
+        .load_display_history_steps(
+            Some(&project_dir_b),
+            "owned",
+            session_a.revision,
+            std::slice::from_ref(&display_member),
+        )
+        .await;
+    assert!(
+        foreign_window.is_err(),
+        "跨项目平铺档不得泄露 display history window"
+    );
+    let owned_window = reader
+        .load_display_history_steps(
+            Some(&project_dir_a),
+            "owned",
+            session_a.revision,
+            &[display_member],
+        )
+        .await
+        .expect("owner project reads display history window");
+    assert_eq!(owned_window.steps().len(), 1);
+
+    let session_b = session_with_project("owned", 1, &project_b, "/owner-project-b");
+    let writer = DatasetCanonicalSessionWriter::new(dataset.clone());
+    writer
+        .save_initial(&session_b)
+        .await
+        .expect("foreign project writes its own scoped key");
+    assert!(!dataset
+        .read_manifest(&scoped_dataset_key(&project_dir_b, "owned"))
+        .await
+        .expect("project b manifest")
+        .members()
+        .is_empty());
+    let flat_after = dataset
+        .read_manifest(&flat_key)
+        .await
+        .expect("flat manifest");
+    assert!(
+        !flat_after.members().is_empty(),
+        "其他项目不得删除或覆盖原项目平铺档"
+    );
+    let loaded_a = reader
+        .load_for_resume(Some(&project_dir_a), "owned")
+        .await
+        .expect("owner project still loads flat archive");
+    assert_eq!(loaded_a.active_session, session_a);
+    let loaded_b = reader
+        .load_for_resume(Some(&project_dir_b), "owned")
+        .await
+        .expect("project b loads its scoped session");
+    assert_eq!(loaded_b.active_session, session_b);
+}
+
+#[tokio::test]
+async fn dataset_reader_rejects_stale_display_history_after_clear_compact_and_append() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let dataset = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
+    let writer = DatasetCanonicalSessionWriter::new(dataset.clone());
+    let reader = DatasetSessionReader::new(dataset.clone(), None);
+
+    // /clear：旧代 step 仍保留在 manifest，但已不在可见 display history 中。
+    let session = session_with_step("clear-stale", 7, "before clear");
+    writer
+        .save_initial(&session)
+        .await
+        .expect("save clear base");
+    let prepared = reader
+        .load_for_resume(None, "clear-stale")
+        .await
+        .expect("prepare clear base");
+    let clear_member = prepared.display_history.steps()[0]
+        .member_name()
+        .to_string();
+    let mut cleared = session.clone();
+    cleared.revision = 8;
+    cleared.run_slices = Vec::new().into();
+    crate::CanonicalSessionWriter::commit_clearing_history(&writer, &session, cleared)
+        .await
+        .expect("commit clear");
+    let stale_clear = reader
+        .load_display_history_steps(None, "clear-stale", 7, &[clear_member])
+        .await
+        .expect_err("clear 后旧代窗口必须拒绝漂移");
+    assert!(
+        matches!(
+            stale_clear,
+            crate::SessionGenerationWireError::StaleDisplayHistory {
+                expected_revision: 7,
+                actual_revision: 8
+            }
+        ),
+        "clear 后 stale display 必须报 StaleDisplayHistory，实际 {stale_clear:?}"
+    );
+    let cleared_prepared = reader
+        .load_for_resume(None, "clear-stale")
+        .await
+        .expect("reload cleared session");
+    assert_eq!(cleared_prepared.display_history.generation_revision(), 8);
+    assert!(cleared_prepared.display_history.steps().is_empty());
+
+    // compact：状态变化，display 代次不得静默跟随。
+    let compact_base = session_with_step("compact-stale", 7, "before compact");
+    writer
+        .save_initial(&compact_base)
+        .await
+        .expect("save compact base");
+    let compact_prepared = reader
+        .load_for_resume(None, "compact-stale")
+        .await
+        .expect("prepare compact base");
+    let compact_member = compact_prepared.display_history.steps()[0]
+        .member_name()
+        .to_string();
+    let mut compacted = compact_base.clone();
+    compacted.revision = 8;
+    compacted.compact = Some(crate::ActiveCompactMarker {
+        summary: "compact summary".to_string(),
+        start_at: Some(crate::RunStepCursor {
+            run_id: "run".to_string(),
+            step_id: "step".to_string(),
+        }),
+        source_revision: 7,
+    });
+    writer
+        .save_incremental(&compact_base, &compacted)
+        .await
+        .expect("commit compact");
+    let stale_compact = reader
+        .load_display_history_steps(
+            None,
+            "compact-stale",
+            7,
+            std::slice::from_ref(&compact_member),
+        )
+        .await
+        .expect_err("compact 后旧代窗口必须拒绝漂移");
+    assert!(
+        matches!(
+            stale_compact,
+            crate::SessionGenerationWireError::StaleDisplayHistory {
+                expected_revision: 7,
+                actual_revision: 8
+            }
+        ),
+        "compact 后 stale display 必须报 StaleDisplayHistory，实际 {stale_compact:?}"
+    );
+    let fresh_compact = reader
+        .load_display_history_steps(None, "compact-stale", 8, &[compact_member])
+        .await
+        .expect("同代 compact display 窗口仍可加载");
+    assert_eq!(fresh_compact.generation_revision(), 8);
+    assert_eq!(fresh_compact.steps().len(), 1);
+
+    // 追加：manifest steps 变化，旧代窗口不得跟随到新代。
+    let append_base = session_with_step("append-stale", 7, "before append");
+    writer
+        .save_initial(&append_base)
+        .await
+        .expect("save append base");
+    let append_prepared = reader
+        .load_for_resume(None, "append-stale")
+        .await
+        .expect("prepare append base");
+    let append_member = append_prepared.display_history.steps()[0]
+        .member_name()
+        .to_string();
+    let mut appended = append_base.clone();
+    appended.revision = 8;
+    appended.run_slices = appended.run_slices.append_accepted_input(
+        "run-2",
+        "step-2",
+        AcceptedInputRecord::new(vec![Message::user("appended")], "fp-2", 8),
+    );
+    writer
+        .save_incremental(&append_base, &appended)
+        .await
+        .expect("commit append");
+    let stale_append = reader
+        .load_display_history_steps(
+            None,
+            "append-stale",
+            7,
+            std::slice::from_ref(&append_member),
+        )
+        .await
+        .expect_err("追加后旧代窗口必须拒绝漂移");
+    assert!(
+        matches!(
+            stale_append,
+            crate::SessionGenerationWireError::StaleDisplayHistory {
+                expected_revision: 7,
+                actual_revision: 8
+            }
+        ),
+        "追加后 stale display 必须报 StaleDisplayHistory，实际 {stale_append:?}"
+    );
+    let fresh_append = reader
+        .load_display_history_steps(None, "append-stale", 8, &[append_member])
+        .await
+        .expect("同代 append display 窗口仍可加载");
+    assert_eq!(fresh_append.generation_revision(), 8);
 }

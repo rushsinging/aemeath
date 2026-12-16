@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::session_lock::AcquireError;
+
 use super::*;
 
 #[tokio::test]
@@ -263,4 +265,137 @@ fn apply_startup_notices_to_tui_appends_each_notice_once() {
         notice_count_after_empty, 1,
         "空列表重复调用不得追加额外 block"
     );
+}
+
+/// 受控锁令牌：只承载 session id，验证启动编排顺序，不触碰真实锁目录。
+struct FakeStartupLock {
+    id: &'static str,
+}
+
+impl crate::session_lock::LockSessionId for FakeStartupLock {
+    fn locked_session_id(&self) -> &str {
+        self.id
+    }
+}
+
+/// #2258 反例：已有会话上锁失败时 bootstrap（图/元数据/迁移/模型装配）
+/// 必须完全未启动。
+#[tokio::test]
+async fn resume_lock_denied_stops_before_bootstrap_runs() {
+    use std::sync::atomic::AtomicBool;
+
+    let bootstrap_started = Arc::new(AtomicBool::new(false));
+    let started = bootstrap_started.clone();
+    let result: Result<(u8, Option<FakeStartupLock>), StartupLockFailure> =
+        run_with_resume_lock_preflight(
+            Some("ses-locked"),
+            true,
+            |session_id, quiet| {
+                assert_eq!(session_id, "ses-locked");
+                assert!(quiet, "非交互模式必须传入 quiet=true");
+                Err(AcquireError::Denied)
+            },
+            move || async move {
+                started.store(true, Ordering::SeqCst);
+                7u8
+            },
+        )
+        .await;
+
+    assert!(matches!(result, Err(StartupLockFailure::Denied)));
+    assert!(
+        !bootstrap_started.load(Ordering::SeqCst),
+        "锁被拒绝时不得执行 bootstrap 写入"
+    );
+}
+
+/// #2258：先上锁、后 bootstrap，且交互/非交互的 quiet 标志原样传递。
+#[tokio::test]
+async fn resume_lock_is_acquired_before_bootstrap_and_forwards_quiet() {
+    use std::sync::Mutex;
+
+    for quiet in [true, false] {
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let lock_events = events.clone();
+        let start_events = events.clone();
+        let result = run_with_resume_lock_preflight::<FakeStartupLock, _, _, _, _>(
+            Some("ses-ordered"),
+            quiet,
+            move |session_id, seen_quiet| {
+                assert_eq!(session_id, "ses-ordered");
+                assert_eq!(seen_quiet, quiet);
+                lock_events.lock().unwrap().push("acquire");
+                Ok(FakeStartupLock { id: "ses-ordered" })
+            },
+            move || async move {
+                start_events.lock().unwrap().push("bootstrap");
+                FakeStartupLock { id: "created" }
+            },
+        )
+        .await
+        .expect("锁成功后应继续启动");
+
+        assert_eq!(*events.lock().unwrap(), vec!["acquire", "bootstrap"]);
+        assert_eq!(result.1.map(|lock| lock.id), Some("ses-ordered"));
+        assert_eq!(result.0.id, "created");
+    }
+}
+
+/// 预取锁与 bootstrap 最终 session id 一致时必须复用，避免同进程自冲突。
+#[test]
+fn settle_startup_session_lock_reuses_matching_prelocked_session() {
+    let settled = settle_startup_session_lock(
+        Some(FakeStartupLock { id: "ses-same" }),
+        "ses-same",
+        true,
+        |_, _| panic!("已持有匹配锁时不得再次 acquire"),
+    )
+    .expect("复用预锁");
+    assert_eq!(settled.id, "ses-same");
+}
+
+/// 新会话（无预锁）或被重定向到其他 canonical id 时对最终 id 上锁。
+#[test]
+fn settle_startup_session_lock_acquires_final_session_when_not_prelocked() {
+    let acquired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = acquired.clone();
+    let lock = settle_startup_session_lock(
+        None::<FakeStartupLock>,
+        "ses-new",
+        false,
+        move |session_id, quiet| {
+            assert_eq!(session_id, "ses-new");
+            assert!(!quiet);
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeStartupLock { id: "ses-new" })
+        },
+    )
+    .expect("新会话上锁");
+    assert_eq!(lock.id, "ses-new");
+    assert_eq!(acquired.load(Ordering::SeqCst), 1);
+
+    let lock = settle_startup_session_lock(
+        Some(FakeStartupLock { id: "ses-alias" }),
+        "ses-canonical",
+        true,
+        |session_id, quiet| {
+            assert_eq!(session_id, "ses-canonical");
+            assert!(quiet);
+            Ok(FakeStartupLock {
+                id: "ses-canonical",
+            })
+        },
+    )
+    .expect("重定向别名对 canonical id 上锁");
+    assert_eq!(lock.id, "ses-canonical");
+}
+
+/// 空白 resume 不预取锁，保持原有 bootstrap 报错路径。
+#[test]
+fn blank_resume_skips_resume_preflight_lock() {
+    let held = acquire_resume_session_lock::<FakeStartupLock, _>(Some("   "), true, |_, _| {
+        panic!("空白 resume 不应预取锁")
+    })
+    .expect("无需预锁");
+    assert!(held.is_none());
 }

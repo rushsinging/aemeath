@@ -29,6 +29,7 @@ fn session_history_restore_keeps_run_snapshot_inactive() {
         &mut model,
         AgentIntent::Conversation(ConversationIntent::ResumeConversation(ResumeConversation {
             steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "history-run".into(),
                 step_id: "history-step".into(),
                 messages: vec![

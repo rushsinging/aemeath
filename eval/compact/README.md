@@ -174,21 +174,30 @@ eval/compact/
 `early` = 被摘要覆盖的 committed steps，`tail` = 压缩后保留的 steps；
 用户输入取自 `step.accepted_input.messages`（`outcome.messages` 只有模型输出与工具结果）。
 
-| 指标 | 含义 | 数据来源 |
+| 指标 | 统计口径 | 数据来源 |
 |---|---|---|
-| 压缩后重问率 | 压缩后 5 个 turn 内再次提出相似请求 | steps + CJK bigram Jaccard ≥0.8 |
-| 压缩后重复读取率 | 重新 Read/Grep 压缩前已访问文件 | tool_use 路径集合差分 |
-| 压缩前后工具错误率 | 信息缺失导致乱调工具/参数错 | step outcome / tool_result |
-| 压缩后中断/取消率 | 用户被停顿或质量劝退 | runtime / TUI 日志 |
-| 显式不满信号 | 「前面说过/不是说了」等（弱信号，只做趋势） | user messages |
-| 压缩成本 | input/output token | provider usage |
-| 触发时机比 | `early_tokens` / 阈值、剩余窗口占用 | context.log + 预算公式 |
+| 压缩后重问率 | 命中相似请求数 / 合格候选数；最近 5 个 ≥8 字符 user turn，与早期任一 ≥8 字符 user 消息 Jaccard ≥0.8；剔除注入；无早期请求/无候选/不完整样本为 `null` 并按原因排除 | steps + user messages |
+| 压缩后重复读取率 | 分 Run 计算：`full_reads_total/full_first_reads/full_extra_reads/full_extra_reads_per_path`；tail 另计历史重读 `tail_history_reread_rate`、`tail_within_run_repeated`、`tail_extra_reads_per_path`，其去重路径与额外读取同样按 Run 分开；A/B/C 读 6/3/1 次 → 全程 7/10、每路径 7/3；跨 Run 首读不算重复；无 Run 归属时读取指标为 `null` 并标 `run attribution unavailable` | tool_use 路径 + step.run_id |
+| 工具错误率 | early/tail 分别按 tool_result 计；零分母为 `null`；只汇总完整样本 | step outcome / tool_result |
+| 中断/取消率 | tail interrupted steps 计数；无有效 Compact 样本为 `null` | step finalize_cause |
+| 显式不满信号 | 「前面说过/不是说了」等弱信号，只做趋势；无有效 Compact 样本为 `null` | user messages |
+| 总 Token | 按 Step outcome 的 `api_input_tokens` 汇总 early/tail，可能为 `null`（无记录）；同时输出 `*_observed_steps/*_expected_steps/*_coverage`，缺失记录不补零、部分缺失标 `partial usage records`。当前只汇总该 session committed steps（含已归属的子 Run Step，若存在）；跨审计的 main/sub 归属与 output token 需 usage 审计，未接入时不得宣称覆盖完整 | step outcome / usage 审计（部分未接入） |
+| 延迟 | 每 Step `duration_ms` 的均值与最近秩（nearest-rank）p50/p95，分 early/tail，单位毫秒；输出 `sample_count/expected_steps/unmeasurable_reason`，无记录为 `null` | step outcome |
+| 缓存命中率 | 本反馈命令不读取 usage 审计，不输出该字段（未观测不得报 0）；需按 provider usage 审计关联后单独计算 | usage 审计（未接入） |
 
-约束：全部标注「趋势/代理」，不做单点因果断言；不做 CI 硬门禁，只做周报/版本对比。
-实现细节：重问只比较 ≥8 字符的实质请求（短指令不参与），观察压缩后最近 5 个 user turn，
-字符 bigram Jaccard ≥0.8 记命中；`<system-reminder>` / `<hook-feedback>` 等注入块不计入用户输入。
+数据加载器逐项核对引用、游标、步骤内容和终态。缺少步骤或终态、消息格式错误等情况记为 `incomplete sample`，不参与全程或压缩后指标的计算。缺少压缩游标对应的步骤时标记 `compact cursor step missing`。
+
+未压缩的会话仍可计算按 Run 归属的全程读取指标，压缩后指标为 `null`。跨会话的加权比例使用同一组有效样本的分子和分母总和。报告单列有效数、排除数和原因。这些指标用于观察版本趋势。
+
+实现细节：重问只比较 ≥8 字符的实质请求（短指令不参与），观察压缩后最近 5 个 user turn，字符 bigram Jaccard ≥0.8 记命中；`<system-reminder>` / `<hook-feedback>` 等注入块不计入用户输入。百分位采用最近秩：升序排序后取第 `ceil(q*n)` 个样本（1-based）。
+
+`--limit` 按扫描到的数据集计数。缺少 `primary/manifest.json` 等加载失败项会计入 `sessions_load_failed`，详情见 `load_failures`。每个 `(run_id, step_id)` 只能出现一次，并且必须与成员游标和步骤内部标识一致。重复、空白或错配的引用计入 `malformed_references`。
+
+可用 `aemeath eval compact feedback --root <会话副本目录> --limit 200` 生成报告。`apps/cli/src/subcommand/eval/` 中的 `dataset_tests.rs` 和 `feedback_tests.rs` 覆盖跨会话加权、跨 Run 读取、缺失数据、延迟分位及加载失败等情况。
 
 ## 基线（真实数据）
+
+> 下列历史基线（含 `feedback_baseline.json`）保留当时口径与数值，不追溯改写；跨版本对照时必须标注字段/口径差异与不可比项，不能直接拿旧基线数额当当前通过证据。
 
 ### P0（2026-10，122 次压缩）
 

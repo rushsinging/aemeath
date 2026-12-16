@@ -168,6 +168,7 @@ fn streaming_nested_links_match_resumed_markdown_and_ignore_partial_targets() {
         steps: vec![TuiResumedSessionStep {
             run_id: "run-link".into(),
             step_id: "step-link".into(),
+            agent_sub_sessions: Default::default(),
             messages: vec![TuiChatMessage::assistant_text(text)],
             finalize_cause: None,
             duration_ms: None,

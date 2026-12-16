@@ -513,16 +513,13 @@ const OWNERS: &[(&str, OwnerRule)] = &[
         OwnerRule::new("update", "aemeath:agent:update", "crate::LOG_TARGET"),
     ),
     (
-        "agent/features/workflow",
-        OwnerRule::new("workflow", "aemeath:agent:workflow", "crate::LOG_TARGET"),
-    ),
-    (
         "agent/shared",
         OwnerRule::new("share", "aemeath:shared", "crate::LOG_TARGET"),
     ),
 ];
 
 const NON_RUNTIME_MEMBERS: &[&str] = &[
+    "agent/features/workflow",
     "packages/sdk",
     "packages/global/logging",
     "packages/global/utils",

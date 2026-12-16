@@ -96,7 +96,8 @@ async fn closed_run_still_notifies_main_when_a_child_is_cancelled_late() {
     let ctx = crate::application::run::workspace_test_support::test_tool_execution_context(
         std::env::current_dir().unwrap(),
         cancel.clone(),
-    );
+    )
+    .with_sub_session_id(sdk::SessionId::new_v7());
     let close_parent = async {
         wait_for_provider_call(&calls).await;
         assert!(activities.live_run_root_id().is_some());

@@ -22,6 +22,8 @@ use tools::published::execution::ToolExecutionContext;
 pub struct SubRunRequest {
     pub agent_name: String,
     pub timeout: Duration,
+    /// 由父 Agent 回执分配，派发、归档和进度事件使用同一身份。
+    pub sub_session_id: sdk::SessionId,
 }
 
 /// Result of [`derive_sub_run`]: a single-source-of-truth bundle for the
@@ -97,7 +99,7 @@ impl tools::published::execution::CancellationSignal for CombinedCancellationSig
 /// - **provider**: built fresh from role config via factory; does NOT reuse parent transport.
 /// - **task/reflection/config**: shared from parent.
 /// - **hooks**: disabled. The main run publishes both sub-run notifications.
-/// - **reasoning**: Inherit mode via factory (`workflow::inherited_reasoning`) — independent port.
+/// - **reasoning**: inherit the parent setting on an independent port.
 /// - **workspace**: isolated via `parent_workspace.derive_isolated()` — used exactly once here;
 ///   all downstream access comes from the returned `DerivedRun.instance`.
 ///   **Never call `derive_isolated` a second time.**
@@ -145,7 +147,7 @@ pub fn derive_sub_run(
         }
     };
     let resolved_spec = resolved.model.clone();
-    let isolated_session_id = sdk::SessionId::new_v7().to_string();
+    let isolated_session_id = request.sub_session_id.to_string();
     let session = SessionState::new(
         isolated_session_id,
         resolved_spec.clone(),
@@ -228,9 +230,15 @@ impl AgentRunner for CliAgentRunner {
             }
         };
 
+        let Some(sub_session_id) = identity.sub_session_id() else {
+            return tools::published::agent::AgentRunTerminal::Failed {
+                error: "Agent 调用缺少父回执分配的子会话标识".to_owned(),
+            };
+        };
         let sub_request = SubRunRequest {
             agent_name: agent_name.to_string(),
             timeout,
+            sub_session_id: sub_session_id.clone(),
         };
         let mut derived = match derive_sub_run(
             &parent_frame.spec,
@@ -319,7 +327,8 @@ impl AgentRunner for CliAgentRunner {
             let source_context = AgentProgressSourceContext::new(
                 agent_name_for_log.clone(),
                 derived.instance.run().id().to_string(),
-            );
+            )
+            .with_sub_session_id(derived.session_id.clone());
             let main_workspace_root = self.workspace.views().read().current_workspace_root();
             let hook_dispatch = crate::application::loop_engine::chat::hook_ui::dispatch_hook(
                 main_context.hooks_ref(),

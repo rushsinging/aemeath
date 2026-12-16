@@ -60,6 +60,7 @@ fn live_and_resumed_hook_notice_render_equivalent_notice() {
     resumed.runtime_event(TuiRuntimeEvent::SessionResumed {
         workspace: super::test_workspace(),
         steps: vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-hook".to_string(),
             step_id: "step-hook".to_string(),
             messages: vec![TuiChatMessage::hook_notice("LLM-only feedback", notice)],

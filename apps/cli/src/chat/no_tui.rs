@@ -136,6 +136,7 @@ async fn run_single_turn(
     };
     let (input_tx, input_port) =
         crate::tui::effect::session::processing::TuiInputEventPort::channel();
+    let input_is_query = reflection_limit.is_some();
     let event = if let Some(limit) = reflection_limit {
         sdk::ChatInputEvent::QueryReflectionHistory { limit }
     } else if let Some(request) = skill_request {
@@ -143,7 +144,14 @@ async fn run_single_turn(
     } else {
         sdk::ChatInputEvent::user_message(text, Vec::new())
     };
-    let _ = input_tx.send(event);
+    input_tx
+        .send(event)
+        .map_err(|_| sdk::SdkError::Internal("单轮输入通道已关闭".into()))?;
+    // 单轮输入通道必须活到本轮回执落地：驱动在调用模型期间会并行监听该端口
+    // （pump_while_invoking），过早 EOF 会被当成反复就绪的空闲输入并卡住本轮。
+    // 收到本轮终态回执后再释放 sender，让 runtime 经空闲 EOF 走正常 Shutdown 收口；
+    // 输出端继续排空到 stream 关闭，不跳过最终事件与持久化。
+    let mut turn_input_tx = Some(input_tx);
     let mut stream = client
         .chat(sdk::ChatRequest {
             ingress: std::sync::Arc::new(input_port),
@@ -166,10 +174,56 @@ async fn run_single_turn(
                 continue;
             }
         };
+        let closes_input = turn_receipt_closes_input(&event, input_is_query);
         crate::tui::effect::session::processing::log_sdk_event(&event, "no_tui.recv");
         render_event(event)?;
+        if closes_input {
+            drop(turn_input_tx.take());
+        }
     }
     Ok(())
+}
+
+/// 判断事件是否为本轮输入对应的最终回执。
+///
+/// 单轮/REPL 每轮只有一个 ingress channel：必须在回执落地后关闭它，
+/// runtime 才会在空闲接收处观察到 EOF 并走 `IdleResult::Shutdown` 正常收口。
+/// 常规消息/技能请求以 Run 终态（Done/DoneWithDuration/Cancelled）收口；
+/// Slash 即时查询（当前为 `/reflect`）以对应查询回执收口，其失败回执为
+/// `CommandResultText`。恢复失败是会话恢复命令的回执，同样结束本轮等待。
+fn turn_receipt_closes_input(event: &sdk::ChatEvent, input_is_query: bool) -> bool {
+    match event {
+        sdk::ChatEvent::Done { .. }
+        | sdk::ChatEvent::DoneWithDurationMs { .. }
+        | sdk::ChatEvent::Cancelled { .. }
+        | sdk::ChatEvent::SessionResumeFailed { .. } => true,
+        sdk::ChatEvent::ReflectionHistory { .. } | sdk::ChatEvent::CommandResultText { .. }
+            if input_is_query =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn session_resume_failure_label(kind: &sdk::SessionResumeFailureKind) -> &'static str {
+    use sdk::SessionResumeFailureKind;
+
+    match kind {
+        SessionResumeFailureKind::NotFound => "session 不存在",
+        SessionResumeFailureKind::Corrupt => "session 文件损坏",
+        SessionResumeFailureKind::Io => "IO 错误",
+    }
+}
+
+fn session_resume_failure_hint(kind: &sdk::SessionResumeFailureKind) -> &'static str {
+    use sdk::SessionResumeFailureKind;
+
+    match kind {
+        SessionResumeFailureKind::NotFound
+        | SessionResumeFailureKind::Corrupt
+        | SessionResumeFailureKind::Io => "    用 `/sessions` 查看可用会话，或直接开始新会话。",
+    }
 }
 
 fn render_event(event: sdk::ChatEvent) -> Result<(), sdk::SdkError> {
@@ -237,6 +291,13 @@ fn render_event(event: sdk::ChatEvent) -> Result<(), sdk::SdkError> {
         sdk::ChatEvent::SystemMessage(message) => {
             eprintln!("{message}");
         }
+        sdk::ChatEvent::CommandResultText { text, is_error } => {
+            if is_error {
+                eprintln!("{text}");
+            } else {
+                print_stdout(&text)?;
+            }
+        }
         sdk::ChatEvent::Result(result) => {
             print_stdout(&result.text)?;
         }
@@ -257,14 +318,9 @@ fn render_event(event: sdk::ChatEvent) -> Result<(), sdk::SdkError> {
             eprintln!("[tool] {}", event.text);
         }
         sdk::ChatEvent::SessionResumeFailed { kind, id, message } => {
-            use sdk::SessionResumeFailureKind;
-            let label = match kind {
-                SessionResumeFailureKind::NotFound => "session 不存在",
-                SessionResumeFailureKind::Corrupt => "session 文件损坏",
-                SessionResumeFailureKind::Io => "IO 错误",
-            };
+            let label = session_resume_failure_label(&kind);
             eprintln!("⚠️  恢复失败 [{label}] id={id}: {message}");
-            eprintln!("    用 `/sessions` 查看可用会话，或直接开始新会话。");
+            eprintln!("{}", session_resume_failure_hint(&kind));
         }
         _ => {}
     }

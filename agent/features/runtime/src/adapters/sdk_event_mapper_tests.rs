@@ -132,6 +132,7 @@ fn sdk_event_mapper_sub_run_activity_preserves_identity() {
                 parent_chat_id: "parent-chat".to_string(),
                 parent_run_id: "run-main".to_string(),
                 spawned_by_tool_call_id: "tool-agent-a".to_string(),
+                sub_session_id: String::new(),
             },
             sequence: 3,
             kind: tools::published::sub_run::SubRunActivityKind::Text {
@@ -176,6 +177,7 @@ fn sdk_sub_run_tool_result_preserves_tool_name() {
                 parent_chat_id: "parent-chat".to_string(),
                 parent_run_id: "run-main".to_string(),
                 spawned_by_tool_call_id: "tool-agent-a".to_string(),
+                sub_session_id: String::new(),
             },
             sequence: 4,
             kind: tools::published::sub_run::SubRunActivityKind::ToolResult {
@@ -212,6 +214,7 @@ fn sub_run_started_preserves_identity_role_model_and_sequence() {
             parent_chat_id: "parent-chat".to_string(),
             parent_run_id: "run-main".to_string(),
             spawned_by_tool_call_id: "tool-agent-a".to_string(),
+            sub_session_id: String::new(),
         },
         sequence: 1,
         role: Some("researcher".to_string()),
@@ -428,6 +431,7 @@ fn session_resume_mapping_preserves_context_run_step_boundaries_and_terminal_fac
         let event = RuntimeStreamEvent::SessionResumed {
             workspace: workspace_snapshot(),
             steps: vec![RuntimeResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),
                 step_id: "step-1".into(),
                 message_segments: vec![vec![share::message::Message::user("hello")].into()],

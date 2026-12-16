@@ -81,7 +81,7 @@ Expected: 单项 40~80s；fast 总耗时 ~46.8s（记录实际值，供 Task 6 �
 # 从 xtask cola-layer-purity 移植为纯 bash（issue 1521）：原 cargo run -p xtask 实现
 # 在 Stop Hook 每次触发时产生 40~80s 编译/运行成本，纯 bash 版消除 fast 集合 Cargo 依赖。
 # 语义与原实现一致：Runtime 使用 domain/application/ports/adapters/shared；
-# Workflow 使用 domain；Storage 使用 domain/ports/adapters；
+# Storage 使用 domain/ports/adapters
 # Project/Tools/Task 使用 domain/adapters（domain 不得依赖 adapters）；
 # Audit 仅允许随真实 Usage 交付增量建立的 Hexagonal 层。
 # 例外：RUNTIME_LAYER_MIGRATION_EXCEPTIONS 为空集合（当前无迁移期层级倒置）。
@@ -99,7 +99,6 @@ violations=()
 # ---------- 常量矩阵（与 xtask cola_layer_purity.rs 一致） ----------
 FEATURE_LAYERS=(contract gateway core business utils)
 RUNTIME_HEX_LAYERS=(domain application ports adapters shared)
-WORKFLOW_HEX_LAYERS=(domain)
 PROVIDER_HEX_LAYERS=(domain adapters)
 MEMORY_HEX_LAYERS=(domain application ports adapters)
 PROVIDER_LEGACY_LAYERS=(api business contract core gateway)
@@ -303,7 +302,6 @@ feature_layer_for() {
   layer="${layer%.rs}"
   case "$feature" in
     runtime)  contains "$layer" "${RUNTIME_HEX_LAYERS[@]}" && { echo "$feature $layer"; return 0; } ;;
-    workflow) contains "$layer" "${WORKFLOW_HEX_LAYERS[@]}" && { echo "$feature $layer"; return 0; } ;;
     provider) contains "$layer" "${PROVIDER_HEX_LAYERS[@]}" && { echo "$feature $layer"; return 0; } ;;
     memory)   contains "$layer" "${MEMORY_HEX_LAYERS[@]}" && { echo "$feature $layer"; return 0; } ;;
     context)  contains "$layer" "${CONTEXT_HEX_LAYERS[@]}" && { echo "$feature $layer"; return 0; } ;;
@@ -341,16 +339,6 @@ check_src_layout() {
             violations+=("$rel: Runtime legacy COLA directory is forbidden; use domain, application, ports, adapters, shared")
             continue
           fi
-          ;;
-        workflow)
-          if [ -d "$child" ]; then
-            if ! contains "$name" "${WORKFLOW_HEX_LAYERS[@]}"; then
-              violations+=("$rel: Workflow source directories must be domain")
-            fi
-          elif [ "$name" != "lib.rs" ] && [ "$name" != "domain.rs" ]; then
-            violations+=("$rel: Workflow top-level source files must be lib.rs or domain.rs")
-          fi
-          continue
           ;;
         provider)
           if contains "$name" "${PROVIDER_LEGACY_LAYERS[@]}"; then

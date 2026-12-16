@@ -626,6 +626,7 @@ impl CanonicalSessionRepository {
         let Some(cut) = &source.cut else {
             return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
         };
+        // 使用清理孤立工具消息前冻结的尾部长度，避免移动保留步骤的边界。
         let start_at = Self::marker_start_for_kept_messages(&source.visible_steps, cut.keep_recent);
         let mut candidate = (*current).clone();
         candidate.compact = Some(ActiveCompactMarker {
@@ -1185,15 +1186,11 @@ pub struct SubRunContextFactory {
     instructions_loaded: Option<Arc<dyn share::instructions::InstructionsLoadedNotifier>>,
 }
 
-/// sub run 存档的元数据（父归属 + P3 预留槽位）。
+/// 子会话所属的父会话与父运行。
 #[derive(Debug, Clone, Default)]
 pub struct SubRunOriginData {
     pub parent_session_id: String,
     pub parent_run_id: String,
-    /// P3 由 workflow adaptor 填充；`None` 表示非 workflow 派发。
-    pub workflow_id: Option<String>,
-    pub node_id: Option<String>,
-    pub attempt: Option<u32>,
 }
 
 impl SubRunContextFactory {
@@ -1241,9 +1238,6 @@ impl SubRunContextFactory {
         session.metadata.origin = Some(crate::domain::session::SessionOrigin::SubRun);
         session.metadata.parent_session_id = Some(origin.parent_session_id.clone());
         session.metadata.parent_run_id = Some(origin.parent_run_id.clone());
-        session.metadata.workflow_id = origin.workflow_id.clone();
-        session.metadata.node_id = origin.node_id.clone();
-        session.metadata.attempt = origin.attempt;
         session.workspace = crate::domain::session::SessionSnapshotState::Captured(workspace);
 
         let factory = MainContextFactory {

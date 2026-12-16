@@ -1,9 +1,6 @@
 //! `aemeath cleanup`：统一落盘清理入口。
 //!
-//! 两类判据（specs/3.10-storage.md）：
-//! - 无引用：Workflow 孤儿实体（`~/.agents/workflows`）；
-//! - 过期：session 三件套联动、audit、tmp、`~/.agents` 旧布局遗留，
-//!   按 `cleanup.retention_days`（全局默认 30，分项覆盖，`0` 禁用）。
+//! 按 `cleanup.retention_days` 清理会话、审计、临时文件和旧布局中的过期数据。
 //!
 //! 约束：
 //! - 先 dry-run 预览，确认后执行（`--yes` 跳过确认）；`--dry-run` 止步预览；
@@ -15,7 +12,6 @@
 use std::io::{self, Write};
 
 use composition::disk_cleanup::{self, DiskCleanupReport};
-use composition::workflow_cleanup;
 
 use crate::constants::REMOVED_PREVIEW_LINES;
 
@@ -31,14 +27,6 @@ pub(crate) async fn run_cleanup_command(dry_run: bool, yes: bool, days: Option<u
         retention.default = days;
     }
 
-    // 预览阶段：无引用 + 过期两面同扫描口径。
-    let workflow_preview = match workflow_cleanup::cleanup_orphan_workflows(true) {
-        Ok(report) => report,
-        Err(error) => {
-            eprintln!("cleanup 失败（未删除任何数据）：{error}");
-            std::process::exit(1);
-        }
-    };
     let disk_preview = match disk_cleanup::run_disk_cleanup(Some(retention.clone()), true) {
         Ok(report) => report,
         Err(error) => {
@@ -48,21 +36,18 @@ pub(crate) async fn run_cleanup_command(dry_run: bool, yes: bool, days: Option<u
     };
 
     if dry_run {
-        print_workflow_section(&workflow_preview, true);
         print_disk_sections(&disk_preview);
         print_advisories(&disk_preview);
         return;
     }
 
-    let workflow_pending = !workflow_preview.removed.is_empty();
-    if !workflow_pending && !disk_preview.has_pending() {
-        println!("没有可清理的数据（无引用 Workflow 实体与过期条目均为空）。");
+    if !disk_preview.has_pending() {
+        println!("没有可清理的过期数据。");
         print_advisories(&disk_preview);
         return;
     }
 
     println!("以下数据将被删除（不可恢复）：");
-    print_workflow_section(&workflow_preview, true);
     print_disk_sections(&disk_preview);
     println!(
         "合计回收约 {}。",
@@ -84,12 +69,6 @@ pub(crate) async fn run_cleanup_command(dry_run: bool, yes: bool, days: Option<u
         }
     }
 
-    if workflow_pending {
-        match workflow_cleanup::cleanup_orphan_workflows(false) {
-            Ok(report) => print_workflow_section(&report, false),
-            Err(error) => eprintln!("Workflow 实体清理失败：{error}"),
-        }
-    }
     match disk_cleanup::run_disk_cleanup(Some(retention), false) {
         Ok(report) => {
             print_disk_sections(&report);
@@ -101,20 +80,6 @@ pub(crate) async fn run_cleanup_command(dry_run: bool, yes: bool, days: Option<u
         Err(error) => eprintln!("过期清理失败：{error}"),
     }
     print_advisories(&disk_preview);
-}
-
-fn print_workflow_section(report: &workflow_cleanup::CleanupReport, preview: bool) {
-    let prefix = if preview { "[dry-run] " } else { "" };
-    println!(
-        "{prefix}[workflows] 扫描 {} 个实体，保留 {} 个被引用，{} {} 个。",
-        report.scanned,
-        report.referenced,
-        if preview { "将删除" } else { "已删除" },
-        report.removed.len()
-    );
-    for workflow_id in &report.removed {
-        println!("  - {workflow_id}");
-    }
 }
 
 fn print_disk_sections(report: &DiskCleanupReport) {

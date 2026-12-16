@@ -146,7 +146,7 @@ struct Run {
     status: RunStatus,         // 唯一状态机；目标终态仅 Completed / Failed / Terminated
     termination: Option<RunTermination>, // TerminateRun 接受后的 reason + absolute deadline
     pending_interaction: Option<PendingInteraction>, // 与 AwaitingInteraction 同步存活，不持久化
-    binding: RunBinding,       // 创建时 Goal 关联事实（Run 不携带任何 Workflow 字段，见 §2.4）
+    binding: RunBinding,       // 创建时 Goal 关联事实（见 §2.4）
     steps: Vec<RunStep>,       // 内部实体序列
     started_at: Instant,
 }
@@ -229,23 +229,17 @@ Provider ACL **MUST** 在 `InvocationResponse` 进入 Runtime 前完成 token �
 
 > **注**：`RuntimeContext` 不进 Run 聚合——它是活资源，由派生逻辑装配后作为参数传入 Loop Engine；崩溃重建即可（呼应"从头开始"，见 `05-recovery-semantics`）。
 
-### 2.4 RunBinding —— 创建时 Goal 关联事实（Run 与 Workflow 无绑定）
+### 2.4 RunBinding 与 Goal
 
-Workflow 是 Session 级独立 Graph BC：Graph 拥有 Definition / Node / Edge / State / Failure Routing，允许 DAG、回边、自环、Join 与并行 active_nodes。这些都是 Workflow 内部语义，不是 Runtime 类型；Loop 既不是 Runtime 类型，也不是特殊 Graph 节点。Runtime Goal 是独立的跨 Run 聚合。Run 只在创建时捕获 Goal 关联事实：
+Runtime Goal 是独立的跨 Run 聚合。Run 只在创建时记录当前目标。
 
 ```rust
 /// Run 创建时捕获；只读随 Run 存活。
 /// 不含 loop_id——Loop 不是 Runtime 类型。
-/// 不存在 workflow_id / workflow_revision / workflow_node_path 等 Workflow 字段，
-/// 也不存在 WorkflowBindingSnapshot 一类绑定快照。
 struct RunBinding {
     goal_id: Option<GoalId>,
 }
 ```
-
-- Run、RunStep、ModelInvocation **不持有任何 Workflow 字段或绑定快照**；因此不存在绑定 Workflow 的 Run，也不存在跨 Graph 迁移问题。有无 Goal 的 Run（含 Standalone Run）在这点上完全相同。
-- Workflow 与 Run 只通过 Session 级上下文组织与 LLM 的五个 `workflow_*` Tool 调用发生关系；Runtime 每轮按 Session 最新状态组织上下文，具体读取 / 注入协议待决（见 [Workflow 设计](../workflow/01-workflow-design.md)）。
-- `goal_id` 只记录 Run 创建时与 Runtime Goal 的关联；Goal 生命周期是独立跨 Run 聚合，既不改写 Workflow Graph 的 Definition / State / Failure Routing，也不被 Graph 节点结果直接改变。
 
 ## 3. 不变量（Run 聚合守护）
 
@@ -418,22 +412,6 @@ struct RuntimeContext {
 | `finalization.receipt` | Full | Safety（不可降低） | StepFinalizer 收集；父 Agent Tool 消费 Sub terminal receipt |
 | `cancel` | 新建 Run root + per-Step child scope | 从父 tool scope 派生 child Run root + per-Step child scope | 父 Step cancel 对 Agent Tool 传播 `TerminateRun(ParentStepCancelled)`；共享父绝对 deadline |
 
-### 6.1 上下文中的 Workflow（无专用查询端口）
-
-Workflow 归属 Workflow BC；Runtime 不解释 Graph 语义、不计算下一节点、不自行推进 Graph，也从不调用 Workflow 内的 LLM / Tool。Runtime **每轮按 Session 最新状态组织上下文**（Active Workflow 若存在，其状态是 Session 状态的一部分），向 Provider 只传通用 messages、tool schema 与 model options：
-
-```text
-Session 最新状态（含 Active Workflow，若存在）
-  ↓ Runtime 每轮组织上下文（具体读取 / 注入协议待决）
-Runtime（Loop Engine）
-  ↓ 通用 messages + tool schema + model options
-Provider（不感知 Graph）
-```
-
-- 不存在 `WorkflowRuntimeView` / `WorkflowRuntimeViewQuery` 一类专用查询端口：RuntimeContext 不装配 Workflow query port，`ModelInvocation` 不读取任何 Graph 字段；
-- Runtime 如何取得 Active Workflow 状态、何时刷新与上下文预算属于待决策；已冻结的是 Provider 完全不知道 Graph，五个 `workflow_*` Tool 始终对 LLM 暴露，且普通 Tool 在每次 Model Invocation 前按当前 Active Node 的 Node Role capability Profile 收缩；并行 Active Node 的 capability 先取并集，再受 Run 基础 Scope 与父 capability ceiling 约束；
-- 已发出的 Model Invocation 不被中途改写，Workflow 更新或 Node Role 变化只在下一次 Model Invocation / continuation Step 组织上下文时生效；节点语义、迁移条件、Failure Routing 与 Replan 全部归 Workflow Kernel，业务校验经五个 Tool 的 ToolOrchestration 路由进入 Workflow。边界真相见 [Workflow 设计](../workflow/01-workflow-design.md)。
-
 ## 7. SubAgent 派生：控制权矩阵 + 安全铁律
 
 SubAgent 派生 = 父 Run 给出**子 RunSpec** → 注入 dispatch Tool 的 composition-provided AgentDispatch 捕获或按 RunId 索引父 `CompositionWorkspaceScope` → 派生子 scope 并装配**子 RuntimeContext** → 启动子 Run，跑同一套 Loop（引擎零分支）。Runtime 只编排 Tool 调用并声明 `WorkspaceMode::Snapshot`，**NEVER** 接触 scope 或 Project 能力。
@@ -499,7 +477,7 @@ SubAgent 派生 = 父 Run 给出**子 RunSpec** → 注入 dispatch Tool 的 com
 | `Inherit` | Run 创建时快照父 Run 的 requested level，得到独立冻结值 |
 | `NoOp` | 不携带 reasoning 请求，默认 Off，写操作无副作用 |
 
-reasoning level 只从配置或用户命令冻结，一经创建不再变化；不存在运行期改写或按 Graph 推进 reasoning 的路径。Workflow Graph 的推进、节点语义与 Failure Routing 完全归 Workflow BC（见 [Workflow 设计](../workflow/01-workflow-design.md)），Runtime 每轮按 Session 最新状态组织上下文（见 §6.1），不解释节点语义、不自行推进 Graph。
+推理强度取自配置或用户命令，Run 创建后保持不变。
 
 > **#1142 deferred**：Provider requested→effective clamp 链未端到端接线（Config `reasoning_graph` 已退役）；是否接线由 v0.2.0 #1142 决策。
 
@@ -516,7 +494,6 @@ reasoning level 只从配置或用户命令冻结，一经创建不再变化；�
 - 恢复语义：[05-recovery-semantics.md](05-recovery-semantics.md)
 - 端口与装配：[06-ports-and-adapters.md](06-ports-and-adapters.md)
 - Session 聚合：[../context-management/01-session.md](../context-management/01-session.md)
-- Workflow Graph 设计（边界与不变量真相源）：[../workflow/01-workflow-design.md](../workflow/01-workflow-design.md)
 - Project Workspace 端口：[../project/02-ports-and-adapters.md](../project/02-ports-and-adapters.md)
 - 代码组织规范：[../../01-system/06-code-organization.md](../../01-system/06-code-organization.md)
 - 迁移治理：[../../03-engineering/03-migration-governance.md](../../03-engineering/03-migration-governance.md)
@@ -538,4 +515,3 @@ reasoning level 只从配置或用户命令冻结，一经创建不再变化；�
 | 2026-07-15 | RunSpec 增加 FinalizationSpec：Main 默认 deterministic summary + Full receipt，Sub 默认无 summary + Safety receipt；父 CancelRunStep 对 Agent Tool Sub 传播共享绝对 deadline 的 TerminateRun | [#700](https://github.com/rushsinging/aemeath/issues/700) |
 | 2026-07-15 | Run 聚合与领域事件对齐 CancelRunStep/TerminateRun：目标终态改为 Completed/Failed/Terminated；旧 Cancelled 仅保留迁移兼容 | [#700](https://github.com/rushsinging/aemeath/issues/700) / [PR #1036](https://github.com/rushsinging/aemeath/pull/1036) |
 | 2026-07-17 | 冻结 Provider usage 标准化口径；要求 finalized RunStep identity 随 ContextAppend 保留到 Context backing，扁平化延后到 Provider 出站投影 | compact token reset design |
-| 2026-10-07 | 同步 workflow/01-workflow-design.md：删除 `WorkflowBindingSnapshot`、`RunBinding` 的 workflow 三字段与 RuntimeContext `workflow_view` 装配；§6.1 改为“Runtime 按 Session 最新状态组织上下文、无专用查询端口”，ModelInvocation 不读 Graph 字段 | workflow/01-workflow-design.md |

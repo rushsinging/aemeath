@@ -26,6 +26,9 @@ pub enum Effect {
     LoadDisplayHistoryWindow {
         request: sdk::DisplayHistoryWindowRequest,
     },
+    LoadSubRunHistory {
+        request: std::sync::Arc<str>,
+    },
     /// 取消当前执行单元（无 identity，Runtime 控制面裁决唯一当前 Main Run：
     /// 有 active step 走 CancelStep 协议；Manual Reflection 按 intent 取消执行体；
     /// Conversation 的 step 间隙返回 NoActiveStep）。这是 TUI 唯一取消入口——

@@ -6,15 +6,34 @@ use crate::tui::adapter::runtime_view::TuiDisplayHistoryWindow;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DisplayHistoryModel {
     backing: ResumedHistoryBacking,
+    pending_drilldown: Option<std::sync::Arc<str>>,
 }
 
 impl DisplayHistoryModel {
     pub(crate) fn clear(&mut self) {
-        self.backing = ResumedHistoryBacking::default();
+        *self = Self::default();
     }
 
     pub(crate) fn replace(&mut self, backing: ResumedHistoryBacking) {
+        self.cancel_drilldown();
         self.backing = backing;
+    }
+
+    /// 每次请求独占一个分配，即使重开同一子会话，旧结果也不能消费新请求。
+    pub(crate) fn begin_drilldown(&mut self, id: String) -> std::sync::Arc<str> {
+        let request = std::sync::Arc::<str>::from(id);
+        self.pending_drilldown = Some(request.clone());
+        request
+    }
+
+    pub(crate) fn cancel_drilldown(&mut self) {
+        self.pending_drilldown = None;
+    }
+
+    pub(crate) fn finish_drilldown(&mut self, request: &std::sync::Arc<str>) -> bool {
+        self.pending_drilldown
+            .take_if(|pending| std::sync::Arc::ptr_eq(pending, request))
+            .is_some()
     }
 
     pub(crate) fn step(&self, index: usize) -> Option<&ResumedHistoryStep> {
@@ -24,6 +43,10 @@ impl DisplayHistoryModel {
     #[cfg(test)]
     pub(crate) fn loaded_step_count_for_test(&self) -> usize {
         self.backing.loaded_step_count_for_test()
+    }
+
+    pub(crate) fn latest_sub_run_session_id(&self) -> Option<String> {
+        self.backing.latest_sub_run_session_id()
     }
 
     pub(crate) fn items(&self) -> &[ResumedHistoryItem] {

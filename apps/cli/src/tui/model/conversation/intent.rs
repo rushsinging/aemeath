@@ -181,6 +181,7 @@ pub struct UpdateAgentMeta {
     pub tool_id: ToolCallId,
     pub role: Option<String>,
     pub model: String,
+    pub sub_session_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

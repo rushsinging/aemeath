@@ -579,7 +579,7 @@ async fn run_loop(
 
 - 把全部端口展开成十几个无分组函数参数；
 - 新增 `LoopExecutionParts`、`EnginePorts`、`RuntimeCapabilities` 或其他参数袋；
-- 让 `RuntimeContext` 实现全部 workflow trait；
+- 让 `RuntimeContext` 实现所有业务端口；
 - 为 Chat/Derived 分别构造一套完整窄端口集合；
 - 用 trait alias、supertrait 或泛型约束继续要求单一对象实现整组能力。
 

@@ -34,6 +34,7 @@ pub struct RuntimeResumedSessionStep {
     pub run_id: String,
     pub step_id: String,
     pub message_segments: Vec<std::sync::Arc<[Message]>>,
+    pub agent_sub_sessions: std::collections::BTreeMap<String, String>,
     pub finalize_cause: Option<context::FinalizeCause>,
     pub duration_ms: Option<u64>,
 }

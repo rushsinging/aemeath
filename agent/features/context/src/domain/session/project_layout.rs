@@ -18,10 +18,7 @@ use storage::SafePathSegmentData;
 /// 同一 identity（含同一仓库的不同 worktree）得到同一段；不同 identity
 /// 得到不同段的概率由 64 bit 哈希前缀保证。
 pub(crate) fn project_dir_segment(identity: &ProjectIdentityData) -> SafePathSegmentData {
-    let canonical = match identity.git_common_dir.as_deref() {
-        Some(common_dir) => format!("git:{common_dir}"),
-        None => format!("cwd:{}", identity.initial_cwd),
-    };
+    let canonical = identity.stable_key();
     let digest = Sha256::digest(canonical.as_bytes());
     let segment: String = digest
         .iter()

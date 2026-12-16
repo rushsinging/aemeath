@@ -72,6 +72,7 @@ fn mermaid_resumed_history_keeps_selectable_source_even_if_job_finishes_late() {
         steps: vec![TuiResumedSessionStep {
             run_id: "mermaid-run".into(),
             step_id: "mermaid-step".into(),
+            agent_sub_sessions: Default::default(),
             messages: vec![TuiChatMessage::assistant_text(format!(
                 "{}```",
                 mermaid_source()

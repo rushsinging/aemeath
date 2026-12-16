@@ -51,6 +51,13 @@ impl UiLayout {
         self.dialog_model_keys.get(selected).cloned()
     }
 
+    /// 只读子运行窗口没有命令目标，切换父会话时不得保留其内容。
+    pub(crate) fn close_drilldown(&mut self) {
+        if self.has_active_dialog() && self.dialog_command_prefix.is_none() {
+            self.clear_dialog();
+        }
+    }
+
     pub(crate) fn clear_dialog(&mut self) {
         self.active_dialog = None;
         self.dialog_model_keys.clear();

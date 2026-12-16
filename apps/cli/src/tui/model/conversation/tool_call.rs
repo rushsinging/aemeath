@@ -20,6 +20,8 @@ pub struct ToolCall {
     /// `Agent - [role] - Provider/model`。prompt 不在此处重复存储，
     /// 渲染时从 `args_preview` 取（已在 ToolCallUpdate status=Ready 时填充）。
     pub agent_meta: Option<AgentMeta>,
+    /// sub run 独立 canonical session id（Ctrl+G 下钻定位）。
+    pub sub_session_id: Option<String>,
 }
 
 /// Agent 工具的元数据（issue #499）。
@@ -45,6 +47,7 @@ impl ToolCall {
             activities: Vec::new(),
             streaming_preview: None,
             agent_meta: None,
+            sub_session_id: None,
         }
     }
     pub fn update_args(&mut self, partial_args: impl Into<String>) {

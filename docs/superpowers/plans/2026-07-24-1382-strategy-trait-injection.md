@@ -568,7 +568,7 @@ use async_trait::async_trait;
 #[async_trait]
 pub(crate) trait LlmStrategy: Send {
     /// 返回当前 reasoning level（Main: 动态; Sub: 固定）。
-    fn reasoning_level(&self) -> workflow::api::ReasoningLevel;
+    fn reasoning_level(&self) -> share::reasoning::ReasoningLevel;
 
     /// 是否需要 tool_identity 映射（Main 独有）。
     fn needs_tool_identity(&self) -> bool { false }

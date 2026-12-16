@@ -160,6 +160,7 @@ async fn derived_context_does_not_publish_raw_child_events_to_parent_sink() {
         &super::super::setup::SubRunRequest {
             agent_name: "coder".to_string(),
             timeout: Duration::from_secs(30),
+            sub_session_id: sdk::SessionId::new_v7(),
         },
         Arc::new(crate::ports::provider_port::fake::FakeProviderFactory),
         tools::composition::wire_skills().catalog(),
@@ -312,8 +313,6 @@ fn make_test_factory() -> RuntimeContextFactory {
         None,
         None,
         None,
-        None,
-        None,
     )
 }
 
@@ -343,6 +342,7 @@ fn sub_context_derivation_uses_parent_cancel_child_scope() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let derived = super::super::setup::derive_sub_run(
@@ -393,6 +393,7 @@ fn sub_context_derivation_restricts_tool_catalog() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let derived = super::super::setup::derive_sub_run(
@@ -435,6 +436,7 @@ fn sub_context_derivation_disables_memory_by_default() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let derived = super::super::setup::derive_sub_run(
@@ -466,6 +468,7 @@ fn sub_context_derivation_uses_isolated_context() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let derived = super::super::setup::derive_sub_run(
@@ -503,6 +506,7 @@ fn sub_context_derivation_does_not_widen_policy_or_interaction() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let derived = super::super::setup::derive_sub_run(
@@ -541,6 +545,7 @@ fn sub_launcher_uses_derived_spec() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let parent_run_id = crate::domain::agent_run::RunId::new_v7();
@@ -587,6 +592,7 @@ fn sub_restricted_catalog_rejects_non_sub_agent_scope() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let derived = super::super::setup::derive_sub_run(
@@ -684,6 +690,7 @@ fn sub_derivation_only_queries_sub_agent_scope_from_parent_catalog() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     super::super::setup::derive_sub_run(
@@ -780,6 +787,7 @@ fn sub_derivation_with_role_policy_queries_role_profile() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     super::super::setup::derive_sub_run(
@@ -842,6 +850,7 @@ fn sub_derivation_fails_closed_when_parent_catalog_errors() {
     let request = super::super::setup::SubRunRequest {
         agent_name: "coder".to_string(),
         timeout: Duration::from_secs(30),
+        sub_session_id: sdk::SessionId::new_v7(),
     };
 
     let result = super::super::setup::derive_sub_run(

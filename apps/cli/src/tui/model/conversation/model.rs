@@ -122,6 +122,21 @@ impl ConversationModel {
         self.output_view_journal.changes_since(cursor)
     }
 
+    /// 无实时 Agent 时才查询恢复历史。最新卡片尚无子档时不允许回退。
+    pub(crate) fn latest_sub_run_session_id(
+        &self,
+        history: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        self.chats
+            .iter()
+            .rev()
+            .flat_map(|chat| chat.runs.iter().rev())
+            .flat_map(|run| run.tool_calls.iter().rev())
+            .find(|call| call.name == "Agent")
+            .map_or_else(history, |call| call.sub_session_id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
     pub(crate) fn tool_call(
         &self,
         chat_id: &ChatId,

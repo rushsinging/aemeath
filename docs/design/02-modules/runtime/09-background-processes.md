@@ -12,9 +12,9 @@
 | D2 | 转后台语义 = 占位 tool result + 异步回注。全部工具 + 时间阈值自动触发，无 per-tool 声明；阈值内完成走快路径，行为与现状完全一致 |
 | D3 | 完成提醒双路：有 active Run → 完成事实作为 reminder 注入当前 Run 后续 step；无 active Run → Runtime 创建 Wakeup Run 回注。agent 发起转后台即视为该任务的唤醒授权 |
 | D4 | 任务生命周期随 CLI 进程终止，标记失效，不做 daemon 化 |
-| D5 | 不挂 Goal / Loop。tool call 后台进程是独立轻量任务记录，与 Workflow 的 `continuation_authorization` 是独立通道，不得混同 |
+| D5 | 后台进程单独记录，唤醒授权来自 Agent 发起的转后台操作 |
 | D6 | 阈值可配置，随 `RunConfigSnapshot` 冻结（Run scope）；默认 0=禁用（PR1-3 全套链路已交付，2026-10-07 用户拍板暂关闭，真实使用验证后开启 10） |
-| D7 | 设计文档随核心引擎 PR 落地（含 workflow 设计文档落地与修订） |
+| D7 | 设计文档随核心引擎 PR 落地 |
 | D8 | 交付拆分为 3 个 PR：核心引擎+文档 → 通知链路 → 查询+持久化+TUI+收尾 |
 | D9 | sequential FIFO 修订：前序调用转后台后，同轮后续 sequential-only 调用 MAY 启动（启动顺序仍严格 FIFO）；`ToolCallState` 增加 `Backgrounded` 中间态 |
 | D10 | 停止通道：语义上仅经 `background_processes` tool 的 stop action；TUI 提供后台进程查看/管理 slash 命令；terminate（退出）时后台进程 drain 退出 |
@@ -37,7 +37,7 @@
 
 - daemon 化跨进程任务；
 - 独立 watch tool 或 per-tool 后台声明；
-- Workflow / Goal / Loop 编排接入（仅共享唤醒机制与文档不变量对齐）。
+- Goal 和 Loop 的长任务编排。
 
 ## 2. 核心抽象
 
@@ -244,14 +244,9 @@ interaction waiter 承担），不会触发阈值，天然安全。
 流式路径（#1494 边流边执行）的超阈值转后台在收尾 PR 接入（此前保持
 detach-cancel 现状，零退化）。
 
-## 9. 与 Workflow 设计的对接修订
+## 9. 配套文档
 
-`01-workflow-design.md`（未落地，随核心引擎 PR 一并落地）需修订：
-
-1. §9.10 / §11：`invocation_reminders` 旧机制名 → Reminder 统一管线术语（ReminderSource / policy / envelope）。
-2. 不变量 17 / 18 对齐 D3：无 active Run 时由 Wakeup Run 回注；授权来源 = agent 发起转后台。
-3. 新增不变量：tool call 后台化唤醒与 `continuation_authorization` 是独立通道，前者授权来自 agent 发起转后台动作本身，后者管辖 Goal / Loop 级长任务后台继续，两者不得混同。
-4. `07-reminder-pipeline.md` §6 / §7 / §8：`BackgroundProcessEvent` 从「预留」改「已接线」。
+在 `07-reminder-pipeline.md` 中记录 `BackgroundProcessEvent` 的接线与唤醒条件。
 
 specs 同步（核心引擎 PR 内）：3.4.3（FIFO 修订）、3.4.4（`Backgrounded` receipt / deadline 快照）、3.9（阈值配置项）、3.10（新 namespace / 对账）。
 

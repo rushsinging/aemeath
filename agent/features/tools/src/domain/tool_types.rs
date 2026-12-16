@@ -196,6 +196,8 @@ pub struct SubRunIdentity {
     pub parent_chat_id: String,
     pub parent_run_id: String,
     pub spawned_by_tool_call_id: String,
+    /// sub run 独立 canonical session id（TUI 下钻读取存档）。
+    pub sub_session_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +255,8 @@ pub struct SubRunActivityEvent {
 pub struct AgentProgressSourceContext {
     pub chat_id: String,
     pub run_id: String,
+    /// sub run 独立 canonical session id；TUI 下钻读取存档的唯一定位键。
+    pub sub_session_id: String,
 }
 
 impl AgentProgressSourceContext {
@@ -260,7 +264,13 @@ impl AgentProgressSourceContext {
         Self {
             chat_id: chat_id.into(),
             run_id: run_id.into(),
+            sub_session_id: String::new(),
         }
+    }
+
+    pub fn with_sub_session_id(mut self, sub_session_id: impl Into<String>) -> Self {
+        self.sub_session_id = sub_session_id.into();
+        self
     }
 }
 

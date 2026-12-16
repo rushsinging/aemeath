@@ -180,6 +180,28 @@ fn capturing_tool_port(
 }
 
 #[tokio::test]
+async fn agent_receipt_binds_the_same_child_to_invocation_and_context() {
+    let port = Arc::new(testkit::context::StubContextService::read_only_failing(
+        "unused",
+    ));
+    let execution = testkit::tools::scripted_tool_execution_async(|invocation, context| {
+        let id = context.scope().sub_session_id().expect("agent child");
+        assert_eq!(invocation.execution_scope.sub_session_id(), Some(id));
+        std::future::ready(ToolExecutionOutcome::success_text(id.to_string()))
+    });
+    let supervisor = ToolExecutionSupervisor::new(
+        execution,
+        sequential_test_tool_catalog("SleepTool", 300),
+        ContextCoordinator::new(context::ContextPorts::from_service(port)),
+    );
+    let mut call = supervised_call(test_context(), None, None);
+    call.identity.agent = true;
+    call.identity.tool_name = "Agent".into();
+    let (outcome, _) = supervisor.execute(call).await.unwrap();
+    assert!(!success_text(&outcome).is_empty());
+}
+
+#[tokio::test]
 async fn execute_within_threshold_completes_on_fast_path() {
     let (supervisor, states) = supervisor_with(Duration::from_millis(20));
 

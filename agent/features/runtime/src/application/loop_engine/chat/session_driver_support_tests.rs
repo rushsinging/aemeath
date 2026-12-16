@@ -422,8 +422,6 @@ fn test_shell_with_catalog(
                 None,
                 None,
                 None,
-                None,
-                None,
             ),
         ),
     }
@@ -531,8 +529,6 @@ fn test_shell_with_task_store(
                 task_store,
                 hooks,
                 Arc::new(crate::ports::UnavailableUsageSink),
-                None,
-                None,
                 None,
                 None,
                 None,

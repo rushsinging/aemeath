@@ -96,6 +96,13 @@ impl AgentClient for AgentClientImpl {
     async fn chat(&self, input: ChatRequest) -> Result<ChatStream, SdkError> {
         super::trait_chat::chat_impl(self, input).await
     }
+
+    async fn load_subrun_history(
+        &self,
+        sub_run_id: &str,
+    ) -> Result<sdk::SubRunHistoryView, SdkError> {
+        super::trait_session::load_subrun_history_impl(self, sub_run_id).await
+    }
 }
 
 #[async_trait]

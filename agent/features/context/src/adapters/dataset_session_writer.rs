@@ -9,7 +9,7 @@ use storage::{
 
 use crate::domain::session::{
     session_project_dir, CanonicalSession, SessionCommitPlan, SessionGenerationCodec,
-    SessionGenerationManifest,
+    SessionGenerationManifest, SessionHistory,
 };
 
 pub struct DatasetCanonicalSessionWriter {
@@ -35,12 +35,16 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
         before: &CanonicalSession,
         mut after: CanonicalSession,
     ) -> Result<CanonicalSession, String> {
-        let dataset_key = dataset_key_for_session(&after).map_err(|error| error.to_string())?;
-        let manifest = self
-            .dataset
-            .read_manifest(&dataset_key)
-            .await
-            .map_err(|error| error.to_string())?;
+        let preferred_key = dataset_key_for_session(&after).map_err(|error| error.to_string())?;
+        let project_dir = session_project_dir(&after);
+        let (dataset_key, manifest) = self
+            .resolve_write_target(
+                &after.id,
+                project_dir.as_ref(),
+                after.metadata.origin,
+                preferred_key,
+            )
+            .await?;
         if !manifest.members().is_empty() {
             let persisted_manifest = self
                 .read_persisted_generation_manifest(&dataset_key)
@@ -63,12 +67,16 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
         session_id: &str,
         session: &CanonicalSession,
     ) -> Result<(), String> {
-        let dataset_key = dataset_key_for_session(session).map_err(|error| error.to_string())?;
-        let manifest = self
-            .dataset
-            .read_manifest(&dataset_key)
-            .await
-            .map_err(|error| error.to_string())?;
+        let preferred_key = dataset_key_for_session(session).map_err(|error| error.to_string())?;
+        let project_dir = session_project_dir(session);
+        let (_, manifest) = self
+            .resolve_write_target(
+                &session.id,
+                project_dir.as_ref(),
+                session.metadata.origin,
+                preferred_key,
+            )
+            .await?;
         if !manifest.members().is_empty() {
             return Err("Session 数据集非空，拒绝全量重建".to_string());
         }
@@ -120,17 +128,79 @@ impl DatasetCanonicalSessionWriter {
         self.commit(session.id.as_str(), changes).await
     }
 
+    /// 解析真实写入位置：首选 project 分目录 key 为空时，若旧平铺 key 已
+    /// 归属同一 project 的现存数据集，则沿用平铺 key，避免按新 key 写入
+    /// 仅含活动快照的 dataset 遮蔽旧档中未装载的历史成员。
+    async fn resolve_write_target(
+        &self,
+        session_id: &str,
+        project_dir: Option<&SafePathSegmentData>,
+        origin: Option<crate::domain::session::SessionOrigin>,
+        preferred_key: DatasetKeyData,
+    ) -> Result<(DatasetKeyData, storage::DatasetManifestData), String> {
+        let preferred_manifest = self
+            .dataset
+            .read_manifest(&preferred_key)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !preferred_manifest.members().is_empty()
+            || project_dir.is_none()
+            || origin == Some(crate::domain::session::SessionOrigin::SubRun)
+        {
+            return Ok((preferred_key, preferred_manifest));
+        }
+        let flat_key = session_dataset_key(session_id).map_err(|error| error.to_string())?;
+        let flat_manifest = self
+            .dataset
+            .read_manifest(&flat_key)
+            .await
+            .map_err(|error| error.to_string())?;
+        if flat_manifest.members().is_empty() {
+            return Ok((preferred_key, preferred_manifest));
+        }
+        let owner = self.flat_dataset_project_dir(&flat_key, session_id).await?;
+        if owner.as_ref() == project_dir {
+            return Ok((flat_key, flat_manifest));
+        }
+        Ok((preferred_key, preferred_manifest))
+    }
+
+    /// 旧平铺 dataset 的历史归属 project 目录段；归属或内容无法确认时
+    /// fail-closed，绝不跨项目复用或覆盖平铺档案。
+    async fn flat_dataset_project_dir(
+        &self,
+        flat_key: &DatasetKeyData,
+        session_id: &str,
+    ) -> Result<Option<SafePathSegmentData>, String> {
+        let manifest = self.read_persisted_generation_manifest(flat_key).await?;
+        if manifest.session_id() != session_id {
+            return Ok(None);
+        }
+        dataset_project_dir(
+            &self.dataset,
+            flat_key,
+            session_id,
+            manifest.state_member_name(),
+            manifest.metadata_member_name(),
+        )
+        .await
+    }
+
     pub async fn save_incremental(
         &self,
         before: &CanonicalSession,
         after: &CanonicalSession,
     ) -> Result<(), String> {
-        let dataset_key = dataset_key_for_session(after).map_err(|error| error.to_string())?;
-        let manifest = self
-            .dataset
-            .read_manifest(&dataset_key)
-            .await
-            .map_err(|error| error.to_string())?;
+        let preferred_key = dataset_key_for_session(after).map_err(|error| error.to_string())?;
+        let project_dir = session_project_dir(after);
+        let (dataset_key, manifest) = self
+            .resolve_write_target(
+                &after.id,
+                project_dir.as_ref(),
+                after.metadata.origin,
+                preferred_key,
+            )
+            .await?;
         if manifest.members().is_empty() {
             return self.save_initial(after).await;
         }
@@ -157,18 +227,18 @@ impl DatasetCanonicalSessionWriter {
         expected_revision: u64,
         mut plan: SessionCommitPlan,
     ) -> Result<(), String> {
-        let dataset_key = dataset_key_for_plan(
+        let preferred_key = dataset_key_for_plan(
             session_id,
             plan.project_dir(),
             plan.origin(),
             plan.subrun_parent_session_id(),
         )
         .map_err(|error| error.to_string())?;
-        let manifest = self
-            .dataset
-            .read_manifest(&dataset_key)
-            .await
-            .map_err(|error| error.to_string())?;
+        let project_dir = plan.project_dir().cloned();
+        let origin = plan.origin();
+        let (dataset_key, manifest) = self
+            .resolve_write_target(session_id, project_dir.as_ref(), origin, preferred_key)
+            .await?;
         if manifest.members().is_empty() {
             plan.validate_initial_commit_boundary(session_id, expected_revision)
                 .map_err(|error| error.to_string())?;
@@ -196,18 +266,18 @@ impl DatasetCanonicalSessionWriter {
     }
 
     async fn commit(&self, session_id: &str, changes: SessionCommitPlan) -> Result<(), String> {
-        let dataset_key = dataset_key_for_plan(
+        let preferred_key = dataset_key_for_plan(
             session_id,
             changes.project_dir(),
             changes.origin(),
             changes.subrun_parent_session_id(),
         )
         .map_err(|error| error.to_string())?;
-        let manifest = self
-            .dataset
-            .read_manifest(&dataset_key)
-            .await
-            .map_err(|error| error.to_string())?;
+        let project_dir = changes.project_dir().cloned();
+        let origin = changes.origin();
+        let (dataset_key, manifest) = self
+            .resolve_write_target(session_id, project_dir.as_ref(), origin, preferred_key)
+            .await?;
         self.commit_with_manifest(session_id, &dataset_key, &manifest, changes)
             .await
     }
@@ -240,6 +310,48 @@ impl DatasetCanonicalSessionWriter {
             .map_err(|error| error.to_string())?;
         Ok(())
     }
+}
+
+/// 读取 dataset 当前 state/metadata 推导其 project 归属目录段。
+/// state/metadata 缺失、损坏或 identity 不一致时 fail-closed。
+pub(super) async fn dataset_project_dir(
+    dataset: &Arc<dyn AtomicDatasetPort>,
+    dataset_key: &DatasetKeyData,
+    session_id: &str,
+    state_member_name: &str,
+    metadata_member_name: &str,
+) -> Result<Option<SafePathSegmentData>, String> {
+    let state_name =
+        SafePathSegmentData::from_str(state_member_name).map_err(|error| error.to_string())?;
+    let metadata_name =
+        SafePathSegmentData::from_str(metadata_member_name).map_err(|error| error.to_string())?;
+    let outcome = dataset
+        .read_consistent(dataset_key, &[state_name, metadata_name])
+        .await
+        .map_err(|error| error.to_string())?;
+    let storage::DatasetReadOutcomeData::Found(read) = outcome else {
+        return Err("Session 数据集 state 或 metadata member 缺失".to_string());
+    };
+    let by_name = read
+        .members()
+        .iter()
+        .map(|member| (member.name().as_str(), member.bytes()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let state_bytes = by_name
+        .get(state_member_name)
+        .ok_or_else(|| "Session 数据集 state member 缺失".to_string())?;
+    let metadata_bytes = by_name
+        .get(metadata_member_name)
+        .ok_or_else(|| "Session 数据集 metadata member 缺失".to_string())?;
+    let state =
+        SessionGenerationCodec::decode_state(state_bytes).map_err(|error| error.to_string())?;
+    let metadata = SessionGenerationCodec::decode_metadata(metadata_bytes)
+        .map_err(|error| error.to_string())?;
+    if state.session_id() != session_id || metadata.session_id() != session_id {
+        return Ok(None);
+    }
+    let session = state.into_session(metadata, SessionHistory::from_slices(Vec::new()));
+    Ok(session_project_dir(&session))
 }
 
 pub(super) fn session_dataset_key(

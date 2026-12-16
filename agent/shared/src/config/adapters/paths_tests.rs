@@ -122,7 +122,6 @@ fn test_runtime_state_and_private_asset_paths_use_aemeath_home() {
     assert_eq!(global_tool_results_dir(), state.join("tool-results"));
     assert_eq!(global_harness_dir(), state.join("harness"));
     assert_eq!(global_scoring_dir(), state.join("scoring"));
-    assert_eq!(global_workflows_dir(), state.join("workflows"));
     assert_eq!(global_audit_dir(), state.join("audit"));
     assert_eq!(
         global_background_process_dir(),

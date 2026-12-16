@@ -46,7 +46,6 @@ pub const RUNTIME_STATE_LEAVES: &[&str] = &[
     "scoring",
     "background-process",
     "background-task",
-    "workflows",
     "audit",
     "tool-results",
     "memory",

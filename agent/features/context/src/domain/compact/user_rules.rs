@@ -119,39 +119,29 @@ fn session_body(text: &str) -> Option<&str> {
 
 pub(super) fn restriction_subject(text: &str) -> Option<&str> {
     let body = session_body(text).unwrap_or(text).trim();
-    [
-        "禁止",
-        "不得",
-        "不能",
-        "不可",
-        "不允许",
-        "不准",
-        "不要",
-        "不许",
-        "只能",
-        "只允许",
-        "仅允许",
-        "仅在",
-        "必须",
-        "never ",
-        "do not ",
-        "don't ",
-        "must not ",
-        "must ",
-        "no ",
-        "only ",
-    ]
-    .into_iter()
-    .find_map(|prefix| {
-        body.get(..prefix.len())
-            .filter(|found| found.eq_ignore_ascii_case(prefix))
-            .map(|_| {
-                body[prefix.len()..]
-                    .trim_end_matches(['。', '.', '!', '！'])
-                    .trim()
-            })
-    })
-    .filter(|subject| !subject.is_empty())
+    super::constants::PROHIBITION_PREFIXES
+        .iter()
+        .copied()
+        .chain([
+            "只能",
+            "只允许",
+            "仅允许",
+            "仅在",
+            "必须",
+            "must ",
+            "no ",
+            "only ",
+        ])
+        .find_map(|prefix| {
+            body.get(..prefix.len())
+                .filter(|found| found.eq_ignore_ascii_case(prefix))
+                .map(|_| {
+                    body[prefix.len()..]
+                        .trim_end_matches(['。', '.', '!', '！'])
+                        .trim()
+                })
+        })
+        .filter(|subject| !subject.is_empty())
 }
 
 /// 与禁令分开识别。授权要求明确的会话前缀，限定条件保留在动作原文中。
@@ -294,8 +284,24 @@ fn unspecified_change(line: &str) -> bool {
             || (text.starts_with('把') && text.ends_with("去掉")))
 }
 
+/// 仅有禁令、未声明会话作用域的独立输入，压缩时保留原文供复核。
+/// 带有其他分句的请求仍需按整条输入判断任务对象。
+pub(crate) fn standalone_prohibition(text: &str) -> bool {
+    let text = text.trim().trim_end_matches(['。', '.', '!', '！']);
+    if text.contains(['\n', '。', '，', ',', '；', ';', '?', '？', ':', '：']) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    super::constants::PROHIBITION_PREFIXES.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|subject| !subject.trim().is_empty())
+    })
+}
+
 pub(super) fn rule_change_only(text: &str) -> bool {
     is_rule_line(text)
+        || standalone_prohibition(text)
         || unspecified_change(text)
         || update(text).is_some()
         || super::one_use::parse(text).is_some()

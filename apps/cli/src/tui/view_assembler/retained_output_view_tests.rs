@@ -47,6 +47,8 @@ fn indexed_resume_requests_only_selected_window_members() {
                     member_name: format!("step-{step_index}.json"),
                     estimated_lines: 10,
                     user_input_history: Vec::new(),
+                    has_agent_call: false,
+                    last_agent_sub_session_id: None,
                     finalize_cause: None,
                     duration_ms: None,
                 })
@@ -88,6 +90,8 @@ fn loaded_display_history_rebuilds_the_same_window_without_conversation_change()
                 member_name: "step-1.json".to_string(),
                 estimated_lines: 10,
                 user_input_history: Vec::new(),
+                has_agent_call: false,
+                last_agent_sub_session_id: None,
                 finalize_cause: None,
                 duration_ms: None,
             }],
@@ -107,6 +111,7 @@ fn loaded_display_history_rebuilds_the_same_window_without_conversation_change()
             session_id: "session-window".to_string(),
             generation_revision: 13,
             steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".to_string(),
                 step_id: "step-1".to_string(),
                 messages: vec![

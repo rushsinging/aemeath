@@ -524,6 +524,7 @@ pub(crate) fn sdk_event_to_tui_event(event: sdk::ChatEvent) -> SdkEventMapping {
             steps: steps
                 .into_iter()
                 .map(|step| super::runtime_view::TuiResumedSessionStep {
+                    agent_sub_sessions: step.agent_sub_sessions,
                     run_id: step.run_id,
                     step_id: step.step_id,
                     messages: step.messages.into_iter().map(chat_message).collect(),
@@ -1118,6 +1119,7 @@ fn sub_run_identity(value: sdk::SubRunIdentityView) -> TuiSubRunIdentity {
         parent_chat_id: value.parent_chat_id.as_str().to_string(),
         parent_run_id: UiRunId::from(value.parent_run_id.as_str()),
         spawned_by_tool_call_id: value.spawned_by_tool_call_id.as_str().to_string(),
+        sub_session_id: value.sub_session_id,
     }
 }
 
@@ -1192,6 +1194,7 @@ fn legacy_agent_progress(
         parent_chat_id: attachment_context.chat_id,
         parent_run_id: UiRunId::from(attachment_context.run_id.as_str()),
         spawned_by_tool_call_id: tool_id.to_string(),
+        sub_session_id: String::new(),
     };
     let sequence = u64::try_from(event.sequence).unwrap_or(u64::MAX);
     match event.kind {
@@ -1289,6 +1292,7 @@ pub(crate) fn tui_display_history_window(
             .steps
             .into_iter()
             .map(|step| super::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: step.agent_sub_sessions,
                 run_id: step.run_id,
                 step_id: step.step_id,
                 messages: step.messages.into_iter().map(chat_message).collect(),
@@ -1324,6 +1328,8 @@ pub(crate) fn tui_display_history_index(
                 member_name: step.member_name,
                 estimated_lines: step.estimated_lines,
                 user_input_history: step.user_input_history,
+                has_agent_call: step.has_agent_call,
+                last_agent_sub_session_id: step.last_agent_sub_session_id,
                 finalize_cause: step.finalize_cause.map(|cause| match cause {
                     sdk::ResumedStepFinalizeCause::Completed => {
                         super::runtime_view::TuiResumedStepFinalizeCause::Completed

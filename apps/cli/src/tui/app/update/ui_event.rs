@@ -77,6 +77,52 @@ impl App {
                 }
                 crate::tui::log_warn!("display history window loading failed: {message}");
             }
+            UiEvent::SubRunHistoryLoaded { request, history } => {
+                if !self.model.display_history.finish_drilldown(&request)
+                    || request.as_ref() != history.session_id
+                    || self.layout.has_active_dialog()
+                {
+                    return UpdateResult::none();
+                }
+                let messages = if history.messages.is_empty() {
+                    vec!["(no messages)".to_string()]
+                } else {
+                    history
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            let text = message.text.replace('\n', " ⏎ ");
+                            let text = if text.chars().count() > 500 {
+                                text.chars().take(500).collect::<String>() + "…"
+                            } else {
+                                text
+                            };
+                            format!("[{}] {}", message.role, text)
+                        })
+                        .collect()
+                };
+                let dialog = crate::tui::render::dialog::Dialog::select(
+                    &format!(
+                        "Sub run {} · {} messages",
+                        history.session_id,
+                        history.messages.len()
+                    ),
+                    messages,
+                );
+                self.layout.active_dialog = Some(dialog);
+                self.layout.dialog_model_keys.clear();
+                self.layout.dialog_command_prefix = None;
+            }
+            UiEvent::SubRunHistoryLoadFailed { request, message } => {
+                if !self.model.display_history.finish_drilldown(&request) {
+                    return UpdateResult::none();
+                }
+                self.set_transient_notice(
+                    crate::tui::model::runtime::status_notice::StatusNotice::warning(format!(
+                        "Sub-run drill-down failed: {message}"
+                    )),
+                );
+            }
         }
 
         UpdateResult {

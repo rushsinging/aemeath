@@ -137,6 +137,21 @@ impl CommittedStepMessages {
     pub fn as_arc(&self) -> Arc<[Message]> {
         Arc::clone(&self.0)
     }
+
+    /// 旧档中的指令只从模型视图移除，展示、回执和持久化仍使用原始消息。
+    fn omit_retired_reminders(&mut self) {
+        let retired = |block: &share::message::ContentBlock| matches!(block, share::message::ContentBlock::Reminder { kind, .. } if kind == "workflow-state");
+        if !self.iter().any(|msg| msg.content.iter().any(retired)) {
+            return;
+        }
+        let mut messages = self.to_vec();
+        messages.retain_mut(|message| {
+            let was_empty = message.content.is_empty();
+            message.content.retain(|block| !retired(block));
+            was_empty || !message.content.is_empty()
+        });
+        *self = messages.into();
+    }
 }
 
 impl From<Vec<Message>> for CommittedStepMessages {
@@ -259,6 +274,20 @@ pub struct CommittedRunStep {
 }
 
 impl CommittedRunStep {
+    /// 历史分页和启动恢复共用此投影。调用 ID 只在当前步骤内有意义。
+    pub fn agent_sub_sessions(&self) -> std::collections::BTreeMap<String, String> {
+        let messages = self
+            .accepted_input
+            .iter()
+            .flat_map(|input| input.messages.iter())
+            .chain(
+                self.outcome
+                    .iter()
+                    .flat_map(|outcome| outcome.messages.iter()),
+            );
+        super::restore::agent_sub_sessions(&self.tool_receipts, messages)
+    }
+
     pub fn accepted_only(step_id: impl Into<String>, accepted_input: AcceptedInputRecord) -> Self {
         Self {
             step_id: step_id.into(),
@@ -715,7 +744,11 @@ impl CanonicalSession {
     }
 
     pub(crate) fn all_restore_steps(&self) -> Vec<RestoreStepSource> {
-        self.run_slices
+        Self::restore_steps(&self.run_slices)
+    }
+
+    fn restore_steps(history: &SessionHistory) -> Vec<RestoreStepSource> {
+        history
             .iter()
             .flat_map(|slice| {
                 slice.steps.iter().map(|step| RestoreStepSource {
@@ -736,39 +769,7 @@ impl CanonicalSession {
     }
 
     pub(crate) fn restore_steps_from_marker(&self) -> Vec<RestoreStepSource> {
-        let start_at = self
-            .compact
-            .as_ref()
-            .and_then(|marker| marker.start_at.as_ref());
-        let mut visible = self.compact.is_none();
-        let mut steps = Vec::new();
-        for slice in &self.run_slices {
-            for step in &slice.steps {
-                if !visible
-                    && start_at.is_some_and(|cursor| {
-                        cursor.run_id == slice.run_id && cursor.step_id == step.step_id
-                    })
-                {
-                    visible = true;
-                }
-                if visible {
-                    steps.push(RestoreStepSource {
-                        cursor: RunStepCursor {
-                            run_id: slice.run_id.clone(),
-                            step_id: step.step_id.clone(),
-                        },
-                        message_segments: step_message_segments(step),
-                        tool_receipts: step.tool_receipts.clone(),
-                        finalize_cause: step.outcome.as_ref().map(|outcome| outcome.finalize_cause),
-                        duration_ms: step
-                            .outcome
-                            .as_ref()
-                            .and_then(|outcome| outcome.duration_ms),
-                    });
-                }
-            }
-        }
-        steps
+        Self::restore_steps(&self.visible_history())
     }
 
     pub fn all_persisted_steps(&self) -> Vec<(RunStepCursor, Vec<Message>)> {
@@ -819,7 +820,11 @@ impl CanonicalSession {
                     visible = true;
                 }
                 if visible {
-                    visible_steps.push(step.clone());
+                    let mut projected = step.clone();
+                    if let Some(outcome) = &mut projected.outcome {
+                        outcome.messages.omit_retired_reminders();
+                    }
+                    visible_steps.push(projected);
                 }
             }
             if !visible_steps.is_empty() {

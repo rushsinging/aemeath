@@ -14,6 +14,8 @@ fn display_history_window_loading_does_not_change_conversation_revision() {
                     member_name: "step-1.json".to_string(),
                     estimated_lines: 1,
                     user_input_history: Vec::new(),
+                    has_agent_call: false,
+                    last_agent_sub_session_id: None,
                     finalize_cause: None,
                     duration_ms: None,
                 }],
@@ -27,6 +29,7 @@ fn display_history_window_loading_does_not_change_conversation_revision() {
             session_id: "display-session".to_string(),
             generation_revision: 7,
             steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".to_string(),
                 step_id: "step-1".to_string(),
                 messages: vec![

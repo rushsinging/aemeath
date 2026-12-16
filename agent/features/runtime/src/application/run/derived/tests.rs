@@ -26,8 +26,6 @@ fn test_rt_factory() -> Arc<crate::application::run::context_factory::RuntimeCon
         scoring_for_skill_match: None,
         policy_triage: None,
         compact_model_resolver: None,
-        workflow_probe: None,
-        workflow_reset: None,
         sub_run_context_factory: None,
         tool_catalog: tool_ports.catalog_port(),
         tool_execution: tool_ports.execution(),
@@ -90,8 +88,6 @@ fn test_rt_factory() -> Arc<crate::application::run::context_factory::RuntimeCon
             services.task,
             services.hooks,
             services.usage_sink,
-            None,
-            None,
             None,
             None,
             None,
@@ -873,7 +869,8 @@ async fn test_run_agent_cancel_arrives_mid_flight_during_stream_returns_promptly
     let ctx = crate::application::run::workspace_test_support::test_tool_execution_context(
         cwd,
         cancel.clone(),
-    );
+    )
+    .with_sub_session_id(sdk::SessionId::new_v7());
 
     let canceller_calls = calls.clone();
     let canceller = tokio::spawn(async move {
@@ -1737,6 +1734,7 @@ fn test_ctx() -> ToolExecutionContext {
         std::env::current_dir().unwrap(),
         tokio_util::sync::CancellationToken::new(),
     )
+    .with_sub_session_id(sdk::SessionId::new_v7())
 }
 
 struct ContextRecordingProvider {

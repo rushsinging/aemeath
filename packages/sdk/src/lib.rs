@@ -59,9 +59,9 @@ pub use chat::{
     ReflectionApplyStatusView, ReflectionErrorCategoryView, ReflectionHistoryView,
     ReflectionStatusView, ReflectionTokenUsageView, ReflectionTriggerView, ResumedSessionStep,
     ResumedStepFinalizeCause, RunStatusView, RunTimingView, SkillRequest, SubRunActivityEventView,
-    SubRunActivityKindView, SubRunIdentityView, SubRunStartedEventView, SubRunTerminalOutcomeView,
-    ThinkingRequest, ToolCallStatusView, ToolProgressEventView, ToolResultImage,
-    WorkspaceContextView, WorkspaceStackEntryView,
+    SubRunActivityKindView, SubRunHistoryMessageView, SubRunHistoryView, SubRunIdentityView,
+    SubRunStartedEventView, SubRunTerminalOutcomeView, ThinkingRequest, ToolCallStatusView,
+    ToolProgressEventView, ToolResultImage, WorkspaceContextView, WorkspaceStackEntryView,
 };
 pub use client::{
     AgentClient, ConfigFormClient, ConnectClient, DisplayHistoryQuery, RunControlClient,

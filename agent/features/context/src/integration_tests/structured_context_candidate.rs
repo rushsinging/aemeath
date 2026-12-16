@@ -135,6 +135,7 @@ fn terminal_receipt(
     outcome: ToolOutcomeKindData,
 ) -> ToolCallReceiptData {
     ToolCallReceiptData {
+        sub_session_id: None,
         identity: ToolCallIdentityData {
             session_id: SessionId::new("session"),
             run_id: sdk::RunId::new(run_id),

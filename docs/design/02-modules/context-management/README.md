@@ -21,7 +21,7 @@ Context Management 是 Agent Runtime 的"记忆中枢"——管理"喂给 LLM �
 
 ## 2. 核心决策
 
-1. **Session 是数据聚合，不是 Agent 执行状态机**：Session 持有对话历史（ChatChain），跨多次用户输入，是持久化单位（`/resume` 恢复的单位）。Agent 执行生命周期唯一由 Runtime 的 Run 状态机表达；Task / Workflow 等 BC 仍可拥有各自局部状态机。
+1. **Session 持久化对话历史**，可跨多次用户输入并通过 `/resume` 恢复。Runtime 的 Run 状态机管理 Agent 执行生命周期。Task 管理自身的状态迁移。
 2. **ContextPort OHS**：Context Management 通过 `ContextPort` 向 Runtime 开放六个方法（`build_window` / `needs_compaction` / `compact` / `manual_compact` / `clear_session` / `append_and_persist`）；Runtime 不接触 Session 内部结构。
 3. **Compact 五级管线**：L1 budget reduction 在 tool result 入 ChatChain 前限额；`build_window` 依次做 L2 snip / L3 microcompact / L4 context collapse 读模型变换；L5 auto-compact 才调用 LLM 并持久修改 ChatChain。编号与语义只以 [02-compact.md](02-compact.md) 为准；L5 的持久化增量摘要树、后台调度、恢复与 usage 以 [06-persistent-summary-tree.md](06-persistent-summary-tree.md) 为准。
 4. **Token Budget 单一真相**：所有 token 估算、effective context window 公式、auto-compact 阈值常量收口于此，**NEVER** 散落到 Runtime 或 Provider。

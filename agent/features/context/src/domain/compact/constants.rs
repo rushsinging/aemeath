@@ -5,6 +5,20 @@ pub(super) const AUTO_COMPACT_RECOVERY_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(30);
 pub(super) const AUTO_COMPACT_RECOVERY_PROBES: u8 = 1;
 
+pub(super) const PROHIBITION_PREFIXES: &[&str] = &[
+    "禁止",
+    "不得",
+    "不能",
+    "不可",
+    "不允许",
+    "不准",
+    "不要",
+    "不许",
+    "never ",
+    "do not ",
+    "don't ",
+    "must not ",
+];
 pub(super) const ONE_USE_PREFIX: &str = "one-use-v1 ";
 pub(super) const CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
 pub(super) const LATEST_INPUT_PREFIX: &str = "Latest user input: ";

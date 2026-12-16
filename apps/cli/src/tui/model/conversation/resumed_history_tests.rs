@@ -13,6 +13,8 @@ fn index(session_id: &str, revision: u64, count: usize) -> sdk::DisplayHistoryIn
                 member_name: format!("step-{step_index}.json"),
                 estimated_lines: 10,
                 user_input_history: Vec::new(),
+                has_agent_call: false,
+                last_agent_sub_session_id: None,
                 finalize_cause: None,
                 duration_ms: None,
             })
@@ -29,6 +31,7 @@ fn window(
         session_id: session_id.to_string(),
         generation_revision: revision,
         steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: format!("run-{step_index}"),
             step_id: format!("step-{step_index}"),
             messages: vec![
@@ -40,6 +43,68 @@ fn window(
             duration_ms: None,
         }],
     }
+}
+
+#[test]
+fn drilldown_uses_the_last_agent_card_and_only_its_own_step_receipt() {
+    let mut backing = ResumedHistoryBacking::from_index(index("session", 7, 4));
+    for (i, name, child, expected) in [
+        (0, "Agent", Some("child-1"), Some("child-1")),
+        (1, "Read", Some("unrelated"), Some("child-1")),
+        (2, "Agent", None, None),
+        (3, "Agent", Some("child-2"), Some("child-2")),
+    ] {
+        let mut loaded = window("session", 7, i);
+        let step = &mut loaded.steps[0];
+        let mut msg = TuiChatMessage::assistant_text("agent");
+        msg.content = vec![TuiContentBlock::ToolUse {
+            id: "reused".to_string(),
+            name: name.to_owned(),
+            input: serde_json::json!({}),
+        }];
+        step.messages = vec![msg];
+        if let Some(child) = child {
+            step.agent_sub_sessions
+                .insert("reused".to_owned(), child.to_owned());
+        }
+        assert!(backing.apply_window(loaded));
+        assert_eq!(backing.latest_sub_run_session_id().as_deref(), expected);
+    }
+}
+
+#[test]
+fn drilldown_tracks_the_latest_card_before_loading_and_after_page_eviction() {
+    let mut history = index("session", 7, 160);
+    history.steps[159].has_agent_call = true;
+    history.steps[159].last_agent_sub_session_id = Some("new".to_string());
+    let mut backing = ResumedHistoryBacking::from_index(history);
+    assert_eq!(backing.latest_sub_run_session_id().as_deref(), Some("new"));
+    for i in (0..160).rev() {
+        let mut page = window("session", 7, i);
+        if i == 0 || i == 159 {
+            let step = &mut page.steps[0];
+            let mut msg = TuiChatMessage::assistant_text("agent");
+            msg.content = vec![TuiContentBlock::ToolUse {
+                id: "same".into(),
+                name: "Agent".into(),
+                input: serde_json::json!({}),
+            }];
+            step.messages = vec![msg];
+            step.agent_sub_sessions
+                .insert("same".into(), if i == 0 { "old" } else { "new" }.into());
+        }
+        assert!(backing.apply_window(page));
+    }
+    assert!(backing.step(159).is_none());
+    assert_eq!(backing.latest_sub_run_session_id().as_deref(), Some("new"));
+    let mut missing = index("session", 7, 2);
+    missing.steps[0].has_agent_call = true;
+    missing.steps[0].last_agent_sub_session_id = Some("old".to_string());
+    missing.steps[1].has_agent_call = true;
+    assert_eq!(
+        ResumedHistoryBacking::from_index(missing).latest_sub_run_session_id(),
+        None
+    );
 }
 
 #[test]
@@ -312,6 +377,7 @@ fn loaded_step_cache_is_bounded() {
 fn reminder_messages_are_hidden_on_inline_resume() {
     let backing = sdk::LocalSessionResumeBacking {
         steps: vec![sdk::LocalResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-1".to_string(),
             step_id: "step-1".to_string(),
             message_segments: vec![std::sync::Arc::from(vec![

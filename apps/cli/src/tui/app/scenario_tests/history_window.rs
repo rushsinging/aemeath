@@ -190,6 +190,8 @@ fn lazy_resume_loaded_window_renders_each_terminal_cause_on_real_framebuffer() {
                     member_name,
                     estimated_lines: 3,
                     user_input_history: Vec::new(),
+                    has_agent_call: false,
+                    last_agent_sub_session_id: None,
                     finalize_cause: Some(finalize_cause),
                     duration_ms,
                 }],
@@ -206,6 +208,7 @@ fn lazy_resume_loaded_window_renders_each_terminal_cause_on_real_framebuffer() {
                     session_id,
                     generation_revision: 42,
                     steps: vec![sdk::ResumedSessionStep {
+                        agent_sub_sessions: Default::default(),
                         run_id,
                         step_id,
                         messages: vec![sdk::ChatMessage::assistant_text(format!(
@@ -269,6 +272,8 @@ fn resumed_history_initial_window_loads_through_display_query_effect() {
                 member_name: "steps/0001.json".into(),
                 estimated_lines: 12,
                 user_input_history: Vec::new(),
+                has_agent_call: false,
+                last_agent_sub_session_id: None,
                 finalize_cause: None,
                 duration_ms: None,
             }],
@@ -298,6 +303,7 @@ fn resumed_history_initial_window_keeps_newest_complete_groups() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..1_200)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-tail-run".into(),
             step_id: format!("resume-tail-step-{index}"),
             messages: vec![TuiChatMessage::assistant_text(format!(
@@ -338,6 +344,7 @@ fn resumed_history_initial_window_keeps_real_conclusion_tail_shape() {
             .join("\n");
     let steps = vec![
         TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "019f9c58-18a1-7572-bd92-9cd50143736b".into(),
             step_id: "019f9c5e-61fd-7713-8398-3acf508b8d8b".into(),
             messages: vec![TuiChatMessage::assistant_text(old_tool_like_output)],
@@ -345,6 +352,7 @@ fn resumed_history_initial_window_keeps_real_conclusion_tail_shape() {
             duration_ms: None,
         },
         TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "019fa25f-088e-7542-b17e-6c59c659ff22".into(),
             step_id: "019fa25f-088e-7542-b17e-6c6cf52b3781".into(),
             messages: vec![
@@ -355,6 +363,7 @@ fn resumed_history_initial_window_keeps_real_conclusion_tail_shape() {
             duration_ms: None,
         },
         TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "019fa26c-c3a5-7081-8a08-18c2f67f7a3c".into(),
             step_id: "019fa26c-c3a5-7081-8a08-18d590c15043".into(),
             messages: vec![
@@ -365,6 +374,7 @@ fn resumed_history_initial_window_keeps_real_conclusion_tail_shape() {
             duration_ms: None,
         },
         TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "019fa29b-ed93-78e2-b933-77a084d4bfa5".into(),
             step_id: "019fa29b-ed94-7ff1-816d-b66ec87c3ed7".into(),
             messages: vec![TuiChatMessage::user_text("继续")],
@@ -443,6 +453,7 @@ fn resumed_history_window_reaches_oldest_history_without_folded_hint() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..1_200)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-oldest-run".into(),
             step_id: format!("resume-oldest-step-{index}"),
             messages: vec![TuiChatMessage::user_text(format!(
@@ -487,6 +498,7 @@ fn resumed_history_scrolls_from_oldest_window_back_to_latest() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..1_200)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-round-trip-run".into(),
             step_id: format!("resume-round-trip-step-{index}"),
             messages: vec![TuiChatMessage::user_text(format!(
@@ -569,6 +581,7 @@ fn resumed_large_history_loads_after_first_render_and_continues_in_batches() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..600)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-large-run".into(),
             step_id: format!("resume-step-{index}"),
             messages: vec![
@@ -606,6 +619,7 @@ fn resumed_history_window_can_continue_loading_older_blocks_after_cap() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..2_000)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-sliding-run".into(),
             step_id: format!("resume-sliding-step-{index}"),
             messages: vec![
@@ -639,6 +653,7 @@ fn resumed_history_window_stops_at_three_thousand_lines() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..1_200)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-capped-run".into(),
             step_id: format!("resume-capped-step-{index}"),
             messages: vec![
@@ -672,6 +687,7 @@ fn top_request_before_first_resume_render_loads_after_source_is_observed() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..600)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-early-run".into(),
             step_id: format!("resume-early-step-{index}"),
             messages: vec![TuiChatMessage::assistant_text(format!(
@@ -704,6 +720,7 @@ fn adopted_user_message_after_resumed_history_returns_to_latest_window() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..2_000)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-adopted-run".into(),
             step_id: format!("resume-adopted-step-{index}"),
             messages: vec![TuiChatMessage::assistant_text(format!(
@@ -772,6 +789,7 @@ fn sliding_window_rebuild_keeps_visible_history_rows_fixed_in_same_frame() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..2_000)
         .map(|index| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "resume-anchor-run".into(),
             step_id: format!("resume-anchor-step-{index}"),
             messages: vec![TuiChatMessage::user_text(format!(

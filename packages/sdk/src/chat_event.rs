@@ -107,6 +107,7 @@ pub struct LocalResumedSessionStep {
     pub run_id: String,
     pub step_id: String,
     pub message_segments: Vec<Arc<[share::message::Message]>>,
+    pub agent_sub_sessions: std::collections::BTreeMap<String, String>,
     pub finalize_cause: Option<ResumedStepFinalizeCause>,
     pub duration_ms: Option<u64>,
 }
@@ -122,6 +123,7 @@ impl LocalResumedSessionStep {
             run_id: step.run_id,
             step_id: step.step_id,
             message_segments: vec![messages.into()],
+            agent_sub_sessions: step.agent_sub_sessions,
             finalize_cause: step.finalize_cause,
             duration_ms: step.duration_ms,
         }
@@ -138,6 +140,7 @@ impl LocalResumedSessionStep {
             run_id: self.run_id.clone(),
             step_id: self.step_id.clone(),
             messages: self.messages().map(local_message_to_sdk).collect(),
+            agent_sub_sessions: self.agent_sub_sessions.clone(),
             finalize_cause: self.finalize_cause,
             duration_ms: self.duration_ms,
         }
@@ -323,6 +326,11 @@ pub struct DisplayHistoryStepReference {
     pub estimated_lines: usize,
     #[serde(default)]
     pub user_input_history: Vec<String>,
+    /// 最新 Agent 即使没有可信回执也要阻止下钻到更早的卡片。
+    #[serde(default)]
+    pub has_agent_call: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent_sub_session_id: Option<String>,
     #[serde(default)]
     pub finalize_cause: Option<ResumedStepFinalizeCause>,
     #[serde(default)]
@@ -342,6 +350,9 @@ pub struct DisplayHistoryIndex {
 pub struct ResumedSessionStep {
     pub run_id: String,
     pub step_id: String,
+    /// 本步中可信 Agent 回执的调用 ID 与子会话对应关系，旧档缺省为空。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_sub_sessions: std::collections::BTreeMap<String, String>,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub finalize_cause: Option<ResumedStepFinalizeCause>,
@@ -869,7 +880,7 @@ pub enum ChatEvent {
         created_at: u64,
         compacted: bool,
     },
-    /// 会话恢复失败（#636 D2）。`kind` 区分 not_found / corrupt / io，    /// TUI 据此显示对应错误并恢复到空 session。
+    /// 会话恢复失败。TUI 根据 `kind` 显示对应错误并恢复到空会话。
     SessionResumeFailed {
         kind: SessionResumeFailureKind,
         id: String,

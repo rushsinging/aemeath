@@ -724,6 +724,46 @@ async fn lifecycle_weak_probe_stays_live_until_external_arc_is_dropped() {
     assert!(replaced.upgrade().is_none());
 }
 
+#[tokio::test]
+async fn retired_reminders_are_excluded_from_model_history_but_preserved_in_storage() {
+    use share::message::ContentBlock;
+
+    let retired = ContentBlock::reminder("workflow-state", 1, "now", 1, "obsolete instruction");
+    let other = ContentBlock::reminder("task-progress", 1, "now", 2, "keep this");
+    let original = vec![
+        Message::user("workflow-state"),
+        Message::reminder(vec![retired.clone()]),
+        Message::reminder(vec![retired, other.clone()]),
+    ];
+    let mut session = CanonicalSession::empty(SessionId::new("session").to_string());
+    session.run_slices = vec![CommittedRunSlice::new(
+        "run",
+        vec![CommittedRunStep::compatibility_outcome_only(
+            "step",
+            original.clone(),
+        )],
+    )]
+    .into();
+    let (repo, holder) = repository_with_session(Arc::new(RecordingWriter::default()), session);
+    let snapshot = repo.snapshot(&SessionId::new("session")).await.unwrap();
+    let expected = vec![
+        Message::user("workflow-state"),
+        Message::reminder(vec![other]),
+    ];
+    assert_eq!(
+        snapshot.messages.iter().cloned().collect::<Vec<_>>(),
+        expected
+    );
+    let history = snapshot.structured_history.unwrap();
+    assert_eq!(
+        &*history[0].steps[0].outcome.as_ref().unwrap().messages,
+        expected
+    );
+    let stored = holder.read().unwrap();
+    assert_eq!(stored.flattened_steps_from_marker()[0].1, expected);
+    assert_eq!(stored.all_persisted_steps()[0].1, original);
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn snapshot_does_not_publish_a_new_session_generation() {

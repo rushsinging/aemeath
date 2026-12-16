@@ -116,6 +116,45 @@ mod cancel_current_run {
 }
 
 #[test]
+fn disconnected_resume_releases_target_and_retains_current_session() {
+    // 子进程独占临时 HOME，避免改变其他测试或用户的会话锁目录。
+    if std::env::var_os("TEST_DISCONNECTED_RESUME_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("disconnected_resume_releases_target_and_retains_current_session")
+            .env("TEST_DISCONNECTED_RESUME_CHILD", "1")
+            .env("HOME", dir.path())
+            .env("AEMEATH_HOME_DIR", dir.path())
+            .env("AEMEATH_AGENTS_DIR", dir.path().join(".agents"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    use crate::session_lock::{try_acquire_or_prompt, ChatSessionLocks};
+    let current = try_acquire_or_prompt("ses-current", true).unwrap();
+    let mut app = App::new("ses-current".into(), std::env::temp_dir(), "m".into());
+    app.session_locks = Some(ChatSessionLocks::new(current));
+    drop(app.chat.start_input_event_buffer());
+    let resume = || sdk::ChatInputEvent::ResumeSession {
+        id: "ses-next".into(),
+    };
+    app.send_chat_input_event(resume());
+    assert!(app.chat.input_event_tx.is_none());
+    assert!(try_acquire_or_prompt("ses-current", true).is_err());
+    drop(try_acquire_or_prompt("ses-next", true).expect("unsent target released"));
+    let _receiver = app.chat.start_input_event_buffer();
+    app.send_chat_input_event(resume());
+    assert!(try_acquire_or_prompt("ses-next", true).is_err());
+    app.session_locks.as_mut().unwrap().finish("ses-next", true);
+    drop(try_acquire_or_prompt("ses-current", true).expect("old session released"));
+}
+
+#[test]
 fn effect_runtime_ignores_noop_effect() {
     let app = App::new(
         "s".to_string(),

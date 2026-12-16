@@ -26,7 +26,7 @@ mod user_confirmation;
 mod user_intent;
 mod user_rules;
 pub(crate) use user_intent::{main_user_text, TaskIntent};
-pub(crate) use user_rules::{apply_local_user_rules, reconcile_user_rules};
+pub(crate) use user_rules::{apply_local_user_rules, reconcile_user_rules, standalone_prohibition};
 
 // 显式 re-export token_budget 的预算/估算函数（#1486：排除
 // FALLBACK_PREVIOUS_SUMMARY_CAP，避免与 compact_summary 的 glob

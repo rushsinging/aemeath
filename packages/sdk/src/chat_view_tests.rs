@@ -9,6 +9,7 @@ fn sub_run_activity_round_trips_without_field_loss() {
             parent_chat_id: crate::ChatId::new_v7(),
             parent_run_id: crate::RunId::new_v7(),
             spawned_by_tool_call_id: crate::ToolCallId::new_v7(),
+            sub_session_id: "ses_sub".to_string(),
         },
         sequence: 9,
         kind: SubRunActivityKindView::ToolResult {

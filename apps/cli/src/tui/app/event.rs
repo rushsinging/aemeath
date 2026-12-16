@@ -34,4 +34,12 @@ pub enum UiEvent {
         request: sdk::DisplayHistoryWindowRequest,
         message: String,
     },
+    SubRunHistoryLoaded {
+        request: std::sync::Arc<str>,
+        history: sdk::SubRunHistoryView,
+    },
+    SubRunHistoryLoadFailed {
+        request: std::sync::Arc<str>,
+        message: String,
+    },
 }

@@ -55,6 +55,7 @@ pub enum LockError {
 #[derive(Debug)]
 pub struct SessionLock {
     path: PathBuf,
+    owner: String,
     released: bool,
 }
 
@@ -67,11 +68,40 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        if self.released {
-            return;
-        }
-        let _ = fs::remove_file(&self.path);
+        let _ = release(self);
     }
+}
+
+// 同一目录上的进程锁只覆盖元数据读改写，避免两个竞争者都读到空闲状态。
+fn lock_directory(path: &Path) -> io::Result<fs::File> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing session lock directory"))?;
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    let file = fs::File::open(dir)?;
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".sessions.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn checked_path(session_id: &str) -> io::Result<PathBuf> {
+    if session_id.trim().is_empty()
+        || session_id.contains(['/', '\\', ':', '\0'])
+        || matches!(session_id, "." | "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid session id",
+        ));
+    }
+    Ok(lock_path(session_id))
 }
 
 fn lock_path(session_id: &str) -> PathBuf {
@@ -106,11 +136,17 @@ fn read_meta(path: &Path) -> io::Result<Option<SessionLockMeta>> {
 }
 
 /// 写入 lock 文件（原子写：先写 tmp，再 rename）。
-fn write_meta(path: &Path, meta: &SessionLockMeta) -> io::Result<()> {
-    let tmp = path.with_extension("lock.tmp");
-    let json = serde_json::to_vec(meta).map_err(io::Error::other)?;
-    fs::write(&tmp, &json)?;
-    fs::rename(&tmp, path)
+fn write_meta(path: &Path, meta: &SessionLockMeta) -> io::Result<String> {
+    let owner = uuid::Uuid::now_v7().to_string();
+    let tmp = path.with_extension(format!("{owner}.tmp"));
+    let mut json = serde_json::to_value(meta).map_err(io::Error::other)?;
+    json["owner"] = owner.clone().into();
+    let bytes = serde_json::to_vec(&json).map_err(io::Error::other)?;
+    if let Err(error) = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(owner)
 }
 
 fn hostname() -> String {
@@ -134,8 +170,8 @@ fn now_iso() -> String {
 /// - 不存在 / pid 已死 → 创建并返回 Ok。
 /// - pid 仍活 → 返回 `Err(LockError::HeldAlive)`，上层可调用 `force_acquire`。
 pub fn acquire(session_id: &str) -> Result<SessionLock, LockError> {
-    let path = lock_path(session_id);
-
+    let path = checked_path(session_id)?;
+    let _directory = lock_directory(&path)?;
     if let Some(meta) = read_meta(&path)? {
         if pid_alive(meta.pid) {
             return Err(LockError::HeldAlive {
@@ -145,49 +181,48 @@ pub fn acquire(session_id: &str) -> Result<SessionLock, LockError> {
                 path,
             });
         }
-        // pid 已死：lock 过期，继续覆盖。
     }
-
-    let meta = SessionLockMeta {
-        pid: std::process::id(),
-        created_at: now_iso(),
-        hostname: hostname(),
-    };
-    // 确保父目录存在（首次运行 / 测试场景）。
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    write_meta(&path, &meta)?;
-    Ok(SessionLock {
-        path,
-        released: false,
-    })
+    Ok(claim(path)?)
 }
 
 /// 强制 acquire（覆盖已有 lock）。用户确认后调用。
 pub fn force_acquire(session_id: &str) -> io::Result<SessionLock> {
-    let path = lock_path(session_id);
+    let path = checked_path(session_id)?;
+    let _directory = lock_directory(&path)?;
+    claim(path)
+}
+
+fn claim(path: PathBuf) -> io::Result<SessionLock> {
     let meta = SessionLockMeta {
         pid: std::process::id(),
         created_at: now_iso(),
         hostname: hostname(),
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    write_meta(&path, &meta)?;
+    let owner = write_meta(&path, &meta)?;
     Ok(SessionLock {
         path,
+        owner,
         released: false,
     })
 }
 
-/// 显式释放 lock（成功后 Drop 不再删除）。
+/// 仅释放当前实例取得的锁，保留强制接管后写入的新锁。
 pub fn release(lock: &mut SessionLock) -> io::Result<()> {
     if lock.released {
         return Ok(());
     }
-    let _ = fs::remove_file(&lock.path);
+    let _directory = lock_directory(&lock.path)?;
+    match fs::read(&lock.path) {
+        Ok(bytes) => {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if meta["owner"].as_str() == Some(lock.owner.as_str()) {
+                fs::remove_file(&lock.path)?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     lock.released = true;
     Ok(())
 }

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Workflow、Provider、Runtime 等上下文交换的稳定 reasoning 级别。
+/// Provider、Runtime 等上下文交换的稳定 reasoning 级别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningLevel {

@@ -150,6 +150,7 @@ fn test_app_model_is_independent_from_removed_legacy_facade() {
         crate::tui::model::conversation::intent::ConversationIntent::ResumeConversation(
             crate::tui::model::conversation::intent::ResumeConversation {
                 steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                    agent_sub_sessions: Default::default(),
                     run_id: "history-run".into(),
                     step_id: "history-step".into(),
                     messages: vec![TuiChatMessage::user_text("late")],

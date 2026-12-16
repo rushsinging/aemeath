@@ -1723,7 +1723,6 @@
         "ToolReceiptMutationReceiptData",
         "ToolTerminalReceiptData",
         "Urgency",
-        "WorkflowStateModeData",
         "WorkspaceSkillQueryFactory",
         "assess_guidance",
         "compact_messages_with_llm",
@@ -2100,7 +2099,6 @@
           "task",
           "tools",
           "update",
-          "workflow",
           "testkit"
         ],
         "runtime": [
@@ -2121,7 +2119,6 @@
           "task",
           "tools",
           "utils",
-          "workflow",
           "testkit"
         ],
         "config": [
@@ -2172,7 +2169,6 @@
           "systemone",
           "task",
           "utils",
-          "workflow",
           "testkit"
         ],
         "storage": [
@@ -2191,9 +2187,7 @@
           "share",
           "storage"
         ],
-        "workflow": [
-          "share"
-        ],
+        "workflow": [],
         "sdk": [
           "share",
           "tools",
@@ -2295,8 +2289,7 @@
         "systemone.rs",
         "systemone_tests.rs",
         "tools.rs",
-        "update.rs",
-        "workflow_cleanup.rs"
+        "update.rs"
       ],
       "reason": "F-8：composition 顶层文件白名单（lib_tests.rs 现状冻结；mod 声明集与文件白名单一致）",
       "profile": "fast"

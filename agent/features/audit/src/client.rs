@@ -91,13 +91,13 @@ impl AuditWriter {
 
     /// worker 生命周期：关闭发送端并等待落盘完成（超时中止）。
     pub async fn shutdown(&self) {
-        // 先取出 worker（guard 不跨 await），再等待。
+        // 所有克隆共享同一个发送端。先停止接收新记录，worker 排空队列后才能退出。
+        if let Ok(mut sender_slot) = self.sender.lock() {
+            *sender_slot = None;
+        }
         let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
         if let Some(worker) = worker {
             worker.shutdown(self.timeout).await;
-        }
-        if let Ok(mut sender_slot) = self.sender.lock() {
-            *sender_slot = None;
         }
     }
 }

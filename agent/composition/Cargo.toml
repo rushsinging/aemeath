@@ -28,7 +28,6 @@ memory = { path = "../features/memory" }
 systemone = { path = "../features/systemone" }
 harness = { path = "../features/harness" }
 task = { path = "../features/task" }
-workflow = { path = "../features/workflow" }
 share = { path = "../shared" }
 sdk = { path = "../../packages/sdk" }
 logging = { path = "../../packages/global/logging" }

@@ -358,14 +358,7 @@ pub struct RuntimeServices {
     /// compact 请求 `llm: None` 走本地压缩。
     pub(crate) compact_model_resolver:
         Option<std::sync::Arc<crate::application::client::CompactModelResolver>>,
-    /// Workflow 状态查询端口（#2088）：六工具开关开启时为 Some，供
-    /// reminder source 读取 Active Workflow 的 id 与模式；关闭为 None。
-    pub workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
-    /// Workflow Session reset 端口（#2089）：`/clear` 时清空本 Session 的
-    /// Workflow 可见性（索引 + 内存表；实体保留）。关闭为 None。
-    pub workflow_reset: Option<Arc<dyn workflow::WorkflowSessionReset>>,
-    /// Sub run 存档上下文工厂（#2163 P2）：装配后 sub run 全程 canonical 落盘；
-    /// `None` 时保持 in-memory（测试 / 未装配）。与 workflow 开关无关。
+    /// Sub run 存档上下文工厂，未装配时使用内存存储。
     pub sub_run_context_factory: Option<Arc<dyn context::SubRunContextFactoryPort>>,
     /// Hook BC 出站端口。
     pub hooks: Arc<dyn HookDispatcher>,
@@ -474,9 +467,6 @@ pub struct RuntimeContext {
             >,
         >,
     >,
-    /// Workflow 状态查询端口（#2088）：开关开启且装配后可用，供 reminder
-    /// source 读取 Active Workflow 的 id 与模式；关闭时为 None（不注入）。
-    workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
 }
 
 /// Token that gates [`RuntimeContext::new`] — only [`RuntimeContextFactory`]
@@ -530,7 +520,6 @@ impl RuntimeContext {
             policy_triage: services.policy_triage.clone(),
             compact_model_resolver: services.compact_model_resolver.clone(),
             memory_recall: Arc::new(std::sync::OnceLock::new()),
-            workflow_probe: services.workflow_probe.clone(),
         }
     }
 
@@ -601,11 +590,6 @@ impl RuntimeContext {
         >,
     > {
         self.memory_recall.clone()
-    }
-
-    /// Workflow 状态查询端口（#2088；未装配为 None）。
-    pub(crate) fn workflow_probe(&self) -> Option<Arc<dyn workflow::WorkflowStateProbe>> {
-        self.workflow_probe.clone()
     }
 
     /// 已装配的记忆召回 source（未装配为 None）。

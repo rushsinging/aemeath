@@ -88,6 +88,7 @@ fn child_progress_attaches_to_parent_agent_block_without_leaking_into_main_timel
             parent_context.run_id.as_str(),
         ),
         spawned_by_tool_call_id: tool_id.clone(),
+        sub_session_id: "ses_sub_drill".to_string(),
     };
     harness.runtime_event(TuiRuntimeEvent::SubRunStarted(TuiSubRunStarted {
         identity: sub_run_identity.clone(),
@@ -123,6 +124,43 @@ fn child_progress_attaches_to_parent_agent_block_without_leaking_into_main_timel
         "child activity must not add an independent timeline item"
     );
     assert_eq!(harness.screen().matches(marker).count(), 1);
+
+    // Ctrl+G 打开最近一次 sub run 的只读下钻。
+    harness.key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('g'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    let Some(crate::tui::effect::effect::Effect::LoadSubRunHistory { request }) =
+        harness.effects().last()
+    else {
+        panic!("Ctrl+G should request the child archive");
+    };
+    assert_eq!(request.as_ref(), "ses_sub_drill");
+    harness.ui(crate::tui::app::UiEvent::SubRunHistoryLoaded {
+        request: request.clone(),
+        history: sdk::SubRunHistoryView {
+            session_id: "ses_sub_drill".to_string(),
+            messages: vec![sdk::SubRunHistoryMessageView {
+                role: "assistant".to_string(),
+                kind: "message".to_string(),
+                text: "child final answer".to_string(),
+            }],
+        },
+    });
+    assert!(
+        harness.app.layout.has_active_dialog(),
+        "drill-down must open a read-only dialog"
+    );
+    harness.render();
+    assert!(harness.screen().contains("Sub run ses_sub_drill"));
+    assert!(harness.screen().contains("[assistant] child final answer"));
+    assert!(harness.screen().contains("Enter/Esc=close"));
+    harness.key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(!harness.app.layout.has_active_dialog());
+    assert_eq!(harness.screen().matches(marker).count(), 1);
     harness.assert_idle();
 }
 
@@ -138,6 +176,7 @@ fn sub_run_skill_result_is_hidden_while_visible_tool_result_renders() {
         parent_chat_id: "parent-chat".to_string(),
         parent_run_id: "parent-run".into(),
         spawned_by_tool_call_id: "agent-tool".to_string(),
+        sub_session_id: String::new(),
     };
     let mut harness = TuiScenarioHarness::new(120, 40);
     harness.runtime_event(TuiRuntimeEvent::ToolCallStarted {
@@ -244,6 +283,7 @@ fn main_with_concurrent_sub_runs_preserves_existing_agent_activity_display() {
                     "parent-run",
                 ),
                 spawned_by_tool_call_id: tool_id.to_string(),
+                sub_session_id: String::new(),
             },
             sequence,
             sequence_index: 0,

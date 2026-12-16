@@ -13,6 +13,8 @@ pub struct SessionRestoreStepData {
     pub run_id: String,
     pub step_id: String,
     pub message_segments: Vec<Arc<[Message]>>,
+    /// 只在本步内以 tool_use id 查询，不向模型消息注入归档信息。
+    pub agent_sub_sessions: std::collections::BTreeMap<String, String>,
     pub finalize_cause: Option<crate::domain::FinalizeCause>,
     pub duration_ms: Option<u64>,
 }
@@ -90,6 +92,46 @@ impl SessionRestore {
     }
 }
 
+pub(super) fn agent_sub_sessions<'a>(
+    receipts: &[ToolCallReceiptData],
+    messages: impl Iterator<Item = &'a Message>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut links = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for receipt in receipts {
+        let id = crate::domain::tool_receipt::effective_call_id(&receipt.identity);
+        if !seen.insert(id) {
+            // 同一步内多个调用共用 id 时，任何一个都不能作为可靠的历史下钻入口。
+            links.remove(id);
+        } else if receipt.identity.agent && receipt.identity.tool_name == "Agent" && !id.is_empty()
+        {
+            if let Some(child) = &receipt.sub_session_id {
+                links.insert(id.to_owned(), child.to_string());
+            }
+        }
+    }
+    if links.is_empty() {
+        return links;
+    }
+    // 调用和回执必须一一对应。中断可能让同 ID 的多次调用只留下一份回执。
+    let mut calls = std::collections::BTreeMap::new();
+    for block in messages
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| &message.content)
+    {
+        if let ContentBlock::ToolUse { id, name, .. } = block {
+            if links.contains_key(id.as_str()) {
+                calls
+                    .entry(id.as_str())
+                    .and_modify(|unique| *unique = false)
+                    .or_insert(name == "Agent");
+            }
+        }
+    }
+    links.retain(|id, _| calls.get(id.as_str()) == Some(&true));
+    links
+}
+
 fn clean_steps(raw_steps: Vec<RestoreStepSource>) -> (Vec<SessionRestoreStepData>, usize, usize) {
     let mut steps = Vec::with_capacity(raw_steps.len());
     let mut trimmed = 0;
@@ -102,6 +144,11 @@ fn clean_steps(raw_steps: Vec<RestoreStepSource>) -> (Vec<SessionRestoreStepData
         duration_ms,
     } in raw_steps
     {
+        // 清理可能合并消息或移除残缺调用，先从原始步骤判断是否存在歧义。
+        let agent_sub_sessions = agent_sub_sessions(
+            &tool_receipts,
+            message_segments.iter().flat_map(|segment| segment.iter()),
+        );
         let had_unfinished_receipts = has_unfinished_receipts(&tool_receipts);
         let needs_integrity_repair = message_segments_need_repair(&message_segments);
         let finalize_cause = finalize_cause.or_else(|| {
@@ -112,6 +159,7 @@ fn clean_steps(raw_steps: Vec<RestoreStepSource>) -> (Vec<SessionRestoreStepData
                 steps.push(SessionRestoreStepData {
                     run_id: cursor.run_id,
                     step_id: cursor.step_id,
+                    agent_sub_sessions,
                     message_segments,
                     finalize_cause,
                     duration_ms,
@@ -135,6 +183,7 @@ fn clean_steps(raw_steps: Vec<RestoreStepSource>) -> (Vec<SessionRestoreStepData
             steps.push(SessionRestoreStepData {
                 run_id: cursor.run_id,
                 step_id: cursor.step_id,
+                agent_sub_sessions,
                 message_segments: vec![messages.into()],
                 finalize_cause,
                 duration_ms,

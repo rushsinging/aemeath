@@ -99,6 +99,7 @@ fn structured_fake_session() -> FakeSession {
                     committed_revision: 2,
                 }),
                 tool_receipts: vec![ToolCallReceiptData {
+                    sub_session_id: None,
                     identity: ToolCallIdentityData {
                         session_id: SessionId::new("session"),
                         run_id: normalized_run_id,

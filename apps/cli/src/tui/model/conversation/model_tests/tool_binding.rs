@@ -1,4 +1,29 @@
 #[test]
+fn drilldown_never_falls_back_past_an_unbound_live_agent() {
+    let mut model = ConversationModel::default();
+    let chat = super::ids::ChatId::new("chat");
+    let run = super::ids::ChatRunId::new("run");
+    model.ensure_runtime_turn(chat.clone(), run.clone());
+    let latest = |model: &ConversationModel| {
+        model.latest_sub_run_session_id(|| Some("history".into()))
+    };
+    assert_eq!(latest(&model).as_deref(), Some("history"));
+    for (index, name, child, expected) in [
+        (0, "Agent", Some("live"), Some("live")),
+        (1, "Read", None, Some("live")),
+        (2, "Agent", None, None),
+    ] {
+        let mut call = super::tool_call::ToolCall::pending(
+            super::ids::ToolCallId::new(format!("call-{index}")),
+            super::ids::ToolStreamKey::new(chat.clone(), run.clone(), name, index),
+        );
+        call.sub_session_id = child.map(str::to_owned);
+        model.runtime_turn_mut(&chat, &run).unwrap().tool_calls.push(call);
+        assert_eq!(latest(&model).as_deref(), expected);
+    }
+}
+
+#[test]
 fn test_conversation_observes_tool_lifecycle() {
     let mut model = ConversationModel::default();
     model.ensure_runtime_turn(

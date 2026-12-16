@@ -87,7 +87,7 @@ pub use domain::{
     SessionAppendReceiptData, SubAgentPromptData, TaskProgressReminderData,
     TaskProgressReminderItemData, TaskProgressStatus, ToolCallIdentityData, ToolOutcomeKindData,
     ToolReceiptMutationData, ToolReceiptMutationError, ToolReceiptMutationReceiptData,
-    ToolTerminalReceiptData, WorkflowStateModeData,
+    ToolTerminalReceiptData,
 };
 pub use ports::{
     ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,

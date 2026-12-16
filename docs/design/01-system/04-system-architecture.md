@@ -52,7 +52,7 @@ Hexagonal 在这里是按需使用的 inside / outside 隔离：已形成稳定�
 |---|---|
 | 外部驱动 detail | CLI + TUI + REPL |
 | Composition Root | 唯一生产装配 |
-| 核心 / 支撑能力 | Agent Runtime / Workflow / Context Management / Memory / Task / Project / Policy / Audit / Tool&Skill&Command / Provider / Hook / Storage / Application Version Control 等 |
+| 核心 / 支撑能力 | Agent Runtime / Context Management / Memory / Task / Project / Policy / Audit / Tool&Skill&Command / Provider / Hook / Storage / Application Version Control 等 |
 | 横切 / 共享内核 | Config、经证明的共享类型、最小内核 |
 | Published Language | 稳定入站契约与 SDK 类型 |
 | 通用基础设施 | 有明确 owner、经证明跨能力共享的通用基础设施 / 工具 |
@@ -94,7 +94,6 @@ Hexagonal 在这里是按需使用的 inside / outside 隔离：已形成稳定�
 | 2026-07-11 | 初稿：架构决策、六边形形态、组合根、crate 映射、内部模块、传输透明 | #760 |
 | 2026-07-11 | 移除组合根现状 / TODO 描述改为目标态、crate 映射去"当前"措辞、文档引用链接化、新增修改历史 | #760 |
 | 2026-07-11 | 术语改名：Agent Execution→Agent Runtime、AgentRun→Run | #760 |
-| 2026-07-11 | Workflow 从核心域挪到支撑域（六边形图） | #760 |
 | 2026-07-12 | Tool Coordination 对齐 Catalog/Execution 双端口及 Runtime 编排职责 | #787 |
 | 2026-07-12 | Run 状态机表述限定为 Agent 执行生命周期，允许其他 BC 局部聚合状态机 | #743 / #787 |
 | 2026-07-14 | 架构总决策改为 capability-first + 用例共置 + 按需 port，以 Context Map 约束跨 BC 集成，区分 DDD 战略边界与战术聚合，将 crate 升格判据收敛到代码组织规范，并将 Runtime 具体拆分收敛到模块级真相源 | [#972](https://github.com/rushsinging/aemeath/issues/972) |
