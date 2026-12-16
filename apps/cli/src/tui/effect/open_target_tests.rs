@@ -14,6 +14,69 @@ fn touch(path: &Path) {
 }
 
 #[test]
+fn local_document_fragment_resolves_file_without_losing_requested_target() {
+    let dir = workspace();
+    let file = dir.path().join("docs/计划.md");
+    touch(&file);
+    for raw in [
+        "docs/计划.md#01-结构化回放".to_owned(),
+        format!("{}#第2节", file.display()),
+    ] {
+        let target = resolve_open_target(&raw, dir.path().to_str(), None, None, None).unwrap();
+        assert_eq!(target.spawn_arg(), file.to_string_lossy());
+        assert_eq!(
+            target,
+            OpenTarget::Local {
+                requested: raw,
+                resolved: file.clone()
+            }
+        );
+    }
+}
+
+#[test]
+fn literal_hash_in_file_name_and_web_fragment_are_preserved() {
+    let dir = workspace();
+    let file = dir.path().join("同名.md#原件");
+    touch(&dir.path().join("同名.md"));
+    touch(&file);
+    let resolve = |raw| {
+        resolve_open_target(raw, dir.path().to_str(), None, None, None)
+            .unwrap()
+            .spawn_arg()
+    };
+    assert_eq!(resolve("同名.md#原件"), file.to_string_lossy());
+    let remote = "https://example.org/doc.md?q=1#标题";
+    assert_eq!(resolve(remote), remote);
+}
+
+#[test]
+fn fragment_lookup_keeps_workspace_priority_and_ignores_fragment_only_links() {
+    let root = workspace();
+    let other = workspace();
+    let file = root.path().join("doc.md");
+    touch(&file);
+    touch(&other.path().join("doc.md#section"));
+    let resolve =
+        |raw| resolve_open_target(raw, root.path().to_str(), other.path().to_str(), None, None);
+    assert_eq!(
+        resolve("doc.md#section").unwrap().spawn_arg(),
+        file.to_string_lossy()
+    );
+    assert!(matches!(
+        resolve("#section"),
+        Err(OpenTargetError::Unrecognized(_))
+    ));
+    assert!(matches!(
+        resolve("#docs/missing.md"),
+        Err(OpenTargetError::Unrecognized(_))
+    ));
+    assert!(
+        matches!(resolve("missing.md#章节"), Err(OpenTargetError::NotFound { candidates, .. }) if candidates == [root.path().join("missing.md"), other.path().join("missing.md")])
+    );
+}
+
+#[test]
 fn external_url_is_forwarded_verbatim() {
     let target = resolve_open_target("https://example.com/a.md", None, None, None, None)
         .expect("external url");

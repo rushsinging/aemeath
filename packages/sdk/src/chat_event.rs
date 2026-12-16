@@ -862,6 +862,7 @@ pub enum ChatEvent {
     },
     /// 会话恢复完成通知（#497）。TUI 据此更新 messages 和状态。
     SessionResumed {
+        workspace: WorkspaceContextView,
         steps: Vec<ResumedSessionStep>,
         display_history: Option<DisplayHistoryIndex>,
         session_id: String,

@@ -178,7 +178,7 @@ pub(crate) async fn run_chat(args: Args) {
 
         let startup_resume = initial_tui_resume_backing(&bootstrap);
         let mut app =
-            crate::tui::App::new(bootstrap.session_id, bootstrap.cwd, bootstrap.model_display);
+            crate::tui::App::from_workspace(bootstrap.session_id, bootstrap.workspace, bootstrap.model_display);
         app.agent_client = Some(bootstrap.client.clone());
         app.display_history_query = Some(bootstrap.display_history_query.clone());
         app.user_agent = bootstrap.user_agent;        app.config_view = bootstrap.config_view.clone();

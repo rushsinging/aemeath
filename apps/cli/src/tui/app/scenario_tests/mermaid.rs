@@ -67,6 +67,7 @@ fn mermaid_resumed_history_keeps_selectable_source_even_if_job_finishes_late() {
     use crate::tui::adapter::tui_runtime_event::TuiRuntimeEvent;
     let mut harness = TuiScenarioHarness::new(80, 32);
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps: vec![TuiResumedSessionStep {
             run_id: "mermaid-run".into(),

@@ -546,12 +546,15 @@ impl App {
                 }
             }
             TuiRuntimeEvent::SessionResumed {
+                workspace,
                 steps,
                 display_history,
                 session_id,
                 created_at,
                 compacted,
             } => {
+                let workspace_update =
+                    self.apply_agent_intent(AgentIntent::Workspace(workspace.into()));
                 crate::tui::log_debug!(
                     "resume_lifecycle boundary=tui_runtime stage=session_resumed_received session_id={} steps={} messages={}",
                     session_id,
@@ -573,7 +576,7 @@ impl App {
                     self.model.conversation.revision()
                 );
                 return UpdateResult {
-                    effects: Vec::new(),
+                    effects: workspace_update.effects,
                     spawn_effect: None,
                 };
             }

@@ -45,6 +45,7 @@ fn resume_renders_context_run_steps_without_inventing_chats_from_user_messages()
     let mut harness = TuiScenarioHarness::new(100, 30);
 
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps: vec![
             TuiResumedSessionStep {
@@ -96,6 +97,7 @@ fn resume_renders_context_run_steps_without_inventing_chats_from_user_messages()
         .is_empty());
 
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps: vec![TuiResumedSessionStep {
             run_id: "run-2".into(),
@@ -128,6 +130,7 @@ fn resume_renders_context_run_steps_without_inventing_chats_from_user_messages()
 fn resume_renders_bash_tool_with_typed_header_and_output() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps: vec![TuiResumedSessionStep {
             run_id: "run-bash".into(),

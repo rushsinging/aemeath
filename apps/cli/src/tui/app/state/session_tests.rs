@@ -1,9 +1,8 @@
-use super::{PathBuf, SessionState};
+use super::SessionState;
 
 fn empty_state() -> SessionState {
     SessionState {
         session_id: "sess-1".into(),
-        cwd: PathBuf::from("/tmp"),
         current_model_display: String::new(),
         ..SessionState::default()
     }

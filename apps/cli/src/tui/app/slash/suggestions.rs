@@ -87,7 +87,12 @@ impl super::super::App {
         let ctx = SuggestionContext {
             input,
             cursor_offset,
-            cwd: self.session.cwd.clone(),
+            cwd: self
+                .model
+                .workspace_provider
+                .cwd()
+                .unwrap_or_default()
+                .into(),
             models,
             commands,
             sessions,

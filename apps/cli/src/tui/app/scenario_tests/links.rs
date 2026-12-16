@@ -163,6 +163,7 @@ fn streaming_nested_links_match_resumed_markdown_and_ignore_partial_targets() {
     live.render();
     let mut resumed = TuiScenarioHarness::new(85, 32);
     resumed.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps: vec![TuiResumedSessionStep {
             run_id: "run-link".into(),

@@ -113,7 +113,7 @@ where
                     resolved,
                 );
             }
-            let mut cwd = workspace.read().current_workspace_root();
+            let cwd = workspace.read().current_workspace_root();
             // Per-Session usage tracker shared across all Main Runs.
             let session_usage = crate::application::run::context::RunUsageTracker::new();
             let mut run_count = 0;
@@ -218,7 +218,7 @@ where
                     continue;
                 }
                 PendingCommand::InitProject { force } => {
-                    let cwd_str = cwd.display().to_string();
+                    let cwd_str = workspace.read().current_workspace_root().display().to_string();
                     let (text, is_error) = super::super::idle_commands::execute_init(&cwd_str, force);
                     let _ = sink
                         .send_event(RuntimeStreamEvent::CommandResultText { text, is_error })
@@ -308,9 +308,10 @@ where
                                 );
                             // 会话身份已切换：emit SessionStart 让外部集成重新捕获
                             // 恢复后的会话 id（生命周期点，失败不阻断恢复流程）。
+                            let restored_workspace = workspace.persist().snapshot();
                             crate::application::hook::session_start::emit_session_start(
                                 &shell.runtime_context_factory.services().hooks,
-                                &workspace.read().current_workspace_root(),
+                                std::path::Path::new(&restored_workspace.workspace_root),
                                 &session_id,
                             )
                             .await;
@@ -328,6 +329,7 @@ where
                             messages = resume_view.active_messages.clone();
                             let _ = sink
                                 .send_event(RuntimeStreamEvent::SessionResumed {
+                                    workspace: restored_workspace,
                                     steps: resume_view
                                         .display_steps
                                         .into_iter()
@@ -679,13 +681,6 @@ where
                 }
                 let run_id = ChatRunId::new_v7();
                 let turn_context = RuntimeRunContext::new(chat_id.clone(), run_id.clone());
-                cwd = workspace.read().current_workspace_root();
-                shell
-                    .session_state
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .update_workspace(cwd.clone());
-
                 // returns Ready with user input.
 
                 let config_reader = shell.config_query.clone();

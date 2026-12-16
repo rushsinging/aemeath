@@ -64,7 +64,7 @@ impl FileLinks {
         for link in visible {
             if let Some(entry) = self.entries.get_mut(&link.url) {
                 entry.visible = true;
-            } else if matches!(parse_link(&link.url), Some(LinkTarget::Local(_))) {
+            } else if matches!(parse_link(&link.url), Some(LinkTarget::Local { .. })) {
                 self.next_id = self.next_id.wrapping_add(1);
                 self.entries.insert(
                     link.url.clone(),

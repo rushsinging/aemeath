@@ -487,10 +487,7 @@ pub fn map_runtime_event(event: &TuiRuntimeEvent) -> AgentEventMapping {
             }))
         }
         TuiRuntimeEvent::WorkspaceSnapshot(snapshot) => AgentEventMapping {
-            workspace: vec![WorkspaceIntent::ApplySnapshot {
-                path_base: Some(snapshot.path_base.clone()),
-                workspace_root: Some(snapshot.workspace_root.clone()),
-            }],
+            workspace: vec![WorkspaceIntent::from(snapshot)],
             ..AgentEventMapping::default()
         },
     }
@@ -499,6 +496,15 @@ pub fn map_runtime_event(event: &TuiRuntimeEvent) -> AgentEventMapping {
 // ════════════════════════════════════════════════════════════════════
 //  Helpers — AgentEventMapping constructors
 // ════════════════════════════════════════════════════════════════════
+
+impl From<&super::tui_runtime_event::TuiWorkspaceSnapshot> for WorkspaceIntent {
+    fn from(snapshot: &super::tui_runtime_event::TuiWorkspaceSnapshot) -> Self {
+        Self::ApplySnapshot {
+            path_base: Some(snapshot.path_base.clone()),
+            workspace_root: Some(snapshot.workspace_root.clone()),
+        }
+    }
+}
 
 fn conversation(intent: ConversationIntent) -> AgentEventMapping {
     AgentEventMapping {

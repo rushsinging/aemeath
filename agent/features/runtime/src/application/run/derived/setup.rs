@@ -148,7 +148,6 @@ pub fn derive_sub_run(
     let isolated_session_id = sdk::SessionId::new_v7().to_string();
     let session = SessionState::new(
         isolated_session_id,
-        parent_workspace.views().read().current_workspace_root(),
         resolved_spec.clone(),
         config_snapshot.config().clone(),
     );
@@ -157,11 +156,14 @@ pub fn derive_sub_run(
         Arc::new(parent_context.clone()),
         parent_workspace.clone(),
     );
-    let creation_request =
-        RunCreationRequest::new(spec.clone(), session.snapshot_for_run(), Some(parent_facts))
-            .map_err(|error| RuntimeContextAssemblyError::SubDerivationFailed {
-                reason: error.to_string(),
-            })?;
+    let creation_request = RunCreationRequest::new(
+        spec.clone(),
+        session.snapshot_for_run(parent_workspace.views().read().current_workspace_root()),
+        Some(parent_facts),
+    )
+    .map_err(|error| RuntimeContextAssemblyError::SubDerivationFailed {
+        reason: error.to_string(),
+    })?;
     let runtime_context_factory =
         Arc::new(runtime_context_factory.with_derived_bindings(provider_factory, skill_catalog));
     let run_factory = crate::application::run::factory::RunFactory::for_parent(

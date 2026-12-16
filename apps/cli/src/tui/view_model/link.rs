@@ -9,7 +9,10 @@ use super::constants::LINK_FILE_EXTENSIONS;
 
 pub(in crate::tui) enum LinkTarget<'a> {
     Web(&'a str),
-    Local(Cow<'a, Path>),
+    Local {
+        path: Cow<'a, Path>,
+        fragment: Option<&'a str>,
+    },
 }
 
 pub(in crate::tui) fn parse_link(raw: &str) -> Option<LinkTarget<'_>> {
@@ -18,7 +21,10 @@ pub(in crate::tui) fn parse_link(raw: &str) -> Option<LinkTarget<'_>> {
     }
     if let Some((scheme, rest)) = raw.split_once(':') {
         if scheme.eq_ignore_ascii_case("file") {
-            return local_file_url(raw, rest).map(|path| LinkTarget::Local(Cow::Owned(path)));
+            return local_file_url(raw, rest).map(|path| LinkTarget::Local {
+                path: Cow::Owned(path),
+                fragment: None,
+            });
         }
         if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
             let authority = rest.strip_prefix("//")?;
@@ -37,12 +43,24 @@ pub(in crate::tui) fn parse_link(raw: &str) -> Option<LinkTarget<'_>> {
             return None;
         }
     }
-    let path = Path::new(raw);
-    if raw.starts_with("//") || raw.starts_with("\\\\") {
+    if raw.starts_with('#') || raw.starts_with("//") || raw.starts_with("\\\\") {
         return None;
     }
-    if !raw.contains(['/', '\\'])
-        && !path
+    // 先按路径部分判断扩展名，同时保留原本含井号的文件名（如 image#1.png）。
+    let (path, fragment) = match raw.split_once('#') {
+        Some((path, fragment)) if looks_like_path(path) => (path, Some(fragment)),
+        _ if looks_like_path(raw) => (raw, None),
+        _ => return None,
+    };
+    Some(LinkTarget::Local {
+        path: Cow::Borrowed(Path::new(path)),
+        fragment,
+    })
+}
+
+fn looks_like_path(raw: &str) -> bool {
+    raw.contains(['/', '\\'])
+        || Path::new(raw)
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
@@ -50,10 +68,6 @@ pub(in crate::tui) fn parse_link(raw: &str) -> Option<LinkTarget<'_>> {
                     .iter()
                     .any(|candidate| ext.eq_ignore_ascii_case(candidate))
             })
-    {
-        return None;
-    }
-    Some(LinkTarget::Local(Cow::Borrowed(path)))
 }
 
 fn local_file_url(raw: &str, rest: &str) -> Option<PathBuf> {

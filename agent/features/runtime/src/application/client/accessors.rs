@@ -321,12 +321,16 @@ impl SessionRuntime {
     #[cfg(test)]
     pub(crate) fn set_test_session_id(&self, session_id: impl Into<String>) {
         let mut state = self.session_state.write().unwrap();
-        let config = state.snapshot_for_run().config().clone();
+        let config = state
+            .snapshot_for_run(self.workspace.read().current_workspace_root())
+            .config()
+            .clone();
         state.update_session(session_id, config);
     }
 
     pub(crate) fn session_snapshot(&self) -> crate::application::run::creation::SessionItem {
-        self.session_state.read().unwrap().snapshot_for_run()
+        let root = self.workspace.read().current_workspace_root();
+        self.session_state.read().unwrap().snapshot_for_run(root)
     }
 }
 
@@ -375,11 +379,7 @@ impl AgentClientImpl {
     }
 
     pub fn cwd(&self) -> std::path::PathBuf {
-        self.inner
-            .shell
-            .session_snapshot()
-            .workspace_root()
-            .to_path_buf()
+        self.inner.shell.workspace.read().current_workspace_root()
     }
 
     pub fn resolved_model(&self) -> ResolvedModel {
@@ -401,11 +401,13 @@ impl AgentClientImpl {
 
     pub fn startup_snapshot(&self) -> sdk::TuiLaunchContext {
         let shell = &self.inner.shell;
-        let session_snapshot = shell.session_snapshot();
+        let workspace =
+            super::mapping::workspace_context_to_sdk(shell.workspace.persist().snapshot());
         let resolved_model = shell.model_state.resolved();
         sdk::TuiLaunchContext {
-            session_id: session_snapshot.session_id().to_string(),
-            cwd: session_snapshot.workspace_root().to_path_buf(),
+            session_id: self.session_id(),
+            cwd: workspace.workspace_root.clone(),
+            workspace,
             model_display: super::mapping::model_display(
                 &resolved_model.source_key,
                 &resolved_model.model.name,

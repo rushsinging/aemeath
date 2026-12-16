@@ -34,7 +34,10 @@ fn done_event_emits_terminal_notification_with_duration() {
     let notifications = notification_effects(&harness);
     assert_eq!(
         notifications,
-        vec![("aemeath".to_string(), "Turn complete in 2m 5s".to_string())],
+        vec![(
+            "aemeath · /workspace".to_string(),
+            "Turn complete in 2m 5s".to_string()
+        )],
         "Done 必须产出且仅产出一条 OSC 通知"
     );
     harness.assert_idle();
@@ -53,7 +56,10 @@ fn done_event_without_duration_emits_terminal_notification() {
     let notifications = notification_effects(&harness);
     assert_eq!(
         notifications,
-        vec![("aemeath".to_string(), "Turn complete".to_string())],
+        vec![(
+            "aemeath · /workspace".to_string(),
+            "Turn complete".to_string()
+        )],
         "无耗时时 Done 仍须产出 OSC 通知"
     );
     harness.assert_idle();
@@ -89,11 +95,12 @@ fn done_notification_carries_session_context() {
             context_stack: vec![],
         },
     ));
-    // 分支：metadata 解析回灌（ApplyMetadata 根因匹配 root + revision=1）。
+    // 分支回执绑定到刚刚应用的工作区修订号。
+    let revision = harness.app.model.workspace_provider.revision();
     harness.ui(crate::tui::app::event::UiEvent::WorkspaceMetadataResolved(
         crate::tui::app::event::WorkspaceMetadataResolved {
             root: "/repo".to_string(),
-            revision: 1,
+            revision,
             branch: Some("main".to_string()),
             kind: crate::tui::model::conversation::workspace::WorktreeKind::MainCheckout,
         },

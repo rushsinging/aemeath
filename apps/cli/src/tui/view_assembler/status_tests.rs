@@ -119,9 +119,9 @@ fn test_status_assembler_reads_runtime_and_diagnostic() {
         model_id: Some("gpt-5.5".to_string()),
     });
     let mut workspace = WorkspaceProvider::default();
-    workspace.apply(WorkspaceIntent::SetCurrent {
-        cwd: "/repo".to_string(),
-        worktree: None,
+    workspace.apply(WorkspaceIntent::ApplySnapshot {
+        workspace_root: Some("/repo".to_string()),
+        path_base: Some("/repo/src".to_string()),
     });
 
     let mut diagnostic = DiagnosticModel::default();

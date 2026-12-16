@@ -55,6 +55,21 @@ async fn cache_deduplicates_visible_names_and_rechecks_missing_and_removed_files
 }
 
 #[tokio::test]
+async fn markdown_fragment_maps_to_the_verified_file_uri() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("计划.md");
+    fs::write(&file, b"text").unwrap();
+    let raw = "计划.md#01-结构化回放";
+    let mut cache = FileLinks::default();
+    let now = Instant::now();
+    cache.sync(&provider(root.path()), &[label(raw)], now);
+    cache.start(now);
+    cache.receive().await;
+    let uri = url::Url::from_file_path(file).unwrap();
+    assert_eq!(cache.target(raw).as_deref(), Some(uri.as_str()));
+}
+
+#[tokio::test]
 async fn late_results_cannot_cross_workspace_or_visibility_changes() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
