@@ -104,10 +104,11 @@ async fn main_run_uses_hooks_from_its_committed_config_snapshot() {
         dispatch_stop_hook(instance.context()).await,
         "run-scoped Stop hook should block"
     );
+    assert!(dispatch_sub_run_stop_hook(instance.context()).await);
 }
 
 #[tokio::test]
-async fn sub_run_uses_its_committed_hooks_while_parent_hooks_remain_frozen() {
+async fn sub_run_cannot_execute_configured_hooks_or_replace_parent_hooks() {
     use crate::application::run::run_factory_support::derived_run::ParentRunFixture;
 
     let mut parent_fixture = SessionRunFixture::default();
@@ -148,19 +149,15 @@ async fn sub_run_uses_its_committed_hooks_while_parent_hooks_remain_frozen() {
         share::config::domain::snapshot::ConfigRevision::new(2),
         sub_config,
     );
-    let sub_session = SessionState::new(
-        "sub-hook-session",
-        std::path::PathBuf::from("/workspace/sub-hook"),
-        "test-provider/test-model",
-        sub_snapshot,
-    );
+    let sub_session =
+        SessionState::new("sub-hook-session", "test-provider/test-model", sub_snapshot);
     let sub_spec = main_spec()
         .derive_sub("coder", std::time::Duration::from_secs(30))
         .expect("derive sub spec");
     let sub = ParentRunFixture::new(parent_fixture.runtime_context_factory())
         .create(
             sub_spec,
-            sub_session.snapshot_for_run(),
+            sub_session.snapshot_for_run("/workspace/sub-hook".into()),
             parent.run().id().clone(),
             main_spec(),
             Arc::new(parent.context().clone()),
@@ -168,12 +165,13 @@ async fn sub_run_uses_its_committed_hooks_while_parent_hooks_remain_frozen() {
         )
         .expect("create sub run");
 
-    assert!(dispatch_sub_run_stop_hook(sub.context()).await);
     assert!(
-        dispatch_stop_hook(sub.context()).await,
-        "sub run must execute its frozen Stop hook through BoundaryOnly binding"
+        !dispatch_stop_hook(sub.context()).await,
+        "a sub run must never execute the user Stop command"
     );
+    assert!(!dispatch_sub_run_stop_hook(sub.context()).await);
     assert!(!dispatch_stop_hook(parent.context()).await);
+    assert!(!dispatch_sub_run_stop_hook(parent.context()).await);
 }
 
 #[test]
@@ -447,11 +445,15 @@ fn run_factory_without_bound_session_fails_closed() {
     let fixture = SessionRunFixture::default();
     let session = SessionState::new(
         "session-1",
-        std::path::PathBuf::from("/workspace"),
         "test/test-model",
         share::config::domain::snapshot::ConfigSnapshot::new(share::config::Config::default()),
     );
-    let request = RunCreationRequest::new(main_spec(), session.snapshot_for_run(), None).unwrap();
+    let request = RunCreationRequest::new(
+        main_spec(),
+        session.snapshot_for_run("/workspace".into()),
+        None,
+    )
+    .unwrap();
     let parent = fixture.create(main_spec()).expect("create parent run");
     let factory = RunFactory::for_parent(
         fixture.runtime_context_factory(),
@@ -473,7 +475,6 @@ fn parent_value_facts_without_parent_bindings_fail_closed_at_request_boundary() 
     let parent_run_id = crate::domain::agent_run::RunId::new_v7();
     let session = SessionState::new(
         "session-sub",
-        std::path::PathBuf::from("/workspace/sub"),
         "test-provider/test-model",
         share::config::domain::snapshot::ConfigSnapshot::new_with_revision(
             share::config::domain::snapshot::ConfigRevision::new(1),
@@ -485,7 +486,7 @@ fn parent_value_facts_without_parent_bindings_fail_closed_at_request_boundary() 
         .unwrap();
     let request = RunCreationRequest::new(
         spec,
-        session.snapshot_for_run(),
+        session.snapshot_for_run("/workspace/sub".into()),
         Some(crate::application::run::creation::ParentRunFacts::new(
             parent_run_id,
             parent_spec,

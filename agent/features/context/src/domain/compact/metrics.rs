@@ -4,9 +4,30 @@
 //! 阶段耗时（map/reduce/refresh/总）、降级计数。日志负责事后排查，
 //! 本结构负责结构化消费（评测 harness / 事件），两条路径同一真相源。
 
+/// 传输层调用指标。并行请求的等待分别计时，其和可能大于墙钟耗时。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CompactProviderMetricsData {
+    /// 实际进入 invoke_text 的次数，含空输出重发、格式修复和预算精简。
+    pub provider_calls: u64,
+    /// 发生可重试传输错误后实际再次发出的请求数。
+    pub provider_retries: u64,
+    /// 实际收到的限流错误数，含最后一次失败。
+    pub rate_limits: u64,
+    /// 全部请求的退避与共享冷却实际等待毫秒数。
+    pub retry_wait_ms: u64,
+    /// 其中由其他请求的限流延长或触发的等待毫秒数。
+    pub shared_wait_ms: u64,
+    /// 用尽重试次数的请求数。
+    pub retry_limit_exhausted: u64,
+    /// 等待下限超过剩余预算的请求数，含因共享冷却未能首次发出的请求。
+    pub retry_budget_exhausted: u64,
+}
+
 /// 单次压缩的观测指标；`Default` 表示"未采集"。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CompactMetricsData {
+    #[serde(flatten)]
+    pub provider: CompactProviderMetricsData,
     /// 实际调用的压缩模型（`provider/model`）；本地压缩为 `None`。
     pub model: Option<String>,
     /// 压缩模型输出上限。
@@ -41,6 +62,19 @@ pub struct CompactMetricsData {
     pub refresh_ms: u64,
     /// 降级到本地摘要的块数。
     pub degraded_chunks: usize,
+    /// 按脱敏原因统计本地回退，包含分块、整轮和预算精简。
+    pub degradation_reasons: std::collections::BTreeMap<String, usize>,
+    /// verify_sources 因证据不匹配而拒绝的 fact 数。
+    pub source_rejected: usize,
+    /// 通过来源核验的用户约束候选数，含临时约束和撤销。
+    pub matched_user_constraints: usize,
+    /// 最终快照中可恢复的有效会话约束数，含继承项。未检查时为 None。
+    pub active_user_constraints: Option<usize>,
+    /// 约束撤销/替换因目标缺失或目标不唯一而无法应用的次数。
+    pub constraint_conflicts: usize,
+    /// 目标比对结果：`None` 表示未发生比对；
+    /// `Some(true)` 表示从主用户原文兜底恢复，`Some(false)` 表示模型目标与原文匹配。
+    pub objective_restored: Option<bool>,
     /// 压缩整体墙钟耗时。
     pub total_ms: u64,
 }

@@ -79,29 +79,10 @@ impl super::OutputArea {
 
     /// 屏幕坐标 → link URL（如果点击位置在 link 范围内）。
     pub fn link_at(&self, row: u16, col: u16, rect: &ratatui::layout::Rect) -> Option<&str> {
-        let rel_row = row.saturating_sub(rect.y) as usize;
-        let rel_col = col.saturating_sub(rect.x) as usize;
-        if rel_row >= self.screen_line_map.len() {
+        if !rect.contains((col, row).into()) {
             return None;
         }
-        let (logic_idx, _, _) = self.screen_line_map.get(rel_row).copied()?;
-        let line = self.document.line_at(logic_idx)?;
-        let gutter = line.gutter_cols;
-        let content_col = rel_col.saturating_sub(gutter);
-        // gutter 不进 plain（见 RenderedLine 文档与 apply_gutter_with_frame 实现），
-        // plain 只含 content 部分，link 偏移也基于 content。直接对 plain 做坐标转换。
-        let char_col = crate::tui::render::output_area::display::screen_col_to_char_idx(
-            &line.plain,
-            content_col,
-        );
-        let char_idx = char_col.as_usize();
-        line.links.iter().find_map(|ls| {
-            if char_idx >= ls.col_start && char_idx < ls.col_end {
-                Some(ls.url.as_str())
-            } else {
-                None
-            }
-        })
+        super::ScreenLink::target_at(&self.visible_links, row, col)
     }
 
     /// 屏幕坐标 → 整词边界 `(逻辑行, word_start, word_end)`（半开区间）的纯换算。
@@ -239,8 +220,13 @@ impl super::OutputArea {
             let Some(content) = self.get_line_content(logic_idx, live_status) else {
                 continue;
             };
-            // 不同逻辑行之间加换行
-            if logic_idx > start_logic {
+            // 只恢复源文件已有的换行，软折行前后仍属同一行源码。
+            if logic_idx > start_logic
+                && !self
+                    .document
+                    .line_at(logic_idx)
+                    .is_some_and(|line| line.source_continuation)
+            {
                 result.push('\n');
             }
 

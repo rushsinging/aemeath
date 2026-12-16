@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use crate::application::hook::empty::BoundaryHookPort;
+use crate::application::hook::empty::DisabledHooks;
 use crate::application::interaction::port::{
     ParentMediatedInteractionPort, UnavailableInteractionPort,
 };
@@ -615,18 +615,16 @@ impl RuntimeContextFactory {
         config: &crate::application::run::config::RunConfigSnapshot,
         parent: Option<&RuntimeContext>,
     ) -> Result<HookSelection, RunCreationError> {
-        let run_hooks: Arc<dyn HookDispatcher> = if cfg!(test) && self.use_injected_hooks {
-            self.services.hooks.clone()
-        } else {
-            hook::wire_hook_dispatcher(config.config())
-                .map_err(|_| RunCreationError::ContextAssembly)?
-        };
-        let port = match spec.hook_binding() {
-            HookBindingMode::Full => run_hooks,
-            HookBindingMode::BoundaryOnly => {
-                parent.ok_or(RunCreationError::ContextAssembly)?;
-                Arc::new(BoundaryHookPort::new(run_hooks))
+        let port: Arc<dyn HookDispatcher> = match spec.hook_binding() {
+            HookBindingMode::Disabled => Arc::new(DisabledHooks),
+            HookBindingMode::Full if parent.is_some() => {
+                return Err(RunCreationError::ContextAssembly)
             }
+            HookBindingMode::Full if cfg!(test) && self.use_injected_hooks => {
+                self.services.hooks.clone()
+            }
+            HookBindingMode::Full => hook::wire_hook_dispatcher(config.config())
+                .map_err(|_| RunCreationError::ContextAssembly)?,
         };
         Ok(HookSelection { port })
     }

@@ -345,6 +345,36 @@ fn to_llm_binding_uses_configured_selection_with_its_window_and_budget() {
 }
 
 #[test]
+fn compact_settings_reach_cached_and_explicit_bindings_after_reload() {
+    use share::config::domain::merge::apply_patch;
+
+    let initial = snapshot_with(Some("local/compact-model"));
+    let (resolver, builds, reader) = resolver(initial.clone(), bound_slot(&initial));
+    let defaults = resolver.to_llm_binding().unwrap();
+    assert_eq!(defaults.reasoning, ReasoningLevel::Low);
+    assert_eq!(defaults.max_concurrency, 5);
+    assert_eq!(defaults.max_output_tokens, 4096);
+
+    let patch = serde_json::from_str(
+        r#"{"context":{"compact_concurrency":2,"compact_reasoning":"medium","compact_max_output_tokens":2048}}"#,
+    )
+    .unwrap();
+    reader.set_snapshot(ConfigSnapshot::new(apply_patch(initial.to_config(), patch)));
+    let refreshed = resolver.to_llm_binding().unwrap();
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    for binding in [
+        refreshed,
+        resolver
+            .resolve_explicit_binding("local/compact-model")
+            .unwrap(),
+    ] {
+        assert_eq!(binding.max_concurrency, 2);
+        assert_eq!(binding.reasoning, ReasoningLevel::Medium);
+        assert_eq!(binding.max_output_tokens, 2048);
+    }
+}
+
+#[test]
 fn to_llm_binding_returns_none_when_selection_unresolvable() {
     let snapshot = snapshot_with(Some("local/missing-model"));
     let slot = bound_slot(&snapshot);

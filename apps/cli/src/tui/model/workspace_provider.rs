@@ -2,10 +2,6 @@ use crate::tui::model::conversation::workspace::WorktreeKind;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkspaceIntent {
-    SetCurrent {
-        cwd: String,
-        worktree: Option<String>,
-    },
     ApplySnapshot {
         path_base: Option<String>,
         workspace_root: Option<String>,
@@ -20,7 +16,6 @@ pub enum WorkspaceIntent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkspaceChange {
-    CurrentChanged,
     SnapshotApplied { root: Option<String>, revision: u64 },
     MetadataApplied { revision: u64 },
     MetadataDiscarded { root: String, revision: u64 },
@@ -28,8 +23,6 @@ pub enum WorkspaceChange {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspaceProvider {
-    cwd: Option<String>,
-    worktree: Option<String>,
     path_base: Option<String>,
     workspace_root: Option<String>,
     branch: Option<String>,
@@ -39,12 +32,7 @@ pub struct WorkspaceProvider {
 
 impl WorkspaceProvider {
     pub(crate) fn cwd(&self) -> Option<&str> {
-        self.cwd.as_deref()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn worktree(&self) -> Option<&str> {
-        self.worktree.as_deref()
+        self.workspace_root()
     }
 
     pub(crate) fn path_base(&self) -> Option<&str> {
@@ -63,18 +51,12 @@ impl WorkspaceProvider {
         self.kind
     }
 
-    #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
 
     pub(crate) fn apply(&mut self, intent: WorkspaceIntent) -> WorkspaceChange {
         match intent {
-            WorkspaceIntent::SetCurrent { cwd, worktree } => {
-                self.cwd = Some(cwd);
-                self.worktree = worktree;
-                WorkspaceChange::CurrentChanged
-            }
             WorkspaceIntent::ApplySnapshot {
                 path_base,
                 workspace_root,

@@ -97,10 +97,8 @@ fn test_prompt_assembly() -> runtime::PromptAssemblyData {
     }
 }
 
-fn test_session_bootstrap_assembly(
-    root: &std::path::Path,
-) -> runtime::SessionBootstrapAssemblyData {
-    runtime::SessionBootstrapAssemblyData::new(root.to_path_buf(), 8192, true, false, None)
+fn test_session_bootstrap_assembly() -> runtime::SessionBootstrapAssemblyData {
+    runtime::SessionBootstrapAssemblyData::new(8192, true, false, None)
 }
 
 fn test_skill_bootstrap_assembly(root: &std::path::Path) -> runtime::SkillBootstrapAssemblyData {
@@ -239,7 +237,7 @@ async fn bootstrap_dependencies_preserve_injected_task_views() {
         ),
         runtime::composition::wire_sdk_chat_ingress(),
         initial_provider_assembly(),
-        test_session_bootstrap_assembly(temp.path()),
+        test_session_bootstrap_assembly(),
         test_prompt_assembly(),
         test_skill_bootstrap_assembly(temp.path()),
         test_agent_runner_assembly(runtime_context_factory.clone(), active_run.clone()),

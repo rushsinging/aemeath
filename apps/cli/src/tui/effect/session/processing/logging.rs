@@ -328,15 +328,11 @@ pub(crate) fn log_sdk_event(event: &sdk::ChatEvent, stage: &'static str) {
             event.identity.spawned_by_tool_call_id,
             event.sequence
         ),
-        sdk::ChatEvent::WorkingDirectoryChanged {
-            path_base,
-            workspace_root,
-            workspace,
-        } => crate::tui::log_trace!(
+        sdk::ChatEvent::WorkingDirectoryChanged { workspace, .. } => crate::tui::log_trace!(
             "{} working_directory_changed path_base={} workspace_root={} context_stack_len={}",
             stage,
-            path_base,
-            workspace_root,
+            workspace.path_base.display(),
+            workspace.workspace_root.display(),
             workspace.context_stack.len()
         ),
         sdk::ChatEvent::BackgroundProcessCountChanged { active } => crate::tui::log_trace!(

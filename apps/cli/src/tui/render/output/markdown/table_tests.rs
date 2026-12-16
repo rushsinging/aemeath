@@ -1,16 +1,17 @@
 use super::*;
 
 #[test]
-fn test_is_table_separator() {
-    assert!(is_table_separator("|---|---|"));
-    assert!(is_table_separator("| :---: | ---: |"));
-    assert!(!is_table_separator("| hello | world |"));
+fn table_header_with_no_body_still_has_a_separator() {
+    let (rows, refs) =
+        render_table_block_with_rows(&["名称 | 类型", ":--- | ---:"], Style::default(), 80);
+    assert_eq!(rows.len(), 2);
+    assert!(refs[1].is_none());
 }
 
 #[test]
-fn test_is_table_row() {
-    assert!(is_table_row("| hello | world |"));
-    assert!(!is_table_row("|---|---|"));
+fn incomplete_table_without_a_separator_is_plain_text() {
+    let input = "| hello | world |\n| a | b |";
+    assert!(!super::super::parser(input).any(|event| matches!(event, Event::Start(Tag::Table(_)))));
 }
 
 #[test]

@@ -191,8 +191,27 @@ impl<'a> CanonicalCompactSummary<'a> {
         self.checkpoint
     }
 
+    #[cfg(test)]
     pub fn task_state_companion(&self) -> Option<&'a str> {
         self.task_state_companion
+    }
+
+    /// 将 checkpoint 与 companion 收敛到同一预算（注入侧与压缩生成侧共用口径）：
+    /// 优先为 companion 预留开销后在剩余预算内降级 checkpoint；companion 放不下
+    /// 则丢弃 companion 再降级 checkpoint。返回值估算不超过 `budget`。
+    pub fn render_within_budget(self, budget: usize) -> Result<String, CheckpointError> {
+        if let Some(companion) = self.task_state_companion {
+            if let Some(rendered) = self
+                .checkpoint
+                .clone()
+                .render_with_companion_within_budget(companion, budget)
+            {
+                return Ok(rendered);
+            }
+        }
+        self.checkpoint
+            .degrade_to_budget(budget)
+            .map(|checkpoint| checkpoint.render())
     }
 }
 
@@ -204,6 +223,14 @@ pub struct ContinuationCheckpoint {
 }
 
 impl ContinuationCheckpoint {
+    /// 按历史视图的证据规则计数，旧快照里无法核验的文本不计入有效约束。
+    pub(crate) fn active_user_constraint_count(&self) -> usize {
+        self.sections[0]
+            .iter()
+            .filter(|line| super::constraint_history::restore_constraint(line).is_some())
+            .count()
+    }
+
     pub fn to_wire(&self) -> ContinuationCheckpointWire {
         let status_line = self.sections[9]
             .iter()
@@ -487,7 +514,19 @@ impl ContinuationCheckpoint {
             uncommitted_working_set: patch.uncommitted_working_set,
             open_decisions_and_risks: protected_wire.open_decisions_and_risks,
             resume_cursor: ResumeCursorWire {
-                context: patch.resume_context,
+                context: protected_wire
+                    .resume_cursor
+                    .context
+                    .into_iter()
+                    .filter(|line| super::TaskIntent::is_state_line(line))
+                    .chain(
+                        patch
+                            .resume_context
+                            .into_iter()
+                            .map(|line| normalize_control_text(&line))
+                            .filter(|line| !super::TaskIntent::is_state_line(line)),
+                    )
+                    .collect(),
                 next_action: protected_wire.resume_cursor.next_action,
                 prohibited_actions: protected_wire.resume_cursor.prohibited_actions,
             },
@@ -509,6 +548,12 @@ impl ContinuationCheckpoint {
     #[cfg(test)]
     pub fn resume_cursor(&self) -> &ResumeCursor {
         &self.resume_cursor
+    }
+
+    pub(crate) fn with_user_context(mut self, context: Vec<String>) -> Self {
+        self.sections[5].retain(|line| !super::TaskIntent::is_state_line(line));
+        self.sections[5].extend(context.into_iter().map(|line| as_bullet(&line)));
+        self
     }
 
     pub fn merge_fallback_update(mut self, current: Self) -> Self {
@@ -581,6 +626,26 @@ impl ContinuationCheckpoint {
 
     pub fn normalize_to_budget(self, budget: usize) -> Result<Self, CheckpointError> {
         self.degrade_to_budget(budget)
+    }
+
+    /// 为 companion（含分隔 heading）预留 token 开销后，把 checkpoint 降级进剩余预算。
+    /// companion 本身放不下或受保护段无法再压缩时返回 `None`。
+    pub(crate) fn render_with_companion_within_budget(
+        self,
+        companion: &str,
+        budget: usize,
+    ) -> Option<String> {
+        let companion_tokens =
+            estimate_checkpoint_tokens_for_text(&format!("{TASK_STATE_HEADING}{companion}"));
+        if companion_tokens >= budget {
+            return None;
+        }
+        let bounded = self.degrade_to_budget(budget - companion_tokens).ok()?;
+        Some(format!(
+            "{}{}{companion}",
+            bounded.render(),
+            TASK_STATE_HEADING
+        ))
     }
 
     fn move_dynamic_facts_to_revalidation(&mut self) {

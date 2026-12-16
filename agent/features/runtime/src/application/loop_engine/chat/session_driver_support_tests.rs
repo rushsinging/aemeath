@@ -342,7 +342,6 @@ fn test_shell_with_catalog(
         session_state: Arc::new(std::sync::RwLock::new(
             crate::application::run::creation::SessionState::new(
                 "test-session",
-                cwd,
                 format!("{}/{}", binding.model.provider, binding.model.model),
                 share::config::domain::snapshot::ConfigSnapshot::new(
                     share::config::Config::default(),
@@ -453,7 +452,6 @@ fn test_shell_with_task_store(
         session_state: Arc::new(std::sync::RwLock::new(
             crate::application::run::creation::SessionState::new(
                 "test-session",
-                cwd,
                 format!("{}/{}", binding.model.provider, binding.model.model),
                 share::config::domain::snapshot::ConfigSnapshot::new(
                     share::config::Config::default(),

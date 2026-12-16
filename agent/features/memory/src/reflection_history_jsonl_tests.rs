@@ -122,6 +122,33 @@ async fn append_two_ids_lists_both_newest_first() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// 落盘 JSONL 往返保留持久化坐标；旧行（无该字段）读回 None。
+#[tokio::test]
+async fn coverage_position_round_trips_through_jsonl() {
+    let root = unique_root("coverage-position");
+    let store = test_store(&root, 30);
+    let mut record = record("with-position", 30);
+    record.status = crate::domain::ReflectionStatus::Succeeded;
+    let position = share::message::MessagePosition {
+        session_id: "session-1".into(),
+        run_id: "run-1".into(),
+        step_id: "step-1".into(),
+        index: 2,
+    };
+    record.coverage_position = Some(position.clone());
+    record.coverage_end = Some(3);
+    store.append(&record).await.unwrap();
+
+    let segment = segment_path(&root, 30);
+    let content = std::fs::read_to_string(&segment).expect("segment readable");
+    assert!(
+        content.contains("\"coverage_position\""),
+        "坐标必须随记录落盘：{content}"
+    );
+    assert_eq!(store.list(10).await.unwrap(), vec![record.safe_summary()]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// TDD #2：upsert 同 id 两次 → 文件两行（取消原地替换），list 折叠为最新内容。
 #[tokio::test]
 async fn upsert_same_id_appends_second_line_and_read_folds_to_latest() {

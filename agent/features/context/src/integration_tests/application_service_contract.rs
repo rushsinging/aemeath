@@ -528,7 +528,10 @@ async fn build_window_assembles_history_pending_and_fixed_extension_order() {
         .filter(|block| block.kind == "active_summary")
         .collect::<Vec<_>>();
     assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0].content, CHECKPOINT);
+    assert_eq!(
+        summaries[0].content,
+        crate::domain::compact::historical_context(CHECKPOINT)
+    );
     assert!(summaries[0].cacheable);
     assert!(matches!(
         &window.messages[2].content[0],

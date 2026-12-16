@@ -345,11 +345,7 @@ where
         .await;
     let workspace = workspace_persist.snapshot();
     let _ = sink
-        .send_event(RuntimeStreamEvent::WorkingDirectoryChanged {
-            path_base: workspace.path_base.clone(),
-            workspace_root: workspace.workspace_root.clone(),
-            workspace,
-        })
+        .send_event(RuntimeStreamEvent::WorkingDirectoryChanged { workspace })
         .await;
     *agent_tool_context = agent_tool_context.with_progress(None);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), forward_handle).await;

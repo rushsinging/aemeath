@@ -27,7 +27,6 @@ fn test_input_state_default() {
 fn test_session_state_holds_session_id() {
     let state = SessionState {
         session_id: "sess-1".into(),
-        cwd: std::path::PathBuf::from("/tmp"),
         current_model_display: "gpt-4".into(),
         ..SessionState::default()
     };
@@ -39,7 +38,6 @@ fn test_session_state_holds_session_id() {
 fn test_session_state_rename_session_updates_id() {
     let mut state = SessionState {
         session_id: "sess-1".into(),
-        cwd: std::path::PathBuf::from("/tmp"),
         current_model_display: "".into(),
         ..SessionState::default()
     };
@@ -94,6 +92,20 @@ fn test_ui_layout_update_areas_replaces_rects() {
     assert_eq!(layout.output_area_rect, output);
     assert_eq!(layout.input_area_rect, input);
     assert_eq!(layout.status_bar_rect, status);
+}
+
+#[test]
+fn launch_keeps_project_subdirectory_before_first_frame() {
+    let workspace = sdk::WorkspaceContextView {
+        workspace_root: "/worktree".into(),
+        path_base: "/worktree/docs".into(),
+        context_stack: Vec::new(),
+    };
+    let app = App::from_workspace("restored".into(), workspace, "model".into());
+    let provider = &app.model.workspace_provider;
+    assert_eq!(provider.workspace_root(), Some("/worktree"));
+    assert_eq!(provider.path_base(), Some("/worktree/docs"));
+    assert_eq!(provider.cwd(), Some("/worktree"));
 }
 
 #[test]

@@ -363,6 +363,145 @@ fn test_screen_to_anchor_gutter_columns_map_to_plain_zero() {
     );
 }
 #[test]
+fn visible_links_exclude_outside_coordinates_and_clipped_wide_graphemes() {
+    let mut output = OutputArea::new();
+    set_assistant_markdown(
+        &mut output,
+        "[中e\u{301}👩‍💻文](https://example.org/path)",
+        60,
+    );
+    let area = Rect::new(4, 2, 8, 1);
+    let mut buf = Buffer::empty(area);
+    output.render(
+        area,
+        &mut buf,
+        &render_view_for_area(&area),
+        &no_live_status(),
+    );
+    assert_eq!(buf[(7, 2)].symbol(), "👩‍💻");
+    assert_eq!(buf[(9, 2)].symbol(), " ", "末字只能放下一列，应裁去");
+    for col in 4..9 {
+        assert_eq!(
+            output.link_at(2, col, &area),
+            Some("https://example.org/path"),
+            "列 {col}"
+        );
+    }
+    for (row, col) in [(1, 4), (2, 3), (2, 9), (2, 10), (2, 11), (2, 12)] {
+        assert_eq!(output.link_at(row, col, &area), None, "({row}, {col})");
+    }
+}
+
+#[test]
+fn visible_links_follow_trimmed_rows_and_keep_file_clicks() {
+    let mut output = OutputArea::new();
+    set_assistant_markdown(
+        &mut output,
+        "[移除](https://example.org/a)\n\n前[图](file:///tmp/test.png)后",
+        40,
+    );
+    let area = Rect::new(1, 3, 30, 1);
+    let mut buf = Buffer::empty(area);
+    let mut view = render_view_for_area(&area);
+    view.last_visible_height = 12;
+    output.render(area, &mut buf, &view, &no_live_status());
+    assert_eq!(buf[(3, 3)].symbol(), "图");
+    for col in 1..area.right() {
+        let expected = (3..5).contains(&col).then_some("file:///tmp/test.png");
+        assert_eq!(output.link_at(3, col, &area), expected);
+    }
+    output.render(Rect::default(), &mut buf, &view, &no_live_status());
+    assert_eq!(output.link_at(3, 3, &area), None);
+}
+
+#[test]
+fn visible_links_match_wrapped_labels_and_only_table_text() {
+    let mut output = OutputArea::new();
+    let url = "https://example.org/source?q=1#L9";
+    let label = "查看源码".repeat(16);
+    let text =
+        format!("前[{label}]({url})后\n\n| 甲 | 乙 |\n|---|---|\n| 库 | [查看源码]({url}) |");
+    // 低于 60 列时，表格按原始 Markdown 降级展示。
+    set_assistant_markdown(&mut output, &text, 64);
+    let area = Rect::new(2, 1, 66, 15);
+    let mut buf = Buffer::empty(area);
+    output.render(
+        area,
+        &mut buf,
+        &render_view_for_area(&area),
+        &no_live_status(),
+    );
+    let mut linked = String::new();
+    let mut table_seen = false;
+    for row in area.top()..area.bottom() {
+        for col in area.left()..area.right() {
+            let symbol = buf[(col, row)].symbol();
+            table_seen |= symbol == "│";
+            if !symbol.trim().is_empty() && "查看源码".contains(symbol) {
+                linked.push_str(symbol);
+                for cell in col..col + 2 {
+                    assert_eq!(output.link_at(row, cell, &area), Some(url));
+                }
+            } else if col == area.left() || !"查看源码".contains(buf[(col - 1, row)].symbol()) {
+                assert_eq!(
+                    output.link_at(row, col, &area),
+                    None,
+                    "{symbol:?} at ({col},{row})"
+                );
+            }
+        }
+    }
+    assert!(table_seen, "表格未在视口内绘制，当前内容 {buf:?}");
+    assert_eq!(linked, format!("{label}查看源码"));
+    assert!(output.visible_links.len() >= 4);
+}
+
+#[test]
+fn test_link_at_ignores_gutter_columns() {
+    use crate::tui::render::output::gutter::apply_gutter;
+    use crate::tui::view_model::OutputBlockKind;
+    let view = TextBlockView {
+        key: "md".into(),
+        text: "[中文](https://example.org/path)".into(),
+        style: SemanticStyle::Normal,
+    };
+    let mut block = render_assistant_message("md", &view, &RenderCtx::for_width(38));
+    block.lines = Rc::new(apply_gutter(
+        &OutputBlockKind::AssistantMessage(view),
+        0,
+        Rc::unwrap_or_clone(block.lines),
+    ));
+    let mut output = OutputArea::new();
+    output.replace_document(RenderedDocument {
+        blocks: vec![block],
+        root_group_block_counts: Vec::new(),
+        block_line_ends: Vec::new(),
+    });
+    let area = Rect::new(0, 0, 40, 3);
+    let mut buf = Buffer::empty(area);
+    output.render(
+        area,
+        &mut buf,
+        &render_view_for_area(&area),
+        &no_live_status(),
+    );
+
+    let gutter = output
+        .document()
+        .line_at(0)
+        .expect("assistant 行应存在")
+        .gutter_cols;
+    assert!(gutter > 0, "assistant 行应带 gutter");
+    // gutter 是 chrome：点在 gutter 空白上不能补偿成 plain 字符 0 而误命中行首链接。
+    assert_eq!(output.link_at(0, 0, &area), None, "gutter 空白不应命中链接");
+    assert_eq!(
+        output.link_at(0, gutter as u16, &area),
+        Some("https://example.org/path"),
+        "内容区首字符应命中链接"
+    );
+}
+
+#[test]
 fn test_word_bounds_at_returns_word_half_open_range() {
     let (output, area) = rendered_plain(&["foo bar_baz qux"], 40);
     // 正常路径：点击 "bar_baz" 内 → 半开区间 [4, 11)（下划线视作 word-char）。

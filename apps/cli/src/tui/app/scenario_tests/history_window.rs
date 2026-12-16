@@ -180,6 +180,7 @@ fn lazy_resume_loaded_window_renders_each_terminal_cause_on_real_framebuffer() {
         let step_id = format!("step-{case_name}");
         let member_name = format!("steps/{case_name}.json");
         harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+            workspace: super::test_workspace(),
             display_history: Some(TuiDisplayHistoryIndex {
                 session_id: session_id.clone(),
                 generation_revision: 42,
@@ -261,6 +262,7 @@ fn lazy_resume_loaded_window_renders_each_terminal_cause_on_real_framebuffer() {
 fn resumed_history_initial_window_loads_through_display_query_effect() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: Some(TuiDisplayHistoryIndex {
             session_id: "resume-query".into(),
             generation_revision: 42,
@@ -313,6 +315,7 @@ fn resumed_history_initial_window_keeps_newest_complete_groups() {
         .collect();
 
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-tail".into(),
@@ -381,6 +384,7 @@ fn resumed_history_initial_window_keeps_real_conclusion_tail_shape() {
     ];
 
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "019f9952-601d-7139-a936-fa5d1f366eb9".into(),
@@ -460,6 +464,7 @@ fn resumed_history_window_reaches_oldest_history_without_folded_hint() {
         })
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-oldest".into(),
@@ -504,6 +509,7 @@ fn resumed_history_scrolls_from_oldest_window_back_to_latest() {
         })
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-round-trip".into(),
@@ -588,6 +594,7 @@ fn resumed_large_history_loads_after_first_render_and_continues_in_batches() {
         .collect();
 
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-large".into(),
@@ -624,6 +631,7 @@ fn resumed_history_window_can_continue_loading_older_blocks_after_cap() {
         })
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-sliding".into(),
@@ -657,6 +665,7 @@ fn resumed_history_window_stops_at_three_thousand_lines() {
         })
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-capped".into(),
@@ -690,6 +699,7 @@ fn top_request_before_first_resume_render_loads_after_source_is_observed() {
         .collect();
 
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-early".into(),
@@ -721,6 +731,7 @@ fn adopted_user_message_after_resumed_history_returns_to_latest_window() {
         })
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-adopted".into(),
@@ -789,6 +800,7 @@ fn sliding_window_rebuild_keeps_visible_history_rows_fixed_in_same_frame() {
         })
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-anchor".into(),

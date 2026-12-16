@@ -43,7 +43,8 @@ fn session_runtime_has_no_duplicate_workspace_root_field() {
         .nth(1)
         .and_then(|rest| rest.split("pub fn resolved_model").next())
         .expect("cwd accessor");
-    assert!(accessor.contains("session_snapshot"));
+    assert!(accessor.contains("current_workspace_root"));
+    assert!(!accessor.contains("session_snapshot"));
 }
 
 #[test]
@@ -320,7 +321,6 @@ async fn make_test_shell(
         Arc::new(std::sync::RwLock::new(
             crate::application::run::creation::SessionState::new(
                 "test-session",
-                cwd,
                 format!("{}/{}", binding.model.provider, binding.model.model),
                 snapshot.clone(),
             ),
@@ -666,7 +666,7 @@ async fn from_args_preserves_workspace_views_and_main_policy_identity() {
         ),
         crate::composition::wire_sdk_chat_ingress(),
         initial_provider,
-        SessionBootstrapAssemblyData::new(root.clone(), 8192, true, false, None),
+        SessionBootstrapAssemblyData::new(8192, true, false, None),
         PromptAssemblyData {
             system_prompt_text: String::new(),
             initial_git_context: String::new(),
@@ -710,6 +710,10 @@ async fn from_args_preserves_workspace_views_and_main_policy_identity() {
         sub.canonicalize().expect("canonicalize subdirectory")
     );
 
+    assert_eq!(
+        client.startup_snapshot().workspace.path_base,
+        sub.canonicalize().unwrap()
+    );
     original
         .control()
         .change_directory(
@@ -723,8 +727,26 @@ async fn from_args_preserves_workspace_views_and_main_policy_identity() {
     );
 } // ── TaskData 4 GREEN: single-source verification tests ──
 
-/// The SDK startup snapshot reads the current model state without exposing
-/// Runtime services or adapter-owned launch containers.
+#[tokio::test(flavor = "current_thread")]
+async fn startup_snapshot_uses_project_even_before_first_run() {
+    let mut shell =
+        make_test_shell(crate::application::run::context::ParentRunContextSource::new()).await;
+    let previous = shell.session_snapshot();
+    let directory = tempfile::tempdir().unwrap();
+    shell.workspace =
+        project::wire_production_workspace(directory.path().to_owned(), None).unwrap();
+    let root = shell.workspace.read().current_workspace_root();
+    let client = AgentClientImpl {
+        inner: Arc::new(RuntimeHandle { shell }),
+    };
+    let launch = client.startup_snapshot();
+    assert_ne!(previous.workspace_root(), root);
+    assert_eq!(launch.cwd, root);
+    assert_eq!(launch.workspace.workspace_root, root);
+    assert_eq!(client.shell().session_snapshot().workspace_root(), root);
+    assert_eq!(client.cwd(), root);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn startup_snapshot_reads_current_model_state() {
     let shell =
@@ -770,8 +792,8 @@ async fn accessors_read_from_shell_single_source() {
         session_id,
         "session_id() must read SessionState"
     );
-    let workspace_root = shell.session_snapshot().workspace_root().to_path_buf();
-    assert_eq!(client.cwd(), workspace_root, "cwd() must read SessionState");
+    let workspace_root = shell.workspace.read().current_workspace_root();
+    assert_eq!(client.cwd(), workspace_root, "cwd() must read Project");
     assert_eq!(
         client.resolved_model().model.id,
         shell.model_state.resolved().model.id,

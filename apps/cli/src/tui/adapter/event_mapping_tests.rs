@@ -768,6 +768,14 @@ fn session_resume_keeps_context_run_step_boundaries_and_all_terminal_causes() {
         ),
     ] {
         let mapped = sdk_event_to_tui_event(sdk::ChatEvent::SessionResumed {
+            workspace: sdk::WorkspaceContextView {
+                path_base: "/linked/docs".into(),
+                workspace_root: "/linked".into(),
+                context_stack: vec![sdk::WorkspaceStackEntryView {
+                    path_base: "/main/src".into(),
+                    workspace_root: "/main".into(),
+                }],
+            },
             steps: vec![sdk::ResumedSessionStep {
                 agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),
@@ -783,8 +791,11 @@ fn session_resume_keeps_context_run_step_boundaries_and_all_terminal_causes() {
         });
         assert!(matches!(
             mapped,
-            SdkEventMapping::Runtime(TuiRuntimeEvent::SessionResumed { steps, .. })
-                if steps.len() == 1
+            SdkEventMapping::Runtime(TuiRuntimeEvent::SessionResumed { steps, workspace, .. })
+                if workspace.path_base == "/linked/docs"
+                    && workspace.workspace_root == "/linked"
+                    && workspace.context_stack == [("/main/src".into(), "/main".into())]
+                    && steps.len() == 1
                     && steps[0].run_id == "run-1"
                     && steps[0].step_id == "step-1"
                     && steps[0].finalize_cause == Some(tui_cause)

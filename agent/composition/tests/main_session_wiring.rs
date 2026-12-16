@@ -508,7 +508,7 @@ async fn runtime_session_id_matches_wiring_committed_session() {
         ),
         runtime::composition::wire_sdk_chat_ingress(),
         initial_provider,
-        runtime::SessionBootstrapAssemblyData::new(root.clone(), 8192, true, false, None),
+        runtime::SessionBootstrapAssemblyData::new(8192, true, false, None),
         runtime::PromptAssemblyData {
             system_prompt_text: String::new(),
             initial_git_context: String::new(),

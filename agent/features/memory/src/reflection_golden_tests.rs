@@ -147,6 +147,7 @@ fn golden_identity() -> ReflectionExecutionIdentity {
         timestamp: 42,
         trigger: ReflectionTrigger::Manual,
         coverage_end: None,
+        coverage_position: None,
     }
 }
 

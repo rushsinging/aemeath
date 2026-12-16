@@ -179,6 +179,12 @@ pub struct ContextConfigPatch {
     /// `Some("")`（或纯空白）表示清除已配置的 compact 模型。
     #[serde(default, alias = "compactModel")]
     pub compact_model: Option<String>,
+    #[serde(default, alias = "compactReasoning")]
+    pub compact_reasoning: Option<String>,
+    #[serde(default, alias = "compactMaxOutputTokens")]
+    pub compact_max_output_tokens: Option<u32>,
+    #[serde(default, alias = "compactConcurrency")]
+    pub compact_concurrency: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -638,6 +644,11 @@ pub(crate) fn apply_context_patch(
     if let Some(value) = patch.compact_model {
         base.compact_model = crate::config::context::normalize_compact_model_selection(value);
     }
+    base.compact_reasoning = patch.compact_reasoning.or(base.compact_reasoning);
+    base.compact_max_output_tokens = patch
+        .compact_max_output_tokens
+        .or(base.compact_max_output_tokens);
+    base.compact_concurrency = patch.compact_concurrency.or(base.compact_concurrency);
     base
 }
 
@@ -984,7 +995,19 @@ pub(crate) fn apply_storage_patch(
 pub(crate) fn merge_hooks(base: HooksConfig, overlay: HooksConfig) -> HooksConfig {
     let mut events = base.events;
     for (event, entries) in overlay.events {
-        events.insert(event, entries);
+        if overlay.replace_events.contains(&event) {
+            // 显式覆盖：上层列表完整替换下层同名事件列表。
+            events.insert(event, entries);
+        } else {
+            // 默认叠加：下层（全局）在前，上层（项目/环境/CLI）追加在后。
+            events.entry(event).or_default().extend(entries);
+        }
+    }
+    let mut replace_events = base.replace_events;
+    for event in overlay.replace_events {
+        if !replace_events.contains(&event) {
+            replace_events.push(event);
+        }
     }
     HooksConfig {
         max_attempts: overlay.max_attempts.or(base.max_attempts),
@@ -995,6 +1018,7 @@ pub(crate) fn merge_hooks(base: HooksConfig, overlay: HooksConfig) -> HooksConfi
         } else {
             overlay.env_passthrough
         },
+        replace_events,
         events,
     }
 }

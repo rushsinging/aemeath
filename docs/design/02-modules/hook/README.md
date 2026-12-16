@@ -125,8 +125,8 @@ enum HookClass {
 | HookPoint | Config / PL | 生产 emit | directive / context / input 消费 | message 消费 | 当前状态 |
 |---|---:|---:|---|---|---|
 | PreToolUse | ✅ | ✅ | Block、UpdatedInput、Context；updated input 重新经过 schema/Policy | 仅 Activity 生命周期 | 已接线 |
-| Stop | ✅ | ✅，Main/Sub 共享 Loop | Continue/Block、feedback、per-Run frozen Stop policy | Stop notice + feedback | 已接线 |
-| SubRunStart / SubRunStop | ✅ | ✅ | 非阻塞 point，无控制流 directive | SystemMessage → Sub progress | 已接线 |
+| Stop | ✅ | ✅，仅主运行 | Continue/Block、feedback、冻结的 Stop policy | Stop notice + feedback | 已接线 |
+| SubRunStart / SubRunStop | ✅ | ✅，主运行以主会话 ID 发送 | 非阻塞 point，无控制流 directive | SystemMessage → Sub progress | 已接线 |
 | PostToolUse / PostToolUseFailure / PostToolBatch | ✅ | ✅ | 当前 fire-and-forget，不消费 context | 仅 Activity 生命周期 | 部分接线 |
 | TaskCreated / TaskCompleted / PermissionDenied / InstructionsLoaded | ✅ | ✅ | 当前 fire-and-forget | 仅 Activity 生命周期 | 部分接线 |
 | StopFailure | ✅ | ✅，由 Stop 重试耗尽在 Hook BC 内 best-effort 触发 | 观察事件，不改变既定 Stop Block | 仅 Activity 生命周期 | 已接线观察 |
@@ -172,6 +172,26 @@ enum HookFailurePolicy {
 - Stop Hook 执行失败的系统语义固定为 Block；用户不能改成 Continue；
 - 后置、观察及已结束生命周期事件不允许配置 Block；
 - 非法组合在 Config 校验阶段拒绝，而非运行时静默忽略。
+
+### 4.1 跨层合并语义
+
+hook 事件列表按配置层合并（默认值 → 全局 `~/.agents/aemeath.json` → 项目 `.agents/aemeath.json` → 环境/CLI）：
+
+- **默认叠加**：同名事件把下层 entries 放前、上层 entries 追加在后。项目层不再整体吞掉全局 hook（例如全局 `Stop` 上的终端会话映射与项目 `Stop` 门禁可同时生效）。
+- **显式覆盖**：上层在 `hooks.replace_events` 列出的事件改为整体替换下层列表；未列出的事件仍叠加。
+- `replace_events` 多层声明取并集；`env_passthrough` 保持「非空覆盖、空继承」，`max_attempts` / `max_stop_hook_blocks` 保持「上层优先、未设置继承」。
+- 事件名使用 PascalCase（`Stop`、`PreToolUse`、`SessionStart` …），与 `HookEvent` 的 serde 表示一致。
+
+```json
+{
+  "hooks": {
+    "replace_events": ["Stop"],
+    "Stop": [
+      { "matcher": "", "command": "./.agents/hooks/check-agent-stop.sh", "timeout": 300 }
+    ]
+  }
+}
+```
 
 ## 5. 执行协议与 Outcome
 
@@ -265,7 +285,7 @@ hooks.max_attempts = 3
 hooks.max_stop_hook_blocks = 15
 ```
 
-两个默认值均由 committed `ConfigSnapshot` 产生 typed policy。Dispatcher 构造时冻结 `HookExecutionPolicy`；每个 Main/Sub Run 从 `RunConfigSnapshot` 冻结 `StopHookPolicy`。运行期间不重新读取 live Config，两个限制也不进入用户 `HookSubscription`。
+主运行从已提交的 `ConfigSnapshot` 冻结 `HookExecutionPolicy` 和 `StopHookPolicy`。运行期间不重新读取 live Config，两个限制也不进入用户 `HookSubscription`。子运行无用户订阅，无法触发 Stop 阻断或重试。
 
 - 最大尝试次数为 3（含第一次）；
 - 重试执行故障，不重试业务 Block；
@@ -380,10 +400,12 @@ src/
 
 | 日期 | 变更 | 关联 |
 |---|---|---|
+| 2026-12-14 | 主运行独占用户 Hook，子运行无执行能力。主运行发送子运行开始与结束通知。 | 终端会话恢复 |
 | 2026-08-08 | 对齐当前实现：补全 `dispatch_at`/observer/Outcome Published Language，区分 26-point PL 与 production reachability，明确 frozen policies、non-Unix Unsupported 及 Future Config/触发边界；Sub Run Stop 改由 Boundary metadata 决定 | Hook 实现与 Design 对齐 |
 | 2026-08-09 | SessionStart 生产接线（startup 新会话/`--resume` 与运行期 `/resume` 成功后 emit）；`SessionInput` 增加 `session_id`；dispatch context 携带 session id 并注入 `AEMEATH_SESSION_ID` 环境变量，外部集成（终端会话恢复）据此捕获会话 | cmux 会话恢复适配 |
 | 2026-08-09 | 新增 `hooks.env_passthrough` 可配置透传白名单（glob 模式，默认空保持基础白名单模型）：命中模式的父环境变量透传给 hook 子进程；`AEMEATH_*` 前缀永不透传（按次权威注入）；§11 环境变量与安全条款同步改写 | 终端集成上下文透传 |
 | 2026-09-25 | stdin payload 顶层双写 `hook_event_name` / `session_id`（tagged 结构不变）：cmux 等 Claude 生态扁平解析器免适配提取会话标识 | cmux 上游注册适配 |
+| 2026-12-14 | hook 事件列表跨层合并改为默认叠加（全局在前、项目在后），新增 `hooks.replace_events` 显式覆盖逃生门：修复项目配置整体替换全局同名事件导致全局 Stop hook（终端会话映射）在项目内静默失效 | cmux 恢复会话失效 |
 | 2026-07-12 | 初稿：单 HookPort、类型化协议、失败策略与 3 次执行重试 | #790 |
 | 2026-07-16 | 冻结 Hook Target 物理目录：扁平核心 + `protocol/`（类型化协议）与 `executor/`（进程执行）技术目录；明确不建 `capabilities/`（单一 dispatch 能力无独立业务切片） | [#972](https://github.com/rushsinging/aemeath/issues/972) / [#991](https://github.com/rushsinging/aemeath/issues/991) |
 | 2026-07-18 | 修正 Target 层级方向：HookPort 使用的稳定 PL 归 `domain`，进程与兼容 wire detail 归 `adapters`，避免 `ports → adapters` 反向依赖 | [#987](https://github.com/rushsinging/aemeath/issues/987) |

@@ -260,6 +260,11 @@ impl App {
                 self.handle_resize(width, height);
                 UpdateResult::none()
             }
+            TuiMsg::MermaidFinished(diagram) => {
+                self.output_document_renderer.finish_mermaid(diagram);
+                self.mark_output_dirty();
+                UpdateResult::one(Effect::RequestRender)
+            }
             TuiMsg::SpinnerTick => {
                 // 动画帧真相归 view_state；spinner 是否可见由 Model 决定，
                 // 镜像写回统一在每帧渲染前的 refresh_live_status_from_model。
@@ -541,12 +546,15 @@ impl App {
                 }
             }
             TuiRuntimeEvent::SessionResumed {
+                workspace,
                 steps,
                 display_history,
                 session_id,
                 created_at,
                 compacted,
             } => {
+                let workspace_update =
+                    self.apply_agent_intent(AgentIntent::Workspace(workspace.into()));
                 crate::tui::log_debug!(
                     "resume_lifecycle boundary=tui_runtime stage=session_resumed_received session_id={} steps={} messages={}",
                     session_id,
@@ -571,7 +579,7 @@ impl App {
                     self.model.conversation.revision()
                 );
                 return UpdateResult {
-                    effects: Vec::new(),
+                    effects: workspace_update.effects,
                     spawn_effect: None,
                 };
             }

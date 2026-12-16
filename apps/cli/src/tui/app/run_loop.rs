@@ -3,11 +3,12 @@ use super::App;
 use crate::tui::adapter::tui_runtime_event::TuiRuntimeEvent;
 use crate::tui::app::event::UiEvent;
 use crate::tui::effect::effect::Effect;
+use crate::tui::effect::session::link_backend::LinkBackend;
 use crate::tui::effect::session::processing;
 use crate::tui::update::msg::TuiMsg;
 use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::Terminal;
 use std::io;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ impl App {
     /// 边界由 ConfigReader 指纹刷新生效（ConfigReloaded 事件）。
     pub(crate) async fn run_connect_wizard(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        terminal: &mut Terminal<LinkBackend<io::Stdout>>,
     ) {
         let Some(forms) = self.connect_forms.clone() else {
             self.append_error_notice("Connect 向导未装配（forms 缺失）".to_string());
@@ -26,8 +27,9 @@ impl App {
         // 挂起主 TUI：恢复终端到普通模式，交由表单循环接管。
         let suspend_result = (|| -> io::Result<()> {
             crossterm::terminal::disable_raw_mode()?;
+            terminal.backend_mut().reset_link();
             crossterm::execute!(
-                terminal.backend_mut(),
+                terminal.backend_mut().writer_mut(),
                 crossterm::event::DisableMouseCapture,
                 crossterm::event::DisableBracketedPaste,
                 crossterm::terminal::LeaveAlternateScreen,
@@ -48,7 +50,7 @@ impl App {
         let resume_result = (|| -> io::Result<()> {
             crossterm::terminal::enable_raw_mode()?;
             crossterm::execute!(
-                terminal.backend_mut(),
+                terminal.backend_mut().writer_mut(),
                 crossterm::terminal::EnterAlternateScreen,
                 crossterm::event::EnableBracketedPaste,
                 crossterm::event::EnableMouseCapture,
@@ -109,6 +111,7 @@ pub(crate) fn tui_msg_name(msg: &TuiMsg) -> &'static str {
         TuiMsg::Paste(_) => "Paste",
         TuiMsg::Resize { .. } => "Resize",
         TuiMsg::SpinnerTick => "SpinnerTick",
+        TuiMsg::MermaidFinished(_) => "MermaidFinished",
         TuiMsg::Ui(_) => "Ui",
         TuiMsg::RuntimeBatch(_) => "RuntimeBatch",
     }
@@ -139,7 +142,7 @@ impl App {
 
     pub(crate) async fn run_loop(
         &mut self,
-        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        terminal: &mut Terminal<LinkBackend<io::Stdout>>,
     ) -> io::Result<()> {
         let (ui_tx, mut ui_rx) = mpsc::channel::<UiEvent>(256);
         let (runtime_tx, mut runtime_rx) = mpsc::channel::<TuiRuntimeEvent>(256);
@@ -149,6 +152,7 @@ impl App {
         self.spawn_update_check(ui_tx.clone());
 
         let mut event_stream = EventStream::new();
+        let mut diagram_worker = tokio::task::JoinSet::new();
         let mut spinner_ticker = tokio::time::interval(std::time::Duration::from_millis(90));
         spinner_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // 独立 resize 轮询（500ms）：覆盖 Ghostty cmux / tmux 不发 SIGWINCH 的场景。
@@ -164,8 +168,19 @@ impl App {
         let mut sig_hup =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
+        // 工作区在 App 构造时已就绪。此时才有 UI 通道可以接收异步分支信息。
+        let workspace = &self.model.workspace_provider;
+        if let Some(root) = workspace.workspace_root() {
+            self.execute_effect(
+                Effect::ResolveWorkspaceMetadata {
+                    root: root.to_owned(),
+                    revision: workspace.revision(),
+                },
+                &ui_tx,
+            )
+            .await;
+        }
         // 首帧渲染先建立 layout 尺寸，再按真实宽度刷新启动横幅 document。
-        self.update_project_context().await;
         self.draw(terminal)?;
         if let Some(effect) = self.refresh_output_document_from_model() {
             self.execute_effect(effect, &ui_tx).await;
@@ -222,9 +237,26 @@ impl App {
                 agent_client: self.agent_client.clone(),
             };
 
+            // 布局只占用一个 blocking worker，绘制和按键处理均不等待图表。
+            if diagram_worker.is_empty() {
+                if let Some(job) = self.output_document_renderer.next_mermaid_job() {
+                    diagram_worker.spawn_blocking(move || job.render());
+                }
+            }
+
+            terminal.backend_mut().start_file_checks();
             // --- TEA event collection: produce a TuiMsg ---
             let msg: Option<TuiMsg> = tokio::select! {
                 biased;
+                _ = terminal.backend_mut().receive_file_checks() => {
+                    // 原生地址仅影响下一帧的终端元数据，无需改写会话或重建 Markdown。
+                    continue;
+                }
+                Some(result) = diagram_worker.join_next(), if !diagram_worker.is_empty() => {
+                    Some(TuiMsg::MermaidFinished(result.unwrap_or(Err(
+                        crate::tui::render::output::mermaid::MermaidFailure::Unavailable,
+                    ))))
+                }
                 ev = runtime_rx.recv() => {
                     ev.map(|first| TuiMsg::RuntimeBatch(collect_runtime_batch(first, &mut runtime_rx)))
                 }

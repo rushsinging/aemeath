@@ -277,7 +277,9 @@ fn has_image_extension(path: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct TuiLaunchContext {
     pub session_id: String,
+    /// 兼容只消费工作区根目录的调用方。
     pub cwd: PathBuf,
+    pub workspace: crate::WorkspaceContextView,
     pub model_display: String,
     pub memory_config: MemoryConfigView,
     pub skill_snapshot: SkillsUpdatedEvent,

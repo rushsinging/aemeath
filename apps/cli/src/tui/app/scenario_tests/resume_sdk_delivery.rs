@@ -11,6 +11,44 @@ fn sdk_context() -> sdk::ChatEventContext {
 }
 
 #[test]
+fn resume_and_tool_events_replace_paths_but_failed_resume_keeps_them() {
+    let mut harness = TuiScenarioHarness::new(100, 30);
+    let workspace = |root: &str| sdk::WorkspaceContextView {
+        workspace_root: root.into(),
+        path_base: format!("{root}/docs").into(),
+        context_stack: Vec::new(),
+    };
+    harness.sdk_runtime_batch([sdk::ChatEvent::SessionResumed {
+        session_id: "linked-session".into(),
+        workspace: workspace("/linked"),
+        steps: Vec::new(),
+        display_history: None,
+        created_at: 0,
+        compacted: false,
+    }]);
+    let current = &harness.app.model.workspace_provider;
+    assert_eq!(current.workspace_root(), Some("/linked"));
+    assert_eq!(current.cwd(), Some("/linked"));
+    assert_eq!(current.path_base(), Some("/linked/docs"));
+    let revision = current.revision();
+    harness.sdk_runtime_batch([sdk::ChatEvent::WorkingDirectoryChanged {
+        path_base: "/stale".into(),
+        workspace_root: "/stale".into(),
+        workspace: workspace("/next"),
+    }]);
+    let current = harness.app.model.workspace_provider.clone();
+    assert_eq!(current.cwd(), Some("/next"));
+    assert_eq!(current.path_base(), Some("/next/docs"));
+    assert!(current.revision() > revision);
+    harness.sdk_runtime_batch([sdk::ChatEvent::SessionResumeFailed {
+        id: "missing".into(),
+        kind: sdk::SessionResumeFailureKind::NotFound,
+        message: "missing".into(),
+    }]);
+    assert_eq!(harness.app.model.workspace_provider, current);
+}
+
+#[test]
 fn sdk_events_after_resumed_history_are_batched_reduced_and_rendered_at_tail() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     let steps = (0..2_000)
@@ -30,6 +68,7 @@ fn sdk_events_after_resumed_history_are_batched_reduced_and_rendered_at_tail() {
         )
         .collect();
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
         display_history: None,
         steps,
         session_id: "resume-sdk-session".into(),

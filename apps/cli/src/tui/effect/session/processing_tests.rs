@@ -145,8 +145,8 @@ fn sdk_event_to_tui_runtime_event_maps_compact_finished() {
 #[test]
 fn sdk_event_to_tui_runtime_event_maps_working_directory_changed() {
     let event = sdk_event_to_tui_event(sdk::ChatEvent::WorkingDirectoryChanged {
-        path_base: "/tmp".to_string(),
-        workspace_root: "/tmp".to_string(),
+        path_base: "/stale".to_string(),
+        workspace_root: "/stale".to_string(),
         workspace: sdk::WorkspaceContextView {
             path_base: "/tmp".into(),
             workspace_root: "/tmp".into(),

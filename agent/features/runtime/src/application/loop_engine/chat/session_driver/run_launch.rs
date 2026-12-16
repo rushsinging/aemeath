@@ -113,7 +113,7 @@ where
                     resolved,
                 );
             }
-            let mut cwd = workspace.read().current_workspace_root();
+            let cwd = workspace.read().current_workspace_root();
             // Per-Session usage tracker shared across all Main Runs.
             let session_usage = crate::application::run::context::RunUsageTracker::new();
             let mut run_count = 0;
@@ -218,7 +218,7 @@ where
                     continue;
                 }
                 PendingCommand::InitProject { force } => {
-                    let cwd_str = cwd.display().to_string();
+                    let cwd_str = workspace.read().current_workspace_root().display().to_string();
                     let (text, is_error) = super::super::idle_commands::execute_init(&cwd_str, force);
                     let _ = sink
                         .send_event(RuntimeStreamEvent::CommandResultText { text, is_error })
@@ -308,9 +308,10 @@ where
                                 );
                             // 会话身份已切换：emit SessionStart 让外部集成重新捕获
                             // 恢复后的会话 id（生命周期点，失败不阻断恢复流程）。
+                            let restored_workspace = workspace.persist().snapshot();
                             crate::application::hook::session_start::emit_session_start(
                                 &shell.runtime_context_factory.services().hooks,
-                                &workspace.read().current_workspace_root(),
+                                std::path::Path::new(&restored_workspace.workspace_root),
                                 &session_id,
                             )
                             .await;
@@ -328,6 +329,7 @@ where
                             messages = resume_view.active_messages.clone();
                             let _ = sink
                                 .send_event(RuntimeStreamEvent::SessionResumed {
+                                    workspace: restored_workspace,
                                     steps: resume_view
                                         .display_steps
                                         .into_iter()
@@ -508,8 +510,8 @@ where
                 // 手动反思的材料快照必须在 run launch 装配前取自当前 committed session
                 // 的可见结构化消息（对齐原 ReflectNow 分支的取法），不能用 Run buffer 猜历史。
                 let mut manual_reflection_messages: Vec<Message> = Vec::new();
-                // 反思游标推进基准（#1827）：Manual 快照时 session 历史总长。
-                let mut manual_reflection_coverage_end: Option<u64> = None;
+                // 在同一份已提交快照内记录位置，异步回调不再使用新窗口的计数。
+                let mut manual_reflection_coverage_end = None;
                 let (segment_id, accepted_inputs) = match idle_result {
                     IdleResult::Shutdown => break 'session,
                     IdleResult::ResetRequested => {
@@ -618,25 +620,11 @@ where
                         };
                         // 游标仅控制新增会话材料：已覆盖对话不重复进入。
                         // 即使增量为空，手动反思仍审查现有有效记忆的合并与提纯。
-                        let history_messages = bound.session().structured_messages();
-                        let history_len = history_messages.len() as u64;
-                        let cursor = crate::application::loop_engine::chat::reflection::latest_coverage_cursor(
-                            &shell.runtime_context_factory.services().reflection_history,
-                        )
-                        .await;
-                        match crate::application::loop_engine::chat::reflection::slice_increment_since_cursor(
-                            &history_messages,
-                            cursor,
-                        ) {
-                            Some(increment) => {
-                                manual_reflection_messages = increment;
-                            }
-                            None => {
-                                manual_reflection_messages = history_messages;
-                            }
-                        }
-                        // 游标推进基准 = 快照时历史总长（增量与回退全量同值）。
-                        manual_reflection_coverage_end = Some(history_len);
+                        (manual_reflection_messages, manual_reflection_coverage_end) =
+                            crate::application::loop_engine::chat::reflection::session_increment(
+                                bound.session(),
+                                &shell.runtime_context_factory.services().reflection_history,
+                            ).await;
                         (ChatId::new_v7().to_string(), Vec::new())
                     }
                     IdleResult::Resumed {
@@ -666,13 +654,6 @@ where
                 }
                 let run_id = ChatRunId::new_v7();
                 let turn_context = RuntimeRunContext::new(chat_id.clone(), run_id.clone());
-                cwd = workspace.read().current_workspace_root();
-                shell
-                    .session_state
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .update_workspace(cwd.clone());
-
                 // returns Ready with user input.
 
                 let config_reader = shell.config_query.clone();
@@ -1044,26 +1025,6 @@ where
                 // 消息，反思端口在 Compacting 内取出执行（材料收集与状态机分离）。
                 let pre_compact_material =
                     crate::application::loop_engine::chat::reflection::PreCompactMaterialSlot::default();
-                // Interval 反思材料槽（#1827 游标增量）：读游标切片 session 历史增量
-                // 装槽；游标缺失（首次）或失效（compact 截断）时装空槽，Interval 回退为
-                // 仅当前 Run 消息（不推进游标）。单用途 Run（手动压缩/反思）不装槽。
-                let interval_material =
-                    crate::application::loop_engine::chat::reflection::IntervalReflectionMaterialSlot::default();
-                if !manual_reflection_run && !manual_compaction_run {
-                    if let Ok(bound) = wiring.bind_run().await {
-                        let history_messages = bound.session().structured_messages();
-                        let cursor = crate::application::loop_engine::chat::reflection::latest_coverage_cursor(
-                            &shell.runtime_context_factory.services().reflection_history,
-                        )
-                        .await;
-                        if let Some(increment) = crate::application::loop_engine::chat::reflection::slice_increment_since_cursor(
-                            &history_messages,
-                            cursor,
-                        ) {
-                            interval_material.stage(increment, history_messages.len() as u64);
-                        }
-                    }
-                }
                 let mut compaction =
                     crate::application::loop_engine::run_services::RuntimeCompaction::new(
                         &runtime_context,
@@ -1155,6 +1116,7 @@ where
                 };
                 // Main Run 都绑反思端口——Interval/PreCompact 反思的判定与执行
                 // 由 engine reflection phase 驱动。
+                let committed_session = || wiring.committed_session();
                 let mut reflection =
                     crate::application::loop_engine::run_services::RuntimeReflection::new(
                         &runtime_context,
@@ -1162,7 +1124,7 @@ where
                         cacheable_system_prompt.clone(),
                         language.clone(),
                         pre_compact_material,
-                        interval_material,
+                        &committed_session,
                     );
                 let mut loop_context = crate::application::loop_engine::RunLoop::new(
                     &mut launch_input,

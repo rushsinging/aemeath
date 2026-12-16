@@ -280,9 +280,42 @@ fn microcompact_completed_preserves_messages_and_cleared_count() {
     ));
 }
 
+fn workspace_snapshot() -> share::session_types::PersistedWorkspaceContext {
+    let mut workspace = project::wire_production_workspace(std::env::current_dir().unwrap(), None)
+        .unwrap()
+        .persist()
+        .snapshot();
+    workspace.path_base = "/worktree/docs".into();
+    workspace.workspace_root = "/worktree".into();
+    workspace
+}
+
+#[test]
+fn directory_event_derives_legacy_paths_from_project_snapshot() {
+    let event = RuntimeStreamEvent::WorkingDirectoryChanged {
+        workspace: workspace_snapshot(),
+    };
+    let sdk::ChatEvent::WorkingDirectoryChanged {
+        path_base,
+        workspace_root,
+        workspace,
+    } = map_stream_event(event)
+    else {
+        panic!("expected workspace event")
+    };
+    assert_eq!(path_base, "/worktree/docs");
+    assert_eq!(workspace_root, "/worktree");
+    assert_eq!(workspace.path_base, std::path::Path::new(&path_base));
+    assert_eq!(
+        workspace.workspace_root,
+        std::path::Path::new(&workspace_root)
+    );
+}
+
 #[test]
 fn session_resume_mapping_preserves_body_free_history_index() {
     let event = RuntimeStreamEvent::SessionResumed {
+        workspace: workspace_snapshot(),
         steps: Vec::new(),
         display_history: Some(context::api::DisplayHistoryStepIndexData::fixture(
             "session-index",
@@ -298,8 +331,11 @@ fn session_resume_mapping_preserves_body_free_history_index() {
         sdk::ChatEvent::SessionResumed {
             steps,
             display_history: Some(index),
+            workspace,
             ..
         } => {
+            assert_eq!(workspace.path_base, std::path::Path::new("/worktree/docs"));
+            assert_eq!(workspace.workspace_root, std::path::Path::new("/worktree"));
             assert!(steps.is_empty());
             assert_eq!(index.session_id, "session-index");
             assert_eq!(index.generation_revision, 17);
@@ -393,6 +429,7 @@ fn session_resume_mapping_preserves_context_run_step_boundaries_and_terminal_fac
         context::FinalizeCause::RunTerminated,
     ] {
         let event = RuntimeStreamEvent::SessionResumed {
+            workspace: workspace_snapshot(),
             steps: vec![RuntimeResumedSessionStep {
                 agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),

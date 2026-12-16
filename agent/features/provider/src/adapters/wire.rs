@@ -401,9 +401,12 @@ pub struct DeltaUsage {
     pub output_tokens: u32,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, thiserror::Error, Deserialize)]
+#[serde(from = "serde_json::Value")]
+#[error("API error [{error_type}]: {message}")]
 pub struct ApiError {
-    #[serde(rename = "type")]
     pub error_type: String,
     pub message: String,
+    pub code: Option<String>,
+    pub status: Option<reqwest::StatusCode>,
 }

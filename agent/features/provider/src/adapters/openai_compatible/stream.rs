@@ -199,12 +199,7 @@ pub(crate) async fn parse_openai_stream(
         last_event_time = Some(now);
         handler.on_raw_line(&line);
 
-        // 解析 SSE 格式
-        let data = if let Some(stripped) = line.strip_prefix("data: ") {
-            stripped
-        } else if let Some(stripped) = line.strip_prefix("data:") {
-            stripped
-        } else {
+        let Some(data) = crate::adapters::stream::sse_data(&line) else {
             continue;
         };
 
@@ -218,17 +213,9 @@ pub(crate) async fn parse_openai_stream(
         };
         chunk_index += 1;
 
-        // 检查错误
-        if let Some(error) = chunk.get("error") {
-            let error_msg = error
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("Unknown error");
-            handler.on_diagnostic(error_msg);
-            return Err(crate::LlmError::Api {
-                error_type: "api_error".to_string(),
-                message: error_msg.to_string(),
-            });
+        if let Some(error) = crate::adapters::wire::ApiError::from_openai_event(&chunk) {
+            handler.on_diagnostic(&error.message);
+            return Err(crate::LlmError::Api(error));
         }
 
         // 提取 usage（某些 provider 在最后一个 chunk 中包含）

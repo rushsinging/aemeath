@@ -341,6 +341,27 @@ fn prepare_restore_success_does_not_mutate_live_state() {
     assert_eq!(live.project_identity, before_identity);
     // 令牌暴露已校验 identity。
     assert_eq!(prepared.project_identity(), &dto.project_identity);
+    assert!(
+        prepared.downgraded_from().is_none(),
+        "合法 worktree 不应触发降级"
+    );
+}
+
+#[test]
+fn restored_snapshot_uses_project_fallback_when_subdirectory_becomes_a_file() {
+    let root = unique_temp_dir("restore_replaced_base");
+    let sub = root.join("gone");
+    let common = "/repo/.git";
+    let dto = valid_git_dto(&root, &sub, common);
+    std::fs::write(&sub, b"file").unwrap();
+    let mut live = st("/repo");
+    let prepared =
+        WorkspaceState::prepare_restore(&live, &dto, &git_ops_for(&root, common)).unwrap();
+    live.commit_restore(prepared);
+    let snapshot = live.snapshot();
+    assert_eq!(snapshot.workspace_root, root.to_string_lossy());
+    assert_eq!(snapshot.path_base, snapshot.workspace_root);
+    assert!(snapshot.context_stack.is_empty());
 }
 
 #[test]
@@ -369,30 +390,106 @@ fn commit_restore_replaces_state_in_one_shot() {
 }
 
 #[test]
-fn prepare_restore_path_not_found_keeps_live_state() {
-    // #894: 身份路径（workspace_root）不存在 -> 结构化 PathNotFound，live state 不变。
-    // path_base 缺失的回退语义见 restore_falls_back_to_workspace_root_*。
+fn prepare_restore_downgrades_when_workspace_root_missing() {
+    // worktree 是短期产物：根目录被删除后不再整体失败，而是严格降级到
+    // initial_cwd，并按新 root 重派生 workspace_id。
     let root = unique_temp_dir("prep_missing_root");
     let sub = root.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
     let sub = sub.canonicalize().unwrap();
     let common = "/repo/.git";
     let mut dto = valid_git_dto(&root, &sub, common);
-    dto.workspace_root = root.join("missing_root").display().to_string();
+    let missing_root = root.join("missing_root");
+    let missing_root_str = missing_root.display().to_string();
+    dto.workspace_root = missing_root_str.clone();
     let git = git_ops_for(&root, common);
 
     let live = st("/repo");
-    let before = live.path_base.clone();
+    let prepared =
+        WorkspaceState::prepare_restore(&live, &dto, &git).expect("worktree 缺失应降级恢复");
+
+    assert_eq!(prepared.downgraded_from(), Some(missing_root_str.as_str()));
+    let mut target = st("/somewhere-else");
+    target.commit_restore(prepared);
+    // root/path_base 严格等于 initial_cwd，不做 git top-level 推断。
+    assert_eq!(target.workspace_root, root);
+    assert_eq!(target.path_base, root);
+    assert_eq!(target.worktree_kind, WorktreeKind::Primary);
+    assert!(target.stack.is_empty());
+    assert_eq!(
+        target.workspace_id(),
+        WorkspaceId::derive(&dto.project_identity, &root.display().to_string()),
+        "降级后 id 必须按新 root 重派生"
+    );
+}
+
+#[test]
+fn prepare_restore_downgrades_when_workspace_root_is_not_git() {
+    // worktree 目录仍在但已不是 git 仓库（`git worktree remove` 后的残留目录）
+    // 同样降级，而不是报 RepositoryMismatch。
+    let root = unique_temp_dir("prep_stale_wt_root");
+    let stale = unique_temp_dir("prep_stale_wt_stale");
+    let common = "/repo/.git";
+    let identity = ProjectIdentityData {
+        initial_cwd: root.display().to_string(),
+        git_common_dir: Some(common.to_string()),
+    };
+    let stale_str = stale.display().to_string();
+    let dto = PersistedWorkspaceContext {
+        workspace_id: WorkspaceId::derive(&identity, &stale_str),
+        project_identity: identity,
+        path_base: stale_str.clone(),
+        workspace_root: stale_str.clone(),
+        worktree_kind: WorktreeKind::Linked,
+        context_stack: vec![],
+    };
+    let mut git = git_ops_for(&root, common);
+    git.non_git.insert(stale);
+
+    let live = st("/repo");
+    let prepared =
+        WorkspaceState::prepare_restore(&live, &dto, &git).expect("非 git 的 worktree 根应降级");
+
+    assert_eq!(prepared.downgraded_from(), Some(stale_str.as_str()));
+    let mut target = st("/somewhere-else");
+    target.commit_restore(prepared);
+    assert_eq!(target.workspace_root, root);
+    assert_eq!(target.path_base, root);
+    assert_eq!(target.worktree_kind, WorktreeKind::Primary);
+    assert!(target.stack.is_empty());
+}
+
+#[test]
+fn prepare_restore_rejects_when_initial_cwd_missing() {
+    // initial_cwd 是唯一降级目标：它不存在说明项目已被移除，报错退出。
+    let root = unique_temp_dir("prep_init_missing");
+    let missing = root.join("gone");
+    let common = "/repo/.git";
+    let identity = ProjectIdentityData {
+        initial_cwd: missing.display().to_string(),
+        git_common_dir: Some(common.to_string()),
+    };
+    let dto = PersistedWorkspaceContext {
+        workspace_id: WorkspaceId::derive(&identity, &root.display().to_string()),
+        project_identity: identity,
+        path_base: root.display().to_string(),
+        workspace_root: root.display().to_string(),
+        worktree_kind: WorktreeKind::Primary,
+        context_stack: vec![],
+    };
+    let git = git_ops_for(&root, common);
+
+    let live = st("/repo");
     let result = WorkspaceState::prepare_restore(&live, &dto, &git);
 
     assert!(
         matches!(
             result,
-            Err(crate::domain::types::WorkspaceRestoreError::PathNotFound { .. })
+            Err(crate::domain::types::WorkspaceRestoreError::ProjectRootMissing { .. })
         ),
-        "expected PathNotFound, got {result:?}"
+        "expected ProjectRootMissing, got {result:?}"
     );
-    assert_eq!(live.path_base, before);
+    assert_eq!(live.workspace_root, PathBuf::from("/repo"));
 }
 
 #[test]
@@ -1449,16 +1546,19 @@ fn restore_falls_back_to_workspace_root_when_primary_path_base_probe_fails() {
 }
 
 #[test]
-fn restore_keeps_failing_closed_with_nonempty_stack_when_path_base_foreign() {
-    // worktree 会话（栈非空）的 path_base 损坏必须保持 fail-closed：
-    // 静默退出 worktree 有丢上下文风险，应走显式 exit 协议。
+fn restore_downgrades_with_nonempty_stack_when_workspace_root_is_foreign() {
+    // worktree 根已不可用（此处被另一仓库占用）：降级到 initial_cwd 并丢弃
+    // worktree 上下文栈。worktree 属短期产物，其消失不应把会话永久锁死；
+    // 是否重建 worktree 由恢复后的模型判断。
     let root = unique_temp_dir("fallback_stack");
     let wt = root.join("wt");
     std::fs::create_dir_all(&wt).unwrap();
     let wt = wt.canonicalize().unwrap();
     let common = "/repo/.git";
     let mut dto = valid_git_dto(&root, &wt, common);
+    dto.workspace_root = wt.display().to_string();
     dto.worktree_kind = WorktreeKind::Linked;
+    dto.workspace_id = WorkspaceId::derive(&dto.project_identity, &wt.display().to_string());
     dto.context_stack = vec![share::session_types::PersistedWorkspaceFrame {
         workspace_root: root.display().to_string(),
         path_base: root.display().to_string(),
@@ -1470,13 +1570,19 @@ fn restore_keeps_failing_closed_with_nonempty_stack_when_path_base_foreign() {
         .insert(wt.clone(), PathBuf::from("/foreign/.git"));
     git.worktrees.insert(wt.clone());
 
-    let live = st("/repo");
-    let result = WorkspaceState::prepare_restore(&live, &dto, &git);
+    let mut live = st("/repo");
+    let prepared =
+        WorkspaceState::prepare_restore(&live, &dto, &git).expect("worktree 失效应降级恢复");
+    assert_eq!(
+        prepared.downgraded_from(),
+        Some(wt.display().to_string().as_str())
+    );
+    live.commit_restore(prepared);
+    assert_eq!(live.workspace_root, root);
+    assert_eq!(live.path_base, root);
+    assert_eq!(live.worktree_kind, WorktreeKind::Primary);
     assert!(
-        matches!(
-            result,
-            Err(crate::domain::types::WorkspaceRestoreError::RepositoryMismatch)
-        ),
-        "栈非空时 path_base mismatch 必须保持 fail-closed，got {result:?}"
+        live.stack.is_empty(),
+        "降级必须丢弃失效的 worktree 上下文栈"
     );
 }

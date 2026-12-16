@@ -48,7 +48,6 @@ where
         self.entries.remove_entry(&oldest)
     }
 
-    #[cfg(test)]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) -> usize {
         let before = self.entries.len();
         self.entries.retain(|key, value| keep(key, value));

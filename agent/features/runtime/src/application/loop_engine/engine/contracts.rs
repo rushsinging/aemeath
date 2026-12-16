@@ -662,11 +662,10 @@ pub trait ManualReflectionPort: Send {
 /// 反思的执行点在 engine（`BeginReflection`/`ReflectionCompleted`
 /// 转移与 `Reflection` activity 只在 engine 可达），端口不得自行驱动状态机。
 /// Interval 反思材料（#1827 游标增量）：待反思消息快照 + 游标推进基准。
-/// `messages` = 历史增量切片（装槽时）+ 当前 Run 内增量（判定时拼接）；
-/// `coverage_end` = 装槽时历史总长 + Run 内消息数（Succeeded 后推进游标到此）。
+/// Interval 在触发时获取同一份已提交的会话快照，只在成功后记住末条消息的位置。
 pub struct IntervalReflectionMaterial {
     pub messages: Vec<share::message::Message>,
-    pub coverage_end: Option<u64>,
+    pub coverage_end: Option<crate::application::loop_engine::chat::reflection::ReflectionCoverage>,
 }
 
 #[async_trait]
@@ -675,8 +674,8 @@ pub trait ReflectionPhasePort: Send {
     ///
     /// 唯一生产调用形态是 `ModelStep::Complete` 路径（必然无未完成工具轮），
     /// 因此判定只需配置与 step_count，不需要 stop_reason。
-    fn interval_reflection_messages(
-        &self,
+    async fn interval_reflection_messages(
+        &mut self,
         step_count: usize,
         messages: &[share::message::Message],
     ) -> Option<IntervalReflectionMaterial>;
@@ -707,7 +706,7 @@ pub trait ReflectionPhasePort: Send {
         messages: Vec<share::message::Message>,
         run_id: &sdk::RunId,
         run_step_id: Option<&sdk::RunStepId>,
-        coverage_end: Option<u64>,
+        coverage_end: Option<crate::application::loop_engine::chat::reflection::ReflectionCoverage>,
         cancel: CancellationToken,
     ) -> Result<crate::application::reflection::ReflectionRunOutcome, LoopEngineError>;
 }

@@ -4,8 +4,7 @@
 //! - recall 度量的是「typed id / 文件路径是否仍在 summary 中」的覆盖率代理，
 //!   不是内容正确性，也不是续接可用性。
 //! - 空 gold 不算 0 分；skipped case 不污染均值分母。
-//! - 压缩输出由 `--summaries` 目录提供（`<case_id>.summary.txt`），
-//!   生产路径应改为真实压缩执行面（见 issue #2133）。
+//! - 使用 `--summaries` 目录中的运行清单确认质量，再读取本轮摘要。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -100,9 +99,19 @@ pub(crate) fn evaluate_case(case: &CaseInput, summary: Option<&str>) -> CaseResu
         ..Default::default()
     };
     if let Some(health) = case.structure_health.as_ref() {
-        result.quality = health.quality.clone();
+        result.quality = health
+            .quality
+            .as_deref()
+            .map(|raw| super::quality::label(raw).to_owned());
         result.repair_attempts = health.repair_attempts;
-        result.degraded = Some(health.degraded_chunks > 0);
+        result.degraded = match super::quality::classify(
+            health.quality.as_deref(),
+            Some(health.degraded_chunks as u64),
+        ) {
+            "succeeded" => Some(false),
+            "degraded" => Some(true),
+            _ => None,
+        };
     }
     let Some(summary) = summary else {
         result.skipped_reason = Some("no_summary".to_string());
@@ -112,6 +121,9 @@ pub(crate) fn evaluate_case(case: &CaseInput, summary: Option<&str>) -> CaseResu
     result.recall = recall;
     result.missed = missed.into_iter().take(20).collect();
     result.compression_ratio = compression_ratio(case.estimated_tokens, summary.chars().count());
+    if result.recall.is_none() && result.compression_ratio.is_none() {
+        result.skipped_reason = Some("no_scoring_inputs".to_owned());
+    }
     result.summary_chars = Some(summary.chars().count());
     result
 }
@@ -124,7 +136,16 @@ pub(crate) fn summarize(cases: &[CaseResult]) -> ScoreReport {
     let mut recalls = Vec::new();
     let mut ratios = Vec::new();
     for case in cases {
-        if case.recall.is_none() && case.compression_ratio.is_none() {
+        if case.degraded == Some(true) {
+            report.degraded_cases += 1;
+        }
+        report.repair_attempts_total += case.repair_attempts;
+        let quality = case.quality.as_deref().unwrap_or("unknown");
+        *report.quality.entry(quality.to_owned()).or_default() += 1;
+        if case.skipped_reason.is_some()
+            || case.degraded != Some(false)
+            || (case.recall.is_none() && case.compression_ratio.is_none())
+        {
             report.skipped += 1;
             continue;
         }
@@ -135,15 +156,6 @@ pub(crate) fn summarize(cases: &[CaseResult]) -> ScoreReport {
         if let Some(ratio) = case.compression_ratio {
             ratios.push(ratio);
         }
-        if case.degraded.unwrap_or(false) {
-            report.degraded_cases += 1;
-        }
-        report.repair_attempts_total += case.repair_attempts;
-        let quality = case
-            .quality
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
-        *report.quality.entry(quality).or_default() += 1;
     }
     report.must_keep_recall_mean = mean(&recalls);
     report.compression_ratio_mean = mean(&ratios);
@@ -182,11 +194,34 @@ pub(crate) fn run(
     output: Option<PathBuf>,
 ) -> Result<(), String> {
     let inputs = load_cases(&cases.join("cases.jsonl"))?;
+    let runs = summaries
+        .as_deref()
+        .map(super::quality::load)
+        .transpose()?
+        .unwrap_or_default();
     let results: Vec<CaseResult> = inputs
-        .iter()
-        .map(|case| {
+        .into_iter()
+        .map(|mut case| {
+            let run = runs.get(&case.case_id);
+            let status = run.map_or("unknown", super::quality::RunCase::classification);
+            // 数据集的健康信息不代表本轮生成质量，尤其当输出目录存在旧摘要时。
+            case.structure_health = run.map(|item| StructureInput {
+                quality: item.quality.clone(),
+                degraded_chunks: item.degraded_chunks().unwrap_or_default() as usize,
+                repair_attempts: item
+                    .metrics
+                    .as_ref()
+                    .and_then(|m| m["repair_attempts"].as_u64())
+                    .unwrap_or_default() as usize,
+            });
+            if status != "succeeded" {
+                let mut result = evaluate_case(&case, None);
+                result.skipped_reason = Some(status.to_owned());
+                result.degraded = (status == "degraded").then_some(true);
+                return result;
+            }
             evaluate_case(
-                case,
+                &case,
                 read_summary(summaries.as_deref(), &case.case_id).as_deref(),
             )
         })

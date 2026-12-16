@@ -1,7 +1,6 @@
 use super::App;
 use crate::tui::model::conversation::intent::*;
 use crate::tui::model::runtime::status_notice::StatusNotice;
-use crate::tui::model::workspace_provider::WorkspaceIntent;
 use crate::tui::update::intent::AgentIntent;
 
 impl App {
@@ -37,25 +36,6 @@ impl App {
     ) {
         self.command_catalog = Some(catalog);
         self.command_router = Some(router);
-    }
-
-    /// Update task status display in output area. Also runs lifecycle checks.
-    ///
-    /// 单一真相：task 行真相归 `RuntimeModel.task_status.lines`，经 `UpdateTaskLines`
-    /// intent 写入。widget 镜像由每帧 `refresh_live_status_from_model` 统一写回
-    pub(crate) async fn update_project_context(&mut self) {
-        // #567：project() 已从 trait 删除，workspace_root 从 TuiLaunchContext 获取。
-        // 项目上下文通过 ProjectInfo 事件推送（后续 PR 实现）。
-        // 暂时从 session.cwd 获取。
-        let workspace_root = self.session.cwd.as_path().to_path_buf();
-        self.apply_agent_intent(AgentIntent::Workspace(WorkspaceIntent::SetCurrent {
-            cwd: self.session.cwd.to_string_lossy().to_string(),
-            worktree: None,
-        }));
-        self.apply_agent_intent(AgentIntent::Workspace(WorkspaceIntent::ApplySnapshot {
-            path_base: None,
-            workspace_root: Some(workspace_root.to_string_lossy().to_string()),
-        }));
     }
 }
 

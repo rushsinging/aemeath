@@ -60,8 +60,8 @@ pub mod composition {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LlmError {
-    #[error("API error [{error_type}]: {message}")]
-    Api { error_type: String, message: String },
+    #[error("{0}")]
+    Api(adapters::wire::ApiError),
     #[error("request cancelled by user")]
     Cancelled,
     #[error("stream error: {0}")]
@@ -89,7 +89,7 @@ impl From<LlmError> for ProviderError {
     fn from(error: LlmError) -> Self {
         let kind = match &error {
             LlmError::Cancelled => ProviderErrorKind::Cancelled,
-            LlmError::Api { .. } => ProviderErrorKind::UpstreamUnavailable,
+            LlmError::Api(_) => ProviderErrorKind::UpstreamUnavailable,
             LlmError::StreamInterrupted(_) | LlmError::StreamTruncated { .. } => {
                 ProviderErrorKind::StreamTruncated
             }

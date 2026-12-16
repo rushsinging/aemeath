@@ -24,6 +24,25 @@ impl SdkEventMapping {
     }
 }
 
+impl From<sdk::WorkspaceContextView> for TuiWorkspaceSnapshot {
+    fn from(workspace: sdk::WorkspaceContextView) -> Self {
+        Self {
+            path_base: workspace.path_base.to_string_lossy().into_owned(),
+            workspace_root: workspace.workspace_root.to_string_lossy().into_owned(),
+            context_stack: workspace
+                .context_stack
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.path_base.to_string_lossy().into_owned(),
+                        entry.workspace_root.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(crate) fn sdk_event_to_tui_event(event: sdk::ChatEvent) -> SdkEventMapping {
     use sdk::ChatEvent;
 
@@ -429,24 +448,9 @@ pub(crate) fn sdk_event_to_tui_event(event: sdk::ChatEvent) -> SdkEventMapping {
         ChatEvent::SubRunActivity { event } => {
             TuiRuntimeEvent::SubRunActivity(sub_run_activity(event))
         }
-        ChatEvent::WorkingDirectoryChanged {
-            path_base,
-            workspace_root,
-            workspace,
-        } => TuiRuntimeEvent::WorkspaceSnapshot(TuiWorkspaceSnapshot {
-            path_base,
-            workspace_root,
-            context_stack: workspace
-                .context_stack
-                .into_iter()
-                .map(|entry| {
-                    (
-                        entry.path_base.to_string_lossy().into_owned(),
-                        entry.workspace_root.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect(),
-        }),
+        ChatEvent::WorkingDirectoryChanged { workspace, .. } => {
+            TuiRuntimeEvent::WorkspaceSnapshot(workspace.into())
+        }
         ChatEvent::ConfigChanged { event } => TuiRuntimeEvent::ConfigChanged {
             cause: config_cause(event.cause),
             changed_fields: event.changed_fields.into_iter().map(config_field).collect(),
@@ -509,12 +513,14 @@ pub(crate) fn sdk_event_to_tui_event(event: sdk::ChatEvent) -> SdkEventMapping {
             TuiRuntimeEvent::CommandResultText { text, is_error }
         }
         ChatEvent::SessionResumed {
+            workspace,
             steps,
             display_history,
             session_id,
             created_at,
             compacted,
         } => TuiRuntimeEvent::SessionResumed {
+            workspace: workspace.into(),
             steps: steps
                 .into_iter()
                 .map(|step| super::runtime_view::TuiResumedSessionStep {

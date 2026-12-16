@@ -2,7 +2,7 @@ use crate::tui::render::output::rendered::RenderCtx;
 use crate::tui::view_model::output::{OutputBlockKind, TextBlockView};
 use crate::tui::view_model::style::SemanticStyle;
 
-fn ctx() -> RenderCtx {
+fn ctx() -> RenderCtx<'static> {
     RenderCtx::for_width(80)
 }
 

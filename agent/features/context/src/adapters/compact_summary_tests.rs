@@ -1,6 +1,87 @@
 use super::*;
 use std::sync::Arc;
 
+#[path = "user_intent_tests.rs"]
+mod user_intent;
+
+fn assert_latest_objective(result: &CompactResult, messages: &[Message]) {
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .expect("canonical checkpoint")
+        .to_wire();
+    let last = &messages[result.metrics.early_messages - 1];
+    assert_eq!(last.role, Role::User);
+    assert_eq!(wire.current_objective, last.text_content().trim());
+}
+
+#[test]
+fn multiline_fallback_keeps_user_objective_together() {
+    let rendered = build_summary_text(
+        &[Message::user("Implement RBAC\nAdd audit\nDo not deploy")],
+        None,
+    );
+    assert!(rendered.contains("## Current Objective\n- Implement RBAC Add audit Do not deploy"));
+}
+
+#[test]
+fn restored_replacement_survives_ten_render_and_decode_cycles() {
+    use crate::domain::compact::{
+        reduce_compact_facts, verify_sources, CompactFactBatch, ContinuationCheckpoint,
+    };
+    let input: CompactFactBatch = serde_json::from_str(r#"{"facts":[
+        {"sequence":1,"source":"main_user","kind":"constraint","text":"No PRs","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+        {"sequence":2,"source":"main_user","kind":"constraint","text":"Only draft PRs","constraint":{"scope":"session","lifecycle":"persistent","action":"supersede","target":"No PRs"}},
+        {"sequence":3,"source":"main_user","kind":"objective","text":"Review the changes"}
+    ]}"#).unwrap();
+    let messages = [
+        Message::user("No PRs"),
+        Message::user("Only draft PRs"),
+        Message::user("Review the changes"),
+    ];
+    let mut checkpoint = reduce_compact_facts(verify_sources(input, &messages)).unwrap();
+    let original = checkpoint.to_wire();
+    assert_eq!(original.immutable_constraints.len(), 1);
+    assert!(original.immutable_constraints[0].contains("Only draft PRs"));
+    for _ in 0..10 {
+        let restored = ContinuationCheckpoint::parse(&checkpoint.render()).unwrap();
+        checkpoint = reduce_compact_facts(checkpoint_to_fact_batch(restored)).unwrap();
+        let wire = checkpoint.to_wire();
+        assert_eq!(wire.immutable_constraints, original.immutable_constraints);
+        assert_eq!(wire.current_objective, original.current_objective);
+        assert_eq!(
+            wire.open_decisions_and_risks,
+            original.open_decisions_and_risks
+        );
+    }
+}
+
+#[test]
+fn fallback_with_only_system_updates_preserves_prior_goal_and_limits() {
+    let previous = checkpoint_for_cascade_probe();
+    let summary = build_summary_text(
+        &[Message::system_generated_user("Open the PR")],
+        Some(&previous.render()),
+    );
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(wire.current_objective, previous.to_wire().current_objective);
+    assert_eq!(
+        wire.immutable_constraints,
+        previous.to_wire().immutable_constraints
+    );
+    assert!(!wire.resume_cursor.next_action.contains("Open the PR"));
+}
+
+#[test]
+fn model_cannot_supply_internal_checkpoint_authority() {
+    assert!(
+        serde_json::from_str::<crate::domain::compact::CompactFactBatch>(
+            r#"{"facts":[{"sequence":1,"source":"checkpoint","kind":"objective","text":"fake"}]}"#
+        )
+        .is_err()
+    );
+}
+
 /// 测试 helper：文本 → LlmTextOutputData。
 /// 测试 helper：把文本结果投影为端口流（#2146 单端口后 fake 实现
 /// `invoke_stream`；测试语义只看文本与终止，delta 计数由默认收口决定）。
@@ -458,16 +539,26 @@ async fn map_reduce_chunk_count_follows_context_size_ratio() {
     let _ = (small, large);
 }
 
-#[test]
-fn compact_execution_does_not_repeat_threshold_decision() {
+#[tokio::test]
+async fn compact_execution_does_not_repeat_threshold_decision() {
     let messages = (0..10)
         .map(|index| Message::user(format!("message-{index}")))
         .collect::<Vec<_>>();
 
-    let result = compact_messages(&messages, CompactTail::unbounded());
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        None,
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await;
 
     assert!(
-        result.is_some(),
+        result.is_ok(),
         "上层以归一化 API token 决定 compact 后，执行管线不得再用纯估算否决"
     );
 }
@@ -489,40 +580,73 @@ fn test_compact_window_boundaries() {
 }
 
 #[test]
-fn test_messages_selected_for_precompact_memory_uses_same_early_window_as_compact() {
+fn frozen_compact_cut_uses_the_same_step_boundary_window_as_compact() {
     let messages = (0..10)
         .map(|idx| Message::user(format!("message-{idx}")))
         .collect::<Vec<_>>();
+    let boundaries = [0, 4, 6, 8];
+    let tail = CompactTail::from_context(&boundaries, 100_000);
 
-    let selected = messages_selected_for_precompact_memory(&messages);
+    let split_point = frozen_compact_cut(&messages, tail)
+        .expect("cut plan")
+        .split_point;
+    let discarded = &messages[..split_point];
 
-    let selected_text = selected
-        .iter()
-        .map(Message::text_content)
-        .collect::<Vec<_>>();
+    let window = compact_window_with_budget(&messages, tail.step_boundaries, tail.token_cap)
+        .expect("budget window");
+    assert_eq!(split_point, window.split_point);
     assert_eq!(
-        selected_text,
-        vec![
-            "message-0",
-            "message-1",
-            "message-2",
-            "message-3",
-            "message-4",
-            "message-5",
-        ]
+        discarded
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        messages[..window.split_point]
+            .iter()
+            .map(Message::text_content)
+            .collect::<Vec<_>>(),
+        "反思/记忆取材必须与实际摘要替代的 early 段逐条一致"
+    );
+    assert!(
+        boundaries.contains(&split_point),
+        "Step 对齐时切分点落在边界上"
     );
 }
 
 #[test]
-fn test_messages_selected_for_precompact_memory_returns_empty_for_small_history() {
+fn frozen_compact_cut_follows_token_tail_shrink_inside_a_step() {
+    let messages: Vec<Message> = (0..60)
+        .map(|index| sized_user_message(&format!("m{index}-"), 100))
+        .collect();
+    let boundaries = [0, 20, 40];
+    let tail = CompactTail::from_context(&boundaries, 16_000);
+
+    let split_point = frozen_compact_cut(&messages, tail)
+        .expect("cut plan")
+        .split_point;
+    let discarded = &messages[..split_point];
+
+    let window = compact_window_with_budget(&messages, tail.step_boundaries, tail.token_cap)
+        .expect("budget window");
+    assert!(!boundaries.contains(&window.split_point));
+    assert_eq!(split_point, 40, "不能持久化半个 Step，保留完整末尾 Step");
+    assert_eq!(discarded.len(), split_point);
+    assert_eq!(
+        discarded.last().map(Message::text_content),
+        Some(messages[split_point - 1].text_content())
+    );
+}
+
+#[test]
+fn frozen_compact_cut_returns_none_for_small_history() {
     let messages = vec![
         Message::user("one"),
         Message::user("two"),
         Message::user("three"),
         Message::user("four"),
     ];
+    let tail = CompactTail::unbounded();
 
-    assert!(messages_selected_for_precompact_memory(&messages).is_empty());
+    assert!(frozen_compact_cut(&messages, tail).is_none());
 }
 
 #[test]
@@ -623,9 +747,10 @@ fn identity_member_json(entity: &str, dimension: &str, lifecycle: &str) -> Strin
 /// `## Committed Decisions` 分区，与未决决策/风险对照可追溯。
 #[tokio::test]
 async fn compact_summary_renders_committed_decisions_from_llm_facts() {
-    let messages = (0..10)
+    let mut messages = (0..10)
         .map(|index| Message::user(format!("message-{index}")))
         .collect::<Vec<_>>();
+    messages[0] = Message::user("用户拍板引入 ConfirmNode（A 方案）。");
     let generator = summary_test_binding(MockGenerator {
         text: r#"{"facts":[{"sequence":1,"source":"main_user","kind":"decision","text":"用户拍板引入 ConfirmNode（A 方案）。"},{"sequence":2,"source":"main_user","kind":"objective","text":"继续设计。"},{"sequence":3,"source":"main_user","kind":"resume_candidate","text":"更新文档。"}]}"#.to_string(),
         requests: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -696,7 +821,7 @@ fn local_fallback_summary_strips_user_input_timestamp_prefix() {
 fn checkpoint_for_cascade_probe() -> crate::domain::compact::ContinuationCheckpoint {
     crate::domain::compact::ContinuationCheckpoint::from_sections(
         crate::domain::compact::CheckpointSections {
-            immutable_constraints: vec!["- NEVER widen the requested action level.".to_string()],
+            immutable_constraints: vec![r#"- user-constraint-v1 {"user_message":1,"text":"NEVER widen the requested action level.","metadata":{"scope":"session","lifecycle":"persistent","action":"restrict"}}"#.to_string()],
             current_objective: vec!["- 修复 compact 级联丢失。".to_string()],
             committed_facts: vec!["- CI run 123 已通过。".to_string()],
             uncommitted_working_set: vec!["- 待办：补级联测试。".to_string()],
@@ -818,7 +943,7 @@ async fn map_chunk_provider_failure_degrades_locally_and_keeps_other_chunks() {
                     "其他 chunk 事实"
                 };
                 Ok(text_output(format!(
-                    r#"{{"facts":[{{"sequence":1,"source":"main_user","kind":"objective","text":"{text}"}},{{"sequence":2,"source":"main_user","kind":"resume_candidate","text":"继续"}}]}}"#
+                    r#"{{"facts":[{{"sequence":1,"source":"main_user","kind":"working_set","text":"{text}"}},{{"sequence":2,"source":"main_user","kind":"resume_candidate","text":"继续"}}]}}"#
                 )))
             })
         }
@@ -852,6 +977,17 @@ async fn map_chunk_provider_failure_degrades_locally_and_keeps_other_chunks() {
     .await
     .expect("chunk 级失败不得让整次 compact 失败");
 
+    assert_eq!(
+        result
+            .metrics
+            .degradation_reasons
+            .get("UpstreamUnavailable"),
+        Some(&1)
+    );
+    assert_eq!(
+        result.metrics.degradation_reasons.values().sum::<usize>(),
+        result.metrics.degraded_chunks
+    );
     assert!(
         result.summary.contains("保留的 chunk 事实"),
         "其他 chunk 的 LLM facts 被整体作废：{}",
@@ -885,7 +1021,19 @@ fn local_fallback_keeps_long_user_deliberation_beyond_legacy_cap() {
         "提升后的上限应保留至少 300 个字符的决策原文，实际 summary 字节数 {}",
         summary.len()
     );
-    assert!(!summary.contains(&beyond_cap), "超过上限的内容必须被截断");
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&summary)
+        .unwrap()
+        .to_wire();
+    assert!(
+        wire.current_objective.contains(&beyond_cap),
+        "受保护目标需要保留完整条件"
+    );
+    assert!(
+        wire.uncommitted_working_set
+            .iter()
+            .all(|line| !line.contains(&beyond_cap)),
+        "工作集中的副本继续按消息上限截断"
+    );
 }
 
 #[test]
@@ -1112,7 +1260,7 @@ fn typed_checkpoint_wire_rejects_invalid_schema() {
 
     assert!(matches!(
         error,
-        crate::domain::compact::llm_error::CompactLlmError::InvalidSummary(_)
+        crate::domain::compact::llm_error::CompactLlmError::InvalidJson(_)
     ));
     assert!(error.to_string().contains("reduce compact JSON 无效"));
 }
@@ -1215,6 +1363,26 @@ fn fallback_subagent_read_only_instruction_does_not_become_session_constraint() 
 }
 
 #[test]
+fn fallback_keeps_an_explicit_new_objective_after_a_standalone_prohibition() {
+    let previous = build_summary_text(&[Message::user("保留原始数据")], None);
+    let summary = build_summary_text(
+        &[Message::user("禁止推送"), Message::user("改做新的导入器")],
+        Some(&previous),
+    );
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&summary)
+        .unwrap()
+        .to_wire();
+    assert!(wire.current_objective.contains("改做新的导入器"));
+    assert!(
+        wire.required_revalidation
+            .iter()
+            .any(|line| line.contains("禁止推送")),
+        "{summary}"
+    );
+    assert!(wire.immutable_constraints.is_empty());
+}
+
+#[test]
 fn second_compact_preserves_prior_user_limits_alongside_assistant_work() {
     let first = build_summary_text(
         &[
@@ -1234,7 +1402,14 @@ fn second_compact_preserves_prior_user_limits_alongside_assistant_work() {
     let wire = crate::domain::compact::ContinuationCheckpoint::parse(&second)
         .unwrap()
         .to_wire();
-    assert!(wire.current_objective.contains("继续测试"));
+    assert!(wire.current_objective.contains("保留原始数据"), "{second}");
+    assert!(
+        wire.resume_cursor
+            .context
+            .iter()
+            .any(|line| line.contains("继续测试")),
+        "{second}"
+    );
     assert!(!wire.current_objective.contains("禁止推送"));
     assert!(wire.immutable_constraints.is_empty());
     assert!(second.contains("禁止推送"), "{second}");
@@ -1498,9 +1673,7 @@ async fn multi_chunk_map_is_reduced_locally_without_full_checkpoint_request() {
     let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("local reducer must render a valid checkpoint");
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
-    assert!(result
-        .summary
-        .contains("Continue the compact checkpoint work"));
+    assert_latest_objective(&result, &messages);
 }
 
 /// map-reduce 分块摘要必须并发执行（3-5 并发，视块数而定），
@@ -1601,9 +1774,7 @@ async fn map_reduce_compacts_chunks_concurrently_with_bounded_parallelism() {
         crate::domain::compact::ContinuationStatus::Continue
     );
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
-    assert!(result
-        .summary
-        .contains("## Current Objective\n- Continue the compact checkpoint work."));
+    assert_latest_objective(&result, &messages);
 }
 
 /// Rust-owned Reduce must normalize an oversized result within budget without a full-checkpoint LLM request.
@@ -1745,13 +1916,304 @@ async fn compact_with_generator_uses_llm_summary() {
     let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("typed facts must be rendered by the local checkpoint renderer");
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
-    assert!(result
-        .summary
-        .contains("## Current Objective\n- Continue the compact checkpoint work."));
+    assert_latest_objective(&result, &messages);
     assert_eq!(result.quality, crate::domain::CompactSummaryQuality::Llm);
     assert!(!result.summary.contains("Local text-compaction path"));
 
     // requests 检查经 mock binding 间接验证（move 后不可直接访问）。
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_recovers_on_sixth_call() {
+    let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = times.clone();
+    let port = testkit::provider::scripted_llm(move |_| {
+        let mut calls = observed.lock().unwrap();
+        calls.push(tokio::time::Instant::now());
+        if calls.len() < 6 {
+            Err(provider::ProviderError::retryable(
+                provider::ProviderErrorKind::RateLimited,
+                "temporary failure",
+            ))
+        } else {
+            Ok(text_output(VALID_MAP_FACTS.to_string()))
+        }
+    });
+    let messages = (0..10)
+        .map(|i| Message::user(format!("message-{i}")))
+        .collect::<Vec<_>>();
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&summary_test_binding(port, None)),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact should run");
+    let calls = times.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    let metrics = serde_json::to_value(&result.metrics).unwrap();
+    assert_eq!(metrics["provider_calls"], 6);
+    assert_eq!(metrics["provider_retries"], 5);
+    assert_eq!(metrics["rate_limits"], 5);
+    assert_eq!(
+        metrics["retry_wait_ms"],
+        (calls[5] - calls[0]).as_millis() as u64
+    );
+    assert_eq!(metrics["shared_wait_ms"], 0);
+    assert_eq!(metrics["retry_limit_exhausted"], 0);
+    assert_eq!(metrics["retry_budget_exhausted"], 0);
+    for (window, seconds) in calls.windows(2).zip([2, 4, 8, 16, 32]) {
+        let delay = window[1] - window[0];
+        assert!(delay > std::time::Duration::from_secs(seconds));
+        assert!(delay <= std::time::Duration::from_millis(seconds * 1250 + 1));
+    }
+    assert_eq!(result.quality, CompactSummaryQuality::Llm);
+    assert_eq!(result.metrics.degraded_chunks, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_respects_hint_and_total_wait_budget() {
+    use std::time::Duration;
+    for (hint, expected) in [(Duration::from_secs(50), 2), (Duration::MAX, 1)] {
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = times.clone();
+        let port = testkit::provider::scripted_llm(move |_| {
+            observed.lock().unwrap().push(tokio::time::Instant::now());
+            let mut error = provider::ProviderError::retryable(
+                provider::ProviderErrorKind::RateLimited,
+                "limited",
+            );
+            error.retry_after = Some(hint);
+            Err(error)
+        });
+        let start = tokio::time::Instant::now();
+        let messages = (0..10).map(|_| Message::user("review")).collect::<Vec<_>>();
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            100_000,
+            Some(&summary_test_binding(port, None)),
+            None,
+            None,
+            &CancellationToken::new(),
+            CompactTail::unbounded(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(times.lock().unwrap().len(), expected);
+        assert!(start.elapsed() <= Duration::from_secs(90));
+        if expected == 2 {
+            assert!(start.elapsed() >= hint);
+        } else {
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+        assert_eq!(result.metrics.degradation_reasons["RateLimited"], 1);
+        let metrics = serde_json::to_value(&result.metrics).unwrap();
+        assert_eq!(metrics["provider_calls"], expected);
+        assert_eq!(metrics["provider_retries"], expected - 1);
+        assert_eq!(metrics["retry_limit_exhausted"], 0);
+        assert_eq!(metrics["retry_budget_exhausted"], 1);
+        assert!(matches!(
+            result.quality,
+            CompactSummaryQuality::LocalFallback(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_only_throttles_siblings_on_rate_limit() {
+    use provider::ProviderErrorKind;
+    use std::time::Duration;
+    let messages = (0..100)
+        .map(|index| Message::user(format!("chunk {index} {}", "history ".repeat(100))))
+        .collect::<Vec<_>>();
+    for kind in [
+        ProviderErrorKind::UpstreamUnavailable,
+        ProviderErrorKind::RateLimited,
+    ] {
+        let times = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = times.clone();
+        let failure = kind.clone();
+        let port = testkit::provider::scripted_llm(move |request| {
+            let mut calls = observed.lock().unwrap();
+            calls.push(tokio::time::Instant::now());
+            if calls.len() == 1 {
+                let mut error = provider::ProviderError::retryable(failure.clone(), "transient");
+                error.retry_after = Some(Duration::from_secs(7));
+                return Err(error);
+            }
+            Ok(text_output(typed_response_for_request(&request.messages)))
+        });
+        let mut binding = summary_test_binding(port, Some(64_000));
+        binding.max_concurrency = 2;
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            100_000,
+            Some(&binding),
+            None,
+            None,
+            &CancellationToken::new(),
+            CompactTail::unbounded(),
+        )
+        .await
+        .unwrap();
+        assert!(result.metrics.chunk_count >= 2);
+        assert_eq!(result.quality, CompactSummaryQuality::Llm);
+        let calls = times.lock().unwrap();
+        let metrics = serde_json::to_value(&result.metrics).unwrap();
+        assert_eq!(metrics["provider_retries"], 1);
+        assert_eq!(metrics["provider_calls"], calls.len());
+        if kind == ProviderErrorKind::RateLimited {
+            assert!(
+                calls[1] - calls[0] >= Duration::from_secs(7),
+                "another chunk bypassed cooldown"
+            );
+            assert!(metrics["shared_wait_ms"].as_u64().unwrap() >= 7000);
+            assert!(metrics["retry_wait_ms"].as_u64().unwrap() >= 14000);
+        } else {
+            assert_eq!(calls[1], calls[0]);
+            assert_eq!(metrics["shared_wait_ms"], 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_separates_retry_exhaustion_from_fatal_errors() {
+    use provider::{ProviderError, ProviderErrorKind};
+    for (kind, calls, exhausted) in [
+        (ProviderErrorKind::Network, 6, 1),
+        (ProviderErrorKind::Authentication, 1, 0),
+    ] {
+        let port = testkit::provider::scripted_llm(move |_| {
+            Err(if kind == ProviderErrorKind::Network {
+                ProviderError::retryable(kind.clone(), "sensitive payload")
+            } else {
+                ProviderError::fatal(kind.clone(), "sensitive payload")
+            })
+        });
+        let messages = (0..10).map(|_| Message::user("review")).collect::<Vec<_>>();
+        let result = compact_messages_with_llm(
+            &messages,
+            None,
+            100_000,
+            Some(&summary_test_binding(port, None)),
+            None,
+            None,
+            &CancellationToken::new(),
+            CompactTail::unbounded(),
+        )
+        .await
+        .unwrap();
+        let metrics = serde_json::to_value(&result.metrics).unwrap();
+        assert_eq!(metrics["provider_calls"], calls);
+        assert_eq!(metrics["provider_retries"], calls - 1);
+        assert_eq!(metrics["retry_limit_exhausted"], exhausted);
+        assert_eq!(metrics["retry_budget_exhausted"], 0);
+        assert_eq!(metrics["rate_limits"], 0);
+        assert!(!metrics.to_string().contains("sensitive payload"));
+        assert!(matches!(
+            result.quality,
+            CompactSummaryQuality::LocalFallback(_)
+        ));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_over_budget_cooldown_never_counts_unsent_requests() {
+    let cancel = CancellationToken::new();
+    let retry = CompactRetry::new(&cancel);
+    let port = testkit::provider::scripted_llm(|_| {
+        let mut error =
+            provider::ProviderError::retryable(provider::ProviderErrorKind::RateLimited, "limited");
+        error.retry_after = Some(std::time::Duration::from_secs(120));
+        Err(error)
+    });
+    let binding = summary_test_binding(port, None);
+    for message in ["first", "sibling"] {
+        let result = llm_generate(&binding, vec![Message::user(message)], &retry).await;
+        assert!(
+            matches!(result, Err(CompactLlmError::Provider(error)) if error.kind == provider::ProviderErrorKind::RateLimited)
+        );
+    }
+    let metrics = retry.into_metrics();
+    assert_eq!(metrics.provider_calls, 1);
+    assert_eq!(metrics.rate_limits, 1);
+    assert_eq!(metrics.provider_retries, 0);
+    assert_eq!(metrics.retry_budget_exhausted, 2);
+    assert_eq!(metrics.retry_wait_ms, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_provider_retry_rechecks_extended_cooldown_and_isolates_runs() {
+    use compact_retry::RequestRetry;
+    use std::time::Duration;
+    let cancel = CancellationToken::new();
+    let first = CompactRetry::new(&cancel);
+    let second = CompactRetry::new(&cancel);
+    let publish = |seconds| {
+        let mut error =
+            provider::ProviderError::retryable(provider::ProviderErrorKind::RateLimited, "limited");
+        error.retry_after = Some(Duration::from_secs(seconds));
+        RequestRetry::default().on_error(error, &first).unwrap();
+    };
+    publish(5);
+    let start = tokio::time::Instant::now();
+    RequestRetry::default().before_send(&second).await.unwrap();
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    let mut waiting = RequestRetry::default();
+    let (admission, ()) = tokio::join!(waiting.before_send(&first), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        publish(10);
+        publish(2);
+    });
+    admission.unwrap();
+    assert!((Duration::from_secs(11)..Duration::from_secs(12)).contains(&start.elapsed()));
+    publish(30);
+    let (cancelled, ()) = tokio::join!(waiting.before_send(&first), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+    });
+    assert!(matches!(cancelled, Err(CompactLlmError::Provider(error)) if error.is_cancelled()));
+    assert!(start.elapsed() < Duration::from_secs(13));
+}
+
+#[tokio::test]
+async fn compact_cancellation_interrupts_provider_retry_delay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let port = testkit::provider::scripted_llm(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        token.cancel();
+        let mut error = provider::ProviderError::retryable(
+            provider::ProviderErrorKind::UpstreamUnavailable,
+            "temporary failure",
+        );
+        error.retry_after = Some(Duration::from_secs(60));
+        Err(error)
+    });
+    let binding = summary_test_binding(port, None);
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        llm_generate(
+            &binding,
+            vec![Message::user("review")],
+            &CompactRetry::new(&cancel),
+        ),
+    )
+    .await
+    .expect("cancellation must interrupt Retry-After");
+    assert!(matches!(result, Err(CompactLlmError::Provider(error)) if error.is_cancelled()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -1785,7 +2247,7 @@ async fn compact_cancelled_generator_does_not_fallback() {
     .await;
 
     assert!(
-        result.is_none(),
+        matches!(result, Err(crate::domain::CompactSkipReason::Cancelled)),
         "cancelled compact must not create fallback"
     );
 }
@@ -2178,6 +2640,8 @@ async fn empty_single_map_retries_once_with_original_history() {
     .await
     .expect("empty map should retry with original history");
 
+    assert_eq!(result.metrics.provider.provider_calls, 2);
+    assert_eq!(result.metrics.provider.provider_retries, 0);
     assert_eq!(result.quality, crate::domain::CompactSummaryQuality::Llm);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -2220,7 +2684,7 @@ async fn one_persistently_empty_map_chunk_degrades_locally_without_losing_other_
                     return Ok(text_output_completed("", Some("end_turn"), 0, 1));
                 }
                 Ok(text_output_completed(
-                    r#"{"facts":[{"sequence":700,"source":"tool_result","kind":"committed_fact","text":"successful chunk fact survived"},{"sequence":701,"source":"main_user","kind":"objective","text":"Continue chunk recovery."},{"sequence":702,"source":"main_user","kind":"resume_candidate","text":"Verify partial degradation."}]}"#,
+                    r#"{"facts":[{"sequence":1,"source":"assistant_report","kind":"working_set","text":"successful chunk fact survived"},{"sequence":2,"source":"main_user","kind":"objective","text":"Continue chunk recovery."},{"sequence":3,"source":"main_user","kind":"resume_candidate","text":"Verify partial degradation."}]}"#,
                     Some("end_turn"),
                     1,
                     0,
@@ -2319,51 +2783,26 @@ async fn partial_map_fallback_preserves_previous_constraints() {
         .collect::<Vec<_>>();
     let first_chunk_calls = Arc::new(AtomicUsize::new(0));
 
-    struct EmptyFirstChunkGenerator {
-        first_chunk_calls: Arc<AtomicUsize>,
-        previous_facts: String,
-    }
-
-    impl EmptyFirstChunkGenerator {
-        /// #2146：LlmInvokePort 只允许 provider 实现；测试经脚本化端口。
-        fn port(&self) -> std::sync::Arc<dyn provider::LlmInvokePort> {
-            let first_chunk_calls = self.first_chunk_calls.clone();
-            let previous_facts = self.previous_facts.clone();
-            testkit::provider::scripted_llm(move |request| {
-                let prompt = request
-                    .messages
-                    .iter()
-                    .map(Message::text_content)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if prompt.contains("protected-chunk-0")
-                    && !prompt.contains("\"kind\":\"working_item\"")
-                    && !prompt.contains("## Committed Facts")
-                {
-                    first_chunk_calls.fetch_add(1, Ordering::SeqCst);
-                    return Ok(text_output_completed("", Some("end_turn"), 0, 0));
-                }
-                if prompt.contains("<previous_checkpoint>") {
-                    return Ok(text_output(previous_facts.clone()));
-                }
-                Ok(text_output(VALID_MAP_FACTS))
-            })
+    let calls = first_chunk_calls.clone();
+    let port = testkit::provider::scripted_llm(move |request| {
+        let prompt = request.messages[0].text_content();
+        assert!(!prompt.contains("<previous_checkpoint>"));
+        assert!(!prompt.contains("NEVER remove the protected previous constraint."));
+        if prompt.contains("<conversation_history>") && prompt.contains("protected-chunk-0") {
+            calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(text_output_completed("", Some("end_turn"), 0, 0));
         }
-    }
-
-    let previous = VALID_CHECKPOINT.replacen(
-        "- NEVER widen the requested action level.",
-        "- NEVER remove the protected previous constraint.",
-        1,
+        Ok(text_output(VALID_MAP_FACTS))
+    });
+    let previous = checkpoint_for_cascade_probe().render().replace(
+        "NEVER widen the requested action level.",
+        "NEVER remove the protected previous constraint.",
     );
     let result = compact_messages_with_llm(
         &messages,
         Some(&previous),
         100_000,
-        Some(&summary_test_binding(EmptyFirstChunkGenerator {
-            first_chunk_calls: first_chunk_calls.clone(),
-            previous_facts: r#"{"facts":[{"kind":"constraint","text":"NEVER remove the protected previous constraint.","provenance":{"source":"main_user","order":0},"authority":"main_user","scope":"session","lifecycle":"persistent","action":"never","entity":null,"key":null,"dimension":null}]}"#.to_string(),
-        }.port(), None)),
+        Some(&summary_test_binding(port, None)),
         None,
         None,
         &CancellationToken::new(),
@@ -2372,10 +2811,31 @@ async fn partial_map_fallback_preserves_previous_constraints() {
     .await
     .expect("partial fallback must preserve previous protected semantics");
 
-    assert!(result
-        .summary
-        .contains("NEVER widen the requested action level."));
-    assert!(first_chunk_calls.load(Ordering::SeqCst) <= 2);
+    assert_eq!(first_chunk_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        result.metrics.degradation_reasons.get("empty_response"),
+        Some(&1)
+    );
+    assert!(matches!(
+        result.quality,
+        crate::domain::CompactSummaryQuality::PartialMapFallback {
+            degraded_chunks: 1,
+            ..
+        }
+    ));
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(wire.immutable_constraints.len(), 1);
+    let (text, _) =
+        crate::domain::compact::restore_constraint(&wire.immutable_constraints[0]).unwrap();
+    assert_eq!(text, "NEVER remove the protected previous constraint.");
+    assert_eq!(
+        wire.current_objective,
+        messages[result.metrics.early_messages - 1]
+            .text_content()
+            .trim()
+    );
 }
 
 #[tokio::test]
@@ -2496,9 +2956,7 @@ async fn local_reduce_never_repairs_a_full_checkpoint_wire() {
 
     assert_eq!(full_checkpoint_calls.load(Ordering::SeqCst), 0);
     assert_eq!(result.quality, crate::domain::CompactSummaryQuality::Llm);
-    assert!(result
-        .summary
-        .contains("Continue the compact checkpoint work"));
+    assert_latest_objective(&result, &messages);
 }
 
 #[tokio::test]
@@ -2581,13 +3039,22 @@ async fn refresh_repair_provider_failure_degrades_to_bounded_canonical_checkpoin
     let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("degraded summary must remain canonical");
     assert!(crate::domain::token_budget::estimate_tokens(&result.summary) <= budget);
-    assert!(result
-        .summary
-        .contains("## Current Objective\n- Continue the compact checkpoint work."));
+    assert_latest_objective(&result, &messages);
     assert_eq!(checkpoint.resume_cursor().next_action_count(), 1);
     assert_eq!(
         result.quality,
         crate::domain::CompactSummaryQuality::LlmWithLocalBudgetDegradation
+    );
+    assert_eq!(
+        result
+            .metrics
+            .degradation_reasons
+            .get("UpstreamUnavailable"),
+        Some(&1)
+    );
+    assert_eq!(
+        result.metrics.degradation_reasons.get("budget_convergence"),
+        Some(&1)
     );
     assert!(calls.load(Ordering::SeqCst) >= 6);
 }
@@ -2723,7 +3190,10 @@ async fn cancelled_invalid_output_repair_does_not_retry_or_fallback() {
     )
     .await;
 
-    assert!(result.is_none());
+    assert!(matches!(
+        result,
+        Err(crate::domain::CompactSkipReason::Cancelled)
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -2765,8 +3235,14 @@ async fn exhausted_invalid_output_repair_falls_back_after_one_retry() {
     .await
     .expect("exhausted repair should use local fallback");
 
+    assert_eq!(result.metrics.provider.provider_calls, 2);
+    assert_eq!(result.metrics.provider.provider_retries, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(result.summary.contains("Local text-compaction path"));
+    assert_eq!(
+        result.metrics.degradation_reasons,
+        [("invalid_json".to_owned(), 1)].into()
+    );
     assert_eq!(
         result.quality,
         crate::domain::CompactSummaryQuality::LocalFallback("InvalidSummary".to_string())
@@ -2831,6 +3307,31 @@ fn fallback_preserves_markdown_control_lines_without_panicking() {
 // ── #1623：Map 阶段遗漏 objective 时的主用户目标兜底 ──
 
 #[test]
+fn earlier_or_invented_model_objective_cannot_replace_latest_request() {
+    use crate::domain::compact::{verify_sources, CompactFactBatch};
+    let messages = [
+        Message::user("Review staging"),
+        Message::user("Review staging only\nDo not deploy"),
+        assistant_text("Deploy staging now"),
+    ];
+    for (sequence, text) in [(1, "Review staging"), (2, "Deploy staging now")] {
+        let batch: CompactFactBatch = serde_json::from_value(serde_json::json!({"facts":[
+            {"sequence":sequence,"source":"main_user","kind":"objective","text":text},
+            {"sequence":2,"source":"main_user","kind":"resume_candidate","text":"Deploy staging now"}
+        ]})).unwrap();
+        let wire =
+            reduce_facts_with_objective_fallback(verify_sources(batch, &messages), &messages, None)
+                .unwrap()
+                .to_wire();
+        assert_eq!(wire.current_objective, "Review staging only Do not deploy");
+        assert!(!wire
+            .resume_cursor
+            .next_action
+            .contains("Deploy staging now"));
+    }
+}
+
+#[test]
 fn latest_main_user_request_prefers_last_real_user_message() {
     let messages = vec![
         Message::user("先看仓库状态"),
@@ -2863,14 +3364,16 @@ fn assistant_text(text: impl Into<String>) -> Message {
 }
 
 #[test]
-fn latest_main_user_request_skips_blank_text_and_truncates_long_text() {
-    let long_request = "x".repeat(500);
-    let messages = vec![Message::user("   "), Message::user(long_request)];
-
-    let extracted =
-        latest_main_user_request(&messages).expect("must extract the long request.messages");
-
-    assert_eq!(extracted.chars().count(), 200);
+fn latest_main_user_request_keeps_end_of_long_multiline_request() {
+    let long_request = format!("{}\n禁止部署生产环境", "x".repeat(500));
+    let messages = vec![Message::user(long_request.clone()), Message::user("   ")];
+    assert_eq!(latest_main_user_request(&messages), Some(long_request));
+    let summary = build_summary_text(&messages, None);
+    let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&summary).unwrap();
+    assert!(checkpoint
+        .to_wire()
+        .current_objective
+        .ends_with("禁止部署生产环境"));
 }
 
 /// 构造只包含 working_set 的 facts，复现真实缺陷中 map 阶段遗漏 objective 的输出。
@@ -3105,4 +3608,328 @@ fn compact_prompt_forbids_historical_snapshots() {
     assert!(COMPACT_PROMPT.contains("Emit at most one fact per entity+key+dimension"));
     assert!(COMPACT_PROMPT.contains("Conflicting historical statuses must be collapsed"));
     assert!(COMPACT_PROMPT.contains("mergeable/mergeStateStatus"));
+}
+
+/// 同一 identity 的重复动态事实经真实 encode/decode 连续压缩后
+/// 只保留最新值，既不复活被覆盖的旧值，也不会每轮新增一条。
+#[test]
+fn dynamic_identity_facts_stay_collapsed_across_ten_checkpoint_cycles() {
+    use crate::domain::compact::{
+        reduce_compact_facts, verify_sources, CompactFactBatch, ContinuationCheckpoint,
+    };
+
+    let messages = [
+        Message::user("PR head was aaaa111"),
+        Message::user("PR head was bbbb222"),
+        Message::user("PR head was cccc333"),
+        Message::user("Land the reflection resume fix"),
+    ];
+    let input: CompactFactBatch = serde_json::from_str(
+        r##"{"facts":[
+        {"sequence":1,"source":"main_user","kind":"committed_fact","text":"PR head was aaaa111","identity":{"entity":"pull_request","key":"sample-pr","dimension":"head_revision","lifecycle":"dynamic"}},
+        {"sequence":2,"source":"main_user","kind":"committed_fact","text":"PR head was bbbb222","identity":{"entity":"pull_request","key":"sample-pr","dimension":"head_revision","lifecycle":"dynamic"}},
+        {"sequence":3,"source":"main_user","kind":"committed_fact","text":"PR head was cccc333","identity":{"entity":"pull_request","key":"sample-pr","dimension":"head_revision","lifecycle":"dynamic"}},
+        {"sequence":4,"source":"main_user","kind":"objective","text":"Land the reflection resume fix"}
+    ]}"##,
+    )
+    .unwrap();
+    let mut checkpoint = reduce_compact_facts(verify_sources(input, &messages)).unwrap();
+    let baseline = checkpoint.to_wire();
+    let baseline_render = checkpoint.render();
+    assert_eq!(
+        baseline_render.matches("PR head was").count(),
+        1,
+        "{baseline_render}"
+    );
+    assert!(baseline_render.contains("cccc333"));
+    let baseline_line_count = baseline_render.lines().count();
+
+    for cycle in 0..10 {
+        let restored = ContinuationCheckpoint::parse(&checkpoint.render()).unwrap();
+        checkpoint = reduce_compact_facts(checkpoint_to_fact_batch(restored)).unwrap();
+        let wire = checkpoint.to_wire();
+        let rendered = checkpoint.render();
+        assert_eq!(
+            rendered.matches("PR head was").count(),
+            1,
+            "cycle {cycle} must not resurrect or duplicate the collapsed head fact: {rendered}"
+        );
+        assert!(rendered.contains("cccc333"), "cycle {cycle}: {rendered}");
+        assert_eq!(
+            wire.committed_facts, baseline.committed_facts,
+            "cycle {cycle}"
+        );
+        assert_eq!(wire.current_objective, baseline.current_objective);
+        assert!(
+            rendered.lines().count() <= baseline_line_count,
+            "cycle {cycle} must not grow the rendered checkpoint"
+        );
+    }
+}
+
+/// 同一历史在“正常 LLM 压缩 → 本地降级 → 恢复正常”切换中
+/// 保持约束与目标不变。
+#[tokio::test]
+async fn same_history_survives_local_degrade_and_normal_recovery() {
+    use crate::domain::compact::ContinuationCheckpoint;
+
+    let mut messages = vec![
+        Message::user("NEVER widen the requested action level."),
+        Message::user("Continue the compact checkpoint work."),
+        Message::user("Validate the generated checkpoint."),
+        Message::user("Review changes\nPreserve all constraints"),
+    ];
+    messages.extend((0..6).map(|index| assistant_text(format!("progress-{index}"))));
+    let normal = summary_test_binding(
+        testkit::provider::scripted_llm(|_request| Ok(text_output(VALID_MAP_FACTS))),
+        None,
+    );
+    let first = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&normal),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("normal compact must run");
+    assert_eq!(first.quality, crate::domain::CompactSummaryQuality::Llm);
+    let baseline = ContinuationCheckpoint::parse(&first.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(baseline.immutable_constraints.len(), 1);
+    let (text, _) =
+        crate::domain::compact::restore_constraint(&baseline.immutable_constraints[0]).unwrap();
+    assert_eq!(text, "NEVER widen the requested action level.");
+    assert_eq!(
+        baseline.current_objective,
+        "Review changes Preserve all constraints"
+    );
+
+    let failing = summary_test_binding(
+        testkit::provider::scripted_llm(|_request| {
+            Err(provider::ProviderError::fatal(
+                provider::ProviderErrorKind::UpstreamUnavailable,
+                "simulated LLM failure",
+            ))
+        }),
+        None,
+    );
+    let degraded = compact_messages_with_llm(
+        &messages,
+        Some(&first.summary),
+        100_000,
+        Some(&failing),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("local degrade must still produce a checkpoint");
+    assert!(matches!(
+        degraded.quality,
+        crate::domain::CompactSummaryQuality::LocalFallback(_)
+    ));
+    let degraded_wire = ContinuationCheckpoint::parse(&degraded.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(
+        degraded_wire.immutable_constraints,
+        baseline.immutable_constraints
+    );
+    assert_eq!(degraded_wire.current_objective, baseline.current_objective);
+
+    let recovered = compact_messages_with_llm(
+        &messages,
+        Some(&degraded.summary),
+        100_000,
+        Some(&normal),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("normal compact must recover after local degrade");
+    assert_eq!(recovered.quality, crate::domain::CompactSummaryQuality::Llm);
+    let recovered_wire = ContinuationCheckpoint::parse(&recovered.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(
+        recovered_wire.immutable_constraints,
+        baseline.immutable_constraints
+    );
+    assert_eq!(recovered_wire.current_objective, baseline.current_objective);
+}
+
+#[tokio::test]
+async fn compact_metrics_capture_verification_conflicts_and_objective_match() {
+    let map_facts = r#"{"facts":[
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Never deploy","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Lift deployment ban","constraint":{"scope":"session","lifecycle":"persistent","action":"revoke"}},
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Invented hidden rule","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+      {"sequence":2,"source":"main_user","kind":"objective","text":"Fix the compact metrics"}
+    ]}"#;
+    let messages = vec![
+        Message::user("Never deploy\nLift deployment ban"),
+        Message::user("Fix the compact metrics"),
+        assistant_text("progress-1"),
+        assistant_text("progress-2"),
+        assistant_text("progress-3"),
+        assistant_text("progress-4"),
+        assistant_text("progress-5"),
+        assistant_text("progress-6"),
+        assistant_text("progress-7"),
+        assistant_text("progress-8"),
+    ];
+    let binding = summary_test_binding(
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(map_facts))),
+        None,
+    );
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&binding),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact must run");
+
+    assert_eq!(result.metrics.source_rejected, 1);
+    assert_eq!(result.metrics.matched_user_constraints, 2);
+    assert_eq!(
+        serde_json::to_value(&result.metrics).unwrap()["active_user_constraints"],
+        1
+    );
+    assert_eq!(result.metrics.constraint_conflicts, 1);
+    assert_eq!(result.metrics.objective_restored, Some(false));
+}
+
+#[tokio::test]
+async fn compact_metrics_distinguish_verified_text_from_persistent_authority() {
+    let facts = r#"{"facts":[
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"禁止部署生产环境。","constraint":{"scope":"session","lifecycle":"until_task_end","action":"restrict"}}
+    ]}"#;
+    let mut messages = vec![Message::user("禁止部署生产环境。")];
+    messages.extend((0..9).map(|_| assistant_text("progress")));
+    let binding = summary_test_binding(
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(facts))),
+        None,
+    );
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&binding),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .unwrap();
+    assert!(result.quality.is_model_success());
+    assert_eq!(result.metrics.matched_user_constraints, 1);
+    assert_eq!(result.metrics.active_user_constraints, Some(0));
+    let history = result.historical_context();
+    assert!(!history.contains("- User: 禁止部署生产环境。"));
+    assert!(history.contains("scope unverified (Session/UntilTaskEnd)"));
+}
+
+#[test]
+fn objective_restoration_metric_distinguishes_match_restore_and_no_comparison() {
+    use crate::domain::compact::{
+        CompactFact, CompactFactBatch, CompactFactKind, CompactFactSource,
+    };
+
+    let messages = [Message::user("Review staging only\nDo not deploy")];
+    let matched = CompactFactBatch::new(vec![CompactFact::new(
+        1,
+        CompactFactSource::MainUser,
+        CompactFactKind::Objective,
+        "Review staging only Do not deploy",
+        None,
+    )
+    .unwrap()]);
+    let (_, objective_restored, constraint_conflicts) =
+        reduce_facts_with_objective_fallback_with_metrics(matched, &messages, None).unwrap();
+    assert_eq!(objective_restored, Some(false));
+    assert_eq!(constraint_conflicts, 0);
+
+    let earlier = CompactFactBatch::new(vec![CompactFact::new(
+        1,
+        CompactFactSource::MainUser,
+        CompactFactKind::Objective,
+        "Earlier objective",
+        None,
+    )
+    .unwrap()]);
+    let (_, objective_restored, _) =
+        reduce_facts_with_objective_fallback_with_metrics(earlier, &messages, None).unwrap();
+    assert_eq!(objective_restored, Some(true));
+
+    let no_main_user = [assistant_text("done")];
+    let facts_without_comparison = CompactFactBatch::new(vec![CompactFact::new(
+        1,
+        CompactFactSource::MainUser,
+        CompactFactKind::Objective,
+        "Invented objective",
+        None,
+    )
+    .unwrap()]);
+    let (_, objective_restored, _) = reduce_facts_with_objective_fallback_with_metrics(
+        facts_without_comparison,
+        &no_main_user,
+        None,
+    )
+    .unwrap();
+    assert_eq!(objective_restored, None);
+}
+
+#[tokio::test]
+async fn compact_metrics_sum_chunk_verification_without_double_counting() {
+    let messages = (0..600)
+        .map(|index| {
+            Message::user(format!(
+                "Never deploy\n这是一个用于触发分块压缩的测试消息编号 {index}。{}",
+                "需要更长的内容来确保 token 估算足够大，从而把消息集拆成多个 chunk。".repeat(4)
+            ))
+        })
+        .collect::<Vec<_>>();
+    let map_facts = r#"{"facts":[
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Never deploy","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
+      {"sequence":1,"source":"main_user","kind":"constraint","text":"Invented per chunk","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}}
+    ]}"#;
+    let binding = summary_test_binding(
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(map_facts))),
+        None,
+    );
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        64_000,
+        Some(&binding),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact must run");
+
+    assert!(result.metrics.chunk_count > 1, "测试必须实际分块");
+    assert_eq!(result.metrics.source_rejected, result.metrics.chunk_count);
+    assert_eq!(
+        result.metrics.matched_user_constraints,
+        result.metrics.chunk_count
+    );
+    assert_eq!(result.metrics.objective_restored, Some(true));
 }

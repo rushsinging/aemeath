@@ -10,6 +10,8 @@ pub(crate) const SPINNER_HIGHLIGHT: Color = theme::SPINNER_HIGHLIGHT;
 pub(crate) const SPINNER_DIM: Color = theme::SPINNER_DIM;
 
 pub(crate) const COMPACT_BAR_MAX_WIDTH: usize = 30;
+/// 超宽图表每次水平滚动的显示列数。
+pub(crate) const HORIZONTAL_SCROLL_COLS: usize = 4;
 /// 工具调用详情行的缩进
 /// 工具调用详情行的缩进
 pub const INDENT: &str = "  ";

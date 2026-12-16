@@ -14,12 +14,148 @@ fn touch(path: &Path) {
 }
 
 #[test]
+fn local_document_fragment_resolves_file_without_losing_requested_target() {
+    let dir = workspace();
+    let file = dir.path().join("docs/计划.md");
+    touch(&file);
+    for raw in [
+        "docs/计划.md#01-结构化回放".to_owned(),
+        format!("{}#第2节", file.display()),
+    ] {
+        let target = resolve_open_target(&raw, dir.path().to_str(), None, None, None).unwrap();
+        assert_eq!(target.spawn_arg(), file.to_string_lossy());
+        assert_eq!(
+            target,
+            OpenTarget::Local {
+                requested: raw,
+                resolved: file.clone()
+            }
+        );
+    }
+}
+
+#[test]
+fn literal_hash_in_file_name_and_web_fragment_are_preserved() {
+    let dir = workspace();
+    let file = dir.path().join("同名.md#原件");
+    touch(&dir.path().join("同名.md"));
+    touch(&file);
+    let resolve = |raw| {
+        resolve_open_target(raw, dir.path().to_str(), None, None, None)
+            .unwrap()
+            .spawn_arg()
+    };
+    assert_eq!(resolve("同名.md#原件"), file.to_string_lossy());
+    let remote = "https://example.org/doc.md?q=1#标题";
+    assert_eq!(resolve(remote), remote);
+}
+
+#[test]
+fn fragment_lookup_keeps_workspace_priority_and_ignores_fragment_only_links() {
+    let root = workspace();
+    let other = workspace();
+    let file = root.path().join("doc.md");
+    touch(&file);
+    touch(&other.path().join("doc.md#section"));
+    let resolve =
+        |raw| resolve_open_target(raw, root.path().to_str(), other.path().to_str(), None, None);
+    assert_eq!(
+        resolve("doc.md#section").unwrap().spawn_arg(),
+        file.to_string_lossy()
+    );
+    assert!(matches!(
+        resolve("#section"),
+        Err(OpenTargetError::Unrecognized(_))
+    ));
+    assert!(matches!(
+        resolve("#docs/missing.md"),
+        Err(OpenTargetError::Unrecognized(_))
+    ));
+    assert!(
+        matches!(resolve("missing.md#章节"), Err(OpenTargetError::NotFound { candidates, .. }) if candidates == [root.path().join("missing.md"), other.path().join("missing.md")])
+    );
+}
+
+#[test]
 fn external_url_is_forwarded_verbatim() {
     let target = resolve_open_target("https://example.com/a.md", None, None, None, None)
         .expect("external url");
     assert_eq!(
         target,
         OpenTarget::Url("https://example.com/a.md".to_string())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_uri_uses_decoded_absolute_path_without_workspace_prefix() {
+    let dir = workspace();
+    let path = dir.path().join("图 片%20#1.png");
+    touch(&path);
+    for authority in ["", "localhost", "LOCALHOST"] {
+        let uri = format!(
+            "file://{authority}{}/%E5%9B%BE%20片%2520%231.png?download=1#view",
+            dir.path().display()
+        );
+        let target = resolve_open_target(&uri, Some("/other"), None, None, None).unwrap();
+        assert_eq!(
+            target,
+            OpenTarget::Local {
+                requested: uri,
+                resolved: path.clone()
+            }
+        );
+    }
+}
+
+#[test]
+fn file_uri_rejects_unsupported_or_unsafe_targets() {
+    for raw in [
+        "file://remote/tmp/a.png",
+        "file://localhost.evil/tmp/a",
+        "file:relative/a",
+        "file:////remote/share",
+        "file:///tmp/%00a",
+        "file:///tmp/%ZZ",
+        "file:///tmp/%0A",
+        "file:///tmp/%2fshare",
+        "file:///tmp/%5cshare",
+        "file:///tmp/%FF",
+        "file:///tmp/%C2%85",
+        "file:///tmp/%E5",
+        "file:///tmp/%ab%",
+        "file:///tmp/%2",
+        "file://127.0.0.1/tmp/a",
+        "file://user@localhost/tmp/a",
+        "file://localhost:80/tmp/a",
+        "file://localhost/../..//remote/share",
+        "ftp://example.org/a",
+        "javascript:alert(1)//foo",
+        "https://",
+        "https://example.org/\nurl",
+    ] {
+        assert!(
+            matches!(
+                resolve_open_target(raw, Some("/repo"), None, None, None),
+                Err(OpenTargetError::Unrecognized(_))
+            ),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
+fn file_uri_missing_file_reports_only_actual_path() {
+    let dir = workspace();
+    let uri = url::Url::from_file_path(dir.path().join("missing image.png"))
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        resolve_open_target(&uri, Some("/repo"), None, None, None),
+        Err(OpenTargetError::NotFound {
+            requested: uri,
+            candidates: vec![dir.path().join("missing image.png")]
+        })
     );
 }
 

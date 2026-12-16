@@ -4,7 +4,13 @@ Adds [Aemeath](https://github.com/rushsinging/aemeath), the Rust-native terminal
 
 ## Install
 
-Install aemeath separately, then add the plugin directly from its repository:
+Install aemeath separately, then add the plugin from the community registry (the package is currently under review):
+
+```sh
+magpie plugin add @magpie-community/agent-aemeath
+```
+
+Alternatively, install it directly from source:
 
 ```sh
 magpie plugin add github:rushsinging/aemeath
@@ -20,7 +26,7 @@ To uninstall the plugin, run `magpie plugin remove`.
 
 ## Icon
 
-The icon is inlined as a data URI in both places that magpie reads: `package.json` under `magpie.icon` (the plugin card) and `agent.icon` in the agent definition (the Agents row). The GitHub repository is private, so magpie cannot anonymously fetch an icon from a raw GitHub URL, and when the plugin is installed from git that external link is unavailable. The Agents row only renders `agent.icon`, so the plugin card icon alone is not enough.
+The repository is public. `agent.icon` in the agent definition inlines a 64×64 PNG data URI because the Agents row only reads `agent.icon` and falls back to the resource-less `generic` icon when it is missing. The plugin card icon, `package.json` under `magpie.icon`, uses the 512×512 circular icon from the repository's `main` branch as a raw GitHub URL.
 
 ## Use
 
@@ -67,6 +73,6 @@ The `merge` declaration for `models.providers.Magpie` preserves other members th
 - aemeath has no `/v1/models` dynamic discovery here, so every usable model is listed explicitly in `models.providers.Magpie.models`.
 - Zero or missing `context` and `output` values do not produce `contextWindow` or `max_tokens`; no zero-valued limits are invented.
 - `input: ["text", "image"]` is written only when magpie reports `images: true`.
-- Unsupported effort levels such as `ultra` are filtered out case-insensitively. From the remaining levels, the plugin chooses the first available in this order: `medium`, `high`, `low`, `max`, `xhigh`, `minimal`, `off`. If none is available, it omits `reasoning_effort`.
+- Unsupported effort levels such as `ultra` are filtered out case-insensitively. From the remaining levels, the plugin chooses the first available in this order: `medium`, `high`, `low`, `max`, `xhigh`, `minimal`, `off`, `none`. If none is available, it omits `reasoning_effort`.
 
 How agent plugins work: [magpie plugin documentation](https://usemagpie.ai/docs/plugins#agents). For the aemeath configuration discussion, see [rushsinging/aemeath#2211](https://github.com/rushsinging/aemeath/issues/2211).

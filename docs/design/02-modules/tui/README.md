@@ -13,6 +13,7 @@
 | 04 | [view-layer.md](04-view-layer.md) | block 类型、ViewAssembler 组装、OutputViewCache memo、ViewState（滚动/选区/折叠/动画）、缓存、Render、选区复制与主题 |
 | 05 | [e2e-scenario-testing.md](05-e2e-scenario-testing.md) | 基于 ratatui TestBackend、crossterm 与 insta 的进程内 E2E 场景测试边界、单帧驱动器、Harness、Effect Driver、确定性约束、快照治理、P0/P1 场景矩阵与 CI 门禁 |
 | 06 | [tool-goal-and-background-summary.md](06-tool-goal-and-background-summary.md) | `Tool::goal_text`、转后台 summary、Watch 短 header（`Watch · summary · 短尾`）；#1964 |
+| 07 | [Mermaid 图表](07-mermaid.md) | 助手 Markdown 围栏、后台布局、列宽约束、源码切换与选区复制 |
 
 ## 定位
 

@@ -38,7 +38,7 @@ impl ActivityCoordinator {
             self.finish_live_run_phase(ActivityTerminal::Succeeded)?;
         }
         if let Some(terminal) = terminal_for_status(to) {
-            self.close_run(terminal)?;
+            self.close_run(terminal);
             return Ok(());
         }
         if let Some(phase) = to_phase(to) {

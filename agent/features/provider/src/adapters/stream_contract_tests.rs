@@ -489,7 +489,10 @@ async fn openai_stream_empty_turn_rate_limit_envelope_is_retryable_rate_limited(
     );
 }
 
-/// #1951：无 rate/quota/429 信号的流内 Api 错误仍 fatal，避免误重试真 4xx。
+#[path = "stream_api_error_tests.rs"]
+mod api_error_tests;
+
+/// 永久性请求错误不可重试。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openai_stream_plain_api_error_envelope_stays_fatal_upstream_unavailable() {
     let body =

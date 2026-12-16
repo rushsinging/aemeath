@@ -1,10 +1,8 @@
 use crate::tui::app::event::UiEvent;
 use crate::tui::app::App;
-use crate::tui::effect::constants::OPEN_COMMAND_TIMEOUT;
 use crate::tui::effect::effect::{Effect, SpawnAgentChatEffect};
-use crate::tui::effect::open_target::{
-    interpret_open_output, resolve_open_target, OpenTargetError,
-};
+use crate::tui::effect::open_dispatch;
+use crate::tui::effect::open_target::{resolve_open_target, OpenTargetError};
 use crate::tui::effect::session::processing;
 use crate::tui::model::conversation::intent::*;
 use crate::tui::model::conversation::interaction::{
@@ -153,7 +151,7 @@ impl App {
             Effect::CopyToClipboard { text } => self.copy_to_clipboard_effect(&text),
             Effect::RunSelfUpdate => self.run_self_update_effect(ui_tx).await,
             Effect::ResetRuntimeState => self.reset_runtime_state(),
-            Effect::OpenUrl { url } => self.open_url_effect(&url).await,
+            Effect::OpenUrl { url, opener } => self.open_url_effect(&url, opener).await,
             Effect::SendTerminalNotification { title, body } => {
                 self.send_terminal_notification_effect(&title, &body)
             }
@@ -634,13 +632,8 @@ impl App {
         });
     }
 
-    /// 用系统默认程序打开 URL 或本地文件路径（Cmd+Click markdown link / 行内代码路径）。
-    ///
-    /// 两个不变量（#2196）：
-    /// 1. 本地路径必须先通过存在性校验，找不到就明确报「文件不存在」，**不得**先回「已打开」；
-    /// 2. 系统打开器的退出码要参与判定——`open`/`xdg-open` 对不存在目标只写 stderr 并返回非 0，
-    ///    spawn 成功不等于打开成功。
-    async fn open_url_effect(&mut self, url: &str) {
+    /// 应用内点击独立复核当前路径，终端链接缓存不参与派发。
+    async fn open_url_effect(&mut self, url: &str, opener: super::effect::LinkOpener) {
         let process_cwd = std::env::current_dir().ok();
         let target = {
             let provider = &self.model.workspace_provider;
@@ -681,48 +674,13 @@ impl App {
             }
         };
 
-        let spawn_arg = target.spawn_arg();
-
-        #[cfg(target_os = "macos")]
-        let cmd = "open";
-        #[cfg(target_os = "linux")]
-        let cmd = "xdg-open";
-        #[cfg(target_os = "windows")]
-        let cmd = "cmd";
-
-        let mut command = tokio::process::Command::new(cmd);
-        #[cfg(target_os = "windows")]
-        command.args(["/C", "start", spawn_arg.as_str()]);
-        #[cfg(not(target_os = "windows"))]
-        command.arg(&spawn_arg);
-        command.stdout(std::process::Stdio::piped());
-        command.stderr(std::process::Stdio::piped());
-
-        if let Err(error) = utils::configure_tokio_noninteractive(&mut command) {
-            crate::tui::log_warn!("打开失败: {error}");
-            self.set_transient_notice(StatusNotice::warning(format!("打开失败: {error}")));
-            return;
-        }
-
-        let opened = match tokio::time::timeout(OPEN_COMMAND_TIMEOUT, command.output()).await {
-            // 打开器已退出：以退出码与 stderr 为准。
-            Ok(Ok(output)) => interpret_open_output(
-                output.status.success(),
-                output.status.code(),
-                &output.stderr,
-            ),
-            Ok(Err(error)) => Err(error.to_string()),
-            // 打开器仍在运行（部分 Linux 实现会跟随应用生命周期）：视为已发起。
-            Err(_) => Ok(()),
-        };
-
-        match opened {
+        match open_dispatch::open(&target, opener).await {
             Ok(()) => {
                 self.set_transient_notice(StatusNotice::success(format!("已打开: {url}")));
             }
             Err(reason) => {
-                crate::tui::log_warn!("打开失败: url={url} reason={reason}");
-                self.set_transient_notice(StatusNotice::warning(format!("打开失败: {reason}")));
+                crate::tui::log_warn!("{reason}");
+                self.set_transient_notice(StatusNotice::warning(reason));
             }
         }
     }

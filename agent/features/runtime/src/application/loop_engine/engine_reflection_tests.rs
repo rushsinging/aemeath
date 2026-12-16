@@ -41,8 +41,8 @@ struct ReflectionFake {
 
 #[async_trait::async_trait]
 impl crate::application::loop_engine::ReflectionPhasePort for ReflectionFake {
-    fn interval_reflection_messages(
-        &self,
+    async fn interval_reflection_messages(
+        &mut self,
         step_count: usize,
         _messages: &[share::message::Message],
     ) -> Option<crate::application::loop_engine::engine::IntervalReflectionMaterial> {
@@ -87,7 +87,7 @@ impl crate::application::loop_engine::ReflectionPhasePort for ReflectionFake {
         _messages: Vec<share::message::Message>,
         _run_id: &sdk::RunId,
         _run_step_id: Option<&sdk::RunStepId>,
-        _coverage_end: Option<u64>,
+        _coverage_end: Option<crate::application::loop_engine::chat::reflection::ReflectionCoverage>,
         cancel: CancellationToken,
     ) -> Result<ReflectionRunOutcome, LoopEngineError> {
         // 进入执行时 begin activity 必须已经发布且处于 Running。

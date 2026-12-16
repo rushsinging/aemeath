@@ -125,15 +125,15 @@ fn child_progress_attaches_to_parent_agent_block_without_leaking_into_main_timel
     );
     assert_eq!(harness.screen().matches(marker).count(), 1);
 
-    // P2：Ctrl+O 打开最近一次 sub run 的只读下钻。
+    // Ctrl+G 打开最近一次 sub run 的只读下钻。
     harness.key(crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Char('o'),
+        crossterm::event::KeyCode::Char('g'),
         crossterm::event::KeyModifiers::CONTROL,
     ));
     let Some(crate::tui::effect::effect::Effect::LoadSubRunHistory { request }) =
         harness.effects().last()
     else {
-        panic!("Ctrl+O should request the child archive");
+        panic!("Ctrl+G should request the child archive");
     };
     assert_eq!(request.as_ref(), "ses_sub_drill");
     harness.ui(crate::tui::app::UiEvent::SubRunHistoryLoaded {
@@ -151,6 +151,16 @@ fn child_progress_attaches_to_parent_agent_block_without_leaking_into_main_timel
         harness.app.layout.has_active_dialog(),
         "drill-down must open a read-only dialog"
     );
+    harness.render();
+    assert!(harness.screen().contains("Sub run ses_sub_drill"));
+    assert!(harness.screen().contains("[assistant] child final answer"));
+    assert!(harness.screen().contains("Enter/Esc=close"));
+    harness.key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Esc,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(!harness.app.layout.has_active_dialog());
+    assert_eq!(harness.screen().matches(marker).count(), 1);
     harness.assert_idle();
 }
 

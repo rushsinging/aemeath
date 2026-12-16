@@ -97,6 +97,18 @@ fn test_markdown_ordered_list_keeps_number() {
 }
 
 #[test]
+fn ordered_items_preserve_explicit_numbers_and_nested_indent() {
+    let lines = markdown("3. 三\n7. 七\n   - 子项", Style::default(), 80);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| line.plain.as_str())
+            .collect::<Vec<_>>(),
+        ["3. 三", "7. 七", "   • 子项"]
+    );
+}
+
+#[test]
 fn test_markdown_list_item_keeps_inline_code() {
     let lines = markdown("- use `cargo`", Style::default(), 80);
 
@@ -156,6 +168,93 @@ fn markdown_link_survives_gutter() {
             .any(|ls| ls.url == "https://example.com"),
         "links should survive gutter: got {:?}",
         gutted[0].links
+    );
+}
+
+/// 该行内指定 URL 的 link 区间按 plain 字符切出的可见文字。
+fn link_covered_text(line: &RenderedLine, url: &str) -> String {
+    line.links
+        .iter()
+        .filter(|link| link.url == url)
+        .map(|link| {
+            line.plain
+                .chars()
+                .skip(link.col_start)
+                .take(link.col_end.saturating_sub(link.col_start))
+                .collect::<String>()
+        })
+        .collect()
+}
+
+/// 所有行内指定 URL 的 link 区间按 plain 字符切出的可见文字（跨行拼接）。
+fn all_link_covered_text(lines: &[RenderedLine], url: &str) -> String {
+    lines
+        .iter()
+        .map(|line| link_covered_text(line, url))
+        .collect()
+}
+
+#[test]
+fn link_after_dropped_space_starts_at_first_visible_character() {
+    let url = "https://example.org/";
+    for gap in [" ", "  ", "\t"] {
+        let lines = markdown(&format!("abcd{gap}[xy]({url})!"), Style::default(), 4);
+        assert_eq!(all_link_covered_text(&lines, url), "xy", "gap={gap:?}");
+    }
+}
+
+/// 块级前缀（引用竖线 / 列表 marker）进入 plain 后，link 偏移必须跟随平移，
+/// 否则 Cmd+Click 会命中前缀或错位的文字。
+#[test]
+fn markdown_blockquote_link_span_tracks_bar_prefix() {
+    let lines = markdown(
+        "> 引用 [中文](https://example.org/path)",
+        Style::default(),
+        80,
+    );
+
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        link_covered_text(&lines[0], "https://example.org/path"),
+        "中文",
+        "引用行 link 偏移应覆盖标签本身, plain={:?}, links={:?}",
+        lines[0].plain,
+        lines[0].links
+    );
+}
+
+#[test]
+fn markdown_list_item_link_span_tracks_marker_prefix() {
+    let lines = markdown(
+        "- 列表 [中文](https://example.org/path)",
+        Style::default(),
+        80,
+    );
+
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        link_covered_text(&lines[0], "https://example.org/path"),
+        "中文",
+        "列表行 link 偏移应覆盖标签本身, plain={:?}, links={:?}",
+        lines[0].plain,
+        lines[0].links
+    );
+}
+
+/// 链接标签被软折行拆开时，各物理行的 link 区间应恰好覆盖本行片段，拼起来等于完整标签。
+#[test]
+fn markdown_link_span_splits_across_wrapped_lines() {
+    let lines = markdown(
+        "- [中文链接标签](https://example.org/path)",
+        Style::default(),
+        8,
+    );
+
+    assert!(lines.len() >= 2, "标签应按宽度折行, got {lines:?}");
+    assert_eq!(
+        all_link_covered_text(&lines, "https://example.org/path"),
+        "中文链接标签",
+        "跨行 link 片段拼接后应等于完整标签, lines={lines:?}"
     );
 }
 

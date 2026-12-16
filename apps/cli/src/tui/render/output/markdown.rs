@@ -1,372 +1,259 @@
+//! Markdown 行内事件转换。源码范围仅用于文档分块，链接范围以显示文本的字符为单位。
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
-#[cfg(test)]
-use ratatui::text::Line;
 use ratatui::text::Span;
 
-use super::constants::EXTENSIONS;
-#[cfg(test)]
-use crate::tui::render::output::primitives::wrap::{wrap_spans_with_prefix, WrapMode};
 use crate::tui::render::output::rendered::LinkSpan;
 use crate::tui::render::theme;
+use crate::tui::view_model::display_text::normalize_display_control_chars;
+use crate::tui::view_model::link::parse_link;
 
 mod table;
 #[cfg(test)]
 mod tests;
 
-pub use table::{is_table_row, is_table_separator, render_table_block_with_rows};
-
-/// 将 Markdown 文本解析为 styled Span 后再按显示宽度切分成屏幕行。
-///
-/// 必须先解析 Markdown 再换行，避免行内代码标记（如反引号）恰好跨越
-/// wrap 边界时被当成未闭合标记，导致背景截断或文字溢出。
 #[cfg(test)]
-pub fn inline_markdown_lines(
-    text: &str,
-    base_style: Style,
-    max_width: usize,
-) -> Vec<Line<'static>> {
-    wrap_spans(inline_markdown_spans(text, base_style), max_width)
+use table::render_table_block_with_rows;
+pub(super) use table::{render_rows, table_rows};
+
+pub(super) fn parser(text: &str) -> Parser<'_> {
+    Parser::new_ext(text, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH)
 }
 
-#[cfg(test)]
-fn wrap_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>> {
-    wrap_spans_with_prefix(spans, max_width, None, WrapMode::Word)
-        .into_iter()
-        .map(|line| Line::from(line.spans))
-        .collect()
+#[derive(Default)]
+pub(super) struct InlineLine {
+    pub spans: Vec<Span<'static>>,
+    pub links: Vec<LinkSpan>,
 }
 
-/// 将纯文本中的内联 Markdown 标记转换为 styled Span 列表。
-///
-/// 支持的语法：
-/// - `**bold**`, `__bold__` → Bold
-/// - `*italic*`, `_italic_` → Italic
-/// - `` `code` `` → Code (强调色)
-/// - `~~strikethrough~~` → Strikethrough
-/// - `[text](url)` → 链接（青色+下划线样式）
-/// - 格式不完整时原样显示原始文本
-pub fn inline_markdown_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
-    inline_markdown_spans_with_links(text, base_style).0
-}
-
-/// 与 `inline_markdown_spans` 相同，但同时返回 link 元数据（位置 + URL）。
-/// `col_start` / `col_end` 是在产出 spans 拼接后的 **plain 文本** 中的字符偏移。
-pub fn inline_markdown_spans_with_links(
-    text: &str,
-    base_style: Style,
-) -> (Vec<Span<'static>>, Vec<LinkSpan>) {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let mut links: Vec<LinkSpan> = Vec::new();
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '*' if chars.peek() == Some(&'*') => {
-                chars.next();
-                push_delimited(
-                    &mut spans,
-                    &mut buf,
-                    &mut chars,
-                    "**",
-                    base_style.add_modifier(Modifier::BOLD),
-                    base_style,
-                    "**",
-                );
-            }
-            '_' if chars.peek() == Some(&'_') => {
-                chars.next();
-                push_delimited(
-                    &mut spans,
-                    &mut buf,
-                    &mut chars,
-                    "__",
-                    base_style.add_modifier(Modifier::BOLD),
-                    base_style,
-                    "__",
-                );
-            }
-            '*' => push_delimited(
-                &mut spans,
-                &mut buf,
-                &mut chars,
-                "*",
-                base_style.add_modifier(Modifier::ITALIC),
-                base_style,
-                "*",
-            ),
-            '_' if is_flanking(buf.chars().last(), chars.peek().copied()) => push_delimited(
-                &mut spans,
-                &mut buf,
-                &mut chars,
-                "_",
-                base_style.add_modifier(Modifier::ITALIC),
-                base_style,
-                "_",
-            ),
-            '_' => buf.push('_'),
-            '`' => push_code_with_link(&mut spans, &mut buf, &mut chars, base_style, &mut links),
-            '~' if chars.peek() == Some(&'~') => {
-                chars.next();
-                push_delimited(
-                    &mut spans,
-                    &mut buf,
-                    &mut chars,
-                    "~~",
-                    base_style.add_modifier(Modifier::CROSSED_OUT),
-                    base_style,
-                    "~~",
-                );
-            }
-            '[' => {
-                if !push_link(&mut spans, &mut buf, &mut chars, base_style, &mut links) {
-                    buf.push('[');
-                }
-            }
-            'h' if buf.is_empty() || buf.ends_with(' ') || buf.ends_with('\t') => {
-                // 裸 URL 自动检测：http:// 或 https://
-                let rest: String = chars.clone().collect();
-                let candidate = format!("h{rest}");
-                if let Some((url, url_len)) = extract_bare_url(&candidate) {
-                    flush_plain(&mut spans, &mut buf, base_style);
-                    let col_start: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-                    let col_end = col_start + url.chars().count();
-                    spans.push(Span::styled(
-                        url.clone(),
-                        base_style
-                            .fg(theme::LINK)
-                            .add_modifier(Modifier::UNDERLINED),
-                    ));
-                    links.push(LinkSpan {
-                        col_start,
-                        col_end,
-                        url,
-                    });
-                    // 消费 url 长度 - 1（开头的 'h' 已经被 next() 消费）
-                    advance_chars(&mut chars, url_len - 1);
-                } else {
-                    buf.push('h');
-                }
-            }
-            other => buf.push(other),
-        }
-    }
-
-    flush_plain(&mut spans, &mut buf, base_style);
-    (spans, links)
-}
-
-fn push_delimited(
-    spans: &mut Vec<Span<'static>>,
-    buf: &mut String,
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-    marker: &str,
+struct InlineWriter {
     style: Style,
-    base_style: Style,
-    literal: &str,
-) {
-    match find_closing(chars, marker) {
-        Some(inner) => {
-            flush_plain(spans, buf, base_style);
-            spans.push(Span::styled(inner.clone(), style));
-            advance_chars(chars, inner.chars().count() + marker.chars().count());
+    parents: Vec<Style>,
+    // 不支持的显式目标也占据一层，避免标签内的文件或网址被误认成另一个链接。
+    targets: Vec<Option<String>>,
+    line: InlineLine,
+    offset: usize,
+    pending: String,
+}
+
+impl InlineWriter {
+    fn new(style: Style) -> Self {
+        Self {
+            style,
+            parents: Vec::new(),
+            targets: Vec::new(),
+            line: InlineLine::default(),
+            offset: 0,
+            pending: String::new(),
         }
-        None => buf.push_str(literal),
-    }
-}
-
-fn push_link(
-    spans: &mut Vec<Span<'static>>,
-    buf: &mut String,
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-    base_style: Style,
-    links: &mut Vec<LinkSpan>,
-) -> bool {
-    let rest: String = chars.clone().collect();
-    let Some(close_bracket) = rest.find(']') else {
-        return false;
-    };
-    let after_bracket = rest.get(close_bracket + 1..).unwrap_or("");
-    if !after_bracket.starts_with('(') {
-        return false;
-    }
-    let url_start = close_bracket + 2;
-    let url_rest = rest.get(url_start..).unwrap_or("");
-    let Some(close_paren) = url_rest.find(')') else {
-        return false;
-    };
-    let inner = rest.get(0..close_bracket).unwrap_or("");
-    let url = rest.get(url_start..url_start + close_paren).unwrap_or("");
-    if inner.is_empty() || url.is_empty() {
-        return false;
     }
 
-    flush_plain(spans, buf, base_style);
-    // 记录 link 在 plain 文本中的位置：当前 buf 已 flush，起始偏移 = 已产出 spans 的文本总宽。
-    let col_start: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let col_end = col_start + inner.chars().count();
-    spans.push(Span::styled(
-        inner.to_string(),
-        base_style
-            .fg(theme::LINK)
-            .add_modifier(Modifier::UNDERLINED),
-    ));
-    links.push(LinkSpan {
-        col_start,
-        col_end,
-        url: url.to_string(),
-    });
-    advance_chars(
-        chars,
-        inner.chars().count() + 1 + 1 + url.chars().count() + 1,
-    );
-    true
-}
-
-/// 行内代码 `` `code` ``：如果内容看起来是文件路径，同时生成 link 元数据。
-fn push_code_with_link(
-    spans: &mut Vec<Span<'static>>,
-    buf: &mut String,
-    chars: &mut std::iter::Peekable<std::str::Chars>,
-    base_style: Style,
-    links: &mut Vec<LinkSpan>,
-) {
-    match find_closing(chars, "`") {
-        Some(inner) => {
-            flush_plain(spans, buf, base_style);
-            let col_start: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-            let col_end = col_start + inner.chars().count();
-            spans.push(Span::styled(inner.clone(), base_style.fg(theme::CODE)));
-            // 如果内容看起来是文件路径，记录 link
-            if looks_like_file_path(&inner) {
-                links.push(LinkSpan {
-                    col_start,
-                    col_end,
-                    url: inner.clone(),
+    fn push(&mut self, text: &str, style: Style, target: Option<&str>) {
+        if text.is_empty() {
+            return;
+        }
+        let text = normalize_display_control_chars(text);
+        let start = self.offset;
+        self.offset += text.chars().count();
+        if let Some(url) = target {
+            if let Some(last) = self
+                .line
+                .links
+                .last_mut()
+                .filter(|link| link.col_end == start && link.url == url)
+            {
+                last.col_end = self.offset;
+            } else {
+                self.line.links.push(LinkSpan {
+                    col_start: start,
+                    col_end: self.offset,
+                    url: url.to_owned(),
                 });
             }
-            advance_chars(chars, inner.chars().count() + 1);
         }
-        None => buf.push('`'),
+        self.line.spans.push(Span::styled(text, style));
     }
-}
 
-/// 判断行内代码内容是否看起来是文件路径。
-///
-/// 同时供 TUI 打开目标识别复用（#2196），保持「可点击」与「可打开」同一判据。
-pub(crate) fn looks_like_file_path(s: &str) -> bool {
-    if s.is_empty() || s.contains(' ') || s.contains('\n') {
-        return false;
-    }
-    // 包含路径分隔符
-    if s.contains('/') || s.contains('\\') {
-        return true;
-    }
-    EXTENSIONS.iter().any(|ext| s.ends_with(ext))
-}
-
-/// 从文本开头提取裸 URL（http/https）。返回 (url, 消费字符数)。
-/// URL 在遇到空白、中文括号、反引号等非 URL 字符时终止。
-fn extract_bare_url(text: &str) -> Option<(String, usize)> {
-    let prefixes = ["https://", "http://"];
-    for prefix in &prefixes {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            let url_end = rest
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || c == '`'
-                        || c == '('
-                        || c == ')'
-                        || c == '<'
-                        || c == '>'
-                        || c == '"'
-                        || c == '\''
-                        || c == '「'
-                        || c == '」'
-                        || c == '《'
-                        || c == '》'
-                        || c == '，'
-                        || c == '。'
-                })
-                .map(|pos| prefix.len() + pos)
-                .unwrap_or(text.len());
-            // 使用 get() 避免 unsafe text slice；prefix 是 ASCII 所以 prefix.len() 是安全 byte offset，
-            // find 返回的也是 char 对应的 byte offset，都在 char boundary 上。
-            if let Some(url) = text.get(..url_end) {
-                // URL 至少要有 prefix + 3 字符（如 http://x）
-                if url.len() > prefix.len() + 2 {
-                    return Some((url.to_string(), url.chars().count()));
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending);
+        // 图片位于链接中时，整个标签仍属于外层目标。
+        if let Some(target) = self.targets.first().cloned() {
+            self.push(&text, self.style, target.as_deref());
+            return;
+        }
+        // 只在普通文本中补充未加尖括号的裸 URI，转义和实体形成的相邻 Text 已拼合。
+        let mut start = 0;
+        let mut boundary = true;
+        for (index, ch) in text.char_indices() {
+            if index < start {
+                continue;
+            }
+            if boundary && matches!(ch, 'h' | 'H' | 'f' | 'F') {
+                let rest = text.get(index..).unwrap_or_default();
+                let head = text.get(..index).unwrap_or_default().trim_end();
+                let partial = head
+                    .strip_suffix('<')
+                    .unwrap_or(head)
+                    .trim_end()
+                    .ends_with("](");
+                if let Some(url) = bare_url(rest).filter(|_| !partial) {
+                    self.push(text.get(start..index).unwrap_or_default(), self.style, None);
+                    self.push(url, link_style(self.style), Some(url));
+                    start = index + url.len();
+                    boundary = false;
+                    continue;
                 }
             }
+            boundary = ch.is_whitespace() || matches!(ch, '：' | '（' | '(' | '<' | '「' | '《');
+        }
+        self.push(text.get(start..).unwrap_or_default(), self.style, None);
+    }
+
+    fn finish_line(&mut self) -> InlineLine {
+        self.flush();
+        self.offset = 0;
+        std::mem::take(&mut self.line)
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        if let Event::Text(text) = event {
+            self.pending.push_str(&text);
+            return;
+        }
+        self.flush();
+        match event {
+            Event::Start(tag) => {
+                self.parents.push(self.style);
+                self.style = match tag {
+                    Tag::Strong => self.style.add_modifier(Modifier::BOLD),
+                    Tag::Emphasis => self.style.add_modifier(Modifier::ITALIC),
+                    Tag::Strikethrough => self.style.add_modifier(Modifier::CROSSED_OUT),
+                    Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                        let target = parse_link(&dest_url).map(|_| dest_url.to_string());
+                        let style = if target.is_some() {
+                            link_style(self.style)
+                        } else {
+                            self.style
+                        };
+                        self.targets.push(target);
+                        style
+                    }
+                    _ => self.style,
+                };
+            }
+            Event::End(tag) => {
+                if matches!(tag, TagEnd::Link | TagEnd::Image) {
+                    self.targets.pop();
+                }
+                if let Some(parent) = self.parents.pop() {
+                    self.style = parent;
+                }
+            }
+            Event::Code(text) => {
+                let target = self.targets.first().cloned().unwrap_or_else(|| {
+                    let path_like =
+                        !text.contains(' ') || std::path::Path::new(text.as_ref()).is_absolute();
+                    (path_like && parse_link(&text).is_some()).then(|| text.to_string())
+                });
+                let style = if self.targets.is_empty() {
+                    self.style.fg(theme::CODE)
+                } else {
+                    self.style
+                };
+                self.push(&text, style, target.as_deref());
+            }
+            Event::InlineHtml(raw) | Event::Html(raw) => self.push(&raw, self.style, None),
+            _ => {}
         }
     }
-    None
 }
 
-/// 在迭代器的剩余字符串中查找 closing 标记。如果找到，返回标记前的文本。
-/// **不会**消耗迭代器（使用 clone 做前瞻）。
-fn find_closing(chars: &std::iter::Peekable<std::str::Chars>, close: &str) -> Option<String> {
-    let rest: String = chars.clone().collect();
-    rest.find(close).map(|end| rest[..end].to_string())
+fn link_style(style: Style) -> Style {
+    style.fg(theme::LINK).add_modifier(Modifier::UNDERLINED)
 }
 
-/// 将迭代器前进 n 个字符
-fn advance_chars(chars: &mut std::iter::Peekable<std::str::Chars>, n: usize) {
-    for _ in 0..n {
-        chars.next();
+fn bare_url(text: &str) -> Option<&str> {
+    if !["http:/", "https:/", "file:/"].iter().any(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    }) {
+        return None;
     }
+    let url = text
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '`' | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | '「'
+                        | '」'
+                        | '《'
+                        | '》'
+                        | '，'
+                        | '。'
+                        | '、'
+                        | '；'
+                )
+        })
+        .next()?;
+    parse_link(url)?;
+    Some(url)
 }
 
-/// 判断 `_` 是否处于 flanking 位置（可作为斜体标记）。
-/// 左侧 flanking：前面是 None(行首)/空白/标点，后面是字母/数字。
-/// 右侧 flanking：后面是 None(行尾)/空白/标点。
-/// `_` 只在左 flanking 时才作为开标记触发。
-fn is_flanking(prev: Option<char>, next: Option<char>) -> bool {
-    let left_ok = prev.is_none_or(|c| !c.is_alphanumeric());
-    let right_ok = next.is_some_and(|c| !c.is_whitespace() && !is_punctuation(c));
-    left_ok && right_ok
+pub(super) fn inline_lines<'a>(
+    events: impl IntoIterator<Item = Event<'a>>,
+    style: Style,
+) -> Vec<InlineLine> {
+    let mut writer = InlineWriter::new(style);
+    let mut lines = Vec::new();
+    for event in events {
+        if matches!(event, Event::SoftBreak | Event::HardBreak) {
+            lines.push(writer.finish_line());
+        } else {
+            writer.event(event);
+        }
+    }
+    lines.push(writer.finish_line());
+    lines
 }
 
-fn is_punctuation(ch: char) -> bool {
-    matches!(
-        ch,
-        '!' | '"'
-            | '#'
-            | '$'
-            | '%'
-            | '&'
-            | '\''
-            | '('
-            | ')'
-            | '*'
-            | '+'
-            | ','
-            | '-'
-            | '.'
-            | '/'
-            | ':'
-            | ';'
-            | '<'
-            | '='
-            | '>'
-            | '?'
-            | '@'
-            | '['
-            | '\\'
-            | ']'
-            | '^'
-            | '_'
-            | '`'
-            | '{'
-            | '|'
-            | '}'
-            | '~'
+#[cfg(test)]
+fn inline_markdown_spans_with_links(
+    text: &str,
+    style: Style,
+) -> (Vec<Span<'static>>, Vec<LinkSpan>) {
+    let line = inline_lines(parser(text), style).pop().unwrap_or_default();
+    (line.spans, line.links)
+}
+
+#[cfg(test)]
+use ratatui::text::Line;
+
+#[cfg(test)]
+fn inline_markdown_lines(text: &str, style: Style, width: usize) -> Vec<Line<'static>> {
+    use super::primitives::wrap::{wrap_spans_with_prefix, WrapMode};
+    wrap_spans_with_prefix(
+        inline_markdown_spans(text, style),
+        width,
+        None,
+        WrapMode::Word,
     )
+    .into_iter()
+    .map(|line| Line::from(line.spans))
+    .collect()
 }
 
-/// 将累积的纯文本刷出为一个 Span
-fn flush_plain(spans: &mut Vec<Span<'static>>, buf: &mut String, base_style: Style) {
-    if !buf.is_empty() {
-        spans.push(Span::styled(std::mem::take(buf), base_style));
-    }
+#[cfg(test)]
+fn inline_markdown_spans(text: &str, style: Style) -> Vec<Span<'static>> {
+    inline_markdown_spans_with_links(text, style).0
 }

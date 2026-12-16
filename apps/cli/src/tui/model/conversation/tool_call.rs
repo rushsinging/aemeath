@@ -20,7 +20,7 @@ pub struct ToolCall {
     /// `Agent - [role] - Provider/model`。prompt 不在此处重复存储，
     /// 渲染时从 `args_preview` 取（已在 ToolCallUpdate status=Ready 时填充）。
     pub agent_meta: Option<AgentMeta>,
-    /// sub run 独立 canonical session id（Ctrl+O 下钻定位）。
+    /// sub run 独立 canonical session id（Ctrl+G 下钻定位）。
     pub sub_session_id: Option<String>,
 }
 

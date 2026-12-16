@@ -192,9 +192,7 @@ fn finish_freezes_timing_and_terminal_state() {
 fn close_run_never_converts_live_activity_to_success() {
     let (coordinator, _) = coordinator();
     let activity_id = coordinator.start(start_tool()).expect("start activity");
-    coordinator
-        .close_run(ActivityTerminal::Terminated)
-        .expect("close run");
+    coordinator.close_run(ActivityTerminal::Terminated);
 
     let observation = coordinator
         .snapshot()
@@ -203,6 +201,57 @@ fn close_run_never_converts_live_activity_to_success() {
         .find(|activity| activity.id == activity_id)
         .expect("closed activity");
     assert_eq!(observation.state, sdk::ActivityStateView::Terminated);
+}
+
+#[test]
+fn closed_run_rejects_new_activity_even_without_a_retained_root() {
+    let (coordinator, _) = coordinator();
+    coordinator.close_run(ActivityTerminal::Failed);
+    assert!(matches!(
+        coordinator.start(start_tool()),
+        Err(super::ActivityError::RunClosed)
+    ));
+    assert!(matches!(
+        coordinator.live_hook_parent_id(),
+        Err(super::ActivityError::RunClosed)
+    ));
+    assert_eq!(coordinator.snapshot().revision, 0);
+}
+
+#[test]
+fn closed_run_never_publishes_a_live_root_for_late_observers() {
+    let publisher = RecordingActivityPublisher::default();
+    let coordinator = ActivityCoordinator::new_with_publisher(
+        RunId::new("run-closed"),
+        Arc::new(FixedActivityClock::new()),
+        Arc::new(FixedActivityIdSource::default()),
+        Arc::new(publisher.clone()),
+        RunPurpose::Main,
+    );
+    let observer = coordinator.clone();
+    let root = coordinator.live_hook_parent_id().unwrap();
+    coordinator
+        .start_hook_dispatch(
+            sdk::RunStepId::new_v7(),
+            root,
+            sdk::HookPointView::SubRunStart,
+            "hook".to_owned(),
+            1,
+        )
+        .unwrap();
+    let before_close = publisher.snapshot_count();
+    coordinator.close_run(ActivityTerminal::Terminated);
+
+    assert!(observer.live_hook_parent_id().is_err());
+    assert!(observer.start(start_tool()).is_err());
+    coordinator.close_run(ActivityTerminal::Terminated);
+    assert_eq!(publisher.snapshot_count(), before_close + 1);
+    let snapshot = publisher.last_snapshot().unwrap();
+    assert_eq!(snapshot.activities.len(), 2);
+    assert!(snapshot
+        .activities
+        .iter()
+        .all(|activity| activity.state == sdk::ActivityStateView::Terminated));
 }
 
 #[test]

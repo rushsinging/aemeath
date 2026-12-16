@@ -108,7 +108,9 @@ impl App {
         let completion_visible = self.model.input.completion.visible;
 
         match (key.modifiers, key.code) {
-            (KeyModifiers::CONTROL, KeyCode::Char('o')) => {
+            (KeyModifiers::CONTROL, KeyCode::Char('g'))
+                if self.model.conversation.ask_user_snapshot().is_none() =>
+            {
                 self.model.display_history.cancel_drilldown();
                 if let Some(sub_run_id) = self.model.conversation.latest_sub_run_session_id(|| {
                     self.model.display_history.latest_sub_run_session_id()
@@ -120,6 +122,15 @@ impl App {
                     "No sub-agent run available for drill-down",
                 ));
                 return UpdateResult::none();
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('o'))
+                if self.model.conversation.ask_user_snapshot().is_none() =>
+            {
+                self.output_document_renderer.toggle_mermaid_source();
+                self.output_area.reset_horizontal_scroll();
+                self.view_state.output.clear_selection();
+                self.mark_output_dirty();
+                return UpdateResult::one(Effect::RequestRender);
             }
             (KeyModifiers::CONTROL, KeyCode::Char('c')) => {
                 match ctrlc_action(

@@ -146,6 +146,7 @@ fn exit_on_lock_failure(failure: StartupLockFailure) -> ! {
 /// 主聊天逻辑 — 瘦身入口（CLI 通过 composition 装配 runtime）。
 pub(crate) async fn run_chat(args: Args) {
     let startup_connect = args.startup_connect;
+    let no_osc8 = args.no_osc8;
     let quiet = args.quiet;
     let interactive = !quiet && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     // #2258：已有会话（`--resume`）先取 session lock，再做首次聊天配置与 bootstrap；
@@ -273,8 +274,11 @@ pub(crate) async fn run_chat(args: Args) {
         }
 
         let startup_resume = initial_tui_resume_backing(&bootstrap);
-        let mut app =
-            crate::tui::App::new(bootstrap.session_id, bootstrap.cwd, bootstrap.model_display);
+        let mut app = crate::tui::App::from_workspace(
+            bootstrap.session_id,
+            bootstrap.workspace,
+            bootstrap.model_display,
+        );
         app.session_locks = Some(crate::session_lock::ChatSessionLocks::new(_session_lock));
         app.agent_client = Some(bootstrap.client.clone());
         app.display_history_query = Some(bootstrap.display_history_query.clone());
@@ -359,7 +363,7 @@ pub(crate) async fn run_chat(args: Args) {
         run_frontend_with_audit_drain(
             client,
             audit_drain,
-            move |client| async move { app.run(client).await },
+            move |client| async move { app.run(client, no_osc8).await },
         )        .await
         .unwrap_or_else(|error| {
             crate::tui::log_error!("TUI error: {error}");

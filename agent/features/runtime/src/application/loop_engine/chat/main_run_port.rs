@@ -254,10 +254,8 @@ impl crate::application::loop_engine::step_persistence::AcceptedInputObserver
     }
 }
 
-/// 自动压缩观察者：不在回调内执行反思（回调拿不到 `&mut Run`，无法驱动状态机），
-/// 仅在 `Committed` 时把将被丢弃的消息暂存进与反思端口共享的材料槽（stage 时读
-/// 最新 `Succeeded` 游标过滤已覆盖段——已 reflect 的 context 不再进入 reflect），
-/// 由 engine 的 reflection phase 在 Compacting 内取出执行；`Skipped` 不动槽位。
+/// 自动压缩提交后，在冻结窗口中寻找最远的成功位置，暂存移出段中的未覆盖消息。
+/// engine 在 Compacting 内取出执行反思，`Skipped` 不动槽位。
 pub(crate) struct ChatCompactionObserver {
     pub pre_compact_material:
         crate::application::loop_engine::chat::reflection::PreCompactMaterialSlot,
@@ -269,15 +267,24 @@ impl crate::application::loop_engine::compaction::CompactionObserver for ChatCom
     async fn on_compacted(
         &mut self,
         outcome: &crate::ports::CompactOutcome,
-        discarded_messages: &[Message],
     ) -> Result<(), LoopEngineError> {
-        if matches!(outcome, crate::ports::CompactOutcome::Committed(_)) {
-            let cursor = crate::application::loop_engine::chat::reflection::latest_coverage_cursor(
+        if let crate::ports::CompactOutcome::Committed(result) = outcome {
+            let covered = crate::application::loop_engine::chat::reflection::covered_prefix(
                 &self.reflection_history,
+                &result.source_positions,
             )
             .await;
-            self.pre_compact_material
-                .stage(discarded_messages.to_vec(), cursor);
+            // 保留段的成功位置也能证明整个移出段已覆盖。并发追加不在冻结窗口内。
+            self.pre_compact_material.stage_window(
+                result.discarded_messages.clone(),
+                result
+                    .source_positions
+                    .iter()
+                    .take(result.discarded_messages.len())
+                    .cloned()
+                    .collect(),
+                covered,
+            );
         }
         Ok(())
     }
@@ -343,26 +350,30 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
             .await
         {
             Ok(crate::ports::CompactOutcome::Committed(result)) => {
+                let notice = crate::application::loop_engine::compaction::compact_committed_notice(
+                    &result.quality,
+                );
                 self.runtime_context
                     .event_sink()
                     .send_event(RuntimeStreamEvent::CompactOperationCompleted {
                         messages: result.recent_messages,
-                        notice: "✓ 上下文压缩完成".to_string(),
+                        notice,
                     })
                     .await;
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Committed)
             }
-            Ok(crate::ports::CompactOutcome::Skipped(_)) => {
+            Ok(crate::ports::CompactOutcome::Skipped(reason)) => {
+                let notice =
+                    crate::application::loop_engine::compaction::compact_skipped_notice(reason);
                 self.runtime_context
                     .event_sink()
-                    .send_event(RuntimeStreamEvent::SystemMessage(
-                        "Not enough messages to compact.".to_string(),
-                    ))
+                    .send_event(RuntimeStreamEvent::SystemMessage(notice))
                     .await;
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Skipped)
             }
             Err(error) => Err(LoopEngineError::Adapter(format!(
-                "Session compact 失败：{error}"
+                "上下文压缩失败（{}）",
+                error.compact_reason()
             ))),
         }
     }
@@ -377,8 +388,8 @@ pub(crate) struct ChatManualReflection {
     pub system_prompt: String,
     pub language: String,
     pub messages: Vec<Message>,
-    /// 反思游标推进基准（#1827）：装配时快照的 session 历史总长；Succeeded 落盘写入。
-    pub coverage_end: Option<u64>,
+    /// 本次手动反思读取的已提交快照末位置。
+    pub coverage_end: Option<super::reflection::ReflectionCoverage>,
 }
 
 #[async_trait]
@@ -404,7 +415,7 @@ impl crate::application::loop_engine::ManualReflectionPort for ChatManualReflect
                     ),
                 ),
                 None,
-                self.coverage_end,
+                None,
                 crate::application::reflection::ReflectionTaskTrigger::Manual,
             );
         let outcome = crate::application::loop_engine::chat::reflection::run(
@@ -417,7 +428,7 @@ impl crate::application::loop_engine::ManualReflectionPort for ChatManualReflect
             &self.language,
             self.runtime_context.memory_ref(),
             self.runtime_context.reflection_history_ref(),
-            self.coverage_end,
+            self.coverage_end.take(),
             cancel.clone(),
             Some(completion_hook),
         )
@@ -579,7 +590,12 @@ where
             return;
         }
         match event {
-            sdk::ChatInputEvent::UserMessage { .. } => self.input.admit_user_message(event).await,
+            // skill 请求与普通用户消息同属「用户消息」语义：进 Run 输入缓冲并发布
+            // `UserMessagesQueued` 快照（显示文本 = raw_input）。NEVER 归入控制命令
+            // 队列——`queue_display_text()` 对 SkillRequest 返回 None，界面会静默。
+            sdk::ChatInputEvent::UserMessage { .. } | sdk::ChatInputEvent::SkillRequest(_) => {
+                self.input.admit_user_message(event).await
+            }
             sdk::ChatInputEvent::WithdrawAll => {
                 // 撤回语义覆盖所有待处理输入：Run 内消息 + 排队的控制命令（#1816）。
                 let mut texts = self

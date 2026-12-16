@@ -25,6 +25,7 @@ pub(super) fn prepare_main_run(
     let run_config = crate::application::run::config::RunConfigSnapshot::capture(
         wiring.committed_config_snapshot(),
     );
+    let workspace_root = shell.workspace.read().current_workspace_root();
     let session_snapshot = {
         let binding = shell.model_state.binding();
         let mut session_state = shell
@@ -32,7 +33,7 @@ pub(super) fn prepare_main_run(
             .write()
             .unwrap_or_else(|error| error.into_inner());
         session_state.update_provider_binding(binding.as_ref(), wiring.committed_config_snapshot());
-        session_state.snapshot_for_run()
+        session_state.snapshot_for_run(workspace_root)
     };
     let session_bindings = SessionRunBindings::new(
         wiring.clone(),

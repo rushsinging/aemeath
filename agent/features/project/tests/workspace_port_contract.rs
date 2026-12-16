@@ -153,7 +153,7 @@ fn writer_snapshot_restores_position_across_instances() {
 }
 
 #[test]
-fn writer_rejected_snapshot_keeps_live_state_unchanged() {
+fn writer_prepare_downgrades_missing_root_without_touching_live_state() {
     let (tmp, wiring) = wired_git_repo("reject");
     let inside = tmp.path().join("inside");
     std::fs::create_dir_all(&inside).unwrap();
@@ -168,26 +168,31 @@ fn writer_rejected_snapshot_keeps_live_state_unchanged() {
     let before_base = wiring.read().current_path_base();
 
     let mut invalid = before.clone();
-    invalid.workspace_root = tmp.path().join("missing_root").display().to_string();
-    let result = wiring.persist().prepare_restore(&invalid);
+    let missing_root = tmp.path().join("missing_root");
+    let missing_root_str = missing_root.display().to_string();
+    invalid.workspace_root = missing_root_str.clone();
+    let prepared = wiring
+        .persist()
+        .prepare_restore(&invalid)
+        .expect("缺失 worktree 根应降级到 initial_cwd");
 
-    assert!(
-        result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.message().contains("路径不存在")),
-        "缺失 workspace_root 应返回结构化路径错误，got {result:?}"
-    );
+    assert_eq!(prepared.downgraded_from(), Some(missing_root_str.as_str()));
     assert_eq!(
         wiring.read().current_path_base(),
         before_base,
-        "拒绝后 live 位置不得变化"
+        "prepare 阶段不得改动 live 位置"
     );
     assert_eq!(
         wiring.persist().snapshot(),
         before,
-        "拒绝后 live 快照不得变化"
+        "prepare 阶段不得改动 live 快照"
     );
+
+    // commit 后身份按 initial_cwd 写回，worktree 上下文被丢弃。
+    wiring.persist().commit_restore(prepared);
+    let initial_cwd = PathBuf::from(&before.project_identity.initial_cwd);
+    assert_eq!(wiring.read().current_workspace_root(), initial_cwd);
+    assert_eq!(wiring.read().current_path_base(), initial_cwd);
 }
 
 // ─── Control 面：change_directory / enter / exit 栈协议 ───

@@ -84,6 +84,7 @@ pub(crate) struct QuizReport {
     judge: Option<String>,
     cases_total: usize,
     evaluated: usize,
+    excluded: usize,
     parse_failed: usize,
     correct_rate_mean: Option<f64>,
     /// 跨 case 按 epoch 合并：early 段正确率显著低于 recent 即记忆衰减信号。
@@ -378,11 +379,30 @@ pub(crate) async fn answer(
         ..Default::default()
     };
 
+    let runs = super::quality::load(&summaries_dir)?;
+    let index = super::run::load_cases_index(&cases_dir)?;
     for set in sets.iter().take(limit) {
         report.cases_total += 1;
         let case_id = set.case_id.clone();
-        let case = super::run::load_cases_index(&cases_dir)?
-            .into_iter()
+        let run = runs.get(&case_id);
+        let status = run.map_or("unknown", super::quality::RunCase::classification);
+        if status != "succeeded" {
+            report.excluded += 1;
+            report.cases.push(CaseQuiz {
+                case_id,
+                status: status.to_owned(),
+                questions_total: set.items.len(),
+                answered: 0,
+                correct: 0,
+                correct_rate: None,
+                error: None,
+                items: Vec::new(),
+                per_epoch: Vec::new(),
+            });
+            continue;
+        }
+        let case = index
+            .iter()
             .find(|item| item.get("case_id").and_then(|v| v.as_str()) == Some(case_id.as_str()))
             .ok_or_else(|| format!("case 索引中找不到 {case_id}"))?;
         let Ok(summary) =
@@ -402,26 +422,10 @@ pub(crate) async fn answer(
             });
             continue;
         };
-        let messages = load_case_messages(&case, &cases_dir)?;
-        let recent_messages = {
-            let run_summary: Option<serde_json::Value> =
-                std::fs::read_to_string(summaries_dir.join("run_summary.json"))
-                    .ok()
-                    .and_then(|text| serde_json::from_str(&text).ok());
-            run_summary
-                .as_ref()
-                .and_then(|report| report.get("cases").and_then(|v| v.as_array()))
-                .and_then(|cases| {
-                    cases.iter().find(|item| {
-                        item.get("case_id").and_then(|v| v.as_str()) == Some(case_id.as_str())
-                    })
-                })
-                .and_then(|item| item.get("recent_messages"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-        };
+        let messages = load_case_messages(case, &cases_dir)?;
+        let recent_messages = run.and_then(|item| item.recent_messages);
         match answer_with_questions(
-            &case,
+            case,
             &messages,
             &summary,
             recent_messages,

@@ -473,11 +473,7 @@ where
 
     let workspace = agent.workspace_persist.snapshot();
     let _ = sink
-        .send_event(RuntimeStreamEvent::WorkingDirectoryChanged {
-            path_base: workspace.path_base.clone(),
-            workspace_root: workspace.workspace_root.clone(),
-            workspace,
-        })
+        .send_event(RuntimeStreamEvent::WorkingDirectoryChanged { workspace })
         .await;
     let mut out = Vec::new();
     for ex in exec_results {

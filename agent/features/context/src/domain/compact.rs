@@ -5,16 +5,28 @@
 mod autocompact;
 mod budget_sources;
 mod constants;
-pub(crate) mod llm_error;
-pub(crate) use constants::TASK_STATE_HEADING;
+mod constraint_history;
 mod context_read_candidate;
+pub(crate) mod llm_error;
+#[cfg(test)]
+pub(crate) use constraint_history::verify_sources;
+pub(crate) use constraint_history::{
+    historical_context, is_main_user, restore_constraint, verify_sources_with_stats,
+    SourceVerificationStats,
+};
 mod continuation_checkpoint;
 mod fact_consolidation;
 mod metrics;
 mod microcompact;
+mod one_use;
 mod restore;
 mod snip;
 mod structured_facts;
+mod user_confirmation;
+mod user_intent;
+mod user_rules;
+pub(crate) use user_intent::{main_user_text, TaskIntent};
+pub(crate) use user_rules::{apply_local_user_rules, reconcile_user_rules, standalone_prohibition};
 
 // 显式 re-export token_budget 的预算/估算函数（#1486：排除
 // FALLBACK_PREVIOUS_SUMMARY_CAP，避免与 compact_summary 的 glob
@@ -33,9 +45,11 @@ pub(crate) use fact_consolidation::{
     apply_summary_invariants, consolidate_facts, ConsolidationStats,
 };
 pub use metrics::CompactMetricsData;
+pub(crate) use metrics::CompactProviderMetricsData;
 pub use microcompact::microcompact_exploration;
 pub use restore::*;
 pub use snip::snip_superseded_exploration;
+pub(crate) use structured_facts::reduce_compact_facts_with_objective_fallback_with_stats;
 pub use structured_facts::*;
 
 /// Compact 操作阶段。

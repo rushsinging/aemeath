@@ -443,13 +443,7 @@ pub(crate) async fn from_args_with_gateways(
         ))),
     );
     context::guidance::init_guidance_dir();
-    let cwd = args
-        .cwd
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let session_bootstrap = runtime::SessionBootstrapAssemblyData::new(
-        cwd,
         context_size,
         args.allow_all,
         args.verbose,

@@ -9,6 +9,7 @@ pub mod state;
 
 use super::constants::{RSS_SAMPLE_INTERVAL, SLOW_FRAME_LOG_COOLDOWN, SLOW_FRAME_THRESHOLD};
 use crate::tui::app::state::{ChatState, InputState, SessionState, UiLayout};
+use crate::tui::effect::session::link_backend::FrameBackend;
 use crate::tui::frame_diagnostics::{
     FrameDiagnosticContext, FrameDiagnosticEvent, FrameDiagnosticKind, FrameDiagnostics,
     FrameTiming,
@@ -27,12 +28,12 @@ use crate::tui::render::output_area::OutputArea;
 use crate::tui::render::status::StatusBar;
 use crate::tui::view_state::AppViewState;
 use ratatui::{
-    backend::Backend,
     layout::{Constraint, Direction, Layout, Rect},
     Terminal,
 };
 #[cfg(test)]
 use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,7 +177,26 @@ pub(crate) fn display_status_path(path: &Path) -> String {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(session_id: String, cwd: PathBuf, model: String) -> Self {
+        Self::from_workspace(
+            session_id,
+            sdk::WorkspaceContextView {
+                path_base: cwd.clone(),
+                workspace_root: cwd,
+                context_stack: Vec::new(),
+            },
+            model,
+        )
+    }
+
+    pub(crate) fn from_workspace(
+        session_id: String,
+        workspace: sdk::WorkspaceContextView,
+        model: String,
+    ) -> Self {
+        let workspace =
+            crate::tui::adapter::tui_runtime_event::TuiWorkspaceSnapshot::from(workspace);
         let status_bar = StatusBar::new();
         let output_area = OutputArea::new();
 
@@ -199,10 +219,7 @@ impl App {
         );
         crate::tui::update::root_reducer::reduce_intent(
             &mut model_state,
-            crate::tui::update::intent::AgentIntent::Workspace(WorkspaceIntent::SetCurrent {
-                cwd: cwd.display().to_string(),
-                worktree: None,
-            }),
+            crate::tui::update::intent::AgentIntent::Workspace(WorkspaceIntent::from(&workspace)),
         );
         // 启动横幅纳入单一真相源 ConversationModel，经 document 渲染。
         model_state.conversation.seed_banner();
@@ -226,7 +243,6 @@ impl App {
             input: InputState::default(),
             session: SessionState {
                 session_id,
-                cwd,
                 current_model_display: model,
                 ..SessionState::default()
             },
@@ -284,15 +300,22 @@ impl App {
     }
 
     /// Draw the TUI frame.
-    pub(crate) fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    pub(crate) fn draw<B: FrameBackend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+    ) -> Result<(), B::Error> {
         let draw_start = Instant::now();
         let mut output_rect = Rect::default();
         let mut input_rect = Rect::default();
         let mut status_rect = Rect::default();
-        terminal.draw(|f| {
+        // 与 Terminal::draw 同步尺寸，在提交差分前将本帧链接交给后端。
+        terminal.autoresize()?;
+        self.output_area.visible_links.clear();
+        'paint: {
+            let mut f = terminal.get_frame();
             let size = f.area();
             if size.height < 8 || size.width < 20 {
-                return;
+                break 'paint;
             }
 
             let suggestions_height = self
@@ -325,7 +348,7 @@ impl App {
             input_rect = chunks[1];
             status_rect = chunks[3];
             if chunks.iter().any(|c| c.height == 0 && c.width == 0) {
-                return;
+                break 'paint;
             }
 
             // #2196：frame 宽度是 document 宽度的唯一真相源。宽度变化时在本帧、
@@ -338,6 +361,14 @@ impl App {
                 let _ = self.refresh_output_document_from_model();
             }
             let live_status = self.live_status_view_model();
+            // 从极小窗口恢复时，prepare_frame 仍读到上一帧的零高度。
+            // 按实际分区同步可见范围，避免空闲时首帧无内容且再无事件唤醒。
+            if self.layout.output_area_rect.height != output_rect.height {
+                let visible = update::output_visible_height(output_rect.height, &live_status);
+                self.view_state
+                    .output
+                    .sync_document_metrics(self.output_area.document().total_lines(), visible);
+            }
             let mut status_view = self.status_view_model();
             let buf = f.buffer_mut();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -368,11 +399,19 @@ impl App {
             self.status_bar
                 .draw(chunks[3], buf, &self.view_state.status_sel, &status_view);
             if let Some(dialog_vm) = self.dialog_view_model() {
+                self.output_area.visible_links.clear();
                 crate::tui::render::dialog::render_dialog_vm(&dialog_vm, size, buf);
             } else if let Some(dialog) = self.layout.active_dialog() {
+                self.output_area.visible_links.clear();
                 dialog.render(size, buf);
             }
-        })?;
+        }
+        B::stage_links(
+            terminal,
+            &self.output_area.visible_links,
+            &self.model.workspace_provider,
+        );
+        terminal.apply_buffer()?;
         self.layout
             .update_areas(output_rect, input_rect, status_rect);
         let draw_duration = draw_start.elapsed();

@@ -2,17 +2,16 @@ use super::{WorkspaceIntent, WorkspaceProvider};
 use crate::tui::model::conversation::workspace::WorktreeKind;
 
 #[test]
-fn set_current_updates_operating_paths_without_bumping_snapshot_revision() {
+fn applying_a_new_root_replaces_the_previous_directory() {
     let mut workspace = WorkspaceProvider::default();
-
-    workspace.apply(WorkspaceIntent::SetCurrent {
-        cwd: "/repo".to_string(),
-        worktree: None,
-    });
-
-    assert_eq!(workspace.cwd(), Some("/repo"));
-    assert_eq!(workspace.worktree(), None);
-    assert_eq!(workspace.revision(), 0);
+    for root in ["/repo", "/linked"] {
+        workspace.apply(WorkspaceIntent::ApplySnapshot {
+            workspace_root: Some(root.to_string()),
+            path_base: Some(format!("{root}/docs")),
+        });
+        assert_eq!(workspace.cwd(), Some(root));
+    }
+    assert_eq!(workspace.revision(), 2);
 }
 
 #[test]
@@ -25,6 +24,7 @@ fn apply_snapshot_updates_fields_and_bumps_revision() {
     });
 
     assert_eq!(workspace.workspace_root(), Some("/repo/.worktrees/feature"));
+    assert_eq!(workspace.cwd(), workspace.workspace_root());
     assert_eq!(workspace.branch(), None);
     assert_eq!(workspace.kind(), WorktreeKind::Unknown);
     assert_eq!(workspace.revision(), 1);

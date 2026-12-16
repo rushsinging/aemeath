@@ -213,6 +213,21 @@ pub struct RunStepCursor {
     pub step_id: String,
 }
 
+impl RunStepCursor {
+    pub(crate) fn positions(
+        self,
+        session_id: &str,
+        len: usize,
+    ) -> impl Iterator<Item = share::message::MessagePosition> + '_ {
+        (0..len).map(move |index| share::message::MessagePosition {
+            session_id: session_id.to_owned(),
+            run_id: self.run_id.clone(),
+            step_id: self.step_id.clone(),
+            index,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveCompactMarker {
     pub summary: String,
@@ -828,6 +843,17 @@ impl CanonicalSession {
                     .iter()
                     .map(|input| input.messages.clone())
                     .chain(step.outcome.iter().map(|outcome| outcome.messages.clone()))
+            })
+            .collect()
+    }
+
+    /// 与 structured_messages 顺序一致。空 Step 不占消息位置，压缩和重启不会重编号。
+    pub fn message_positions(&self) -> Vec<share::message::MessagePosition> {
+        self.restore_steps_from_marker()
+            .into_iter()
+            .flat_map(|step| {
+                let len = step.message_segments.iter().map(|part| part.len()).sum();
+                step.cursor.positions(&self.id, len)
             })
             .collect()
     }

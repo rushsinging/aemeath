@@ -327,6 +327,16 @@ pub struct ImageDimensions {
     pub display_height: Option<u32>,
 }
 
+/// 持久化消息在原始 Step 中的位置。输入在前，输出在后，序号从零开始。
+/// 仅供历史定位，不改变 Message 的序列化格式或模型请求。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MessagePosition {
+    pub session_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub index: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub role: Role,

@@ -36,9 +36,34 @@ fn compression_ratio_guards_zero_input() {
 }
 
 #[test]
+fn compact_quality_labels_never_include_provider_details() {
+    use crate::domain::CompactSummaryQuality::*;
+    for (quality, label) in [
+        (Llm, "Llm"),
+        (LocalOnly, "LocalOnly"),
+        (LocalFallback("private detail".into()), "LocalFallback"),
+        (
+            PartialMapFallback {
+                degraded_chunks: 2,
+                failure: "private detail".into(),
+            },
+            "PartialMapFallback",
+        ),
+        (
+            LlmWithLocalBudgetDegradation,
+            "LlmWithLocalBudgetDegradation",
+        ),
+    ] {
+        assert_eq!(quality.label(), label);
+        assert_eq!(quality.is_model_success(), matches!(quality, Llm));
+    }
+}
+
+#[test]
 fn default_metrics_mean_not_collected() {
     let metrics = CompactMetricsData::default();
     assert!(metrics.model.is_none());
+    assert_eq!(metrics.active_user_constraints, None);
     assert_eq!(metrics.chunk_count, 0);
     assert_eq!(metrics.waves, 0);
     assert_eq!(metrics.total_ms, 0);

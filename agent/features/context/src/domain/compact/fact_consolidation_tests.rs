@@ -133,23 +133,17 @@ fn fact_without_identity_is_preserved() {
 }
 
 #[test]
-fn constraint_fills_empty_immutable_constraints() {
-    let checkpoint = checkpoint(
-        "Implement realtime-edge deployment",
-        "Continue deployment work",
-    );
-    let updated = apply_summary_invariants(
-        checkpoint,
-        &[constraint_fact(1, "Do not delete anything related to ECS")],
-    );
+fn task_constraint_cannot_repopulate_empty_session_constraints() {
+    let checkpoint = crate::domain::compact::reduce_compact_facts(
+        crate::domain::compact::CompactFactBatch::new(vec![constraint_fact(
+            1,
+            "Do not delete anything related to ECS",
+        )]),
+    )
+    .unwrap();
+    let updated = apply_summary_invariants(checkpoint);
     let wire = updated.to_wire();
-    assert!(
-        wire.immutable_constraints
-            .iter()
-            .any(|line| line.contains("Do not delete anything related to ECS")),
-        "constraint 必须进入 Immutable Constraints：{:?}",
-        wire.immutable_constraints
-    );
+    assert!(wire.immutable_constraints.is_empty());
 }
 
 #[test]
@@ -158,7 +152,7 @@ fn resume_cursor_drift_is_overridden() {
         "Implement realtime-edge deployment",
         "rewrite #12134 to only core-api scope then close it",
     );
-    let updated = apply_summary_invariants(checkpoint, &[]);
+    let updated = apply_summary_invariants(checkpoint);
     let wire = updated.to_wire();
     assert!(
         wire.resume_cursor.next_action.starts_with("Continue:"),
@@ -173,7 +167,7 @@ fn aligned_resume_cursor_is_kept() {
         "Implement realtime-edge deployment validation",
         "Continue validating realtime-edge deployment",
     );
-    let updated = apply_summary_invariants(checkpoint, &[]);
+    let updated = apply_summary_invariants(checkpoint);
     let wire = updated.to_wire();
     assert_eq!(
         wire.resume_cursor.next_action,

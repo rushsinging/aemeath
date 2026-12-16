@@ -176,13 +176,18 @@ async fn successful_resume_emits_session_then_same_complete_task_state_contract(
         noop_hook_port(),
     );
 
-    let sink = run_resume(session_id, shell).await;
+    let sink = run_resume(session_id, shell.clone()).await;
+    let effective = shell.workspace.persist().snapshot();
+    assert_eq!(
+        shell.session_snapshot().workspace_root(),
+        std::path::Path::new(&effective.workspace_root)
+    );
     let events = sink.events.lock().unwrap();
     assert_eq!(events.len(), 2);
     assert!(matches!(
         &events[0],
-        RuntimeStreamEvent::SessionResumed { session_id: restored_id, .. }
-            if restored_id == session_id
+        RuntimeStreamEvent::SessionResumed { session_id: restored_id, workspace, .. }
+            if restored_id == session_id && workspace == &effective
     ));
     match &events[1] {
         RuntimeStreamEvent::TaskStateChanged { state } => {

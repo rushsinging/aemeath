@@ -103,7 +103,7 @@ impl App {
                 };
                 let dialog = crate::tui::render::dialog::Dialog::select(
                     &format!(
-                        "Sub run {} · {} messages · Ctrl+O again",
+                        "Sub run {} · {} messages",
                         history.session_id,
                         history.messages.len()
                     ),

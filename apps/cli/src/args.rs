@@ -47,6 +47,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub no_markdown: bool,
 
+    /// Disable OSC 8 terminal hyperlinks while keeping application mouse shortcuts
+    #[arg(long = "no-osc8")]
+    pub no_osc8: bool,
+
     /// Context window size in tokens (0 = auto-resolve from provider model config)
     #[arg(long, default_value = "0")]
     pub context_size: usize,
@@ -197,7 +201,7 @@ pub enum QuizCommands {
         #[arg(long)]
         questions: PathBuf,
 
-        /// 压缩输出目录（<case_id>.summary.txt；可含 run_summary.json 取 tail 条数）
+        /// 压缩输出目录，需含 run_summary.json 和 <case_id>.summary.txt，质量未知或降级时不答题
         #[arg(long)]
         summaries: PathBuf,
 
@@ -359,7 +363,7 @@ pub enum CompactEvalCommands {
         #[arg(long)]
         cases: PathBuf,
 
-        /// 压缩输出目录，文件名约定 <case_id>.summary.txt
+        /// 压缩输出目录，按 run_summary.json 筛选本轮纯模型结果，读取 <case_id>.summary.txt
         #[arg(long)]
         summaries: Option<PathBuf>,
 
@@ -426,6 +430,7 @@ pub struct Args {
     pub verbose: bool,
     pub quiet: bool,
     pub no_markdown: bool,
+    pub no_osc8: bool,
     pub context_size: usize,
     pub resume: Option<String>,
     pub allow_all: bool,
@@ -445,6 +450,7 @@ impl From<RunArgs> for Args {
             verbose: r.verbose,
             quiet: r.quiet,
             no_markdown: r.no_markdown,
+            no_osc8: r.no_osc8,
             context_size: r.context_size,
             resume: r.resume,
             allow_all: r.allow_all,

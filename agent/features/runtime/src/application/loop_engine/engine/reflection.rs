@@ -21,7 +21,7 @@ pub(super) async fn run_reflection_phase(
     trigger: crate::application::reflection::ReflectionTaskTrigger,
     messages: Vec<share::message::Message>,
     run_step_id: Option<&sdk::RunStepId>,
-    coverage_end: Option<u64>,
+    coverage_end: Option<crate::application::loop_engine::chat::reflection::ReflectionCoverage>,
     step_cancel: &CancellationToken,
 ) -> Result<ReflectionRunOutcome, LoopEngineError> {
     transition_and_emit(run, execution, port, RunTransition::BeginReflection).await?;
@@ -126,7 +126,7 @@ pub(super) async fn run_pre_compact_reflection_phase_if_staged(
         crate::application::reflection::ReflectionTaskTrigger::PreCompact,
         material.messages.clone(),
         Some(run_step_id),
-        material.coverage_end,
+        material.coverage_end.clone(),
         step_cancel,
     )
     .await?;

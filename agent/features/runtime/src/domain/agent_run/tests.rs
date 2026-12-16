@@ -1181,10 +1181,10 @@ fn validate_against_depends_only_on_effective_capabilities() {
     let parent = RunSpec::main()
         .with_memory_mode(MemoryMode::Disabled)
         .unwrap()
-        .with_hooks(HookBindingMode::BoundaryOnly)
+        .with_hooks(HookBindingMode::Disabled)
         .unwrap();
     let valid = RunSpec::sub("valid", Duration::from_secs(30))
-        .with_hooks(HookBindingMode::BoundaryOnly)
+        .with_hooks(HookBindingMode::Disabled)
         .unwrap();
     let elevated_memory = RunSpec::main()
         .with_timeout(Duration::from_secs(30))
@@ -1201,10 +1201,15 @@ fn validate_against_depends_only_on_effective_capabilities() {
         .unwrap()
         .with_tool_scope(ToolScope::Restricted)
         .unwrap()
-        .with_hooks(HookBindingMode::BoundaryOnly)
+        .with_hooks(HookBindingMode::Disabled)
         .unwrap();
 
     assert_eq!(valid.validate_against(&parent), Ok(()));
+    assert_eq!(
+        RunSpec::main().validate_against(&RunSpec::main()),
+        Err(RunSpecError::CapabilityEscalation),
+        "a manually supplied child cannot carry a full hook dispatcher"
+    );
     assert_eq!(
         elevated_memory.validate_against(&parent),
         Err(RunSpecError::CapabilityEscalation)
@@ -1894,8 +1899,8 @@ fn interaction_value_domain() {
 
 #[test]
 fn hook_value_domain() {
-    assert!(HookBindingMode::BoundaryOnly.is_within(&HookBindingMode::Full));
-    assert!(!HookBindingMode::Full.is_within(&HookBindingMode::BoundaryOnly));
+    assert!(HookBindingMode::Disabled.is_within(&HookBindingMode::Full));
+    assert!(!HookBindingMode::Full.is_within(&HookBindingMode::Disabled));
 }
 
 #[test]
@@ -1925,13 +1930,13 @@ fn main_spec_has_client_interaction_full_hook_adaptive_reasoning() {
 }
 
 #[test]
-fn standalone_restricted_spec_has_parent_mediated_interaction_boundary_hook_inherit_reasoning() {
+fn standalone_restricted_spec_has_parent_mediated_interaction_disabled_hooks_inherit_reasoning() {
     let spec = RunSpec::sub("reviewer", Duration::from_secs(60));
     assert_eq!(
         spec.interaction_binding(),
         InteractionBindingMode::ParentMediated
     );
-    assert_eq!(spec.hook_binding(), HookBindingMode::BoundaryOnly);
+    assert_eq!(spec.hook_binding(), HookBindingMode::Disabled);
     assert_eq!(spec.reasoning_binding(), ReasoningBindingMode::Inherit);
 }
 
@@ -1971,22 +1976,27 @@ fn derive_sub_rejects_interaction_escalation() {
 }
 
 #[test]
-fn derive_sub_can_relax_hook_to_parent_ceiling() {
-    let parent = RunSpec::main(); // HookBindingMode::Full
-    let sub = parent.derive_sub("coder", Duration::from_secs(30)).unwrap();
-    assert_eq!(sub.hook_binding(), HookBindingMode::BoundaryOnly);
-
-    let sub = sub.with_hooks(HookBindingMode::Full).unwrap();
-    assert_eq!(sub.hook_binding(), HookBindingMode::Full);
+fn sub_specs_cannot_acquire_main_hook_capability() {
+    let parent = RunSpec::main();
+    let timeout = Duration::from_secs(30);
+    for sub in [
+        parent.derive_sub("coder", timeout).unwrap(),
+        RunSpec::sub("coder", timeout),
+    ] {
+        assert_eq!(
+            sub.with_hooks(HookBindingMode::Full),
+            Err(RunSpecError::CapabilityEscalation)
+        );
+    }
 }
 
 #[test]
 fn derive_sub_rejects_hook_escalation() {
     let parent = RunSpec::main()
-        .with_hooks(HookBindingMode::BoundaryOnly)
-        .unwrap(); // ceiling = BoundaryOnly
+        .with_hooks(HookBindingMode::Disabled)
+        .unwrap(); // ceiling = Disabled
     let sub = parent.derive_sub("sub", Duration::from_secs(30)).unwrap();
-    assert_eq!(sub.hook_binding(), HookBindingMode::BoundaryOnly);
+    assert_eq!(sub.hook_binding(), HookBindingMode::Disabled);
 
     assert_eq!(
         sub.with_hooks(HookBindingMode::Full),

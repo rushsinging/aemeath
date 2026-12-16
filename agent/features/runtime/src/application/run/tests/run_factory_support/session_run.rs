@@ -49,11 +49,12 @@ impl SessionRunFixture {
     }
 
     pub(crate) fn session_revision(&self) -> u64 {
-        self.session_state.snapshot_for_run().revision()
+        self.session_snapshot().revision()
     }
 
     pub(crate) fn session_snapshot(&self) -> crate::application::run::creation::SessionItem {
-        self.session_state.snapshot_for_run()
+        self.session_state
+            .snapshot_for_run(self.workspace.views().read().current_workspace_root())
     }
 
     pub(crate) fn committed_context(&self) -> &ContextPorts {
@@ -106,7 +107,7 @@ impl SessionRunFixture {
     }
 
     pub(crate) fn create(&self, spec: RunSpec) -> Result<RunInstance, RunCreationError> {
-        let request = RunCreationRequest::new(spec, self.session_state.snapshot_for_run(), None)?;
+        let request = RunCreationRequest::new(spec, self.session_snapshot(), None)?;
         RunFactory::for_session(self.context_factory.clone(), self.session_bindings.clone())
             .create(request)
     }
@@ -270,6 +271,11 @@ impl SessionRunFixtureBuilder {
         self
     }
 
+    pub(crate) fn with_hooks(mut self, hooks: Arc<dyn hook::HookDispatcher>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
     pub(crate) fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
         self.session_id = session_id.into();
         self
@@ -287,16 +293,16 @@ impl SessionRunFixtureBuilder {
         std::fs::create_dir_all(&self.workspace_root).expect("create fixture workspace");
         let session_state = SessionState::new(
             self.session_id.clone(),
-            self.workspace_root.clone(),
             format!(
                 "{}/{}",
                 self.provider.model.provider, self.provider.model.model
             ),
             self.config.clone(),
         );
-        let session_snapshot = session_state.snapshot_for_run();
         let workspace = project::wire_production_workspace(self.workspace_root.clone(), None)
             .expect("wire fixture workspace");
+        let session_snapshot =
+            session_state.snapshot_for_run(workspace.read().current_workspace_root());
         let workspace_access =
             crate::application::run::workspace::RuntimeWorkspaceAccess::new(workspace.clone());
         let task_store = Arc::new(task::TaskStore::new());

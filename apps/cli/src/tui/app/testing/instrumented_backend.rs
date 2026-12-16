@@ -22,6 +22,11 @@ impl<B> InstrumentedBackend<B> {
     }
 }
 
+impl<B: Backend> crate::tui::effect::session::link_backend::FrameBackend
+    for InstrumentedBackend<B>
+{
+}
+
 impl<B: Backend> Backend for InstrumentedBackend<B> {
     type Error = B::Error;
 
