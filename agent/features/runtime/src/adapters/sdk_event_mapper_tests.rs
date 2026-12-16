@@ -394,6 +394,7 @@ fn session_resume_mapping_preserves_context_run_step_boundaries_and_terminal_fac
     ] {
         let event = RuntimeStreamEvent::SessionResumed {
             steps: vec![RuntimeResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),
                 step_id: "step-1".into(),
                 message_segments: vec![vec![share::message::Message::user("hello")].into()],

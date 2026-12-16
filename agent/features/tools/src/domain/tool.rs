@@ -128,18 +128,11 @@ impl<T: Serialize + Send + 'static> TypedToolResult<T> {
     }
 
     pub fn error(text: impl Into<String>) -> Self {
-        Self::error_with_kind(text, crate::domain::ToolErrorKind::InvalidInput)
-    }
-
-    pub fn error_with_kind(
-        text: impl Into<String>,
-        error_kind: crate::domain::ToolErrorKind,
-    ) -> Self {
         Self {
             text: text.into(),
             data: None,
             is_error: true,
-            error_kind: Some(error_kind),
+            error_kind: Some(crate::domain::ToolErrorKind::InvalidInput),
             images: vec![],
             task_change: None,
         }

@@ -135,6 +135,7 @@ pub struct App {
     pub command_router: Option<Arc<dyn sdk::CommandRouterPort>>,
     pub(crate) skill_completion_catalog: SkillCompletionCatalog,
     pub agent_client: Option<Arc<dyn sdk::AgentClient>>,
+    pub(crate) session_locks: Option<crate::session_lock::ChatSessionLocks>,
     pub(crate) display_history_query: Option<Arc<dyn sdk::DisplayHistoryQuery>>,
     /// Session 初始化时固定的 HTTP User-Agent。
     pub user_agent: String,
@@ -239,6 +240,7 @@ impl App {
             connect_forms: None,
             startup_connect: false,
             agent_client: None,
+            session_locks: None,
             display_history_query: None,
             user_agent: composition::update::default_user_agent(),
             local_bin_watch: local_bin_watch::LocalBinWatch::from_current_exe(),

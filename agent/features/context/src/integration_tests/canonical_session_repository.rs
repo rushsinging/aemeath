@@ -132,7 +132,6 @@ fn append() -> ContextAppendData {
         messages: vec![Message::user("fact")],
         receipts: vec![],
         api_input_tokens: None,
-        trace_tools_available: None,
     }
 }
 
@@ -383,7 +382,6 @@ async fn compact(repository: &CanonicalSessionRepository, session_id: SessionId,
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(revision),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -545,7 +543,6 @@ async fn compaction_clears_skill_load_records() {
                 run_id: RunId::new("run"),
                 source_revision: SessionRevision::new(1),
                 source,
-                retired_step_ids: Default::default(),
                 trigger: CompactTrigger::Automatic,
                 progress: None,
                 task_snapshot: None,
@@ -727,6 +724,46 @@ async fn lifecycle_weak_probe_stays_live_until_external_arc_is_dropped() {
     assert!(replaced.upgrade().is_none());
 }
 
+#[tokio::test]
+async fn retired_reminders_are_excluded_from_model_history_but_preserved_in_storage() {
+    use share::message::ContentBlock;
+
+    let retired = ContentBlock::reminder("workflow-state", 1, "now", 1, "obsolete instruction");
+    let other = ContentBlock::reminder("task-progress", 1, "now", 2, "keep this");
+    let original = vec![
+        Message::user("workflow-state"),
+        Message::reminder(vec![retired.clone()]),
+        Message::reminder(vec![retired, other.clone()]),
+    ];
+    let mut session = CanonicalSession::empty(SessionId::new("session").to_string());
+    session.run_slices = vec![CommittedRunSlice::new(
+        "run",
+        vec![CommittedRunStep::compatibility_outcome_only(
+            "step",
+            original.clone(),
+        )],
+    )]
+    .into();
+    let (repo, holder) = repository_with_session(Arc::new(RecordingWriter::default()), session);
+    let snapshot = repo.snapshot(&SessionId::new("session")).await.unwrap();
+    let expected = vec![
+        Message::user("workflow-state"),
+        Message::reminder(vec![other]),
+    ];
+    assert_eq!(
+        snapshot.messages.iter().cloned().collect::<Vec<_>>(),
+        expected
+    );
+    let history = snapshot.structured_history.unwrap();
+    assert_eq!(
+        &*history[0].steps[0].outcome.as_ref().unwrap().messages,
+        expected
+    );
+    let stored = holder.read().unwrap();
+    assert_eq!(stored.flattened_steps_from_marker()[0].1, expected);
+    assert_eq!(stored.all_persisted_steps()[0].1, original);
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn snapshot_does_not_publish_a_new_session_generation() {
@@ -883,7 +920,6 @@ async fn compaction_changes_visibility_without_dropping_persisted_structure() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -1561,7 +1597,6 @@ async fn compact_generation_does_not_hold_session_mutation_gate() {
                     run_id: request.run_id.clone(),
                     source_revision: SessionRevision::new(0),
                     source: request,
-                    retired_step_ids: Default::default(),
                     trigger: CompactTrigger::Automatic,
                     progress: None,
                     task_snapshot: None,
@@ -1632,7 +1667,6 @@ async fn cancelled_compaction_does_not_commit_local_fallback() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -1697,7 +1731,6 @@ async fn automatic_compact_circuit_breaker_opens_after_configured_failures() {
                 run_id: request.run_id.clone(),
                 source_revision: SessionRevision::new(0),
                 source: request.clone(),
-                retired_step_ids: Default::default(),
                 trigger: CompactTrigger::Automatic,
                 progress: None,
                 task_snapshot: None,
@@ -1713,7 +1746,6 @@ async fn automatic_compact_circuit_breaker_opens_after_configured_failures() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -1745,7 +1777,6 @@ async fn automatic_compaction_executes_after_actual_token_decision() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -1847,7 +1878,6 @@ async fn compaction_with_stale_source_revision_rebases_onto_current() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(1),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -1894,7 +1924,6 @@ async fn compact_conflicts_when_history_cleared_during_generation() {
                     run_id,
                     source_revision: SessionRevision::new(0),
                     source: request,
-                    retired_step_ids: Default::default(),
                     trigger: CompactTrigger::Automatic,
                     progress: None,
                     task_snapshot: None,
@@ -1957,7 +1986,6 @@ async fn compact_conflicts_when_second_compact_commits_during_generation() {
                     run_id,
                     source_revision: SessionRevision::new(0),
                     source: request,
-                    retired_step_ids: Default::default(),
                     trigger: CompactTrigger::Automatic,
                     progress: None,
                     task_snapshot: None,
@@ -2057,7 +2085,6 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
             run_id: generated_request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: generated_request,
-            retired_step_ids: Default::default(),
             trigger: CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,
@@ -2108,7 +2135,6 @@ async fn commit_compaction_reconciles_typed_task_snapshot_and_companion() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: crate::CompactTrigger::Automatic,
             progress: None,
             task_snapshot: Some(crate::compact::CompactTaskSnapshotData::active(
@@ -2164,7 +2190,6 @@ async fn commit_compaction_keeps_large_task_companion_within_summary_budget() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            retired_step_ids: Default::default(),
             trigger: crate::CompactTrigger::Automatic,
             progress: None,
             task_snapshot: Some(crate::compact::CompactTaskSnapshotData::active(

@@ -51,10 +51,9 @@ Git CLI / 子进程 detail ──实现 Project 消费方拥有的 git worktree 
 ## 4. Agent 执行生命周期状态机原则
 
 - **MUST** `Run` 是全系统唯一的 **Agent 执行生命周期状态机**，位于 Agent Runtime 内，且**内存态、不持久化、崩溃从头开始**。
-- **MAY** 其他 BC 为自身局部聚合定义状态机（例如 Task 状态迁移、Workflow Graph 节点状态与迁移校验、MCP Connection 生命周期），但这些状态机 **NEVER** 复制、驱动或替代 Run 的执行生命周期。
+- 其他 BC **MAY** 为局部聚合定义状态机，例如 Task 状态迁移与 MCP Connection 生命周期。这些状态机 **NEVER** 复制、驱动或替代 Run 的执行生命周期。
 - Session **NEVER** 拥有独立状态机——Session 是数据聚合（对话历史容器），其“状态”是 Run 状态的投影或 IO 动作，无独立执行生命周期不变量。
 - 系统 **NEVER** 引入 durable model invocation checkpoint 链（人在环 CLI 由“人 + 文件系统真实状态”兜底副作用一致性）。
-- Workflow Graph Kernel 状态与迁移校验属于 Workflow BC，与 Run **执行状态机**职责分离，NEVER 混淆。
 
 ## 5. Future 演进的依赖约束
 

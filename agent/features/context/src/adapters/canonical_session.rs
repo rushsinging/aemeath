@@ -80,8 +80,6 @@ pub struct MainContextFactory {
     tool_guidance_body: String,
     /// #2208：会话级冻结的用户 guardrails 段（composition 读取渲染后注入）。
     guardrails_body: String,
-    /// #2160 D5：节点 summary 来源（workflow 开启时注入）。
-    workflow_summaries: Option<Arc<dyn crate::ports::WorkflowSummarySourcePort>>,
 }
 
 impl MainContextFactory {
@@ -95,7 +93,6 @@ impl MainContextFactory {
             instructions_loaded: None,
             tool_guidance_body: String::new(),
             guardrails_body: String::new(),
-            workflow_summaries: None,
         }
     }
 
@@ -118,15 +115,6 @@ impl MainContextFactory {
     ) -> Self {
         self.tool_guidance_body = tool_guidance_body;
         self.guardrails_body = guardrails_body;
-        self
-    }
-
-    /// #2160 D5：注入节点 summary 来源（窗口 summaries 区）。
-    pub fn with_workflow_summaries(
-        mut self,
-        source: Arc<dyn crate::ports::WorkflowSummarySourcePort>,
-    ) -> Self {
-        self.workflow_summaries = Some(source);
         self
     }
 
@@ -191,16 +179,13 @@ impl MainContextFactory {
             Arc::clone(&self.writer),
             mutation_gate,
         );
-        let service = crate::application::ContextApplicationService::new(
-            Arc::new(repository),
-            prompt,
-            Arc::new(crate::adapters::CommittedMemoryRetrieveAdapter::new(memory)),
-        );
-        let service = match self.workflow_summaries.clone() {
-            Some(source) => service.with_workflow_summaries(source),
-            None => service,
-        };
-        ContextPorts::from_service(Arc::new(service))
+        ContextPorts::from_service(Arc::new(
+            crate::application::ContextApplicationService::new(
+                Arc::new(repository),
+                prompt,
+                Arc::new(crate::adapters::CommittedMemoryRetrieveAdapter::new(memory)),
+            ),
+        ))
     }
 }
 
@@ -220,6 +205,7 @@ struct CompactSource {
 
 struct GeneratedCompact {
     summary: String,
+    split_point: usize,
     recent_messages: Vec<share::message::Message>,
     quality: crate::domain::CompactSummaryQuality,
     metrics: crate::domain::compact::CompactMetricsData,
@@ -420,11 +406,7 @@ impl CanonicalSessionRepository {
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError> {
         let source = self
-            .freeze_compact_source(
-                &request.source.session_id,
-                Some(request.source_revision),
-                &request.retired_step_ids,
-            )
+            .freeze_compact_source(&request.source.session_id, Some(request.source_revision))
             .await?;
         let generated = match self
             .generate_compact(
@@ -467,7 +449,6 @@ impl CanonicalSessionRepository {
         &self,
         session_id: &SessionId,
         expected_revision: Option<SessionRevision>,
-        retired_step_ids: &std::collections::HashSet<String>,
     ) -> Result<CompactSource, ContextPortError> {
         let _mutation = self.mutation_gate.lock().await;
         let current = self
@@ -490,14 +471,11 @@ impl CanonicalSessionRepository {
             }
         }
         let visible_steps = current.flattened_steps_from_marker();
-        // #2160 D5 区段感知：退休节点的 finalized outcome 不进入 compact 输入，
-        // 但已接受的用户输入永久保留；当前节点段与用户输入构成剩余压缩材料。
-        let compact_steps = current.compact_steps_from_marker(retired_step_ids);
-        let messages = compact_steps
+        let messages = visible_steps
             .iter()
             .flat_map(|(_, messages)| messages.iter().cloned())
             .collect();
-        let step_boundaries = compact_steps
+        let step_boundaries = visible_steps
             .iter()
             .scan(0usize, |offset, (_, step_messages)| {
                 let boundary = *offset;
@@ -564,6 +542,7 @@ impl CanonicalSessionRepository {
         .map_err(|_| crate::domain::CompactSkipReason::CircuitBreakerOpen)?;
         Ok(Some(GeneratedCompact {
             summary,
+            split_point: compacted.split_point,
             recent_messages: compacted.recent_messages,
             quality: compacted.quality,
             metrics: compacted.metrics,
@@ -606,26 +585,18 @@ impl CanonicalSessionRepository {
                 actual_revision.get(),
             );
         }
-        let keep_messages = generated.recent_messages.len();
-        let mut retained = 0usize;
-        let mut start_at = None;
-        for (cursor, step_messages) in source.visible_steps.iter().rev() {
-            retained += step_messages.len();
-            start_at = Some(cursor.clone());
-            if retained >= keep_messages {
-                break;
-            }
-        }
+        // 尾部清理可能移除孤立的工具消息，按原始切分点定位保留的完整步骤。
+        let start_at = source
+            .step_boundaries
+            .partition_point(|&start| start <= generated.split_point)
+            .checked_sub(1)
+            .and_then(|index| source.visible_steps.get(index))
+            .map(|(cursor, _)| cursor.clone());
         let mut candidate = (*current).clone();
         candidate.compact = Some(ActiveCompactMarker {
             summary: generated.summary.clone(),
             start_at,
             source_revision: source.revision.get(),
-            compacted_step_ids: source
-                .visible_steps
-                .iter()
-                .map(|(cursor, _)| cursor.step_id.clone())
-                .collect(),
         });
         // compact 以 summary 替代窗口后，skill 注入内容不再可见，去重前提
         // （内容仍在窗口）失效：必须随窗口一起失效记录，否则同 revision 的
@@ -783,11 +754,6 @@ impl SessionRepository for CanonicalSessionRepository {
             messages,
             structured_history: Some(structured_history),
             active_summary: session.active_summary().map(str::to_string),
-            active_summary_step_ids: session
-                .compact
-                .as_ref()
-                .map(|marker| marker.compacted_step_ids.clone())
-                .unwrap_or_default(),
         })
     }
 
@@ -1035,7 +1001,6 @@ impl SessionRepository for CanonicalSessionRepository {
                 messages: append.messages.clone().into(),
                 receipts: append.receipts.clone(),
                 api_input_tokens: append.api_input_tokens,
-                trace_tools_available: append.trace_tools_available,
                 fingerprint: fingerprint.as_str().to_string(),
                 committed_revision: candidate.revision,
             },
@@ -1063,7 +1028,7 @@ impl SessionRepository for CanonicalSessionRepository {
         // 手动压缩：跳过熔断（用户显式要求）与 revision 对齐（直接取当前）。
         if matches!(request.trigger, CompactTrigger::Manual) {
             let source = self
-                .freeze_compact_source(&request.source.session_id, None, &request.retired_step_ids)
+                .freeze_compact_source(&request.source.session_id, None)
                 .await?;
             if source.messages.len() <= 4 {
                 return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
@@ -1167,15 +1132,11 @@ pub struct SubRunContextFactory {
     instructions_loaded: Option<Arc<dyn share::instructions::InstructionsLoadedNotifier>>,
 }
 
-/// sub run 存档的元数据（父归属 + P3 预留槽位）。
+/// 子会话所属的父会话与父运行。
 #[derive(Debug, Clone, Default)]
 pub struct SubRunOriginData {
     pub parent_session_id: String,
     pub parent_run_id: String,
-    /// P3 由 workflow adaptor 填充；`None` 表示非 workflow 派发。
-    pub workflow_id: Option<String>,
-    pub node_id: Option<String>,
-    pub attempt: Option<u32>,
 }
 
 impl SubRunContextFactory {
@@ -1223,9 +1184,6 @@ impl SubRunContextFactory {
         session.metadata.origin = Some(crate::domain::session::SessionOrigin::SubRun);
         session.metadata.parent_session_id = Some(origin.parent_session_id.clone());
         session.metadata.parent_run_id = Some(origin.parent_run_id.clone());
-        session.metadata.workflow_id = origin.workflow_id.clone();
-        session.metadata.node_id = origin.node_id.clone();
-        session.metadata.attempt = origin.attempt;
         session.workspace = crate::domain::session::SessionSnapshotState::Captured(workspace);
 
         let factory = MainContextFactory {
@@ -1238,8 +1196,6 @@ impl SubRunContextFactory {
             // #2208：子 agent 不注入主会话的用户组件段（见 `specs/3.5-tools.md`）。
             tool_guidance_body: String::new(),
             guardrails_body: String::new(),
-            // sub run 不注入 summaries：其上下文与 main 的 summaries 区无关。
-            workflow_summaries: None,
         };
         factory.build(
             Arc::new(RwLock::new(Arc::new(session))),

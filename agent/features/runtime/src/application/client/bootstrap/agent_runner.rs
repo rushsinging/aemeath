@@ -31,8 +31,6 @@ pub fn wire_agent_runner(
     skill_catalog: Arc<dyn tools::published::skill::SkillCatalogPort>,
     parent_context_source: ParentRunContextSource,
     runtime_context_factory: Arc<crate::application::run::context_factory::RuntimeContextFactory>,
-    workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
-    workflow_draft_sink: Option<Arc<dyn workflow::WorkflowDraftSink>>,
 ) -> AgentRunnerAssemblyData {
     let parent_context_for_runner = parent_context_source.clone();
     let active_run_for_runner = active_run.clone();
@@ -49,8 +47,6 @@ pub fn wire_agent_runner(
             skill_catalog,
             parent_context: parent_context_for_runner,
             runtime_context_factory: factory_for_runner,
-            workflow_probe,
-            workflow_draft_sink,
         });
     AgentRunnerAssemblyData {
         runner,

@@ -152,7 +152,6 @@ impl ContextCoordinator {
                 run_id: request.run_id.clone(),
                 source_revision: SessionRevision::new(0),
                 source: request.clone(),
-                retired_step_ids: std::collections::HashSet::new(),
                 trigger: CompactTrigger::Manual,
                 progress,
                 task_snapshot,
@@ -178,7 +177,6 @@ impl ContextCoordinator {
                 run_id: request.run_id.clone(),
                 source_revision,
                 source: request.clone(),
-                retired_step_ids: std::collections::HashSet::new(),
                 trigger: CompactTrigger::Automatic,
                 progress,
                 task_snapshot,
@@ -249,7 +247,6 @@ impl ContextCoordinator {
         messages: Vec<Message>,
         receipts: Vec<RunStepReceiptData>,
         api_input_tokens: Option<u64>,
-        trace_tools_available: Option<bool>,
     ) -> Result<SessionAppendReceiptData, ContextAppendError> {
         self.ports
             .append
@@ -264,7 +261,6 @@ impl ContextCoordinator {
                 messages,
                 receipts,
                 api_input_tokens,
-                trace_tools_available,
             })
             .await
     }

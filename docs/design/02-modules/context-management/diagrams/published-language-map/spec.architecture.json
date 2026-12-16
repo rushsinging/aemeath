@@ -3,7 +3,7 @@
  "diagram_type": "architecture",
  "meta": {
   "title": "Context 根面 Published Language 设计图",
-  "subtitle": "终态设计 · 根符号 93 · 5 pub mod（api/compact/guidance/session/context_port）",
+  "subtitle": "Context · 6 组 · 93 个符号",
   "quality_profile": "showcase",
   "visual_preset": "blueprint",
   "output": "index.html"
@@ -121,7 +121,7 @@
  "boundaries": [
   {
    "kind": "region",
-   "label": "context 根面 PL（白名单 95）",
+   "label": "context 根面 PL（图示 93 项）",
    "wraps": [
     "ctx",
     "w1",

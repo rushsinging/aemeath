@@ -152,24 +152,10 @@ pub enum InvocationReminderData {
     BackgroundProcessCompleted {
         items: Vec<BackgroundProcessReminderItemData>,
     },
-    /// Workflow 状态提示（#2088）：只声明 workflow id 与当前模式，
-    /// 不携带 Graph 内容（Graph 由 workflow_query 读取）。
-    WorkflowState {
-        workflow_id: String,
-        mode: WorkflowStateModeData,
-    },
     /// StuckGuard 重复行为提醒：只携带诊断原因，纠偏指令由渲染模板统一给出。
     StuckGuard {
         reason: String,
     },
-}
-
-/// Workflow 活跃模式（渲染语义枚举归 Context，runtime 侧映射）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkflowStateModeData {
-    Executing,
-    Replanning,
 }
 
 /// 记忆召回条目预览（id + 截断内容）。
@@ -247,7 +233,6 @@ impl InvocationReminderData {
             Self::MemoryUpdated { .. } => "memory_updated",
             Self::MemoryRecall { .. } => "memory_recall",
             Self::BackgroundProcessCompleted { .. } => "background_process",
-            Self::WorkflowState { .. } => "workflow_state",
             Self::StuckGuard { .. } => "stuck_guard",
         }
     }
@@ -288,17 +273,6 @@ pub struct SubAgentPromptData {
     pub timeout_secs: u64,
     /// `agents.names.<name>.system_suffix`，追加在 sub static prompt 最末。
     pub system_suffix: Option<String>,
-    /// Workflow 归属（#2160 D4）：派发时捕获，sub system prompt 显式声明。
-    pub workflow: Option<SubAgentWorkflowOwnershipData>,
-}
-
-/// sub run 的 workflow 归属快照（只读提示，不参与协议写入）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubAgentWorkflowOwnershipData {
-    pub workflow_id: String,
-    pub node_id: String,
-    pub attempt: u32,
-    pub node_role: String,
 }
 
 /// 构建 window 的不可变输入；历史由 Context backing 独占。
@@ -358,9 +332,6 @@ pub struct TokenBudget {
 
 #[derive(Debug, Clone, Default)]
 pub struct ContextMessages {
-    /// #2160 D5：窗口前缀段（summaries 区）。只由窗口组装阶段注入，
-    /// 不属于任何 committed step，不写 canonical。
-    prefix: Arc<[ContextMessage]>,
     committed_steps: Arc<[Arc<[ContextMessage]>]>,
     pending: Arc<[ContextMessage]>,
     len: usize,
@@ -370,29 +341,10 @@ impl ContextMessages {
     pub fn from_pending(messages: Vec<ContextMessage>) -> Self {
         let len = messages.len();
         Self {
-            prefix: Arc::from([]),
             committed_steps: Arc::from([]),
             pending: messages.into(),
             len,
         }
-    }
-
-    /// #2160 D5：把 summaries 区放到窗口最前（system prompt 之后、所有
-    /// committed / pending 内容之前）。幂等：重复调用替换而非叠加。
-    pub fn with_prefix(&self, prefix: Vec<ContextMessage>) -> Self {
-        let prefix_len = prefix.len();
-        let len = self.len - self.prefix.len() + prefix_len;
-        Self {
-            prefix: prefix.into(),
-            committed_steps: Arc::clone(&self.committed_steps),
-            pending: Arc::clone(&self.pending),
-            len,
-        }
-    }
-
-    /// 窗口前缀段长度（= summaries 区消息数）。
-    pub fn prefix_len(&self) -> usize {
-        self.prefix.len()
     }
 
     pub fn from_committed_steps(
@@ -405,7 +357,6 @@ impl ContextMessages {
             .sum::<usize>()
             .saturating_add(pending.len());
         Self {
-            prefix: Arc::from([]),
             committed_steps: committed_steps.into(),
             pending: pending.into(),
             len,
@@ -468,32 +419,20 @@ impl ContextMessages {
             mapped.map(Vec::into)
         }
 
-        let committed_steps: Vec<Arc<[ContextMessage]>> = self
+        let committed_steps = self
             .committed_steps
             .iter()
             .map(|step| map_step(step, &mut mutate).unwrap_or_else(|| Arc::clone(step)))
             .collect();
         let pending =
             map_step(&self.pending, &mut mutate).unwrap_or_else(|| Arc::clone(&self.pending));
-        // #2160 D5：前缀段（summaries 区）同样逐条变换，且必须保留在结果里。
-        let prefix =
-            map_step(&self.prefix, &mut mutate).unwrap_or_else(|| Arc::clone(&self.prefix));
-        Self {
-            prefix,
-            committed_steps: committed_steps.into(),
-            pending,
-            len: self.len,
-        }
+        Self::from_committed_steps(committed_steps, pending.to_vec())
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ContextMessage> {
-        self.prefix
+        self.committed_steps
             .iter()
-            .chain(
-                self.committed_steps
-                    .iter()
-                    .flat_map(|messages| messages.iter()),
-            )
+            .flat_map(|messages| messages.iter())
             .chain(self.pending.iter())
     }
 
@@ -620,9 +559,6 @@ pub struct CompactRequestData {
     pub run_id: RunId,
     pub source_revision: SessionRevision,
     pub source: ContextRequestData,
-    /// 已完成 workflow 节点退休的 main step；compact LLM 输入丢弃其 finalized outcome，
-    /// 只保留用户输入。canonical 不变。
-    pub retired_step_ids: std::collections::HashSet<String>,
     pub trigger: CompactTrigger,
     /// 压缩进度回调（#1500）：Preparing/Summarizing/Finalizing 阶段与
     /// map-reduce chunk 计数实时上报；`None` 表示调用方不关心进度。
@@ -792,8 +728,6 @@ pub struct ContextAppendData {
     pub messages: Vec<ContextMessage>,
     pub receipts: Vec<RunStepReceiptData>,
     pub api_input_tokens: Option<u64>,
-    /// RRR3：本 step 工具清单是否包含 Trace 查询工具（辅助采集元数据，不计入内容指纹）。
-    pub trace_tools_available: Option<bool>,
 }
 
 /// 会话追加（finalized step / accepted input）durable commit 的统一确定性回执。

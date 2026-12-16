@@ -130,38 +130,6 @@ impl SystemPromptAssembly {
             cache_break: false,
         });
 
-        // #2160 D4：sub 的 workflow 归属必须在 system prompt 内显式声明，
-        // 不能只藏在 sub-run 元数据里；归属在派发时捕获，sub 内只读。
-        if let Some(ownership) = request
-            .sub_agent
-            .as_ref()
-            .and_then(|sub| sub.workflow.as_ref())
-        {
-            let content = if language == "zh" {
-                format!(
-                    "## Workflow 归属\n本 sub run 绑定 Workflow {} 的节点 {}（attempt {}，Node Role {}）。结论与证据只属于该节点 attempt；完成后回报结论、证据与产物路径。摘要不足或冲突时可用 workflow_locate_trace / workflow_fetch_trace 回查原文，回查不等于 replan。",
-                    ownership.workflow_id,
-                    ownership.node_id,
-                    ownership.attempt,
-                    ownership.node_role
-                )
-            } else {
-                format!(
-                    "## Workflow ownership\nThis sub run is bound to workflow {} node {} (attempt {}, Node Role {}). Your conclusion and evidence belong only to that node attempt; report the conclusion, evidence and artifact paths when done. When a summary is insufficient or contradictory, use workflow_locate_trace / workflow_fetch_trace to read the source; lookup is not a replan.",
-                    ownership.workflow_id,
-                    ownership.node_id,
-                    ownership.attempt,
-                    ownership.node_role
-                )
-            };
-            blocks.push(SystemBlock {
-                kind: "workflow_ownership".to_string(),
-                content,
-                cacheable: true,
-                cache_break: false,
-            });
-        }
-
         // 用户组件段（tool_guidance / guardrails）只注入 main（#2208 / #2210）。
         if !is_sub_agent {
             if !self.tool_guidance_body.is_empty() {

@@ -21,6 +21,56 @@ fn test_app() -> App {
 }
 
 #[test]
+fn drilldown_ignores_late_results_after_reset_switch_escape_and_reopen() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = test_app();
+    let (tx, _rx) = mpsc::channel(1);
+    let refs = make_spawn_refs();
+    let loaded = |request| UiEvent::SubRunHistoryLoaded {
+        request,
+        history: sdk::SubRunHistoryView {
+            session_id: "child".into(),
+            messages: Vec::new(),
+        },
+    };
+    let cleared = app.model.display_history.begin_drilldown("child".into());
+    app.reset_runtime_state();
+    app.update_ui(loaded(cleared), &tx, &refs);
+    assert!(!app.layout.has_active_dialog());
+    let _input = app.chat.start_input_event_buffer();
+    let before_ack = app.model.display_history.begin_drilldown("child".into());
+    app.send_chat_input_event(sdk::ChatInputEvent::ResumeSession { id: "next".into() });
+    app.update_ui(loaded(before_ack), &tx, &refs);
+    assert!(!app.layout.has_active_dialog());
+    let during_switch = app.model.display_history.begin_drilldown("child".into());
+    app.update_ui(loaded(during_switch), &tx, &refs);
+    assert!(app.layout.has_active_dialog());
+    let switched = app.model.display_history.begin_drilldown("child".into());
+    app.resume_session_messages("next", vec![], None, "1".into(), false);
+    assert!(!app.layout.has_active_dialog());
+    app.update_ui(loaded(switched), &tx, &refs);
+    assert!(!app.layout.has_active_dialog());
+    let cancelled = app.model.display_history.begin_drilldown("child".into());
+    app.update_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &refs);
+    app.update_ui(loaded(cancelled), &tx, &refs);
+    assert!(!app.layout.has_active_dialog());
+    let old = app.model.display_history.begin_drilldown("child".into());
+    let current = app.model.display_history.begin_drilldown("child".into());
+    app.update_ui(
+        UiEvent::SubRunHistoryLoadFailed {
+            request: old.clone(),
+            message: "stale".into(),
+        },
+        &tx,
+        &refs,
+    );
+    app.update_ui(loaded(old), &tx, &refs);
+    assert!(!app.layout.has_active_dialog());
+    app.update_ui(loaded(current), &tx, &refs);
+    assert!(app.layout.has_active_dialog());
+}
+
+#[test]
 fn display_history_window_failure_clears_inflight_request_for_retry() {
     let mut app = test_app();
     let request = sdk::DisplayHistoryWindowRequest {

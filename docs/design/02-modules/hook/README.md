@@ -6,7 +6,7 @@
 
 ## 1. 模块定位
 
-Hook 是可插拔生命周期扩展机制，不是 Policy、Workflow 或第二个 Run 状态机。
+Hook 为生命周期提供可插拔的扩展点。Policy 负责权限判断，Runtime 负责 Run 状态迁移。
 
 ```text
 业务 BC / Runtime 到达 HookPoint

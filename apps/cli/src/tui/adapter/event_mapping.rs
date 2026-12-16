@@ -518,6 +518,7 @@ pub(crate) fn sdk_event_to_tui_event(event: sdk::ChatEvent) -> SdkEventMapping {
             steps: steps
                 .into_iter()
                 .map(|step| super::runtime_view::TuiResumedSessionStep {
+                    agent_sub_sessions: step.agent_sub_sessions,
                     run_id: step.run_id,
                     step_id: step.step_id,
                     messages: step.messages.into_iter().map(chat_message).collect(),
@@ -1285,6 +1286,7 @@ pub(crate) fn tui_display_history_window(
             .steps
             .into_iter()
             .map(|step| super::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: step.agent_sub_sessions,
                 run_id: step.run_id,
                 step_id: step.step_id,
                 messages: step.messages.into_iter().map(chat_message).collect(),
@@ -1320,6 +1322,8 @@ pub(crate) fn tui_display_history_index(
                 member_name: step.member_name,
                 estimated_lines: step.estimated_lines,
                 user_input_history: step.user_input_history,
+                has_agent_call: step.has_agent_call,
+                last_agent_sub_session_id: step.last_agent_sub_session_id,
                 finalize_cause: step.finalize_cause.map(|cause| match cause {
                     sdk::ResumedStepFinalizeCause::Completed => {
                         super::runtime_view::TuiResumedStepFinalizeCause::Completed

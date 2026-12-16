@@ -647,3 +647,52 @@ async fn refresh_exposes_model_added_to_disk_config() {
         "refresh 后 MUST 暴露磁盘新增模型 b2: {after:?}"
     );
 }
+
+#[tokio::test]
+async fn project_switch_refresh_follows_committed_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = ConfigAppService::with_global_path(None, dir.path().join("global.json"));
+    let project = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(root.join(".agents")).unwrap();
+        ProjectConfigLocationData::try_from_project_identity(
+            root.canonicalize().unwrap(),
+            b"linked-worktrees",
+        )
+        .unwrap()
+    };
+    let a = project("a");
+    let b = project("b");
+    let write_model = |target: &ProjectConfigLocationData, name: &str| {
+        std::fs::write(
+            share::config::paths::project_config_path(target.search_root()),
+            format!(r#"{{"model":{{"name":"{name}"}}}}"#),
+        )
+        .unwrap();
+    };
+    service.load().await.unwrap();
+    write_model(&a, "first");
+    service
+        .commit_project(service.prepare_for_project(&a).await.unwrap())
+        .await;
+    write_model(&b, "second");
+    let prepared = service.prepare_for_project(&b).await.unwrap();
+    write_model(&b, "updated-before-commit");
+    service.commit_project(prepared).await;
+    service.refresh_if_sources_changed().await.unwrap();
+    assert_eq!(
+        service.committed_snapshot().model_name(),
+        "updated-before-commit"
+    );
+    write_model(&a, "stale-project");
+    assert!(matches!(
+        service.refresh_if_sources_changed().await,
+        Ok(ConfigRefreshOutcomeData::Unchanged)
+    ));
+    write_model(&b, "updated-after-commit");
+    service.refresh_if_sources_changed().await.unwrap();
+    assert_eq!(
+        service.committed_snapshot().model_name(),
+        "updated-after-commit"
+    );
+}

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::domain::constants::{
     ENVELOPE_VERSION, KIND_BACKGROUND_PROCESS, KIND_MEMORY_RECALL, KIND_MEMORY_UPDATED,
-    KIND_STUCK_GUARD, KIND_TASK_PROGRESS, KIND_WORKFLOW_STATE, PRIORITY_ENVIRONMENT,
-    PRIORITY_EVENT, PRIORITY_MEMORY_RECALL, PRIORITY_TASK_STATE, PRIORITY_WORKFLOW_STATE,
+    KIND_STUCK_GUARD, KIND_TASK_PROGRESS, PRIORITY_ENVIRONMENT, PRIORITY_EVENT,
+    PRIORITY_MEMORY_RECALL, PRIORITY_TASK_STATE,
 };
 
 /// reminder kind 开放标识：新增 kind 只注册新 source，NEVER 扩展闭合 enum。
@@ -36,11 +36,6 @@ impl ReminderKind {
 
     pub fn background_process() -> Self {
         Self::new(KIND_BACKGROUND_PROCESS)
-    }
-
-    /// Workflow 状态提示（#2088）。
-    pub fn workflow_state() -> Self {
-        Self::new(KIND_WORKFLOW_STATE)
     }
 
     /// StuckGuard 重复行为提醒。
@@ -138,11 +133,6 @@ impl ReminderPriority {
     /// 记忆召回（辅助上下文，低于任务状态）。
     pub const fn memory_recall() -> Self {
         Self(PRIORITY_MEMORY_RECALL)
-    }
-
-    /// Workflow 状态提示（#2088）。
-    pub const fn workflow_state() -> Self {
-        Self(PRIORITY_WORKFLOW_STATE)
     }
 
     pub const fn value(self) -> i32 {
@@ -715,23 +705,6 @@ pub fn render_invocation_reminder_body(
                 ),
             }
             lines.join("\n")
-        }
-        crate::domain::InvocationReminderData::WorkflowState { workflow_id, mode } => {
-            let zh = language == "zh";
-            match (mode, zh) {
-                (crate::domain::WorkflowStateModeData::Executing, true) => format!(
-                    "当前 Session 的 Active Workflow {workflow_id} 处于 Executing。先 workflow_query。若图仍是最小 plan→done 且整个用户目标已完成，直接 workflow_update_node(complete, completion_scope=workflow, resolved_revision=query 当前版本) 一次收口。否则 complete 必须声明完整出口：已有路径用 target.action=select，新建路径用 target.action=create 并声明新节点的后续连接；未列出的旧边本次 skipped。plan 禁派业务 Agent；多 Active work 先 serve；Confirm 等待用户；草稿未提交先 complete，重做才 redispatch。目标偏离时用 revise（需用户答复证据）或 cancel/supersede，禁止用 completed 掩盖。摘要不足或冲突时用 workflow_locate_trace / workflow_fetch_trace 回查原文；回查不是 replan。replan 无合法汇入点（WorkflowCannotContinue）时，若目标仍需继续，用 workflow_create(supersedes_workflow_id=<旧图>) 另建关联图并继承当前目标；明确放弃才 workflow_update(fail)。"
-                ),
-                (crate::domain::WorkflowStateModeData::Replanning, true) => format!(
-                    "当前 Session 的 Active Workflow {workflow_id} 处于 Replanning。按 system prompt 中的重规划纪律处理：先 workflow_query，再 workflow_replan 或 workflow_update(fail / cancel / deactivate)。"
-                ),
-                (crate::domain::WorkflowStateModeData::Executing, false) => format!(
-                    "Active workflow {workflow_id} is Executing. Call workflow_query first. If the graph is still the minimal plan→done and the whole user goal is delivered, close it in ONE call with workflow_update_node(complete, completion_scope=workflow, resolved_revision=<current revision from query>). Otherwise complete must declare its complete exit set: use target.action=select for an existing path and target.action=create with the new node's onward connection; unlisted old edges are skipped. Plans never dispatch business Agents; serve selects among multiple Active work; Confirm waits for the user; submit a pending draft before completing and redispatch only to retry. For goal drift use revise with user-answer evidence or cancel/supersede; never disguise it as completed. When a summary is insufficient or contradictory, use workflow_locate_trace / workflow_fetch_trace to read the source; lookup is not a replan. When replan reports WorkflowCannotContinue (no legal rejoin target), continue the goal in a linked graph with workflow_create(supersedes_workflow_id=<old>); use workflow_update(fail) only when abandoning it."
-                ),
-                (crate::domain::WorkflowStateModeData::Replanning, false) => format!(
-                    "Active workflow {workflow_id} in this session is Replanning. Follow the replanning discipline from the system prompt: call workflow_query first, then workflow_replan or workflow_update(fail / cancel / deactivate)."
-                ),
-            }
         }
         crate::domain::InvocationReminderData::StuckGuard { reason } => {
             let reason = escape_reminder_text(reason);

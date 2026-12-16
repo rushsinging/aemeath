@@ -20,7 +20,7 @@ pub enum Effect {
         request: sdk::DisplayHistoryWindowRequest,
     },
     LoadSubRunHistory {
-        sub_run_id: String,
+        request: std::sync::Arc<str>,
     },
     /// 取消当前执行单元（无 identity，Runtime 控制面裁决唯一当前 Main Run：
     /// 有 active step 走 CancelStep 协议；Manual Reflection 按 intent 取消执行体；

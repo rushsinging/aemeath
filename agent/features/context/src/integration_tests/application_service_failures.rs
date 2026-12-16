@@ -23,7 +23,6 @@ impl SessionRepository for Session {
             messages: vec![].into(),
             structured_history: None,
             active_summary: None,
-            active_summary_step_ids: Vec::new(),
         })
     }
 

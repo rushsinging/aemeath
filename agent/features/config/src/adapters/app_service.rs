@@ -24,7 +24,7 @@ pub struct ConfigAppService {
     tx: watch::Sender<ConfigSnapshot>,
     inner: AsyncRwLock<Inner>,
     active: RwLock<ActiveConfig>,
-    source_fingerprints: RwLock<SourceFingerprints>,
+    source_fingerprints: RwLock<Option<SourceFingerprints>>,
     mutation_lock: tokio::sync::Mutex<()>,
     native_store: Option<NativeConfigStore>,
     env_source: std::sync::Arc<dyn EnvSource>,
@@ -85,7 +85,7 @@ impl ConfigAppService {
                 config: initial,
                 location: None,
             }),
-            source_fingerprints: RwLock::new(SourceFingerprints::default()),
+            source_fingerprints: RwLock::new(None),
             mutation_lock: tokio::sync::Mutex::new(()),
             native_store: None,
             env_source: std::sync::Arc::new(crate::adapters::ProcessEnv),
@@ -141,12 +141,13 @@ impl ConfigAppService {
         drop(inner);
         let snapshot = ConfigSnapshot::new(config.clone());
         self.active.write().unwrap().config = config;
-        *self.source_fingerprints.write().unwrap() = source_fingerprints(
+        let sources = source_fingerprints(
             &global_path,
             claude_path.as_deref(),
             project_path.as_deref(),
         )
         .await;
+        *self.source_fingerprints.write().unwrap() = Some(sources);
         self.tx.send_replace(snapshot);
         Ok(())
     }
@@ -309,7 +310,7 @@ impl ConfigReader for ConfigAppService {
             inner.project_path.as_deref(),
         )
         .await;
-        if current_sources == *self.source_fingerprints.read().unwrap() {
+        if self.source_fingerprints.read().unwrap().as_ref() == Some(&current_sources) {
             return Ok(ConfigRefreshOutcomeData::Unchanged);
         }
 
@@ -348,7 +349,7 @@ impl ConfigReader for ConfigAppService {
         };
         let scopes = classify_application_scopes(&active.config, &config);
         drop(active);
-        *self.source_fingerprints.write().unwrap() = current_sources;
+        *self.source_fingerprints.write().unwrap() = Some(current_sources);
         if candidate_fingerprint == active_fingerprint {
             return Ok(ConfigRefreshOutcomeData::Unchanged);
         }
@@ -422,6 +423,13 @@ impl ProjectConfigParticipant for ConfigAppService {
     async fn commit_project(&self, prepared: PreparedProjectConfigData) {
         let _mutation = self.mutation_lock.lock().await;
         let revision = self.committed_snapshot().revision().next();
+        let mut inner = self.inner.write().await;
+        let root = prepared.location.search_root();
+        inner.project_path = Some(share::config::paths::project_config_path(root));
+        inner.claude_project_settings_path =
+            Some(share::config::paths::project_claude_settings_path(root));
+        // prepare 后文件可能已有新版本。强制下一次刷新核对新项目，避免把新指纹配给旧配置。
+        *self.source_fingerprints.write().unwrap() = None;
         let snapshot = prepared.snapshot.with_revision(revision);
         let mut active = self.active.write().unwrap();
         active.location = Some(prepared.location);

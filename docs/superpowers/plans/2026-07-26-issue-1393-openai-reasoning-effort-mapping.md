@@ -14,7 +14,7 @@
 
 ## 设计决策与边界
 
-1. **`none` 不新增第二个禁用领域值。** `none` 是 OpenAI wire 对禁用态的命名；共享领域继续以 `Off` 表示关闭。`ReasoningLevel::parse("none")` 接受配置别名并返回 `Off`，`Off::as_str()` 仍为 `"off"`，避免改变 Anthropic、Ollama、Workflow、Runtime 与持久化中的既有术语。
+1. **`none` 不新增第二个禁用领域值。** `none` 是 OpenAI wire 对禁用态的命名；共享领域继续以 `Off` 表示关闭。`ReasoningLevel::parse("none")` 接受配置别名并返回 `Off`，`Off::as_str()` 仍为 `"off"`，避免改变 Anthropic、Ollama、Runtime 与持久化中的既有术语。
 2. **`minimal` 是真实的有序 effort。** 在 `Off` 与 `Low` 之间新增 `Minimal`，否则配置中的 `minimal` 无法经过 Runtime/Provider capability clamp 到达 OpenAI wire。新增档位属于 Shared Kernel 跨 BC 变更，必须同步相邻 parser/capability 测试和 Target 文档。
 3. **token budget 与 effort 正交。** 删除 `effort_from_thinking_tokens`。`ReasoningConfig::ThinkingBudget` 不再由 token 数量生成 `ReasoningLevel` 或 effort：legacy client 装配时仅按 `tokens == 0` 判定 `Off`，正数预算使用 boolean fallback level；请求编码时保留 driver 原有 budget/toggle 语义，但不得生成 `effort` / `reasoning_effort`。
 4. **只让 OpenAI 声明完整新档位。** OpenAI capability 改为 `Off, Minimal, Low, Medium, High, Xhigh, Max`。其他 effort driver 的集合由现有 helper 继续生成，但需明确过滤 `Minimal`，避免共享枚举扩展后静默扩大 Zhipu、LiteLLM、Volcengine、DeepSeek 的可表达集合。

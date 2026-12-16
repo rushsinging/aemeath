@@ -44,7 +44,7 @@ Provider 的价值不是统一所有供应商特性，而是把差异收敛到�
 |---|---|
 | 供应商协议 ACL | Run / Run Step 状态机 |
 | 单次调用的请求发送与流解析 | Context Window 构建与 compact 决策 |
-| 模型能力声明与查询 | 感知 Workflow / Graph 的 reasoning 调节（ReasoningLevel 与 Workflow 解耦，Provider 不感知 Graph） |
+| 模型能力声明与查询 | 为 Run 选择请求的推理强度 |
 | reasoning 能力 clamp 与 wire 映射 | 跨调用重试、退避、降级、故障转移 |
 | stop reason、usage、错误分类 | Tool 执行、Policy、Hook、审批 |
 | 取消传播到 HTTP 与流读取 | Pricing、Cost 聚合与审计策略 |
@@ -87,9 +87,9 @@ Runtime 通过 `LlmInvokePort` 发起调用、消费有序流并组装 `ModelInv
 
 Context Management 构建 Context Window；Provider 只接收已经装配完成的稳定调用输入，不读取 Session、Memory、Prompt 或 Guidance 的内部结构，也不自行 compact。
 
-### Workflow / Config
+### Config 与推理强度
 
-ReasoningLevel 从配置或用户命令静态冻结，与 Workflow Graph 解耦。Runtime 在构建 Context Window 前调用 Provider resolver；Provider 根据目标模型能力做最后一道 clamp，并返回带 capability fingerprint 的不可变 options。Runtime 把同一个 effective 档位交给 Prompt 与 `InvocationRequest`，Provider `invoke` 只校验后映射到 wire 字段。Provider 不读取散点 env，也不拥有用户默认值。Provider Catalog、Provider 专属/官方 SDK/全局 UA 四级解析与 Connect 状态属于 Config；Provider 仅实现 Config-owned 最小 Probe port，并让 Probe 与正式调用复用 request ACL。完整边界见 [Config Connect 设计](../config/02-provider-catalog-and-connect.md)。
+Runtime 在创建 Run 时从配置或用户命令确定 `ReasoningLevel`。目标设计中，Runtime 在构建 Context Window 前调用 Provider resolver。Provider 根据模型能力限制档位，返回带 capability fingerprint 的不可变 options。Runtime 把同一个 effective 档位交给 Prompt 与 `InvocationRequest`，Provider `invoke` 校验后映射到 wire 字段。Config 管理用户默认值、Provider Catalog、UA 解析与 Connect 状态。Provider 实现 Config 定义的 Probe 端口，让 Probe 与正式调用复用 request ACL。完整边界见 [Config Connect 设计](../config/02-provider-catalog-and-connect.md)。
 
 > **v0.1.0 scope（#921 收缩）**：resolver 领域模型已完成迁移但 Runtime 尚未在生产链路调用 resolver；端到端 clamp 链是 Target 设计，v0.1.0 未接生产链路。是否接线由 v0.2.0 #1142 决策；#1142 仍延期，**NEVER** 冒充完成。
 
@@ -155,4 +155,4 @@ L0 复核同时通过 Provider `--no-default-features` / `--all-features` check�
 | 2026-07-12 | 初稿：锁定 Provider ACL、调用尝试边界、reasoning/usage 所有权与无共享可变状态原则 | #788 |
 | 2026-07-17 | #902 完成不可变 Invocation Scope 生产切线：请求构造只读 scope，删除 provider 调用期 atomics/setter、Sub restore 与 shared-client lock；完整 Runtime-owned pull stream 仍按 Target 推进 | [#902](https://github.com/rushsinging/aemeath/issues/902) |
 | 2026-07-16 | 冻结 Provider Target 物理目录：扁平统一调用核心 + provider/protocol 技术目录，明确不建 `capabilities/` 或复制 Runtime-owned port | [#972](https://github.com/rushsinging/aemeath/issues/972) |
-| 2026-07-17 | #921 收缩范围：resolver 领域模型已完成迁移但未接生产链路；Config `max_reasoning` 退役后 Workflow/Config 关系更新为固定默认 effort；Runtime 尚未调用 resolver；是否接线由 v0.2.0 #1142 决策 | [#921](https://github.com/rushsinging/aemeath/issues/921) |
+| 2026-07-17 | resolver 领域模型已完成迁移，当时 Runtime 尚未在生产链路调用。Config 移除 `max_reasoning` 后改用固定默认推理强度。 | [#921](https://github.com/rushsinging/aemeath/issues/921) |

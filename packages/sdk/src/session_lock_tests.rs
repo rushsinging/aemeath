@@ -6,6 +6,7 @@ fn session_lock_lifecycle() {
     // ===== case 1: acquire → release =====
     let tmp = tempfile::tempdir().unwrap();
     std::env::set_var("AEMEATH_AGENTS_DIR", tmp.path());
+    std::env::set_var("AEMEATH_HOME_DIR", tmp.path());
     let id = "test-acquire-release";
 
     let mut lock = acquire(id).expect("first acquire should succeed");
@@ -83,5 +84,34 @@ fn session_lock_lifecycle() {
     let new_meta: SessionLockMeta =
         serde_json::from_str(&fs::read_to_string(&lock.path).unwrap()).unwrap();
     assert_eq!(new_meta.hostname, hostname());
-    let _ = fs::remove_file(&path);
+    let successor = force_acquire(id).unwrap();
+    drop(lock);
+    assert!(matches!(acquire(id), Err(LockError::HeldAlive { .. })));
+    drop(successor);
+    assert!(!path.exists());
+
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let contenders = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    acquire("same-session")
+                })
+            })
+            .collect::<Vec<_>>();
+        let results: Vec<_> = contenders
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(LockError::HeldAlive { .. })))
+                .count(),
+            7
+        );
+    });
+    assert!(acquire("../escape").is_err());
 }

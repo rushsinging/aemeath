@@ -317,8 +317,6 @@ fn spawn_calls(
             runtime_cancellation: cancel.clone(),
             background_threshold: None,
             background_processes: None,
-            workflow_binding: None,
-            workflow_probe: None,
         };
         let step_tool_context = ctx.with_cancellation(Arc::new(
             crate::application::run::context::RunCancellationScope::from_token(cancel.clone()),

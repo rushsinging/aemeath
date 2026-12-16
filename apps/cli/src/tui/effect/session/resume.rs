@@ -14,6 +14,7 @@ impl App {
             );
         let message_count = backing.message_count();
         let input_history = backing.user_input_history();
+        self.layout.close_drilldown();
         self.session.session_created_at = Some(created_at);
         self.session.rename_session(&session_id);
         self.apply_agent_intent(AgentIntent::Session(SessionIntent::SetCurrentSession {
@@ -75,6 +76,7 @@ impl App {
             last_role,
             last_text_len
         );
+        self.layout.close_drilldown();
         self.session.session_created_at = Some(created_at);
         self.session.rename_session(session_id);
         // session_id 真相归 SessionModel，StatusBar 渲染时直接消费 StatusViewModel。
@@ -90,6 +92,7 @@ impl App {
                 ),
             );
         } else {
+            self.model.display_history.clear();
             // 走 ResumeConversation intent，不触发 spinner 副作用
             self.apply_agent_intent(AgentIntent::Conversation(
                 crate::tui::model::conversation::intent::ConversationIntent::ResumeConversation(

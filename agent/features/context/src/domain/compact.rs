@@ -4,16 +4,14 @@
 
 mod autocompact;
 mod budget_sources;
-pub(crate) mod constants;
+mod constants;
 pub(crate) mod llm_error;
 pub(crate) use constants::TASK_STATE_HEADING;
-
 mod context_read_candidate;
 mod continuation_checkpoint;
 mod fact_consolidation;
 mod metrics;
 mod microcompact;
-pub mod node_summary;
 mod restore;
 mod snip;
 mod structured_facts;

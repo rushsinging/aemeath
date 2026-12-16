@@ -222,30 +222,12 @@ async fn sub_agent_uses_sub_static_prompt_and_skips_main_only_sections() {
         role: "coder".to_string(),
         timeout_secs: 600,
         system_suffix: Some("instance suffix".to_string()),
-        workflow: Some(crate::domain::SubAgentWorkflowOwnershipData {
-            workflow_id: "wfl_1".to_string(),
-            node_id: "wnd_a".to_string(),
-            attempt: 2,
-            node_role: "Implementer".to_string(),
-        }),
     });
 
     let blocks = assembly.materialize(&request).await;
     let kinds: Vec<&str> = blocks.iter().map(|block| block.kind.as_str()).collect();
     assert!(kinds.contains(&"system_prompt"));
     assert!(kinds.contains(&"tool_guidance"));
-    assert!(
-        kinds.contains(&"workflow_ownership"),
-        "sub 必须显式携带 workflow 归属"
-    );
-    let ownership = blocks
-        .iter()
-        .find(|block| block.kind == "workflow_ownership")
-        .expect("ownership block");
-    assert!(ownership.content.contains("wfl_1"));
-    assert!(ownership.content.contains("wnd_a"));
-    assert!(ownership.content.contains("attempt 2"));
-    assert!(ownership.content.contains("Implementer"));
     assert!(
         !kinds.contains(&"agent_roles"),
         "sub 不能派发 agent，无 agent 名册"

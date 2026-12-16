@@ -15,6 +15,8 @@ pub(crate) struct DisplayHistoryStepSlot {
     pub(crate) member_name: String,
     pub(crate) estimated_lines: usize,
     pub(crate) user_input_history: Vec<String>,
+    // 保留已加载旧档的定位信息，淘汰正文时不丢失。外层 None 表示本步无 Agent。
+    last_agent: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -22,6 +24,7 @@ pub(crate) struct ResumedHistoryStep {
     pub(crate) run_id: String,
     pub(crate) step_id: String,
     pub(crate) message_segments: Vec<Arc<[Message]>>,
+    pub(crate) agent_sub_sessions: std::collections::BTreeMap<String, String>,
     pub(crate) finalize_cause: Option<TuiResumedStepFinalizeCause>,
     pub(crate) duration_ms: Option<u64>,
 }
@@ -83,6 +86,7 @@ impl PartialEq for ResumedHistoryBacking {
             && self.steps.iter().zip(&other.steps).all(|(left, right)| {
                 left.run_id == right.run_id
                     && left.step_id == right.step_id
+                    && left.agent_sub_sessions == right.agent_sub_sessions
                     && left.finalize_cause == right.finalize_cause
                     && left.duration_ms == right.duration_ms
                     && serde_json::to_value(left.messages().collect::<Vec<_>>()).ok()
@@ -103,6 +107,7 @@ impl ResumedHistoryBacking {
                 run_id: step.run_id,
                 step_id: step.step_id,
                 message_segments: step.message_segments,
+                agent_sub_sessions: step.agent_sub_sessions,
                 finalize_cause: step.finalize_cause.map(|cause| match cause {
                     sdk::ResumedStepFinalizeCause::Completed => {
                         TuiResumedStepFinalizeCause::Completed
@@ -139,6 +144,8 @@ impl ResumedHistoryBacking {
                         member_name: step.member_name,
                         estimated_lines: step.estimated_lines,
                         user_input_history: step.user_input_history,
+                        has_agent_call: step.has_agent_call,
+                        last_agent_sub_session_id: step.last_agent_sub_session_id,
                         finalize_cause: step.finalize_cause.map(map_finalize_cause),
                         duration_ms: step.duration_ms,
                     },
@@ -159,6 +166,9 @@ impl ResumedHistoryBacking {
                 member_name: step.member_name,
                 estimated_lines: step.estimated_lines,
                 user_input_history: step.user_input_history,
+                last_agent: step
+                    .has_agent_call
+                    .then_some(step.last_agent_sub_session_id),
             })
             .collect::<Vec<_>>();
         let items = step_slots
@@ -226,6 +236,10 @@ impl ResumedHistoryBacking {
                 continue;
             };
             let restored = resumed_step_from_tui(step);
+            // 旧清单不含定位字段。读入正文后仅保留本步最后一张卡片的关联。
+            if let Some(agent) = restored.last_agent() {
+                self.step_slots[step_index].last_agent = Some(agent);
+            }
             self.loaded_steps.insert(step_index, restored);
             self.replace_placeholder_items(step_index);
             self.loaded_order.retain(|loaded| *loaded != step_index);
@@ -291,6 +305,24 @@ impl ResumedHistoryBacking {
     #[cfg(test)]
     pub(crate) fn loaded_step_count_for_test(&self) -> usize {
         self.steps.len()
+    }
+
+    /// 按卡片的展示顺序定位，仅查询该步骤已归档的回执。旧档没有关联时
+    /// 不得回退到其他步骤恰好同名的调用。
+    pub(crate) fn latest_sub_run_session_id(&self) -> Option<String> {
+        if self.step_slots.is_empty() {
+            self.steps
+                .iter()
+                .rev()
+                .find_map(ResumedHistoryStep::last_agent)
+        } else {
+            self.step_slots
+                .iter()
+                .rev()
+                .find_map(|slot| slot.last_agent.clone())
+        }
+        .flatten()
+        .filter(|id| !id.is_empty())
     }
 
     pub(crate) fn items(&self) -> &[ResumedHistoryItem] {
@@ -460,6 +492,7 @@ fn local_message_from_tui(message: crate::tui::adapter::runtime_view::TuiChatMes
     sdk::LocalResumedSessionStep::from_wire(sdk::ResumedSessionStep {
         run_id: String::new(),
         step_id: String::new(),
+        agent_sub_sessions: Default::default(),
         messages: vec![wire],
         finalize_cause: None,
         duration_ms: None,
@@ -482,6 +515,7 @@ fn resumed_step_from_tui(
     ResumedHistoryStep {
         run_id: step.run_id,
         step_id: step.step_id,
+        agent_sub_sessions: step.agent_sub_sessions,
         message_segments: vec![messages.into()],
         finalize_cause: step.finalize_cause,
         duration_ms: step.duration_ms,
@@ -647,6 +681,21 @@ fn build_items_for_step(step_index: usize, step: &ResumedHistoryStep) -> Vec<Res
 }
 
 impl ResumedHistoryStep {
+    fn last_agent(&self) -> Option<Option<String>> {
+        self.message_segments
+            .iter()
+            .rev()
+            .flat_map(|segment| segment.iter().rev())
+            .filter(|message| message.role == Role::Assistant)
+            .flat_map(|message| message.content.iter().rev())
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { name, id, .. } if name == "Agent" => {
+                    Some(self.agent_sub_sessions.get(id).cloned())
+                }
+                _ => None,
+            })
+    }
+
     pub(crate) fn messages(&self) -> impl Iterator<Item = &Message> {
         self.message_segments
             .iter()

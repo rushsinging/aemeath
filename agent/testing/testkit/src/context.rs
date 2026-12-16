@@ -627,9 +627,11 @@ impl ContextAppendPort for StubContextService {
             .push(format!("{:?}", mutation.next));
         Ok(ToolReceiptMutationReceiptData {
             receipt: ToolCallReceiptData {
-                identity: mutation.identity,
-                input_preview: mutation.input_preview.unwrap_or_default(),
                 state: mutation.next,
+                ..ToolCallReceiptData::pending(
+                    mutation.identity,
+                    mutation.input_preview.unwrap_or_default(),
+                )
             },
             changed: true,
         })

@@ -31,10 +31,6 @@ pub struct CliAgentRunner {
     /// #1248 TaskData 3: RuntimeContextFactory — same instance as SessionRuntime's.
     /// Used for sub-run RuntimeContext assembly without a separate factory.
     pub runtime_context_factory: Arc<RuntimeContextFactory>,
-    /// #2160 D4：main 当前服务节点的归属来源（workflow 开关关闭时为 None）。
-    pub workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
-    /// #2160 D4：agent 结论草稿写入口（None 时不写草稿）。
-    pub workflow_draft_sink: Option<Arc<dyn workflow::WorkflowDraftSink>>,
 }
 
 impl CliAgentRunner {

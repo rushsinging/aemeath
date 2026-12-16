@@ -595,7 +595,6 @@ dependencies = [
  "tools",
  "update",
  "uuid",
- "workflow",
 ]
 
 [[package]]
@@ -3738,7 +3737,6 @@ dependencies = [
  "tools",
  "utils",
  "uuid",
- "workflow",
 ]
 
 [[package]]
@@ -4870,7 +4868,6 @@ dependencies = [
  "url",
  "utils",
  "uuid",
- "workflow",
 ]
 
 [[package]]
@@ -5784,17 +5781,6 @@ dependencies = [
 [[package]]
 name = "workflow"
 version = "0.0.0"
-dependencies = [
- "async-trait",
- "fs2",
- "log",
- "serde",
- "serde_json",
- "share",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
-]
 
 [[package]]
 name = "writeable"

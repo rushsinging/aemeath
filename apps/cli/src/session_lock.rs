@@ -25,6 +25,74 @@ impl std::fmt::Display for AcquireError {
     }
 }
 
+/// 启动期持有的会话锁：记录被锁定的会话 id，供启动装配后核对。
+#[derive(Debug)]
+pub struct HeldSessionLock {
+    session_id: String,
+    /// 仅作为 Drop guard 持有（释放时删除 lock 文件），不直接读取路径。
+    #[allow(dead_code)]
+    lock: SessionLock,
+}
+
+impl HeldSessionLock {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+/// 启动锁身份读取（便于启动编排单测注入受控锁实现）。
+pub(crate) trait LockSessionId {
+    fn locked_session_id(&self) -> &str;
+}
+
+/// 切换期间同时持有当前会话和目标会话，按运行时回执决定释放哪一把。
+pub(crate) struct ChatSessionLocks {
+    current: HeldSessionLock,
+    pending: Option<HeldSessionLock>,
+}
+
+impl ChatSessionLocks {
+    pub(crate) fn new(current: HeldSessionLock) -> Self {
+        Self {
+            current,
+            pending: None,
+        }
+    }
+
+    pub(crate) fn prepare(&mut self, id: &str) -> Result<(), String> {
+        if self.pending.is_some() {
+            return Err("上一次会话切换尚未完成，请稍后重试".to_owned());
+        }
+        if self.current.session_id() != id {
+            let lock = session_lock::acquire(id)
+                .map_err(|error| format!("无法锁定会话 {id}，已保留当前会话。{error}"))?;
+            self.pending = Some(HeldSessionLock {
+                session_id: id.to_owned(),
+                lock,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self, id: &str, success: bool) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|lock| lock.session_id() == id)
+        {
+            if let Some(target) = self.pending.take().filter(|_| success) {
+                self.current = target;
+            }
+        }
+    }
+}
+
+impl LockSessionId for HeldSessionLock {
+    fn locked_session_id(&self) -> &str {
+        self.session_id()
+    }
+}
+
 impl From<LockError> for AcquireError {
     fn from(e: LockError) -> Self {
         AcquireError::Other(e.to_string())
@@ -40,9 +108,15 @@ impl From<std::io::Error> for AcquireError {
 /// acquire session lock，冲突时提示用户决定是否强制接管。
 ///
 /// - `quiet`：非交互模式（如 `-q`）。冲突时直接 Denied，不提示。
-pub fn try_acquire_or_prompt(session_id: &str, quiet: bool) -> Result<SessionLock, AcquireError> {
+pub fn try_acquire_or_prompt(
+    session_id: &str,
+    quiet: bool,
+) -> Result<HeldSessionLock, AcquireError> {
     match session_lock::acquire(session_id) {
-        Ok(lock) => Ok(lock),
+        Ok(lock) => Ok(HeldSessionLock {
+            session_id: session_id.to_owned(),
+            lock,
+        }),
         Err(LockError::HeldAlive {
             pid,
             created_at,
@@ -68,6 +142,10 @@ pub fn try_acquire_or_prompt(session_id: &str, quiet: bool) -> Result<SessionLoc
             }
             if input.trim().eq_ignore_ascii_case("y") {
                 session_lock::force_acquire(session_id)
+                    .map(|lock| HeldSessionLock {
+                        session_id: session_id.to_owned(),
+                        lock,
+                    })
                     .map_err(|e| AcquireError::Other(e.to_string()))
             } else {
                 Err(AcquireError::Denied)

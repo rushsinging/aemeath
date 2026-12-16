@@ -849,7 +849,7 @@ footer{ border-top:1px solid var(--line-2); margin-top:60px; padding:56px clamp(
   <h2 class="sec-title rev d1">一个真实 Rust 项目的 DDD 重构<small>REAL REFACTOR · FROM CODE TO BOUNDED CONTEXTS</small></h2>
   <p class="sec-intro rev d2">
     电商案例是从零建模；这一节反过来——一个<b>已有 16 crate 的 AI 编程助手</b>，代码先行、边界模糊，如何用 DDD <b>倒推</b>出清晰的限界上下文。
-        <b>战略篇 I-VI</b> 倒推 BC 与 Context Map，<b>战术篇 VII-XI</b> 盘点代码落地聚合与端口，<b>Context Management 篇 XII-XV</b> 在同一 BC 内做 compact/token/prompt/memory 战术设计，<b>Memory 篇 XVI-XVIII</b> 做检索/反思/异步执行设计，<b>Workflow + Config 篇 XIX-XXI</b> 做 ACL 防腐与 clamp 统一，<b>Task + Project 篇 XXII</b> 做领域模型极简与命名直觉，<b>TUI 篇 XXIII-XXXII</b> 做 Context 内聚、SDK DTO 收口、reducer 纯化与死代码清理、投影层术语对齐与状态派生、端口适配器、ACL 彻底隔离与两层分离，<b>通用域篇 XXXIII-XXXV</b> 做机制/语义、全局资源/scope 状态与安全计划类型化，<b>Policy + Hook + Audit 篇 XXXVI</b> 做实现范围收缩、双层重试与独立事实流，<b>评审与落地篇 XXXVII-XL</b> 做位置即暗示、derived data 定位标注、门禁防线与共享 Run 内核——贯穿经验：<b>不按 crate 划 BC</b>、<b>复杂度 ≠ BC</b>、<b>用不变量所有权划责任</b>、<b>声明与装配分离</b>、<b>同构才统一（异构不硬统一）</b>、<b>只在需求成熟时设计兼容协议</b>、<b>读模型与持久层分离</b>、<b>cacheable 按变化频率分不按类型分</b>、<b>组合加载优于 fallback</b>、<b>正交关注点不混入</b>、<b>检索与注入分离</b>、<b>领域服务不依赖外部资源</b>、<b>异步执行不阻塞主循环</b>、<b>ACL 两层防腐（格式检测 + 语义翻译）</b>、<b>clamp 收口到唯一入口</b>、<b>暂缓项写明条件和远期规划</b>、<b>LLM 驱动的领域模型极简（无消费方的字段砍掉）</b>、<b>命名直觉化（Unix fork 替代自造术语）</b>、<b>不拆但内聚子模块（大但内聚 &gt; 小但耦合）</b>、<b>DTO 从 runtime auto-gen 不两边维护</b>、<b>reducer 纯化副作用隔离到 Effect</b>、<b>死代码不是无害的（allow 掩盖真相）</b>、<b>投影层不自创术语（对齐权威层统一语言）</b>、<b>投影状态从权威派生不自建状态机</b>、<b>投影按来源拆分不混 BC（杂物箱按 BC 拆开）</b>、<b>端口不绑死实现（trait + 多适配器注入）</b>、<b>ACL 彻底隔离不泄漏类型（消费层零 SDK 依赖）</b>、<b>两层 ACL 分离结构与语义（机械映射 vs 业务翻译）</b>、<b>机制不拥有业务语义</b>、<b>全局资源不携带 scope-local 可变状态</b>、<b>安全流程用已验证类型闭合</b>、<b>重试按不变量所有者分层计数</b>、<b>位置即暗示（目录名/函数名是架构契约）</b>、<b>derived data 要标注定位（不然身份不清）</b>、<b>门禁是防漂移的最后防线（没有 = 靠自觉 = 必然漂移）</b>、<b>聚合根必须机械守护不变量</b>、<b>取消也是终态竞争者</b>、<b>声明正确不等于接线正确</b>、<b>异步注册用 RAII 收口</b>、<b>并发状态用单一状态机表达</b>、<b>门禁必须正反向验证</b>。
+        <b>战略篇 I-VI</b> 倒推 BC 与 Context Map，<b>战术篇 VII-XI</b> 盘点代码落地聚合与端口，<b>Context Management 篇 XII-XV</b> 在同一 BC 内做 compact/token/prompt/memory 战术设计，<b>Memory 篇 XVI-XVIII</b> 做检索/反思/异步执行设计，<b>配置与推理强度篇 XIX-XXI</b> 做 ACL 防腐与 clamp 统一，<b>Task + Project 篇 XXII</b> 做领域模型极简与命名直觉，<b>TUI 篇 XXIII-XXXII</b> 做 Context 内聚、SDK DTO 收口、reducer 纯化与死代码清理、投影层术语对齐与状态派生、端口适配器、ACL 彻底隔离与两层分离，<b>通用域篇 XXXIII-XXXV</b> 做机制/语义、全局资源/scope 状态与安全计划类型化，<b>Policy + Hook + Audit 篇 XXXVI</b> 做实现范围收缩、双层重试与独立事实流，<b>评审与落地篇 XXXVII-XL</b> 做位置即暗示、derived data 定位标注、门禁防线与共享 Run 内核——贯穿经验：<b>不按 crate 划 BC</b>、<b>复杂度 ≠ BC</b>、<b>用不变量所有权划责任</b>、<b>声明与装配分离</b>、<b>同构才统一（异构不硬统一）</b>、<b>只在需求成熟时设计兼容协议</b>、<b>读模型与持久层分离</b>、<b>cacheable 按变化频率分不按类型分</b>、<b>组合加载优于 fallback</b>、<b>正交关注点不混入</b>、<b>检索与注入分离</b>、<b>领域服务不依赖外部资源</b>、<b>异步执行不阻塞主循环</b>、<b>ACL 两层防腐（格式检测 + 语义翻译）</b>、<b>clamp 收口到唯一入口</b>、<b>暂缓项写明条件和远期规划</b>、<b>LLM 驱动的领域模型极简（无消费方的字段砍掉）</b>、<b>命名直觉化（Unix fork 替代自造术语）</b>、<b>不拆但内聚子模块（大但内聚 &gt; 小但耦合）</b>、<b>DTO 从 runtime auto-gen 不两边维护</b>、<b>reducer 纯化副作用隔离到 Effect</b>、<b>死代码不是无害的（allow 掩盖真相）</b>、<b>投影层不自创术语（对齐权威层统一语言）</b>、<b>投影状态从权威派生不自建状态机</b>、<b>投影按来源拆分不混 BC（杂物箱按 BC 拆开）</b>、<b>端口不绑死实现（trait + 多适配器注入）</b>、<b>ACL 彻底隔离不泄漏类型（消费层零 SDK 依赖）</b>、<b>两层 ACL 分离结构与语义（机械映射 vs 业务翻译）</b>、<b>机制不拥有业务语义</b>、<b>全局资源不携带 scope-local 可变状态</b>、<b>安全流程用已验证类型闭合</b>、<b>重试按不变量所有者分层计数</b>、<b>位置即暗示（目录名/函数名是架构契约）</b>、<b>derived data 要标注定位（不然身份不清）</b>、<b>门禁是防漂移的最后防线（没有 = 靠自觉 = 必然漂移）</b>、<b>聚合根必须机械守护不变量</b>、<b>取消也是终态竞争者</b>、<b>声明正确不等于接线正确</b>、<b>异步注册用 RAII 收口</b>、<b>并发状态用单一状态机表达</b>、<b>门禁必须正反向验证</b>。
   </p>
 
   <div class="timeline">
@@ -906,7 +906,7 @@ footer{ border-top:1px solid var(--line-2); margin-top:60px; padding:56px clamp(
         <p class="tl-desc">每个「要不要状态机 / 要不要 durable」都用领域本质回答。</p>
         <ul class="tl-list">
           <li>Session 的「状态」全是<b>投影或 IO 动作</b> → 不建 Session 状态机，只保留 <b>Run（内存态）</b> 作为 Agent 执行生命周期状态机</li>
-          <li>Task、Workflow、MCP Connection 可以有<b>局部聚合状态机</b>，但不能复制、驱动或替代 Run</li>
+          <li>Task 和 MCP Connection 可以有<b>局部聚合状态机</b>，各自负责自身生命周期。Run 的执行状态由 Runtime 管理。</li>
           <li>Session 主体是<b>对话历史</b> → 并入 Context Management，不独立</li>
           <li>人在环 CLI <b>崩溃从头开始</b> → 去掉 durable invocation</li>
         </ul>
@@ -922,7 +922,7 @@ footer{ border-top:1px solid var(--line-2); margin-top:60px; padding:56px clamp(
         <p class="tl-desc">把边界翻译成端口关系与目录结构。</p>
         <ul class="tl-list">
           <li>集成关系：<b>C/S · ACL · Pub/Sub · OHS · PL · SK</b></li>
-          <li>交付层（clients）+ Future 预留（<b>Server 传输透明</b>）；Workflow 降为支撑域</li>
+          <li>交付层（clients）与 <b>Server 传输透明</b>的预留边界</li>
           <li>落 docs/design 三层：<b>01-system</b> 总体 → <b>02-modules</b> 模块 → <b>03-engineering</b> 横切</li>
         </ul>
         <pre class="bp-code"><span class="tag">CONTEXT MAP · 出站端口（Runtime 是 Customer）</span><span class="d">Agent Runtime</span>（唯一 Agent 执行生命周期状态机 Run）
@@ -944,7 +944,7 @@ footer{ border-top:1px solid var(--line-2); margin-top:60px; padding:56px clamp(
         <p class="tl-desc">真实项目里，命名和边界都要反复用判据检验、推倒重来——初稿不是终稿。</p>
         <ul class="tl-list">
           <li>命名三次迭代：Chat → AgentRun → <b>Run</b>（对齐 OpenAI <b>Thread / Run / Run Step</b>）</li>
-          <li>BC 归类修正：Workflow 一度进核心域，再用判据降为<b>支撑域</b>（复杂度 / 概念 ≠ 核心）</li>
+          <li>按业务职责区分核心域和支撑域。</li>
           <li>只写目标态：Current 与 Migration 另处维护，避免代码演进污染长期边界</li>
         </ul>
         <div class="tl-out">产出 · <b>15 BC 定稿</b>（1 核心 + 8 支撑 + 6 通用），Run 是唯一 Agent 执行生命周期状态机</div>
@@ -1246,23 +1246,9 @@ footer{ border-top:1px solid var(--line-2); margin-top:60px; padding:56px clamp(
   <div class="tl-item p-ddd rev d2">
     <div class="tl-rail"><div class="tl-node">XXI</div></div>
     <div class="tl-card">
-      <div class="tl-top"><h3>暂缓不是不做了 · 写明条件和远期规划</h3><span class="tl-badge badge-ddd">DDD · 战术</span></div>
-      <p class="tl-desc">Workflow Engine（Phase 3 控制流编排）标记为暂缓——但"暂缓"不是"不做了"，设计文档中必须写明<b>暂缓原因</b>和<b>启动条件</b>，让后续开发者知道何时该重新评估。</p>
-      <ul class="tl-list">
-        <li><b>暂缓原因</b>：ReasoningGraph 已满足当前需求；Loop Engine 已是事实上的控制流；缺乏真实场景驱动</li>
-        <li><b>启动条件</b>（全部满足）：ReasoningGraph 稳定 + 出现 Loop Engine 无法表达的控制流需求 + 至少 2 个真实场景验证</li>
-        <li><b>远期方向</b>：与 ReasoningGraph 并存不替代——一个调 effort，一个调控制流；不修改 ChatChain（读模型层）</li>
-        <li>同理：<code>/think</code> 完整 6 级、L4 Context Collapse 等暂缓项都写明原因和条件</li>
-      </ul>
-      <pre class="bp-code"><span class="tag">暂缓 ≠ 不做 · 写明条件</span><span class="d">Workflow Engine</span>  暂缓
-├─ 原因：ReasoningGraph 够用 + Loop Engine 事实控制流 + 无场景驱动
-└─ 启动条件（全部满足）：
-     1. ReasoningGraph 稳定
-     2. Loop Engine 无法表达的需求出现
-     3. ≥ 2 个真实场景验证
-
-<span class="m">// 暂缓项都有明确的重启条件，不是遗忘</span></pre>
-      <div class="tl-out">产出 · 暂缓项<b>条件化追踪</b>，不遗忘不盲启</div>
+        <div class="tl-top"><h3>记录暂缓原因和重新评估条件</h3><span class="tl-badge badge-ddd">DDD · 战术</span></div>
+        <p class="tl-desc">对当时暂缓的推理强度配置和上下文压缩方案，记录当前能满足的需求、尚缺的使用场景和重新评估条件。</p>
+        <div class="tl-out">产出 · 暂缓项及其评估条件</div>
     </div>
   </div>
 

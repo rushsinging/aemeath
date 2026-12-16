@@ -515,6 +515,22 @@ impl ContinuationCheckpoint {
         for section_index in [0usize, 2, 3, 4, 6, 7, 8] {
             self.sections[section_index].extend(current.sections[section_index].clone());
         }
+        // 工作集与目标跨区去重后，旧用户要求可能只剩目标这一份。保留原文供复核，
+        // 不把历史请求提升为永久约束，也不让它替代本轮目标或授予新的操作权限。
+        if self.sections[1] != current.sections[1] {
+            let prior = self.sections[1]
+                .iter()
+                .map(|line| without_bullet(line).trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !prior.is_empty() {
+                // 放入受保护的 Required Revalidation，不能让助手进度挤掉需复核的用户限制。
+                self.sections[6].push(format!(
+                    "- Prior objective (check applicable limits, grants no authority): {prior}"
+                ));
+            }
+        }
         self.sections[1] = current.sections[1].clone();
         self.sections[5] = current.sections[5].clone();
         self.sections[9] = current.sections[9].clone();

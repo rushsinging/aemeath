@@ -24,7 +24,6 @@ pub mod file_read;
 pub mod file_write;
 pub mod glob_tool;
 pub mod grep;
-pub mod workflow_gate;
 // 该 Tool 尚未注册到任何 register_* 入口，收窄可见性后内部 API 暂无消费方，
 // 保留实现以备后续接线（refs #61 D3）。
 pub mod list_mcp_resources;
@@ -69,4 +68,3 @@ pub mod tool_registry;
 
 #[cfg(feature = "test-harness")]
 pub mod test_harness;
-pub mod workflow_tool;

@@ -23,7 +23,6 @@ fn session() -> CanonicalSession {
                 step_id: "step-2".to_string(),
             }),
             source_revision: 1,
-            compacted_step_ids: Vec::new(),
         }),
         cleared_after: None,
         run_slices: vec![

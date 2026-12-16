@@ -20,6 +20,7 @@ use crate::tui::adapter::runtime_view::{
 fn build_resume_workload(step_count: usize, tools_per_step: usize) -> Vec<TuiResumedSessionStep> {
     (0..step_count)
         .map(|step| TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: format!("run-{step}"),
             step_id: format!("step-{step}"),
             messages: {

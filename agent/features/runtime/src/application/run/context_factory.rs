@@ -158,8 +158,6 @@ impl RuntimeContextFactory {
         scoring_for_recall: Option<Arc<dyn systemone::ScoringPort>>,
         scoring_for_skill_match: Option<Arc<dyn systemone::ScoringPort>>,
         policy_triage: Option<Arc<crate::application::tool::PolicyTriage>>,
-        workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
-        workflow_reset: Option<Arc<dyn workflow::WorkflowSessionReset>>,
     ) -> Self {
         Self::from_services(
             tool_catalog,
@@ -172,8 +170,6 @@ impl RuntimeContextFactory {
             scoring_for_recall,
             scoring_for_skill_match,
             policy_triage,
-            workflow_probe,
-            workflow_reset,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -188,8 +184,6 @@ impl RuntimeContextFactory {
         scoring_for_recall: Option<Arc<dyn systemone::ScoringPort>>,
         scoring_for_skill_match: Option<Arc<dyn systemone::ScoringPort>>,
         policy_triage: Option<Arc<crate::application::tool::PolicyTriage>>,
-        workflow_probe: Option<Arc<dyn workflow::WorkflowStateProbe>>,
-        workflow_reset: Option<Arc<dyn workflow::WorkflowSessionReset>>,
     ) -> Self {
         Self {
             services: RuntimeServices {
@@ -206,10 +200,6 @@ impl RuntimeContextFactory {
                 scoring_for_skill_match,
                 policy_triage,
                 compact_model_resolver: None,
-                workflow_probe,
-                workflow_reset,
-                workflow_session_context: None,
-                workflow_backend: None,
                 sub_run_context_factory: None,
             },
             provider_factory: None,
@@ -222,36 +212,6 @@ impl RuntimeContextFactory {
     /// [`CompactModelResolver`](crate::application::client::CompactModelResolver)
     /// 后经本方法注入，主 Run 的 manual/自动压缩经它按轮解析 LLM 绑定。
     /// 消费型 builder：须在工厂被 `Arc` 共享前调用。
-    /// 绑定 Session 级 Workflow 上下文端口（#2160 D1 / Selecting）。
-    ///
-    /// 未装配（`workflow.enabled=false` 或测试装配）时，Selecting gate 与默认
-    /// 建图全部短路，行为与底层化之前一致。
-    pub fn with_workflow_session_context(
-        mut self,
-        port: std::sync::Arc<dyn workflow::WorkflowSessionContextPort>,
-    ) -> Self {
-        self.services.workflow_session_context = Some(port);
-        self
-    }
-
-    /// 可选版本：`None` 表示不装配（开关关闭），与未调用等价。
-    pub fn with_workflow_session_context_opt(
-        mut self,
-        port: Option<std::sync::Arc<dyn workflow::WorkflowSessionContextPort>>,
-    ) -> Self {
-        self.services.workflow_session_context = port;
-        self
-    }
-
-    /// 可选版本：装配 Workflow Tool 后端（#2160 D1 默认建图）。
-    pub fn with_workflow_backend_opt(
-        mut self,
-        backend: Option<std::sync::Arc<dyn workflow::WorkflowToolBackend>>,
-    ) -> Self {
-        self.services.workflow_backend = backend;
-        self
-    }
-
     /// 装配 Sub run 存档工厂（#2163 P2）：sub run 全程 canonical 落盘。
     pub fn with_sub_run_context_factory(
         mut self,
@@ -551,21 +511,12 @@ impl RuntimeContextFactory {
         // append 契约落盘（子空间 dataset）；未装配时保持 in-memory。
         if let Some(factory) = self.services.sub_run_context_factory.as_ref() {
             let parent = bindings.parent().ok_or(RunCreationError::ContextAssembly)?;
-            // #2160 D4：workflow 模式下由 adaptor 依据 main 当前服务节点注入
-            // 归属（不改 Agent 工具 schema，LLM 不参与填写）。开关关闭或
-            // Selecting/Replanning 时 serving 为 None，保持既有行为。
-            let serving = request
-                .parent()
-                .and_then(|parent| parent.workflow_binding());
             let origin = context::SubRunOriginData {
                 parent_session_id: parent.context().skill_load_session_id().to_owned(),
                 parent_run_id: request
                     .parent()
                     .map(|facts| facts.run_id().to_string())
                     .unwrap_or_default(),
-                workflow_id: serving.as_ref().map(|node| node.workflow_id.clone()),
-                node_id: serving.as_ref().map(|node| node.node_id.to_string()),
-                attempt: serving.as_ref().map(|node| node.attempt),
             };
             return Ok(ContextSelection {
                 ports: factory.build(

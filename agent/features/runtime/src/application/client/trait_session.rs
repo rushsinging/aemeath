@@ -42,9 +42,15 @@ pub(super) async fn load_subrun_history_impl(
         .shell
         .session_switch
         .with_shared(async move {
-            session_management
+            let child = session_management
                 .load_subrun_for_project(sub_run_id, &project)
-                .await
+                .await?;
+            if child.metadata.parent_session_id.as_deref() != Some(me.session_id().as_str()) {
+                return Err(context::SessionManagementError::ProjectMismatch(
+                    sub_run_id.to_owned(),
+                ));
+            }
+            Ok(child)
         })
         .await
         .map_err(|error| SdkError::Session(error.to_string()))?

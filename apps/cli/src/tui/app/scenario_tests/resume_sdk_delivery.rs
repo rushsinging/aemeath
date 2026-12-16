@@ -16,6 +16,7 @@ fn sdk_events_after_resumed_history_are_batched_reduced_and_rendered_at_tail() {
     let steps = (0..2_000)
         .map(
             |index| crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "resume-sdk-run".into(),
                 step_id: format!("resume-sdk-step-{index}"),
                 messages: vec![

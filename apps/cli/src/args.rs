@@ -114,8 +114,7 @@ pub enum Commands {
         command: RsiCommands,
     },
 
-    /// Remove on-disk data no longer referenced or past its retention
-    /// window (sessions / tool results / workflows / legacy layouts).
+    /// Remove expired sessions, tool results, audit data, temporary files and legacy data.
     /// Irreversible.
     Cleanup {
         /// Only list what would be removed, delete nothing

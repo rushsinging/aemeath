@@ -1,9 +1,7 @@
 //! `aemeath cleanup` 子命令的落盘清理配置（`cleanup.*`）。
 //!
-//! 判据分两类（见 specs/3.10-storage.md）：
-//! - 无引用清理（workflows 孤儿实体等）不涉及保留天数；
-//! - 过期清理（session 三件套 / audit / tmp / legacy 旧布局）按
-//!   `cleanup.retention_days` 判定，分项可覆盖全局默认。
+//! 过期清理（session 三件套 / audit / tmp / legacy 旧布局）按
+//! `cleanup.retention_days` 判定，分项可覆盖全局默认。
 
 use serde::{Deserialize, Serialize};
 

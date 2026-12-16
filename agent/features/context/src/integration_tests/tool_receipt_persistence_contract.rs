@@ -22,6 +22,7 @@ fn identity() -> ToolCallIdentityData {
 #[test]
 fn tool_receipt_wire_round_trips_running_and_terminal_details() {
     let running = ToolCallReceiptData {
+        sub_session_id: None,
         identity: identity(),
         input_preview: "{\"pattern\":\"**/archify.mjs\"}".to_string(),
         state: ToolCallState::Running,

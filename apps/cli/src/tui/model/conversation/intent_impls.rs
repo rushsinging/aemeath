@@ -162,6 +162,22 @@ impl ConversationUpdate for ResumeConversation {
                     }
                 }
             }
+            // 调用 ID 可跨步骤复用。只绑定本步已核实的回执，不能借用旧卡片的子会话。
+            if !step.agent_sub_sessions.is_empty() {
+                if let Some(turn) = model.runtime_turn_mut(&chat_id, &run_id) {
+                    for call in turn
+                        .tool_calls
+                        .iter_mut()
+                        .filter(|call| call.name == "Agent")
+                    {
+                        call.sub_session_id = call
+                            .id
+                            .as_ref()
+                            .and_then(|id| step.agent_sub_sessions.get(id.as_str()))
+                            .cloned();
+                    }
+                }
+            }
             if let Some(finalize_cause) = step.finalize_cause {
                 let cause = match finalize_cause {
                     crate::tui::adapter::runtime_view::TuiResumedStepFinalizeCause::Completed => {

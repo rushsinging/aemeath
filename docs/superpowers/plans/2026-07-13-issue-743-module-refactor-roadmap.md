@@ -70,7 +70,7 @@
 | #762 Context Management 架构迁移 | 模块父 Issue | 5 个原子 sub-issues |
 | #649 Runtime 八模块迁移 | 模块父 Issue | 7 个原子 sub-issues |
 | 数据与持久化边界收敛 | 中间父 Issue | Storage、Task、Project、Memory |
-| 执行能力边界收敛 | 中间父 Issue | Provider、Tool/Skill/Command、Policy、Workflow、Hook、Audit |
+| 执行能力边界收敛 | 中间父 Issue | Provider、Tool/Skill/Command、Policy、Hook、Audit |
 | 通用能力与交付层收敛 | 中间父 Issue | Config、Logging、TUI、AVC、Composition/SDK 集成 |
 | #763 全局 Guard + Verify | 治理父 Issue | 汇总设计基线 #972 与 Guard 实现 leaf #982；自身不承载代码 PR |
 | #648 全局退役与大文件收尾 | 叶子 Issue | 旧路径、兼容层、死代码、warning 和大文件拆分 |
@@ -99,7 +99,6 @@
 | Provider ACL 与不可变 Invocation | 7 个子任务 | Must |
 | Tool / Skill / Command 边界 | 7 个子任务 | Must，MCP 生命周期 Future |
 | Policy AllowAll 与边界归位 | 4 个叶子任务 | Must |
-| Workflow / ReasoningPort | 约 3 个 PR | Must |
 | Hook 执行协议与受管进程 | 5 个子任务 | Must |
 | Audit Usage-only MVP | 6 个子任务 | Should，Cost Future |
 
@@ -237,13 +236,11 @@ Storage 只处理 bytes、key 和物理一致性，不解析领域 schema。
 4. File/Cli/Claude adapter 与 ACL 完整实现。
 5. Env 合流、散点 `ConfigAppService::new` 和旧直读路径退役。
 
-### 5.13 Project / Policy / Workflow / Composition
+### 5.13 Project / Policy / Composition
 
 Project 三条执行线：BC 内部收敛；Runtime/Tool 消费方切换；Context snapshot/git context 集成。
 
 Policy 四条叶子任务：Context warning 归位；Tool safety guard 归位；PolicyPort + AllowAllPolicy；Runtime 删除 `allow_all` 传播。`--yolo` 为主名称，`--allow-all` 为兼容 alias，均只映射为 `PolicyMode::AllowAll`，不再绕过 path/Bash/read-before-write guard。
-
-Workflow：对齐 effort 节点；建立 ReasoningPort；统一 Config user max 与 Provider capability clamp。
 
 Composition 三条全局任务：FeatureGateways 注入生效；单一 ConfigReader 注入；全部 concrete adapter 构造上移并启用 composition-only Guard。
 
@@ -265,7 +262,7 @@ Composition 三条全局任务：FeatureGateways 注入生效；单一 ConfigRea
 
 ### Wave 3：执行边界
 
-并行推进 Provider Invocation、Tool 双端口、Policy AllowAll、Workflow Reasoning、Hook process；随后接入 Runtime 的 model/context/tool/interaction 模块。
+并行推进 Provider Invocation、Tool 双端口、Policy AllowAll、Hook process，随后接入 Runtime 的 model/context/tool/interaction 模块。
 
 ### Wave 4：Usage、事件和交付层
 
@@ -273,7 +270,7 @@ Composition 三条全局任务：FeatureGateways 注入生效；单一 ConfigRea
 
 ### Wave 5：Composition 切换
 
-依次接入 Config+Logging、Context+Storage、Provider+Tool、Policy+Workflow、Memory+Task+Project、Hook+Audit；AVC 不阻断 v0.1.0 主链。
+依次接入 Config+Logging、Context+Storage、Provider+Tool、Policy、Memory+Task+Project、Hook+Audit。AVC 不阻断 v0.1.0 主链。
 
 ### Wave 6：全局收尾
 

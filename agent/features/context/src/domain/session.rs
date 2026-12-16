@@ -26,7 +26,6 @@ pub use chat_chain::SegmentKind;
 pub(crate) use envelope::{
     AcceptedInputRecord, ActiveCompactMarker, RunStepCursor, SessionCodec, SessionCodecError,
 };
-// #2160 §15.9：canonical 存档只读视图（`workflow_fetch_trace` 消费）。
 pub use envelope::{
     CanonicalSession, CommittedStep, CommittedStepLedger, CommittedStepMessages, DecodedSession,
     SkillLoadRecord,

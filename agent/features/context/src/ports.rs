@@ -15,7 +15,6 @@ pub mod session_snapshot_store;
 pub(crate) use crate::domain::PromptMaterializationError;
 pub use context_port::{
     ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,
-    WorkflowSummaryFn, WorkflowSummarySourcePort,
 };
 pub use session_management::{SessionManagementPort, SubRunContextFactoryPort};
 pub(crate) use session_snapshot_store::{
@@ -35,8 +34,6 @@ pub(crate) struct SessionItem {
     pub messages: ContextMessages,
     pub structured_history: Option<crate::domain::session::SessionHistory>,
     pub active_summary: Option<String>,
-    /// active_summary 覆盖的 step id（窗口侧与 workflow summaries 去重）。
-    pub active_summary_step_ids: Vec<String>,
 }
 
 #[async_trait]

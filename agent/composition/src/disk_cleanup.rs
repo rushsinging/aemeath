@@ -1,7 +1,6 @@
 //! 落盘过期清理（`aemeath cleanup` 的过期清理面）。
 //!
-//! 与 [`crate::workflow_cleanup`]（无引用判据）互补：本模块按
-//! `cleanup.retention_days` 的 age 判据清理 session 三件套、audit、
+//! 按 `cleanup.retention_days` 清理 session 三件套、audit、
 //! tmp 与 `~/.agents` 旧布局遗留。
 //!
 //! 设计约束：
@@ -527,7 +526,7 @@ pub struct DiskCleanupRoots {
     pub audit_usage: PathBuf,
     /// `state/tmp/`。
     pub tmp: PathBuf,
-    /// `~/.agents` 旧布局遗留 state 目录（workflows 真相源、memory、
+    /// `~/.agents` 旧布局遗留 state 目录（memory、
     /// skills/hooks/config 等组件面不在此列）。
     pub legacy_dirs: Vec<PathBuf>,
     /// `~/.aemeath`（advisory 扫描用，不参与删除）。

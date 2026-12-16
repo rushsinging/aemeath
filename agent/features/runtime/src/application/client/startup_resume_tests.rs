@@ -24,6 +24,7 @@ fn resume_step(
         run_id: run_id.to_string(),
         step_id: step_id.to_string(),
         message_segments: vec![Arc::new([Message::placeholder(Role::User)])],
+        agent_sub_sessions: [("call-a".to_owned(), "child-a".to_owned())].into(),
         finalize_cause: finalize,
         duration_ms,
     }
@@ -67,6 +68,7 @@ fn map_resume_view_preserves_step_fields_in_order() {
     assert_eq!(backing.steps.len(), 2);
     assert_eq!(backing.steps[0].run_id, "run-1");
     assert_eq!(backing.steps[0].step_id, "step-1");
+    assert_eq!(backing.steps[0].agent_sub_sessions["call-a"], "child-a");
     assert_eq!(
         backing.steps[0].message_segments.len(),
         1,

@@ -85,12 +85,8 @@ fn build_agent_runner_constructs_without_panic() {
                 None,
                 None,
                 None,
-                None,
-                None,
             )
         }),
-        None,
-        None,
     );
 
     // Runner 只保存执行 Derived Run 所需的依赖；静态 Runtime 服务统一

@@ -23,8 +23,6 @@ pub(crate) struct SessionSnapshot {
     pub(crate) compacted_message_count: usize,
     /// 已压缩历史被摘要覆盖的消息数（由 steps 顺序推算，见 `compacted_message_count`）。
     pub(crate) steps: Vec<SessionStepMeta>,
-    /// R5：Trace 工具能力证据；None=未知（历史会话不可推断为 0%）。
-    pub(crate) trace_tools_available: Option<bool>,
     /// F6：真实 loader 的逐引用完整性诊断；手工构造测试为 None。
     pub(crate) completeness: Option<LoadCompleteness>,
 }
@@ -36,6 +34,8 @@ pub(crate) struct LoadCompleteness {
     pub(crate) missing_step_blobs: usize,
     pub(crate) malformed_references: usize,
     pub(crate) missing_outcomes: usize,
+    /// 已加载 Step 内消息容器或元数据类型非法（如 messages 非数组、token 为字符串）。
+    pub(crate) malformed_step_contents: usize,
     pub(crate) compact_cursor_loaded: bool,
 }
 
@@ -45,6 +45,7 @@ impl LoadCompleteness {
             && self.missing_step_blobs == 0
             && self.malformed_references == 0
             && self.missing_outcomes == 0
+            && self.malformed_step_contents == 0
             && self.compact_cursor_loaded
     }
 }
@@ -56,9 +57,10 @@ pub(crate) struct SessionStepMeta {
     pub(crate) step_id: String,
     pub(crate) finalize_cause: Option<String>,
     pub(crate) message_count: usize,
-    pub(crate) api_input_tokens: u64,
-    /// F5：该 Step 冻结工具清单是否包含 Trace 查询能力。
-    pub(crate) trace_tools_available: Option<bool>,
+    /// usage 缺失时必须保持 None，不得以 0 补齐。
+    pub(crate) api_input_tokens: Option<u64>,
+    /// Step 耗时缺失时保持 None。
+    pub(crate) duration_ms: Option<u64>,
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -79,11 +81,35 @@ fn member_index(dataset: &Path) -> Result<std::collections::BTreeMap<String, Str
             entry.get("名称").and_then(Value::as_str),
             entry.get("内容摘要").and_then(Value::as_str),
         ) else {
-            continue;
+            return Err(format!(
+                "manifest 成员证据条目缺少「名称」或「内容摘要」: {entry}"
+            ));
         };
         index.insert(name.to_string(), digest.to_string());
     }
     Ok(index)
+}
+
+fn optional_u64_field(container: &Value, field: &str) -> Result<Option<u64>, ()> {
+    match container.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or(()),
+    }
+}
+
+fn optional_string_field(container: &Value, field: &str) -> Result<Option<String>, ()> {
+    match container.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value.as_str().map(|text| Some(text.to_string())).ok_or(()),
+    }
+}
+
+fn optional_message_array(container: &Value, field: &str) -> Result<Option<Vec<Value>>, ()> {
+    match container.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(messages)) => Ok(Some(messages.clone())),
+        Some(_) => Err(()),
+    }
 }
 
 fn load_blob(
@@ -121,12 +147,13 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
 
     let mut messages = Vec::new();
     let mut steps = Vec::new();
-    let mut trace_capability_flags: Vec<Option<bool>> = Vec::new();
     let mut expected_steps = 0usize;
     let mut loaded_steps = 0usize;
     let mut missing_step_blobs = 0usize;
     let mut malformed_references = 0usize;
     let mut missing_outcomes = 0usize;
+    let mut malformed_step_contents = 0usize;
+    let mut referenced_steps = std::collections::BTreeSet::new();
     let mut loaded_step_keys = std::collections::BTreeSet::new();
     for reference in &committed {
         expected_steps += 1;
@@ -137,51 +164,83 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
             malformed_references += 1;
             continue;
         };
+        if run_id.trim().is_empty()
+            || step_id.trim().is_empty()
+            || !referenced_steps.insert((run_id, step_id))
+        {
+            malformed_references += 1;
+            continue;
+        }
         let name = step_member_name(run_id, step_id);
         let Some(blob) = load_blob(dataset, &index, &name)? else {
             missing_step_blobs += 1;
             continue;
         };
-        let Some(outcome) = blob.get("step").and_then(|step| step.get("outcome")) else {
+        let Some(step_value) = blob.get("step").filter(|step| step.is_object()) else {
             missing_outcomes += 1;
             continue;
         };
-        loaded_steps += 1;
-        loaded_step_keys.insert((run_id.to_string(), step_id.to_string()));
+        if blob["cursor"]["run_id"].as_str() != Some(run_id)
+            || blob["cursor"]["step_id"].as_str() != Some(step_id)
+            || step_value["step_id"].as_str() != Some(step_id)
+        {
+            malformed_references += 1;
+            continue;
+        }
+        // outcome 缺失、null 或非对象都属于异常 outcome，不能当作空 Step 计入 loaded。
+        let Some(outcome) = step_value
+            .get("outcome")
+            .filter(|outcome| outcome.is_object())
+        else {
+            missing_outcomes += 1;
+            continue;
+        };
         // 用户输入存放在 accepted_input（outcome.messages 只有模型输出与工具结果），
         // 还原压缩前历史时必须把它排在该 step 的最前面。
-        let mut step_messages = blob
-            .get("step")
-            .and_then(|step| step.get("accepted_input"))
-            .and_then(|input| input.get("messages"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        step_messages.extend(
-            outcome
-                .get("messages")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        );
+        let accepted_messages = match step_value.get("accepted_input") {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(input) if input.is_object() => match optional_message_array(input, "messages") {
+                Ok(Some(messages)) => Some(messages),
+                _ => None,
+            },
+            Some(_) => None,
+        };
+        let outcome_messages = match optional_message_array(outcome, "messages") {
+            Ok(Some(messages)) => Some(messages),
+            _ => None,
+        };
+        let finalize_cause = optional_string_field(outcome, "finalize_cause");
+        let api_input_tokens = optional_u64_field(outcome, "api_input_tokens");
+        let duration_ms = optional_u64_field(outcome, "duration_ms");
+        let (
+            Some(accepted_messages),
+            Some(outcome_messages),
+            Ok(finalize_cause),
+            Ok(api_input_tokens),
+            Ok(duration_ms),
+        ) = (
+            accepted_messages,
+            outcome_messages,
+            finalize_cause,
+            api_input_tokens,
+            duration_ms,
+        )
+        else {
+            malformed_step_contents += 1;
+            continue;
+        };
+        let mut step_messages = accepted_messages;
+        step_messages.extend(outcome_messages);
+        loaded_steps += 1;
+        loaded_step_keys.insert((run_id.to_string(), step_id.to_string()));
         messages.extend(step_messages.iter().cloned());
-        let step_trace_capability = outcome
-            .get("trace_tools_available")
-            .and_then(Value::as_bool);
-        trace_capability_flags.push(step_trace_capability);
         steps.push(SessionStepMeta {
             run_id: run_id.to_string(),
             step_id: step_id.to_string(),
-            finalize_cause: outcome
-                .get("finalize_cause")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            finalize_cause,
             message_count: step_messages.len(),
-            api_input_tokens: outcome
-                .get("api_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-            trace_tools_available: step_trace_capability,
+            api_input_tokens,
+            duration_ms,
         });
     }
 
@@ -231,23 +290,13 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
         messages,
         compact_start,
         steps,
-        trace_tools_available: if trace_capability_flags.contains(&Some(true)) {
-            Some(true)
-        } else if !trace_capability_flags.is_empty()
-            && trace_capability_flags
-                .iter()
-                .all(|flag| *flag == Some(false))
-        {
-            Some(false)
-        } else {
-            None
-        },
         completeness: Some(LoadCompleteness {
             expected_steps,
             loaded_steps,
             missing_step_blobs,
             malformed_references,
             missing_outcomes,
+            malformed_step_contents,
             compact_cursor_loaded,
         }),
     })
@@ -262,7 +311,7 @@ fn compacted_message_count(steps: &[SessionStepMeta], start: &(String, String)) 
         .sum()
 }
 
-/// 列出 `<root>/*/*.dataset` 中带 manifest 的目录。
+/// 枚举所有项目下的会话目录。由加载器报告清单缺失，保留扫描限额和失败计数。
 pub(crate) fn iter_datasets(root: &Path) -> Vec<PathBuf> {
     let Ok(outer) = std::fs::read_dir(root) else {
         return Vec::new();
@@ -277,7 +326,7 @@ pub(crate) fn iter_datasets(root: &Path) -> Vec<PathBuf> {
             if path.extension().and_then(|ext| ext.to_str()) != Some("dataset") {
                 continue;
             }
-            if path.join("primary/manifest.json").is_file() {
+            if candidate.file_type().is_ok_and(|kind| kind.is_dir()) {
                 datasets.push(path);
             }
         }

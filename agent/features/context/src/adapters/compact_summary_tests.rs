@@ -1215,6 +1215,57 @@ fn fallback_subagent_read_only_instruction_does_not_become_session_constraint() 
 }
 
 #[test]
+fn second_compact_preserves_prior_user_limits_alongside_assistant_work() {
+    let first = build_summary_text(
+        &[
+            Message::user("保留原始数据"),
+            Message::user("禁止推送"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "正在检查".into(),
+                }],
+                metadata: None,
+            },
+        ],
+        None,
+    );
+    let second = build_summary_text(&[Message::user("继续测试")], Some(&first));
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&second)
+        .unwrap()
+        .to_wire();
+    assert!(wire.current_objective.contains("继续测试"));
+    assert!(!wire.current_objective.contains("禁止推送"));
+    assert!(wire.immutable_constraints.is_empty());
+    assert!(second.contains("禁止推送"), "{second}");
+    assert!(second.contains("保留原始数据"));
+    assert!(second.contains("正在检查"));
+
+    let mut large_update = (0..10)
+        .map(|i| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: format!("report {i} {}", "x".repeat(1900)),
+            }],
+            metadata: None,
+        })
+        .collect::<Vec<_>>();
+    large_update.push(Message::user("继续测试"));
+    let bounded = build_summary_text(&large_update, Some(&first));
+    assert!(bounded.contains("禁止推送"));
+    assert!(bounded.contains("保留原始数据"));
+    assert!(bounded.contains("继续测试"));
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&bounded)
+        .unwrap()
+        .to_wire();
+    assert!(wire
+        .required_revalidation
+        .iter()
+        .any(|line| line.contains("禁止推送")));
+    assert!(wire.immutable_constraints.is_empty());
+}
+
+#[test]
 fn fallback_summary_latest_user_request_continues_without_claiming_completion() {
     let summary = build_summary_text(
         &[

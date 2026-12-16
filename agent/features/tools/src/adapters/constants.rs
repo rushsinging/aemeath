@@ -40,9 +40,3 @@ pub(crate) const MEMORY_RESULT_HEADER_RESERVE_CHARS: usize = 260;
 /// Task not-found 空列表引导语（#1990）：点破「列表 ≠ 任务」。
 pub(crate) const TASK_LIST_NOT_TASK_HINT: &str =
     "TaskListCreate creates a list, not a task; add tasks with TaskCreate";
-
-/// `workflow_update_node` select successor 的可恢复输入示例。
-pub(crate) const WORKFLOW_SELECT_SUCCESSOR_EXAMPLE: &str = r#"{"successors":[{"target":{"action":"select","node_id":"wnd_<exact-id-from-workflow_query>"},"reason":"<why>"}]}"#;
-
-/// `workflow_update_node` create successor 的可恢复输入示例。
-pub(crate) const WORKFLOW_CREATE_SUCCESSOR_EXAMPLE: &str = r#"{"successors":[{"target":{"action":"create","node":{"node_kind":"work","role":"explorer","description":"<what to do>","completion_criteria":"<done when>"},"next_node_id":"wnd_<existing-id-from-workflow_query>"},"reason":"<why>"}]}"#;

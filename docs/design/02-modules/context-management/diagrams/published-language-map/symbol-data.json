@@ -37,8 +37,7 @@
    "MainContextFactory",
    "wire_isolated_context",
    "wire_isolated_context_with_workspace_skills",
-   "WorkspaceSkillQueryFactory",
-   "WorkflowStateModeData"
+   "WorkspaceSkillQueryFactory"
   ],
   "Compact": [
    "CompactRequestData",
@@ -143,7 +142,6 @@
   "wire_isolated_context": "Window·Budget",
   "wire_isolated_context_with_workspace_skills": "Window·Budget",
   "WorkspaceSkillQueryFactory": "Window·Budget",
-  "WorkflowStateModeData": "Window·Budget",
   "CompactRequestData": "Compact",
   "CompactTrigger": "Compact",
   "CompactOutcome": "Compact",
@@ -4329,8 +4327,7 @@
     "ModelGuidanceMismatch { session_model_id: String, run_model_id: String }",
     "MemoryUpdated { changed: usize }",
     "MemoryRecall { entries: Vec < MemoryRecallEntryData > }",
-    "BackgroundProcessCompleted { items: Vec < BackgroundProcessReminderItemData > }",
-    "WorkflowState { workflow_id: String, mode: WorkflowStateModeData }"
+    "BackgroundProcessCompleted { items: Vec < BackgroundProcessReminderItemData > }"
    ],
    "methods": [
     "pub fn guidance_sources_changed(paths : Vec < String >) -> Self",
@@ -5249,7 +5246,6 @@
     "pub fn memory_updated() -> Self",
     "pub fn memory_recall() -> Self",
     "pub fn background_process() -> Self",
-    "pub fn workflow_state() -> Self",
     "pub fn as_str(& self) -> & str"
    ],
    "consumer_count": 5,
@@ -5311,12 +5307,6 @@
        "code": "kind: context::ReminderKind::memory_recall(),",
        "kind": "call",
        "label": "调用"
-      },
-      {
-       "line": 405,
-       "code": "kind: context::ReminderKind::workflow_state(),",
-       "kind": "call",
-       "label": "调用"
       }
      ]
     },
@@ -5342,20 +5332,8 @@
        "label": "调用"
       },
       {
-       "line": 927,
-       "code": "allowed_kinds.push(context::ReminderKind::workflow_state());",
-       "kind": "call",
-       "label": "调用"
-      },
-      {
        "line": 945,
        "code": ".remove_reminder_fact(&context::ReminderKind::task_progress());",
-       "kind": "call",
-       "label": "调用"
-      },
-      {
-       "line": 950,
-       "code": ".remove_reminder_fact(&context::ReminderKind::workflow_state());",
        "kind": "call",
        "label": "调用"
       }
@@ -5372,12 +5350,6 @@
       {
        "line": 144,
        "code": ".remove_reminder_fact(&context::ReminderKind::task_progress()),",
-       "kind": "call",
-       "label": "调用"
-      },
-      {
-       "line": 165,
-       "code": ".remove_reminder_fact(&context::ReminderKind::workflow_state()),",
        "kind": "call",
        "label": "调用"
       },
@@ -5610,7 +5582,6 @@
     "pub fn task_state() -> Self",
     "pub fn environment() -> Self",
     "pub fn memory_recall() -> Self",
-    "pub fn workflow_state() -> Self",
     "pub fn value(self) -> i32"
    ],
    "consumer_count": 1,
@@ -5662,12 +5633,6 @@
       {
        "line": 358,
        "code": "priority: context::ReminderPriority::memory_recall(),",
-       "kind": "call",
-       "label": "调用"
-      },
-      {
-       "line": 428,
-       "code": "priority: context::ReminderPriority::workflow_state(),",
        "kind": "call",
        "label": "调用"
       }
@@ -8670,43 +8635,6 @@
     }
    ],
    "duty": "提醒事实生命周期档位",
-   "deep_path": null
-  },
-  "WorkflowStateModeData": {
-   "kind": "enum",
-   "def": "agent/features/context/src/domain.rs",
-   "signature": "pub enum WorkflowStateModeData {",
-   "fields": [
-    "Executing",
-    "Replanning"
-   ],
-   "methods": [],
-   "consumer_count": 1,
-   "consumers": [
-    {
-     "file": "agent/features/runtime/src/application/loop_engine/chat/reminder_sources.rs",
-     "module": "runtime :: application/loop_engine/chat/reminder_sources.rs",
-     "is_test": false,
-     "forms": [
-      "路径引用"
-     ],
-     "snippets": [
-      {
-       "line": 413,
-       "code": "workflow::ActiveMode::Executing => context::WorkflowStateModeData::Executing,",
-       "kind": "ref",
-       "label": "路径引用"
-      },
-      {
-       "line": 414,
-       "code": "workflow::ActiveMode::Replanning => context::WorkflowStateModeData::Replanning,",
-       "kind": "ref",
-       "label": "路径引用"
-      }
-     ]
-    }
-   ],
-   "duty": "Workflow 状态注入模式词汇",
    "deep_path": null
   },
   "compact_messages_with_llm": {

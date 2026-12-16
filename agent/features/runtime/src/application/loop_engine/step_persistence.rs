@@ -103,9 +103,6 @@ impl StepPersistenceCoordinator {
                 commit.messages.clone(),
                 receipts,
                 self.usage.get(),
-                Some(request.tool_schemas.iter().any(|tool| {
-                    tool.name == "workflow_locate_trace" || tool.name == "workflow_fetch_trace"
-                })),
             )
             .await
             .map(|_| ())

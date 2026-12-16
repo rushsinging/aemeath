@@ -5,7 +5,6 @@ use share::ids::{RunStepId, SessionId};
 use std::sync::Arc;
 
 use crate::tool_receipt::ToolCallReceiptData;
-use crate::AcceptedInputRecord;
 use crate::CommittedMemoryRetrieveAdapter;
 use crate::ContextApplicationService;
 use crate::{CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory};
@@ -32,7 +31,6 @@ const CHECKPOINT: &str = "## Immutable Constraints\n- review only\n\n## Current 
 pub(super) struct FakeSession {
     messages: ContextMessages,
     structured_history: Option<SessionHistory>,
-    active_summary_step_ids: Vec<String>,
 }
 
 fn bounded_tool_result_message() -> Message {
@@ -63,7 +61,6 @@ pub(super) fn simple_fake_session() -> FakeSession {
     FakeSession {
         messages: vec![Message::user("history"), bounded_tool_result_message()].into(),
         structured_history: None,
-        active_summary_step_ids: Vec::new(),
     }
 }
 
@@ -99,10 +96,10 @@ fn structured_fake_session() -> FakeSession {
                     }]),
                     receipts: vec![],
                     api_input_tokens: None,
-                    trace_tools_available: None,
                     committed_revision: 2,
                 }),
                 tool_receipts: vec![ToolCallReceiptData {
+                    sub_session_id: None,
                     identity: ToolCallIdentityData {
                         session_id: SessionId::new("session"),
                         run_id: normalized_run_id,
@@ -192,7 +189,6 @@ fn structured_fake_session() -> FakeSession {
     FakeSession {
         messages,
         structured_history: Some(structured_history),
-        active_summary_step_ids: Vec::new(),
     }
 }
 
@@ -204,7 +200,6 @@ impl SessionRepository for FakeSession {
             messages: self.messages.clone(),
             structured_history: self.structured_history.clone(),
             active_summary: Some(CHECKPOINT.into()),
-            active_summary_step_ids: self.active_summary_step_ids.clone(),
         })
     }
 
@@ -767,7 +762,6 @@ async fn append_delegates_finalized_step_to_session_backing() {
         messages: vec![Message::user("partial")],
         receipts: vec![],
         api_input_tokens: None,
-        trace_tools_available: None,
     };
     let receipt = service().append_and_persist(&append).await.unwrap();
     assert_eq!(receipt.committed_revision, SessionRevision::new(3));
@@ -853,306 +847,5 @@ async fn removed_fact_is_not_reinjected() {
             .map(Message::text_content)
             .any(|text| text.contains("task-progress")),
         "remove 后不得注入陈旧事实"
-    );
-}
-
-/// #2160 D5：装配 summary 来源后，summaries 区出现在窗口最前。
-#[tokio::test]
-async fn build_window_places_workflow_summaries_before_history() {
-    use crate::domain::compact::node_summary::NodeSummaryData;
-
-    let service =
-        service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(|| {
-            vec![NodeSummaryData {
-                workflow_id: "wfl_1".to_owned(),
-                node_id: "wnd_a".to_owned(),
-                attempt: 1,
-                conclusion: "shipped".to_owned(),
-                evidence_ptrs: vec!["ses_1/run_1/stp_1#0".to_owned()],
-                ..Default::default()
-            }]
-        })));
-    let window = service.build_window(&request()).await.expect("window");
-    let first = window.messages.first().expect("non-empty window");
-    let body = first
-        .content
-        .iter()
-        .find_map(|block| match block {
-            ContentBlock::Reminder { kind, body, .. } if kind == crate::NODE_SUMMARY_KIND => {
-                Some(body.clone())
-            }
-            _ => None,
-        })
-        .expect("first message must be a node summary");
-    assert!(body.contains("node: wnd_a#1"), "body: {body}");
-    assert!(body.contains("conclusion: shipped"), "body: {body}");
-}
-
-/// #2160 D5：未装配 summary 来源时窗口结构完全不变。
-#[tokio::test]
-async fn build_window_without_summary_source_is_unchanged() {
-    let with_source = service().build_window(&request()).await.expect("window");
-    assert!(
-        !with_source
-            .messages
-            .first()
-            .map(|message| message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::Reminder { .. })))
-            .unwrap_or(false),
-        "default window must not start with a reminder"
-    );
-}
-
-/// #2160 D5：summaries 区超阈值时本地合并最旧几条（不走 LLM），且尾部当前段不动。
-#[tokio::test]
-async fn build_window_merges_oldest_summaries_without_llm() {
-    use crate::domain::compact::node_summary::NodeSummaryData;
-
-    let make = |index: usize| NodeSummaryData {
-        workflow_id: "wfl_1".to_owned(),
-        node_id: format!("wnd_{index}"),
-        attempt: 1,
-        conclusion: format!("c{index}"),
-        evidence_ptrs: Vec::new(),
-        ..Default::default()
-    };
-    let service =
-        service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(move || {
-            (0..12).map(make).collect()
-        })));
-    let window = service.build_window(&request()).await.expect("window");
-
-    let reminder_kinds: Vec<String> = window
-        .messages
-        .iter()
-        .take(6)
-        .filter_map(|message| {
-            message.content.iter().find_map(|block| match block {
-                ContentBlock::Reminder { kind, .. } => Some(kind.clone()),
-                _ => None,
-            })
-        })
-        .collect();
-    // 1 条 digest + 4 条保留的 summary。
-    assert_eq!(
-        reminder_kinds.first().map(String::as_str),
-        Some(crate::NODE_SUMMARY_DIGEST_KIND)
-    );
-    assert_eq!(
-        reminder_kinds
-            .iter()
-            .filter(|kind| *kind == crate::NODE_SUMMARY_KIND)
-            .count(),
-        4,
-        "kinds: {reminder_kinds:?}"
-    );
-}
-
-/// #2160 D5：summary 列出已完成 step 时，窗口退休其过程，但保留用户输入与当前段。
-#[tokio::test]
-async fn build_window_retires_completed_steps_listed_in_summaries() {
-    use crate::domain::compact::node_summary::NodeSummaryData;
-
-    let accepted_at = |text: &str, fingerprint: &str| {
-        AcceptedInputRecord::new(vec![Message::user(text)], fingerprint, 1)
-    };
-    let old_step = CommittedRunStep {
-        step_id: "old-step".to_owned(),
-        accepted_input: Some(accepted_at("old request", "fp-old")),
-        outcome: Some(FinalizedOutcomeRecord {
-            fingerprint: "fp-old".into(),
-            finalize_cause: FinalizeCause::Completed,
-            duration_ms: None,
-            messages: CommittedStepMessages::from(vec![Message {
-                role: share::message::Role::Assistant,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "old-call".into(),
-                    content: serde_json::json!({"typed": "obsolete output"}),
-                    is_error: false,
-                    text: Some("obsolete output".into()),
-                }],
-                metadata: None,
-            }]),
-            receipts: Vec::new(),
-            api_input_tokens: None,
-            trace_tools_available: None,
-            committed_revision: 2,
-        }),
-        tool_receipts: Vec::new(),
-    };
-    let current_step = CommittedRunStep::accepted_only(
-        "current-step",
-        accepted_at("current request", "fp-current"),
-    );
-    let history = SessionHistory::from_slices(vec![
-        CommittedRunSlice::new(RunId::new("old-run").as_ref(), vec![old_step]),
-        CommittedRunSlice::new(RunId::new("run").as_ref(), vec![current_step]),
-    ]);
-    let canonical_before = serde_json::to_vec(&history).unwrap();
-    let canonical_snapshot = history.clone();
-    let mut session = simple_fake_session();
-    session.structured_history = Some(history);
-
-    let service = service_with_session(session).with_workflow_summaries(Arc::new(
-        crate::WorkflowSummaryFn::new(|| {
-            vec![NodeSummaryData {
-                workflow_id: "wfl_1".to_owned(),
-                node_id: "wnd_done".to_owned(),
-                attempt: 1,
-                conclusion: "node finished".to_owned(),
-                evidence_ptrs: Vec::new(),
-                retired_step_ids: vec!["old-step".to_owned()],
-                ..Default::default()
-            }]
-        }),
-    ));
-    let window = service.build_window(&request()).await.expect("window");
-
-    let all_text: Vec<String> = window
-        .messages
-        .iter()
-        .flat_map(|message| message.content.iter())
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.clone()),
-            ContentBlock::ToolResult { text, .. } => text.clone(),
-            ContentBlock::Reminder { body, .. } => Some(body.clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        all_text.iter().any(|text| text.contains("node finished")),
-        "{all_text:?}"
-    );
-    assert!(
-        all_text.iter().any(|text| text == "old request"),
-        "accepted user input must survive retirement: {all_text:?}"
-    );
-    assert!(
-        all_text.iter().any(|text| text == "current request"),
-        "current user input must survive retirement: {all_text:?}"
-    );
-    assert!(
-        all_text.iter().any(|text| text == "pending"),
-        "pending current message must survive: {all_text:?}"
-    );
-    assert!(
-        !all_text.iter().any(|text| text.contains("obsolete output")),
-        "retired step outcome must leave the window: {all_text:?}"
-    );
-    // 退休只影响窗口视图，不改 canonical 结构化历史。
-    assert_eq!(
-        canonical_before,
-        serde_json::to_vec(&canonical_snapshot).unwrap()
-    );
-}
-
-/// #2160 D5：summary 前缀时间戳取节点完成时持久化值，窗口重建逐字节稳定。
-#[tokio::test]
-async fn workflow_summary_prefix_is_byte_stable_across_windows() {
-    use crate::domain::compact::node_summary::NodeSummaryData;
-
-    let service =
-        service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(|| {
-            vec![NodeSummaryData {
-                workflow_id: "wfl_1".to_owned(),
-                node_id: "wnd_a".to_owned(),
-                attempt: 1,
-                conclusion: "shipped".to_owned(),
-                completion_seq: 7,
-                completed_at: "2026-12-12T00:00:00Z".to_owned(),
-                ..Default::default()
-            }]
-        })));
-    let first = serde_json::to_vec(&service.build_window(&request()).await.unwrap().messages)
-        .expect("serialize first window");
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    let second = serde_json::to_vec(&service.build_window(&request()).await.unwrap().messages)
-        .expect("serialize second window");
-    assert_eq!(first, second, "summary 前缀不得随窗口重建漂移");
-}
-
-/// #2160 D5：被新结论取代的 summary 不再注入（节点级精确匹配）。
-#[tokio::test]
-async fn superseded_workflow_summaries_are_not_injected() {
-    use crate::domain::compact::node_summary::NodeSummaryData;
-
-    let service =
-        service().with_workflow_summaries(Arc::new(crate::WorkflowSummaryFn::new(|| {
-            vec![
-                NodeSummaryData {
-                    workflow_id: "wfl_1".to_owned(),
-                    node_id: "wnd_a".to_owned(),
-                    attempt: 1,
-                    conclusion: "obsolete".to_owned(),
-                    completion_seq: 1,
-                    completed_at: "t1".to_owned(),
-                    ..Default::default()
-                },
-                NodeSummaryData {
-                    workflow_id: "wfl_1".to_owned(),
-                    node_id: "wnd_a".to_owned(),
-                    attempt: 2,
-                    conclusion: "rewritten".to_owned(),
-                    completion_seq: 2,
-                    completed_at: "t2".to_owned(),
-                    supersedes: vec!["wnd_a#1".to_owned()],
-                    ..Default::default()
-                },
-            ]
-        })));
-    let window = service.build_window(&request()).await.expect("window");
-    let bodies: Vec<String> = window
-        .messages
-        .iter()
-        .filter_map(|message| {
-            message.content.iter().find_map(|block| match block {
-                ContentBlock::Reminder { kind, body, .. } if kind == crate::NODE_SUMMARY_KIND => {
-                    Some(body.clone())
-                }
-                _ => None,
-            })
-        })
-        .collect();
-    assert_eq!(bodies.len(), 1, "只保留未被取代的结论：{bodies:?}");
-    assert!(bodies[0].contains("conclusion: rewritten"));
-}
-
-/// #2160 D5：active compact summary 覆盖的 step 已被节点 summary 退休时，
-/// 丢弃 active summary，避免同一段历史被两套摘要重复注入。
-#[tokio::test]
-async fn active_summary_is_shadowed_by_covering_workflow_summaries() {
-    use crate::domain::compact::node_summary::NodeSummaryData;
-
-    let mut session = simple_fake_session();
-    session.active_summary_step_ids = vec!["stp_covered".to_owned()];
-    let service = service_with_session(session).with_workflow_summaries(Arc::new(
-        crate::WorkflowSummaryFn::new(|| {
-            vec![NodeSummaryData {
-                workflow_id: "wfl_1".to_owned(),
-                node_id: "wnd_done".to_owned(),
-                attempt: 1,
-                conclusion: "node finished".to_owned(),
-                retired_step_ids: vec!["stp_covered".to_owned()],
-                completion_seq: 3,
-                completed_at: "t3".to_owned(),
-                ..Default::default()
-            }]
-        }),
-    ));
-    let window = service.build_window(&request()).await.expect("window");
-    assert!(
-        !window
-            .system_blocks
-            .iter()
-            .any(|block| block.kind == "active_summary"),
-        "overlapping active summary must not be injected"
-    );
-    assert!(
-        window.messages.iter().any(|message| message.content.iter().any(
-            |block| matches!(block, ContentBlock::Reminder { kind, .. } if kind == crate::NODE_SUMMARY_KIND)
-        )),
-        "workflow node summary remains authoritative"
     );
 }

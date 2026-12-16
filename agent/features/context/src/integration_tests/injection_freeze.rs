@@ -145,7 +145,6 @@ async fn a_skipped_compaction_keeps_the_frozen_injection() {
             run_id: RunId::new("run"),
             source_revision: crate::SessionRevision::new(3),
             source: request(),
-            retired_step_ids: Default::default(),
             trigger: crate::CompactTrigger::Automatic,
             progress: None,
             task_snapshot: None,

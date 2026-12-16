@@ -78,7 +78,6 @@ fn unfinished_tool_session_with_outcome(
                     .into(),
                     receipts: Vec::new(),
                     api_input_tokens: None,
-                    trace_tools_available: None,
                     fingerprint: "fp".to_string(),
                     committed_revision: 1,
                 }),
@@ -89,6 +88,49 @@ fn unfinished_tool_session_with_outcome(
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
     }
+}
+
+#[test]
+fn agent_history_uses_the_persisted_child_and_rejects_ambiguous_links() {
+    let mut identity = unfinished_tool_session(ToolCallState::Pending)
+        .run_slices
+        .slices()[0]
+        .steps[0]
+        .tool_receipts[0]
+        .identity
+        .clone();
+    identity.agent = true;
+    identity.tool_name = "Agent".into();
+    let pending = ToolCallReceiptData::pending(identity.clone(), "{}");
+    let child = pending.sub_session_id.as_ref().unwrap().to_string();
+    let running = pending
+        .advance(crate::domain::ToolReceiptMutationData::running(identity))
+        .unwrap()
+        .receipt;
+    let agent = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "provider-call-1".into(),
+            name: "Agent".into(),
+            input: serde_json::json!({}),
+        }],
+        metadata: None,
+    };
+    let mut step = CommittedRunStep::compatibility_outcome_only("step-1", vec![agent.clone()]);
+    step.tool_receipts.push(running.clone());
+    let mut duplicate =
+        CommittedRunStep::compatibility_outcome_only("step-1", vec![agent.clone(), agent]);
+    duplicate.tool_receipts.push(running.clone());
+    assert!(duplicate.agent_sub_sessions().is_empty());
+    let bytes = serde_json::to_vec(&step).unwrap();
+    let mut restored: CommittedRunStep = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored.agent_sub_sessions()["provider-call-1"], child);
+    restored.tool_receipts.push(running.clone());
+    assert!(restored.agent_sub_sessions().is_empty());
+    let mut old = serde_json::to_value(running).unwrap();
+    old.as_object_mut().unwrap().remove("sub_session_id");
+    restored.tool_receipts = vec![serde_json::from_value(old).unwrap()];
+    assert!(restored.agent_sub_sessions().is_empty());
 }
 
 fn two_step_session() -> CanonicalSession {
@@ -373,7 +415,6 @@ fn restore_reads_only_steps_from_active_marker() {
                 step_id: "step-2".to_string(),
             }),
             source_revision: 0,
-            compacted_step_ids: Vec::new(),
         }),
         cleared_after: None,
         run_slices: vec![

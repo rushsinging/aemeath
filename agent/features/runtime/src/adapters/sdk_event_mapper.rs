@@ -200,25 +200,7 @@ fn tool_call_status_to_sdk(
 pub(crate) fn map_display_history_index(
     index: context::api::DisplayHistoryStepIndexData,
 ) -> sdk::DisplayHistoryIndex {
-    sdk::DisplayHistoryIndex {
-        session_id: index.session_id().to_string(),
-        generation_revision: index.generation_revision(),
-        steps: index
-            .steps()
-            .iter()
-            .map(|step| sdk::DisplayHistoryStepReference {
-                run_id: step.run_id().to_string(),
-                step_id: step.step_id().to_string(),
-                member_name: step.member_name().to_string(),
-                estimated_lines: step.estimated_lines(),
-                user_input_history: step.user_input_history().to_vec(),
-                finalize_cause: step
-                    .finalize_cause()
-                    .map(crate::application::client::map_finalize_cause_to_sdk),
-                duration_ms: step.duration_ms(),
-            })
-            .collect(),
-    }
+    crate::application::client::display_history_index_to_sdk(index)
 }
 
 pub(crate) fn map_activity_event(
@@ -612,6 +594,7 @@ pub(crate) fn map_stream_event(
             steps: steps
                 .into_iter()
                 .map(|step| sdk::ResumedSessionStep {
+                    agent_sub_sessions: step.agent_sub_sessions,
                     run_id: step.run_id,
                     step_id: step.step_id,
                     messages: step

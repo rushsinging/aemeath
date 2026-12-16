@@ -130,59 +130,29 @@ fn load_session_reads_steps_in_committed_order_and_skips_missing() {
 }
 
 #[test]
-fn iter_datasets_finds_only_directories_with_manifest() {
+fn feedback_counts_missing_manifest_against_scan_limit() {
+    use crate::subcommand::eval::feedback::build_report;
     let root = temp_root("iter");
-    build_dataset(&root);
-    let datasets = iter_datasets(&root);
-    assert_eq!(datasets.len(), 1);
-    assert!(datasets[0].ends_with("sess-1.dataset"));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// RRR3：真实 dataset 文本格式 → load_session → evaluate → summarize → JSON 贯通能力证据。
-#[test]
-fn loader_capability_marker_flows_to_feedback_report() {
-    use crate::subcommand::eval::feedback::{evaluate, summarize};
-    for (flag, expect_rate, expect_reason) in [
-        (Some(true), Some(0.0), None),
-        (Some(false), None, Some("trace tools unavailable")),
-        (None, None, Some("trace tool capability unknown")),
-    ] {
-        let root = temp_root(&format!("cap-{flag:?}"));
-        let dataset = build_dataset(&root);
-        let step_path = dataset.join("members/step");
-        let mut step: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&step_path).unwrap()).unwrap();
-        match flag {
-            Some(value) => {
-                step["step"]["outcome"]["trace_tools_available"] = serde_json::json!(value)
-            }
-            None => {
-                step["step"]["outcome"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("trace_tools_available");
-            }
-        }
-        write_json(&step_path, &step);
-        let session = load_session(&dataset).expect("load");
-        assert_eq!(session.trace_tools_available, flag, "loader capability");
-        let feedback = evaluate(&session).expect("compacted feedback");
-        let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
-        assert_eq!(
-            feedback_json["summary_trace_unmeasurable_reason"],
-            serde_json::json!(expect_reason),
-            "flag={flag:?}"
-        );
-        let report = summarize(&[feedback], 1);
-        let report_json = serde_json::to_value(&report).expect("report json");
-        assert_eq!(
-            report_json["summary_trace_rate"],
-            serde_json::json!(expect_rate),
-            "flag={flag:?}"
-        );
-        let _ = std::fs::remove_dir_all(&root);
+    let valid = build_dataset(&root);
+    let missing = root.join("proj/absent.dataset");
+    std::fs::create_dir_all(&missing).unwrap();
+    write_json(&root.join("proj/file.dataset"), &serde_json::json!({}));
+    assert_eq!(iter_datasets(&root), [missing, valid]);
+    for limit in [1, 2] {
+        let report = serde_json::to_value(build_report(root.clone(), limit)).unwrap();
+        assert_eq!(report["sessions_considered"], limit - 1);
+        assert_eq!(report["sessions_load_failed"], 1);
+        let failure = &report["load_failures"][0];
+        assert!(failure["dataset"]
+            .as_str()
+            .unwrap()
+            .ends_with("absent.dataset"));
+        assert!(failure["reason"]
+            .as_str()
+            .unwrap()
+            .contains("manifest.json"));
     }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn write_step_dataset(
@@ -219,7 +189,7 @@ fn write_step_dataset(
         serde_json::json!({ "名称": "session-state.json", "内容摘要": "state" }),
     ];
     for (run, step, blob) in blobs {
-        let digest = format!("blob-{step}");
+        let digest = format!("blob-{run}-{step}");
         write_json(&members.join(&digest), blob);
         evidence.push(serde_json::json!({
             "名称": step_member_name(run, step),
@@ -241,17 +211,63 @@ fn read_message(path: &str) -> serde_json::Value {
 }
 
 fn step_blob(step: &str, messages: Vec<serde_json::Value>) -> serde_json::Value {
+    step_for_run("run_a", step, messages)
+}
+
+fn step_for_run(run: &str, step: &str, messages: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({
-        "cursor": { "run_id": "run_a", "step_id": step },
+        "cursor": { "run_id": run, "step_id": step },
         "step": {
             "step_id": step,
             "outcome": {
                 "finalize_cause": "Completed",
-                "messages": messages,
-                "trace_tools_available": true
+                    "messages": messages
             }
         }
     })
+}
+
+#[test]
+fn feedback_validates_reference_cursor_and_step_identity_before_counting() {
+    use crate::subcommand::eval::feedback::build_report;
+    let root = temp_root("references");
+    let first = ("run_a", "stp_1");
+    let second = ("run_b", "stp_1");
+    let a = step_blob("stp_1", vec![read_message("A")]);
+    let b = step_for_run("run_b", "stp_1", vec![read_message("A")]);
+    let mut wrong_step = b.clone();
+    wrong_step["step"]["step_id"] = serde_json::json!("stp_2");
+    let mut wrong_cursor = b.clone();
+    wrong_cursor["cursor"]["step_id"] = serde_json::json!("stp_2");
+    for (name, reference, blob) in [
+        ("duplicate", first, b.clone()),
+        ("wrong-run", second, a.clone()),
+        ("wrong-step", second, wrong_step),
+        ("wrong-cursor", second, wrong_cursor),
+        ("valid", second, b),
+    ] {
+        let dataset = write_step_dataset(
+            &root,
+            name,
+            &[first, reference],
+            &[(first.0, first.1, a.clone()), (second.0, second.1, blob)],
+            Some(first),
+        );
+        let session = load_session(&dataset).unwrap();
+        let counts = session.completeness.unwrap();
+        let valid = name == "valid";
+        assert_eq!(counts.complete(), valid, "{name}");
+        assert_eq!(counts.malformed_references, usize::from(!valid));
+        assert_eq!(counts.loaded_steps, 1 + usize::from(valid));
+        assert_eq!(session.messages.len(), counts.loaded_steps);
+    }
+    let report = serde_json::to_value(build_report(root.clone(), 5)).unwrap();
+    assert_eq!(report["full_read_sessions_valid"], 1);
+    assert_eq!(report["compact_sessions_valid"], 1);
+    assert_eq!(report["full_reads_total"], 2);
+    assert_eq!(report["full_extra_reads_total"], 0);
+    assert_eq!(report["malformed_references_total"], 4);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// F6：缺中间 step blob 时完整性被标记，残样不进入全程指标；恢复后重复读取率 1/3。
@@ -406,5 +422,257 @@ fn loader_completeness_covers_malformed_missing_outcome_and_zero_messages() {
         feedback_json["requery_unmeasurable_reason"],
         serde_json::json!("compact cursor step missing")
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 样本有效性：非游标 Step 缺失也让 Compact 专项指标不可测，而不是只看游标 Step 是否存在。
+#[test]
+fn missing_non_cursor_step_invalidates_compact_metrics() {
+    use crate::subcommand::eval::feedback::{evaluate, summarize};
+    let root = temp_root("missing-non-cursor");
+    let committed = [("run_a", "stp_head"), ("run_a", "stp_tail")];
+    let tail = step_blob(
+        "stp_tail",
+        vec![
+            serde_json::json!({"role":"user","content":[{"type":"text","text":"请实现登录功能并跑测试"}]}),
+            read_message("A"),
+        ],
+    );
+    let dataset = write_step_dataset(
+        &root,
+        "missing-head",
+        &committed,
+        &[("run_a", "stp_tail", tail)],
+        Some(("run_a", "stp_tail")),
+    );
+    let session = load_session(&dataset).expect("load");
+    let completeness = session.completeness.as_ref().expect("completeness");
+    assert_eq!(completeness.expected_steps, 2);
+    assert_eq!(completeness.loaded_steps, 1);
+    assert_eq!(completeness.missing_step_blobs, 1);
+    assert!(completeness.compact_cursor_loaded);
+    assert!(!completeness.complete());
+    let feedback = evaluate(&session).expect("feedback");
+    let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
+    assert_eq!(feedback_json["has_compact"], serde_json::json!(true));
+    assert_eq!(
+        feedback_json["compact_metrics_valid"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        feedback_json["requery_unmeasurable_reason"],
+        serde_json::json!("incomplete sample")
+    );
+    assert_eq!(feedback_json["requery_rate"], serde_json::Value::Null);
+    assert_eq!(
+        feedback_json["interrupted_steps_tail"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        feedback_json["api_input_tokens_tail"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        feedback_json["repeated_read_paths"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        feedback_json["run_attribution_available"],
+        serde_json::json!(false)
+    );
+    let report = summarize(&[feedback], 1);
+    let report_json = serde_json::to_value(&report).expect("report json");
+    assert_eq!(report_json["compact_sessions_valid"], serde_json::json!(0));
+    assert_eq!(
+        report_json["compact_sessions_excluded"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        report_json["compact_excluded_reasons"]["incomplete sample"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        report_json["full_read_sessions_valid"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        report_json["full_read_sessions_excluded"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        report_json["missing_step_blobs_total"],
+        serde_json::json!(1)
+    );
+    assert_eq!(report_json["steps_expected_total"], serde_json::json!(2));
+    assert_eq!(report_json["steps_loaded_total"], serde_json::json!(1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 样本有效性：outcome 为 null/错误类型或内容类型异常时计入完整性缺口，不当作合法 Step。
+#[test]
+fn outcome_null_or_wrong_type_is_counted_as_incomplete() {
+    let root = temp_root("bad-outcome");
+    let null_outcome = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_1"},
+        "step": {"step_id":"stp_1","outcome": null}
+    });
+    let string_outcome = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_2"},
+        "step": {"step_id":"stp_2","outcome": "broken"}
+    });
+    let bad_messages = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_3"},
+        "step": {"step_id":"stp_3","outcome":{"finalize_cause":"Completed","messages":"not-array"}}
+    });
+    let bad_token = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_4"},
+        "step": {"step_id":"stp_4","outcome":{
+            "finalize_cause":"Completed","messages":[],"api_input_tokens":"10"
+        }}
+    });
+    let bad_duration = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_5"},
+        "step": {"step_id":"stp_5","outcome":{
+            "finalize_cause":"Completed","messages":[],"duration_ms":"yes"
+        }}
+    });
+    let dataset = write_step_dataset(
+        &root,
+        "bad-outcomes",
+        &[
+            ("run_a", "stp_1"),
+            ("run_a", "stp_2"),
+            ("run_a", "stp_3"),
+            ("run_a", "stp_4"),
+            ("run_a", "stp_5"),
+        ],
+        &[
+            ("run_a", "stp_1", null_outcome),
+            ("run_a", "stp_2", string_outcome),
+            ("run_a", "stp_3", bad_messages),
+            ("run_a", "stp_4", bad_token),
+            ("run_a", "stp_5", bad_duration),
+        ],
+        None,
+    );
+    let session = load_session(&dataset).expect("load");
+    let completeness = session.completeness.as_ref().expect("completeness");
+    assert_eq!(completeness.expected_steps, 5);
+    assert_eq!(completeness.loaded_steps, 0);
+    assert_eq!(completeness.missing_outcomes, 2);
+    assert_eq!(completeness.malformed_step_contents, 3);
+    assert!(session.steps.is_empty());
+    let feedback = crate::subcommand::eval::feedback::evaluate(&session).expect("feedback");
+    let feedback_json = serde_json::to_value(&feedback).expect("feedback json");
+    assert_eq!(feedback_json["missing_outcomes"], serde_json::json!(2));
+    assert_eq!(
+        feedback_json["malformed_step_contents"],
+        serde_json::json!(3)
+    );
+    assert_eq!(
+        feedback_json["run_attribution_available"],
+        serde_json::json!(false)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 样本有效性：用户输入必须从 accepted_input 排到 outcome 消息之前；消息容器异常计入缺口。
+#[test]
+fn accepted_input_messages_precede_outcome_messages() {
+    let root = temp_root("accepted-input");
+    let blob = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_1"},
+        "step": {
+            "step_id": "stp_1",
+            "accepted_input": {
+                "messages": [
+                    {"role":"user","content":[{"type":"text","text":"请实现登录功能并补充测试"}]}
+                ],
+                "fingerprint": "f",
+                "committed_revision": 1
+            },
+            "outcome": {
+                "finalize_cause": "Completed",
+                "messages": [
+                    {"role":"assistant","content":[{"type":"text","text":"收到"}]}
+                ]
+            }
+        }
+    });
+    let dataset = write_step_dataset(
+        &root,
+        "accepted-input",
+        &[("run_a", "stp_1")],
+        &[("run_a", "stp_1", blob)],
+        None,
+    );
+    let session = load_session(&dataset).expect("load");
+    assert_eq!(session.messages.len(), 2);
+    assert_eq!(session.messages[0]["role"], serde_json::json!("user"));
+    assert_eq!(session.messages[1]["role"], serde_json::json!("assistant"));
+    assert_eq!(session.steps[0].message_count, 2);
+    assert!(session
+        .completeness
+        .as_ref()
+        .expect("completeness")
+        .complete());
+
+    let malformed_input = serde_json::json!({
+        "cursor": {"run_id":"run_a","step_id":"stp_2"},
+        "step": {
+            "step_id": "stp_2",
+            "accepted_input": {"messages": "not-array"},
+            "outcome": {"finalize_cause":"Completed","messages":[]}
+        }
+    });
+    let dataset = write_step_dataset(
+        &root,
+        "malformed-input",
+        &[("run_a", "stp_2")],
+        &[("run_a", "stp_2", malformed_input)],
+        None,
+    );
+    let session = load_session(&dataset).expect("load malformed accepted_input");
+    let completeness = session.completeness.as_ref().expect("completeness");
+    assert_eq!(completeness.loaded_steps, 0);
+    assert_eq!(completeness.malformed_step_contents, 1);
+    assert!(!completeness.complete());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 样本有效性：生产入口保留加载失败计数与原因，不再静默丢弃样本。
+#[test]
+fn feedback_run_reports_load_failures_with_reason() {
+    use crate::subcommand::eval::feedback::run;
+    let root = temp_root("load-failure");
+    let dataset = write_step_dataset(
+        &root,
+        "valid",
+        &[("run_a", "stp_1")],
+        &[("run_a", "stp_1", step_blob("stp_1", vec![]))],
+        None,
+    );
+    let _ = dataset;
+    let broken = root.join("broken").join("broken.dataset");
+    write_json(
+        &broken.join("primary/manifest.json"),
+        &serde_json::json!({ "成员证据": [] }),
+    );
+    let output = root.join("report.json");
+    run(root.clone(), 200, Some(output.clone())).expect("run feedback");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&output).expect("report")).expect("json");
+    assert_eq!(report["sessions_considered"], serde_json::json!(1));
+    assert_eq!(report["sessions_load_failed"], serde_json::json!(1));
+    let failures = report["load_failures"].as_array().expect("load failures");
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0]["dataset"]
+        .as_str()
+        .expect("dataset path")
+        .contains("broken.dataset"));
+    assert!(failures[0]["reason"]
+        .as_str()
+        .expect("reason")
+        .contains("session-state.json"));
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -192,6 +192,7 @@ pub(crate) fn display_history_window_to_sdk(
             .map(|member| {
                 let step = member.step();
                 sdk::ResumedSessionStep {
+                    agent_sub_sessions: step.agent_sub_sessions(),
                     run_id: member.cursor().run_id.clone(),
                     step_id: member.cursor().step_id.clone(),
                     messages: step
@@ -249,6 +250,8 @@ pub(crate) fn display_history_index_to_sdk(
                 member_name: step.member_name().to_string(),
                 estimated_lines: step.estimated_lines(),
                 user_input_history: step.user_input_history().to_vec(),
+                has_agent_call: step.has_agent_call(),
+                last_agent_sub_session_id: step.last_agent_sub_session_id().map(str::to_owned),
                 finalize_cause: step.finalize_cause().map(map_finalize_cause_to_sdk),
                 duration_ms: step.duration_ms(),
             })

@@ -553,6 +553,9 @@ impl App {
                     steps.len(),
                     steps.iter().map(|step| step.messages.len()).sum::<usize>()
                 );
+                if let Some(locks) = &mut self.session_locks {
+                    locks.finish(session_id, true);
+                }
                 self.resume_session_messages(
                     session_id,
                     steps.clone(),
@@ -573,6 +576,9 @@ impl App {
                 };
             }
             TuiRuntimeEvent::SessionResumeFailed { kind, id, message } => {
+                if let Some(locks) = &mut self.session_locks {
+                    locks.finish(id, false);
+                }
                 // 展示只走 map_runtime_event → AppendError（含前缀）；此处仅保留诊断日志（#1919）。
                 log::warn!(
                     target: crate::LOG_TARGET,

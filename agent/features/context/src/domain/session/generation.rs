@@ -56,6 +56,8 @@ pub struct DisplayHistoryStepReference {
     member_name: String,
     estimated_lines: usize,
     user_input_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_agent: Option<AgentCallReference>,
     finalize_cause: Option<crate::domain::FinalizeCause>,
     duration_ms: Option<u64>,
 }
@@ -71,6 +73,14 @@ impl DisplayHistoryStepReference {
 
     pub fn member_name(&self) -> &str {
         &self.member_name
+    }
+
+    pub fn has_agent_call(&self) -> bool {
+        self.last_agent.is_some()
+    }
+
+    pub fn last_agent_sub_session_id(&self) -> Option<&str> {
+        self.last_agent.as_ref()?.sub_session_id.as_deref()
     }
 
     pub fn estimated_lines(&self) -> usize {
@@ -116,6 +126,7 @@ impl DisplayHistoryStepIndexData {
                         member_name: member_name.to_string(),
                         estimated_lines,
                         user_input_history: Vec::new(),
+                        last_agent: None,
                         finalize_cause: None,
                         duration_ms: None,
                     }
@@ -157,6 +168,8 @@ impl DisplayHistoryStepIndexData {
                         member_name: reference.member_name.clone(),
                         estimated_lines: step.map(estimated_step_lines).unwrap_or(1),
                         user_input_history: step.map(step_user_input_history).unwrap_or_default(),
+                        last_agent: step
+                            .map_or_else(|| reference.last_agent.clone(), step_last_agent),
                         finalize_cause: step
                             .and_then(|step| step.outcome.as_ref())
                             .map(|outcome| outcome.finalize_cause),
@@ -182,6 +195,7 @@ impl DisplayHistoryStepIndexData {
                     member_name: reference.member_name.clone(),
                     estimated_lines: reference.estimated_lines,
                     user_input_history: reference.user_input_history.clone(),
+                    last_agent: reference.last_agent.clone(),
                     finalize_cause: reference.finalize_cause,
                     duration_ms: reference.duration_ms,
                 })
@@ -251,6 +265,35 @@ fn estimated_step_lines(step: &CommittedRunStep) -> usize {
         .max(1)
 }
 
+/// 只保存最后一张 Agent 卡片的定位，未取得有效回执时仍需保留卡片存在的事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AgentCallReference {
+    sub_session_id: Option<String>,
+}
+
+fn step_last_agent(step: &CommittedRunStep) -> Option<AgentCallReference> {
+    use share::message::{ContentBlock, Role};
+    let id = step
+        .accepted_input
+        .iter()
+        .flat_map(|input| input.messages.iter())
+        .chain(
+            step.outcome
+                .iter()
+                .flat_map(|outcome| outcome.messages.iter()),
+        )
+        .rev()
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| message.content.iter().rev())
+        .find_map(|block| match block {
+            ContentBlock::ToolUse { name, id, .. } if name == "Agent" => Some(id),
+            _ => None,
+        })?;
+    Some(AgentCallReference {
+        sub_session_id: step.agent_sub_sessions().remove(id.as_str()),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStepReference {
     cursor: RunStepCursor,
@@ -259,6 +302,8 @@ pub struct SessionStepReference {
     estimated_lines: usize,
     #[serde(default)]
     user_input_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_agent: Option<AgentCallReference>,
     #[serde(default)]
     finalize_cause: Option<crate::domain::FinalizeCause>,
     #[serde(default)]
@@ -322,6 +367,7 @@ impl SessionGenerationManifest {
                 cursor,
                 estimated_lines: default_estimated_lines(),
                 user_input_history: Vec::new(),
+                last_agent: None,
                 finalize_cause: None,
                 duration_ms: None,
             });
@@ -367,6 +413,7 @@ impl SessionGenerationManifest {
                 })?;
             reference.estimated_lines = estimated_step_lines(step);
             reference.user_input_history = step_user_input_history(step);
+            reference.last_agent = step_last_agent(step);
             reference.finalize_cause = step.outcome.as_ref().map(|outcome| outcome.finalize_cause);
             reference.duration_ms = step
                 .outcome
@@ -692,6 +739,7 @@ impl SessionCommitPlan {
             )) {
                 reference.estimated_lines = estimated_step_lines(step.step());
                 reference.user_input_history = step_user_input_history(step.step());
+                reference.last_agent = step_last_agent(step.step());
                 reference.finalize_cause = step
                     .step()
                     .outcome
@@ -724,6 +772,7 @@ impl SessionCommitPlan {
                 member_name: SessionGenerationManifest::step_member_name(&step.cursor),
                 estimated_lines: estimated_step_lines(step.step()),
                 user_input_history: step_user_input_history(step.step()),
+                last_agent: step_last_agent(step.step()),
                 finalize_cause: step
                     .step()
                     .outcome
@@ -764,6 +813,15 @@ impl SessionCommitPlan {
             .iter()
             .map(|member| member.name.as_str())
             .collect::<HashSet<_>>();
+        // 已持久化的旧会话也可能是 revision 0。清单中的未变成员仍须显式复用。
+        for name in [
+            &persisted_manifest.state_member_name,
+            &persisted_manifest.metadata_member_name,
+        ] {
+            if !changed_names.contains(name.as_str()) && !changes.reused_members.contains(name) {
+                changes.reused_members.push(name.clone());
+            }
+        }
         for reference in persisted_manifest.steps() {
             if !changed_names.contains(reference.member_name())
                 && !changes

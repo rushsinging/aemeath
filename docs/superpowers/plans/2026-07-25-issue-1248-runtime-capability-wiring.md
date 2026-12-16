@@ -6,7 +6,7 @@
 
 **Architecture:** 不新增 Main/Sub 生产类型或 Loop 分支。Composition 构造长生命周期 `RuntimeServices` 与唯一 `RuntimeContextFactory`；Runtime application 在 Run 创建点提供 `RunSpec`、窄 session snapshot 和可选父能力。Factory 按能力模式绑定 client/parent-mediated/unavailable Interaction、完整/边界 Hook 和 adaptive/fixed/inherited/no-op ReasoningPort。`Run` 独占 interaction、Stop Hook 与终态状态迁移；执行工作数据仍暂留现有 adapter，待 #1397 收入 `RunExecutionState`。
 
-**Tech Stack:** Rust 2021、Tokio、async-trait、runtime/workflow/hook/composition crates、Cargo workspace architecture guards
+**技术栈** Rust 2021、Tokio、async-trait、runtime、hook、composition 和 Cargo workspace 架构守卫。
 
 **Issue:** [#1248](https://github.com/rushsinging/aemeath/issues/1248)  
 **Parent:** [#878](https://github.com/rushsinging/aemeath/issues/878)  
@@ -35,7 +35,6 @@
 2. `RunSpec` 有 `Interactive/NonInteractive`，但当前派生路径固定装配 `InteractionBridge::disabled()`；没有 parent-mediated adapter，也把 unavailable 表达成 `NotFound`。
 3. `InteractionBridge` 只验证四种 reply 类型；生产请求仅 UserQuestions 可达，另外三种 continuation 只存在于领域测试。
 4. Stop Hook 在 Main adapter 的 `invoke_model`/`finalize` 中转为 `ModelStep::StopHookBlocked`，计数藏在 `StuckGuard`；派生 Run 的 finalization 在共享 Loop 之外。
-5. Workflow 只有 `AdaptiveReasoningPort`；派生 context 直接共享父 Arc，会推进父 graph 并修改父 requested。
 
 ---
 
@@ -73,33 +72,6 @@ Factory 接收 `RuntimeServices`、Run session snapshot、`RunSpec` 和可选 pa
 
 Run: `cargo test -p runtime --lib runtime_context_factory -- --nocapture`  
 Expected: PASS。
-
----
-
-## Task 2：实现 Workflow 固定、继承与 NoOp ReasoningPort
-
-**Files:**
-- Modify: `agent/features/workflow/src/domain/reasoning_port.rs`
-- Create: `agent/features/workflow/src/domain/reasoning_port_tests.rs`
-- Modify: `agent/features/workflow/src/lib.rs`
-
-- [ ] **Step 1：外置既有测试并写失败矩阵（RED）**
-
-覆盖：Fixed 保持构造时的 requested；Inherit 仅在构造时读取一次父 requested；NoOp 固定发布构造值（默认 `Off`）；三者 `observe` 不推进 graph；子 `set_level/reset_default_level` 不修改父 port。
-
-- [ ] **Step 2：运行 RED**
-
-Run: `cargo test -p workflow reasoning_port -- --nocapture`  
-Expected: FAIL，只有 Adaptive 实现。
-
-- [ ] **Step 3：实现独立无 graph port**
-
-复用一个不含 `ReasoningGraph` 的最小状态实现；Fixed/Inherit 若运行语义完全一致，仅以清晰 factory/构造函数表达来源，禁止复制 trait 实现。NoOp 的写操作保持 no-op，并返回其固定 requested。
-
-- [ ] **Step 4：运行 GREEN**
-
-Run: `cargo test -p workflow reasoning_port -- --nocapture`  
-Expected: PASS，测试能证明父状态和 graph 不受影响。
 
 ---
 
@@ -260,7 +232,7 @@ Expected: Continue、主动 Block、ExecutionFailed、第 15/16 次边界、控�
 
 - [ ] **Step 1：写共享 Loop observation 测试（RED）**
 
-相同 Loop 时机统一发送 UserMessage、TextOnly、TurnBoundary；ToolCompleted 不作为 reasoning 信号且不接线。Adaptive port 可改变 requested；Fixed/Inherit/NoOp 返回稳定 observation。测试不得读取 Workflow graph 私有类型以外的内部状态。
+相同 Loop 时机统一发送 UserMessage、TextOnly、TurnBoundary。ToolCompleted 不作为推理信号。
 
 - [ ] **Step 2：移动 reasoning 观察点到共享 Loop/coordinator**
 
@@ -273,7 +245,6 @@ Expected: Continue、主动 Block、ExecutionFailed、第 15/16 次边界、控�
 - [ ] **Step 4：运行 GREEN**
 
 Run: `cargo test -p runtime reasoning -- --nocapture`  
-Run: `cargo test -p workflow reasoning_port -- --nocapture`  
 Expected: PASS。
 
 ---
@@ -286,7 +257,6 @@ Expected: PASS。
 - Modify: `docs/design/02-modules/runtime/01-domain-model.md`
 - Modify: `docs/design/02-modules/runtime/07-runtime-ownership-and-assembly.md`
 - Modify: `docs/design/02-modules/hook/01-run-loop-integration.md`
-- Modify: `docs/design/02-modules/workflow/01-reasoning-graph.md`
 - Modify: `docs/design/01-system/03-context-map.md`
 - Modify: `docs/design/03-engineering/03-migration-governance.md`
 
@@ -313,7 +283,6 @@ Expected: 对反例 fixture FAIL，对仓库生产树 PASS。
 
 - [ ] **Step 1：定向测试**
 
-Run: `cargo test -p workflow`  
 Run: `cargo test -p hook`  
 Run: `cargo test -p runtime interaction`  
 Run: `cargo test -p runtime stop_hook`  
@@ -322,8 +291,8 @@ Run: `cargo test -p composition runtime`
 
 - [ ] **Step 2：Issue 指定编译门禁**
 
-Run: `cargo check -p runtime -p workflow -p hook`  
-Run: `cargo clippy -p runtime -p workflow -p hook --all-targets -- -D warnings`  
+Run `cargo check -p runtime -p hook`
+Run `cargo clippy -p runtime -p hook --all-targets -- -D warnings`
 Run: `cargo fmt --all -- --check`
 
 - [ ] **Step 3：架构与生产可达性**

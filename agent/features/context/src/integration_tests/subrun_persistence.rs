@@ -119,10 +119,15 @@ async fn subrun_session_excluded_from_project_list() {
     let dataset = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
     let blob = storage::wire_file_system_blob(root.path()).expect("blob adapter");
     let writer = DatasetCanonicalSessionWriter::new(dataset.clone());
-    writer
-        .save_initial(&main_session("ses_main"))
-        .await
-        .expect("main persists");
+    let mut parent = main_session("ses_main");
+    parent.run_slices = crate::SessionHistory::from_slices(vec![crate::CommittedRunSlice::new(
+        "run_parent",
+        vec![crate::CommittedRunStep::outcome_only(
+            "step_parent".to_owned(),
+            crate::FinalizedOutcomeRecord::compatibility(Vec::new()),
+        )],
+    )]);
+    writer.save_initial(&parent).await.expect("main persists");
     writer
         .save_initial(&sub_session("ses_sub", "ses_main"))
         .await

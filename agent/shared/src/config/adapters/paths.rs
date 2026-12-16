@@ -344,11 +344,6 @@ pub fn global_scoring_dir() -> PathBuf {
     aemeath_state_leaf_dir("scoring")
 }
 
-/// `~/.aemeath/state/workflows/` — Workflow 实体落盘根。
-pub fn global_workflows_dir() -> PathBuf {
-    aemeath_state_leaf_dir("workflows")
-}
-
 /// `~/.aemeath/state/audit/` — 审计落盘根。
 pub fn global_audit_dir() -> PathBuf {
     aemeath_state_leaf_dir("audit")

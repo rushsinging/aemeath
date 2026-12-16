@@ -181,7 +181,6 @@ fn finalized_append() -> ContextAppendData {
             },
         ],
         api_input_tokens: Some(42),
-        trace_tools_available: None,
     }
 }
 

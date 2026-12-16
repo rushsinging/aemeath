@@ -26,10 +26,6 @@ fn test_rt_factory() -> Arc<crate::application::run::context_factory::RuntimeCon
         scoring_for_skill_match: None,
         policy_triage: None,
         compact_model_resolver: None,
-        workflow_probe: None,
-        workflow_reset: None,
-        workflow_session_context: None,
-        workflow_backend: None,
         sub_run_context_factory: None,
         tool_catalog: tool_ports.catalog_port(),
         tool_execution: tool_ports.execution(),
@@ -92,8 +88,6 @@ fn test_rt_factory() -> Arc<crate::application::run::context_factory::RuntimeCon
             services.task,
             services.hooks,
             services.usage_sink,
-            None,
-            None,
             None,
             None,
             None,
@@ -224,8 +218,6 @@ async fn concurrent_sub_runs_reach_provider_with_isolated_scopes_and_restore_par
         skill_catalog: tools::composition::wire_skills().catalog(),
         parent_context: parent_source,
         runtime_context_factory: test_rt_factory(),
-        workflow_probe: None,
-        workflow_draft_sink: None,
     };
     let ctx_a = test_ctx();
     let ctx_b = test_ctx();
@@ -877,7 +869,8 @@ async fn test_run_agent_cancel_arrives_mid_flight_during_stream_returns_promptly
     let ctx = crate::application::run::workspace_test_support::test_tool_execution_context(
         cwd,
         cancel.clone(),
-    );
+    )
+    .with_sub_session_id(sdk::SessionId::new_v7());
 
     let canceller_calls = calls.clone();
     let canceller = tokio::spawn(async move {
@@ -1665,8 +1658,6 @@ fn test_runner_with_provider(
             skill_catalog: tools::composition::wire_skills().catalog(),
             parent_context: src,
             runtime_context_factory: test_rt_factory(),
-            workflow_probe: None,
-            workflow_draft_sink: None,
         },
         guard,
     )
@@ -1743,6 +1734,7 @@ fn test_ctx() -> ToolExecutionContext {
         std::env::current_dir().unwrap(),
         tokio_util::sync::CancellationToken::new(),
     )
+    .with_sub_session_id(sdk::SessionId::new_v7())
 }
 
 struct ContextRecordingProvider {
@@ -1788,65 +1780,6 @@ impl ScriptedLlmProvider for ErrorProvider {
     fn provider_name(&self) -> &str {
         "test-provider"
     }
-}
-
-// ── #2160：Node Role 与 Sub-agent Role 兼容 ──
-
-fn serving(role: workflow::Role) -> workflow::ServingNodeHint {
-    workflow::ServingNodeHint {
-        workflow_id: "wf_1".to_owned(),
-        node_id: workflow::NodeId::new("work"),
-        attempt: 1,
-        role,
-        draft_pending: false,
-    }
-}
-
-#[test]
-fn compatible_agent_role_is_allowed() {
-    assert!(setup::role_compatibility_error(
-        &serving(workflow::Role::Implementer),
-        "coder-kimi",
-        "coder",
-        &["coder-kimi".to_owned()]
-    )
-    .is_none());
-    assert!(setup::role_compatibility_error(
-        &serving(workflow::Role::Verifier),
-        "tester-ds",
-        "tester",
-        &["tester-ds".to_owned()]
-    )
-    .is_none());
-    assert!(setup::role_compatibility_error(
-        &serving(workflow::Role::Verifier),
-        "reviewer-ds",
-        "reviewer",
-        &["tester-ds".to_owned()]
-    )
-    .is_some());
-}
-
-#[test]
-fn incompatible_agent_role_lists_recovery_choices() {
-    let error = setup::role_compatibility_error(
-        &serving(workflow::Role::Implementer),
-        "tester-ds",
-        "tester",
-        &["coder-kimi".to_owned(), "coder-ds".to_owned()],
-    )
-    .expect("role mismatch");
-    assert!(error.contains("tester-ds"), "{error}");
-    assert!(error.contains("coder"), "{error}");
-    assert!(error.contains("coder-kimi, coder-ds"), "{error}");
-    assert!(setup::role_compatibility_error(
-        &serving(workflow::Role::Planner),
-        "coder-kimi",
-        "coder",
-        &[]
-    )
-    .expect("planner never dispatches")
-    .contains("requires sub-agent role `none`"));
 }
 
 // ── #1385 TaskData 6: Sub Context Derivation RED Tests ──

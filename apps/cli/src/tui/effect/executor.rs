@@ -130,8 +130,8 @@ impl App {
             Effect::LoadDisplayHistoryWindow { request } => {
                 self.load_display_history_window_effect(request, ui_tx)
             }
-            Effect::LoadSubRunHistory { sub_run_id } => {
-                self.load_sub_run_history_effect(sub_run_id, ui_tx).await
+            Effect::LoadSubRunHistory { request } => {
+                self.load_sub_run_history_effect(request, ui_tx).await
             }
             Effect::CancelCurrentRun => self.cancel_current_run_effect(),
             Effect::ReplyInteraction { request_id, reply } => {
@@ -357,10 +357,15 @@ impl App {
         }
     }
 
-    async fn load_sub_run_history_effect(&self, sub_run_id: String, ui_tx: &mpsc::Sender<UiEvent>) {
+    async fn load_sub_run_history_effect(
+        &self,
+        request: std::sync::Arc<str>,
+        ui_tx: &mpsc::Sender<UiEvent>,
+    ) {
         let Some(client) = self.agent_client.clone() else {
             let _ = ui_tx
                 .send(UiEvent::SubRunHistoryLoadFailed {
+                    request,
                     message: "agent client 不可用".to_string(),
                 })
                 .await;
@@ -368,18 +373,14 @@ impl App {
         };
         let ui_tx = ui_tx.clone();
         crate::tui::effect::spawn_guard::spawn_guarded("sub_run_history", async move {
-            match client.load_subrun_history(&sub_run_id).await {
-                Ok(history) => {
-                    let _ = ui_tx.send(UiEvent::SubRunHistoryLoaded { history }).await;
-                }
-                Err(error) => {
-                    let _ = ui_tx
-                        .send(UiEvent::SubRunHistoryLoadFailed {
-                            message: error.to_string(),
-                        })
-                        .await;
-                }
-            }
+            let event = match client.load_subrun_history(&request).await {
+                Ok(history) => UiEvent::SubRunHistoryLoaded { request, history },
+                Err(error) => UiEvent::SubRunHistoryLoadFailed {
+                    request,
+                    message: error.to_string(),
+                },
+            };
+            let _ = ui_tx.send(event).await;
         });
     }
 
@@ -439,6 +440,25 @@ impl App {
             "send_chat_input_event sending event={:?}",
             std::mem::discriminant(&event)
         );
+        if let sdk::ChatInputEvent::ResumeSession { id } = &event {
+            if let Some(locks) = &mut self.session_locks {
+                if let Err(message) = locks.prepare(id) {
+                    self.append_error_notice(&message);
+                    return;
+                }
+            }
+            // 发送切换时立即使旧请求失效，避免在恢复回执到达前打开旧子档。
+            self.model.display_history.cancel_drilldown();
+            // 接收端可能在检查通道后退出。未发出的请求不会收到运行时回执。
+            let target = id.clone();
+            if self.chat.push_input_event(event) == 0 {
+                if let Some(locks) = &mut self.session_locks {
+                    locks.finish(&target, false);
+                }
+                self.append_error_notice("会话切换请求未发送，已保留当前会话，请稍后重试");
+            }
+            return;
+        }
         self.chat.push_input_event(event);
     }
 

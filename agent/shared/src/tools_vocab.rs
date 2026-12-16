@@ -136,16 +136,6 @@ pub enum ToolCapability {
     TaskWrite,
     /// 控制 workspace（worktree 进入 / 退出）。
     WorkspaceControl,
-    /// Workflow 工具族（#2160 D3）：main 在 workflow 模式下仍可用，
-    /// 与 Write / Execute 解耦——节点推进不是文件写。
-    Workflow,
-    /// Memory 工具族（#2160 D3 修订）：与文件写解耦，workflow 模式下保留。
-    /// 仅代表**读**能力；写入另需 [`Self::MemoryWrite`]。
-    Memory,
-    /// Memory 写能力（新增/修改/删除）；默认不在 main workflow 白名单。
-    MemoryWrite,
-    /// 工具发现（ToolSearch）：与文件写解耦，workflow 模式下保留。
-    ToolDiscovery,
     /// 全量类：main 专属杂项工具。
     All,
 }
@@ -165,10 +155,6 @@ impl ToolCapability {
             "TaskWrite" => Some(Self::TaskWrite),
             "WorkspaceControl" => Some(Self::WorkspaceControl),
             "All" => Some(Self::All),
-            "Workflow" => Some(Self::Workflow),
-            "Memory" => Some(Self::Memory),
-            "MemoryWrite" => Some(Self::MemoryWrite),
-            "ToolDiscovery" => Some(Self::ToolDiscovery),
             _ => None,
         }
     }
@@ -188,10 +174,6 @@ impl fmt::Display for ToolCapability {
             Self::TaskWrite => "TaskWrite",
             Self::WorkspaceControl => "WorkspaceControl",
             Self::All => "All",
-            Self::Workflow => "Workflow",
-            Self::Memory => "Memory",
-            Self::MemoryWrite => "MemoryWrite",
-            Self::ToolDiscovery => "ToolDiscovery",
         })
     }
 }
@@ -217,14 +199,6 @@ bitflags::bitflags! {
         /// 全量类：main 专属。ToolSearch / Memory 等杂项工具归此位，
         /// 受限 profile 默认组装不出；config 显式声明 "All" 才放行。
         const All              = 1 << 10;
-        /// Workflow 工具族（#2160 D3）。
-        const Workflow         = 1 << 11;
-        /// Memory 工具族（#2160 D3 修订）。
-        const Memory           = 1 << 12;
-        /// Memory 写能力（#2219 review R11）：与读分离，main workflow 默认不放行。
-        const MemoryWrite      = 1 << 14;
-        /// 工具发现（#2160 D3 修订）。
-        const ToolDiscovery    = 1 << 13;
     }
 }
 
@@ -264,10 +238,6 @@ impl From<ToolCapability> for ToolCapabilities {
             ToolCapability::TaskWrite => Self::TaskWrite,
             ToolCapability::WorkspaceControl => Self::WorkspaceControl,
             ToolCapability::All => Self::All,
-            ToolCapability::Workflow => Self::Workflow,
-            ToolCapability::Memory => Self::Memory,
-            ToolCapability::MemoryWrite => Self::MemoryWrite,
-            ToolCapability::ToolDiscovery => Self::ToolDiscovery,
         }
     }
 }

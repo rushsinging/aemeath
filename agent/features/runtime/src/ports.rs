@@ -13,7 +13,6 @@
 //! - MemoryPort -> memory BC (#897) ✅ Port 由 memory crate 提供，runtime 通过 `memory::api::MemoryPort` 消费
 //! - TaskPort -> task BC (#885)
 //! - HookDispatcher -> hook BC (#922)
-//! - ReasoningPort -> workflow BC (#919)
 //! - RuntimeStreamEvent::Usage 路径 -> audit BC (#927)
 
 pub mod context_port;

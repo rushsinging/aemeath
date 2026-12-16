@@ -137,6 +137,21 @@ impl CommittedStepMessages {
     pub fn as_arc(&self) -> Arc<[Message]> {
         Arc::clone(&self.0)
     }
+
+    /// 旧档中的指令只从模型视图移除，展示、回执和持久化仍使用原始消息。
+    fn omit_retired_reminders(&mut self) {
+        let retired = |block: &share::message::ContentBlock| matches!(block, share::message::ContentBlock::Reminder { kind, .. } if kind == "workflow-state");
+        if !self.iter().any(|msg| msg.content.iter().any(retired)) {
+            return;
+        }
+        let mut messages = self.to_vec();
+        messages.retain_mut(|message| {
+            let was_empty = message.content.is_empty();
+            message.content.retain(|block| !retired(block));
+            was_empty || !message.content.is_empty()
+        });
+        *self = messages.into();
+    }
 }
 
 impl From<Vec<Message>> for CommittedStepMessages {
@@ -204,9 +219,6 @@ pub struct ActiveCompactMarker {
     /// First visible complete Step; `None` means compacted history has no visible tail yet.
     pub start_at: Option<RunStepCursor>,
     pub source_revision: u64,
-    /// 该 summary 覆盖的 step（窗口视图侧用于与 workflow node summaries 去重）。
-    #[serde(default)]
-    pub compacted_step_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,8 +229,6 @@ pub struct FinalizedOutcomeRecord {
     pub messages: CommittedStepMessages,
     pub receipts: Vec<RunStepReceiptData>,
     pub api_input_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_tools_available: Option<bool>,
     pub fingerprint: String,
     pub committed_revision: u64,
 }
@@ -231,7 +241,6 @@ impl FinalizedOutcomeRecord {
             messages: messages.into(),
             receipts: Vec::new(),
             api_input_tokens: None,
-            trace_tools_available: None,
             fingerprint: String::new(),
             committed_revision: 0,
         }
@@ -250,6 +259,20 @@ pub struct CommittedRunStep {
 }
 
 impl CommittedRunStep {
+    /// 历史分页和启动恢复共用此投影。调用 ID 只在当前步骤内有意义。
+    pub fn agent_sub_sessions(&self) -> std::collections::BTreeMap<String, String> {
+        let messages = self
+            .accepted_input
+            .iter()
+            .flat_map(|input| input.messages.iter())
+            .chain(
+                self.outcome
+                    .iter()
+                    .flat_map(|outcome| outcome.messages.iter()),
+            );
+        super::restore::agent_sub_sessions(&self.tool_receipts, messages)
+    }
+
     pub fn accepted_only(step_id: impl Into<String>, accepted_input: AcceptedInputRecord) -> Self {
         Self {
             step_id: step_id.into(),
@@ -706,7 +729,11 @@ impl CanonicalSession {
     }
 
     pub(crate) fn all_restore_steps(&self) -> Vec<RestoreStepSource> {
-        self.run_slices
+        Self::restore_steps(&self.run_slices)
+    }
+
+    fn restore_steps(history: &SessionHistory) -> Vec<RestoreStepSource> {
+        history
             .iter()
             .flat_map(|slice| {
                 slice.steps.iter().map(|step| RestoreStepSource {
@@ -727,39 +754,7 @@ impl CanonicalSession {
     }
 
     pub(crate) fn restore_steps_from_marker(&self) -> Vec<RestoreStepSource> {
-        let start_at = self
-            .compact
-            .as_ref()
-            .and_then(|marker| marker.start_at.as_ref());
-        let mut visible = self.compact.is_none();
-        let mut steps = Vec::new();
-        for slice in &self.run_slices {
-            for step in &slice.steps {
-                if !visible
-                    && start_at.is_some_and(|cursor| {
-                        cursor.run_id == slice.run_id && cursor.step_id == step.step_id
-                    })
-                {
-                    visible = true;
-                }
-                if visible {
-                    steps.push(RestoreStepSource {
-                        cursor: RunStepCursor {
-                            run_id: slice.run_id.clone(),
-                            step_id: step.step_id.clone(),
-                        },
-                        message_segments: step_message_segments(step),
-                        tool_receipts: step.tool_receipts.clone(),
-                        finalize_cause: step.outcome.as_ref().map(|outcome| outcome.finalize_cause),
-                        duration_ms: step
-                            .outcome
-                            .as_ref()
-                            .and_then(|outcome| outcome.duration_ms),
-                    });
-                }
-            }
-        }
-        steps
+        Self::restore_steps(&self.visible_history())
     }
 
     pub fn all_persisted_steps(&self) -> Vec<(RunStepCursor, Vec<Message>)> {
@@ -810,7 +805,11 @@ impl CanonicalSession {
                     visible = true;
                 }
                 if visible {
-                    visible_steps.push(step.clone());
+                    let mut projected = step.clone();
+                    if let Some(outcome) = &mut projected.outcome {
+                        outcome.messages.omit_retired_reminders();
+                    }
+                    visible_steps.push(projected);
                 }
             }
             if !visible_steps.is_empty() {
@@ -818,51 +817,6 @@ impl CanonicalSession {
             }
         }
         SessionHistory::from_slices(slices)
-    }
-
-    /// compact 专用可见 steps：退休 step 只保留 accepted input，丢弃 finalized outcome。
-    pub(crate) fn compact_steps_from_marker(
-        &self,
-        retired_step_ids: &std::collections::HashSet<String>,
-    ) -> Vec<(RunStepCursor, Vec<Message>)> {
-        let start_at = self
-            .compact
-            .as_ref()
-            .and_then(|marker| marker.start_at.as_ref());
-        let mut visible = self.compact.is_none();
-        let mut out = Vec::new();
-        for slice in &self.run_slices {
-            for step in &slice.steps {
-                if !visible
-                    && start_at.is_some_and(|cursor| {
-                        cursor.run_id == slice.run_id && cursor.step_id == step.step_id
-                    })
-                {
-                    visible = true;
-                }
-                if !visible {
-                    continue;
-                }
-                let mut messages = Vec::new();
-                if let Some(accepted) = &step.accepted_input {
-                    messages.extend(accepted.messages.iter().cloned());
-                }
-                let retired = retired_step_ids.contains(&step.step_id);
-                if !retired {
-                    if let Some(outcome) = &step.outcome {
-                        messages.extend(outcome.messages.iter().cloned());
-                    }
-                }
-                out.push((
-                    RunStepCursor {
-                        run_id: slice.run_id.clone(),
-                        step_id: step.step_id.clone(),
-                    },
-                    messages,
-                ));
-            }
-        }
-        out
     }
 
     pub fn visible_message_steps(&self) -> Vec<CommittedStepMessages> {
@@ -1337,7 +1291,6 @@ impl SessionCodec {
             summary: compact.summary.clone().unwrap_or_default(),
             start_at,
             source_revision,
-            compacted_step_ids: Vec::new(),
         })
     }
 

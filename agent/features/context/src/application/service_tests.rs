@@ -38,7 +38,6 @@ impl SessionRepository for BaselineSession {
             messages: self.messages.clone(),
             structured_history: None,
             active_summary: self.active_summary.clone(),
-            active_summary_step_ids: Vec::new(),
         })
     }
 
@@ -316,7 +315,6 @@ fn compact_request(source: ContextRequestData) -> crate::domain::CompactRequestD
         run_id: RunId::new("baseline-run"),
         source_revision: SessionRevision::new(42),
         source,
-        retired_step_ids: Default::default(),
         trigger: crate::domain::CompactTrigger::Automatic,
         progress: None,
         task_snapshot: None,
@@ -885,7 +883,6 @@ async fn append_and_persist_prepends_pending_reminder_before_step_messages() {
         messages: vec![Message::placeholder(share::message::Role::Assistant)],
         receipts: vec![],
         api_input_tokens: Some(120),
-        trace_tools_available: None,
     };
     crate::ports::ContextAppendPort::append_and_persist(&service, &recorded)
         .await

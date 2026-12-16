@@ -7,6 +7,7 @@ fn display_history_window_round_trip_preserves_requested_steps() {
         session_id: "session-window".to_string(),
         generation_revision: 21,
         steps: vec![ResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-window".to_string(),
             step_id: "step-window".to_string(),
             messages: vec![ChatMessage::user_text("window body")],
@@ -36,6 +37,8 @@ fn display_history_index_round_trip_contains_no_message_bodies() {
             member_name: "step-run-step.json".to_string(),
             estimated_lines: 23,
             user_input_history: vec!["historical input".to_string()],
+            has_agent_call: true,
+            last_agent_sub_session_id: Some("child".to_string()),
             finalize_cause: Some(sdk::ResumedStepFinalizeCause::Completed),
             duration_ms: Some(42),
         }],
@@ -46,6 +49,18 @@ fn display_history_index_round_trip_contains_no_message_bodies() {
         serde_json::from_value(encoded.clone()).expect("deserialize history index");
 
     assert_eq!(decoded.session_id, "session-index");
+    assert!(decoded.steps[0].has_agent_call);
+    assert_eq!(
+        decoded.steps[0].last_agent_sub_session_id.as_deref(),
+        Some("child")
+    );
+    let mut legacy = encoded.clone();
+    let step = legacy["steps"][0].as_object_mut().unwrap();
+    step.remove("has_agent_call");
+    step.remove("last_agent_sub_session_id");
+    let old: sdk::DisplayHistoryIndex = serde_json::from_value(legacy).unwrap();
+    assert!(!old.steps[0].has_agent_call);
+    assert_eq!(old.steps[0].last_agent_sub_session_id, None);
     assert_eq!(decoded.generation_revision, 17);
     assert_eq!(decoded.steps[0].estimated_lines, 23);
     assert_eq!(decoded.steps[0].duration_ms, Some(42));
@@ -60,6 +75,7 @@ fn local_resume_backing_clone_reuses_shared_step_messages() {
     let shared_messages: Arc<[share::message::Message]> =
         vec![share::message::Message::user("large history")].into();
     let step = sdk::LocalResumedSessionStep {
+        agent_sub_sessions: Default::default(),
         run_id: "run-shared".to_string(),
         step_id: "step-shared".to_string(),
         message_segments: vec![Arc::clone(&shared_messages)],
@@ -87,6 +103,7 @@ fn local_resume_backing_clone_reuses_shared_step_messages() {
 #[test]
 fn resumed_session_step_round_trip_preserves_typed_skill_request_display_metadata() {
     let step = ResumedSessionStep {
+        agent_sub_sessions: Default::default(),
         run_id: "run-skill".to_string(),
         step_id: "step-skill".to_string(),
         messages: vec![ChatMessage {
@@ -134,6 +151,7 @@ fn resumed_session_step_round_trip_preserves_all_terminal_causes_and_duration() 
         sdk::ResumedStepFinalizeCause::RunTerminated,
     ] {
         let step = ResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-1".to_string(),
             step_id: "step-1".to_string(),
             messages: vec![ChatMessage::user_text("hello")],
@@ -156,6 +174,7 @@ fn resumed_session_step_round_trip_preserves_all_terminal_causes_and_duration() 
 #[test]
 fn resumed_session_step_round_trip_preserves_reconstructed_tool_pair() {
     let step = ResumedSessionStep {
+        agent_sub_sessions: Default::default(),
         run_id: "run-terminated".to_string(),
         step_id: "step-running-tool".to_string(),
         messages: vec![

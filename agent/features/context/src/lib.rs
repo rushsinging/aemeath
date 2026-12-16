@@ -66,16 +66,12 @@ pub(crate) use application::ContextApplicationService;
 #[cfg(test)]
 pub(crate) use application::{SessionLoadError, SessionPersistenceService};
 pub use domain::session::CanonicalSession;
-// #2160 §15.9：`workflow_fetch_trace` 需要按 (run, step) 定位 canonical 成员
-// 并读取其已提交消息，故把存档视图类型的只读面提到生产导出。
 #[cfg(test)]
 pub(crate) use domain::session::{
-    project_dir_segment, AcceptedInputRecord, ActiveCompactMarker, ChatSegment, RunStepCursor,
-    SessionCodec, SessionCodecError, SessionCommitPlan, SessionGenerationCodec,
-    SessionGenerationManifest, SessionGenerationWireError, CURRENT_SESSION_SCHEMA_VERSION,
-};
-pub use domain::session::{
-    CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory,
+    project_dir_segment, AcceptedInputRecord, ActiveCompactMarker, ChatSegment, CommittedRunSlice,
+    CommittedRunStep, FinalizedOutcomeRecord, RunStepCursor, SessionCodec, SessionCodecError,
+    SessionCommitPlan, SessionGenerationCodec, SessionGenerationManifest,
+    SessionGenerationWireError, SessionHistory, CURRENT_SESSION_SCHEMA_VERSION,
 };
 #[cfg(test)]
 pub(crate) use domain::ContextMessages;
@@ -83,24 +79,18 @@ pub use domain::{
     AcceptedInputAppendData, AcceptedInputError, CompactLlmBinding, ContextAppendData,
     SessionRevision, Urgency,
 };
-// #2160 D5：节点 summary 投影与 summaries 区本地合并（窗口视图侧能力）。
-pub use domain::compact::node_summary::{
-    is_node_summary, merge_oldest_summaries, summary_region_len, NodeSummaryData,
-    NODE_SUMMARY_DIGEST_KIND, NODE_SUMMARY_KIND,
-};
 pub use domain::{
     BackgroundProcessCompletionStatus, BackgroundProcessReminderItemData, CompactOutcome,
     CompactRequestData, CompactTrigger, CompactionDecisionData, ContextAppendError,
     ContextPortError, ContextRequestData, ContextWindowData, DecisionReason, FinalizeCause,
     InvocationReminderData, Language, MemoryRecallEntryData, RunStepReceiptData,
-    SessionAppendReceiptData, SubAgentPromptData, SubAgentWorkflowOwnershipData,
-    TaskProgressReminderData, TaskProgressReminderItemData, TaskProgressStatus,
-    ToolCallIdentityData, ToolOutcomeKindData, ToolReceiptMutationData, ToolReceiptMutationError,
-    ToolReceiptMutationReceiptData, ToolTerminalReceiptData, WorkflowStateModeData,
+    SessionAppendReceiptData, SubAgentPromptData, TaskProgressReminderData,
+    TaskProgressReminderItemData, TaskProgressStatus, ToolCallIdentityData, ToolOutcomeKindData,
+    ToolReceiptMutationData, ToolReceiptMutationError, ToolReceiptMutationReceiptData,
+    ToolTerminalReceiptData,
 };
 pub use ports::{
     ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,
-    WorkflowSummaryFn, WorkflowSummarySourcePort,
 };
 #[cfg(test)]
 pub(crate) use ports::{
@@ -125,8 +115,7 @@ pub mod context_port {
         TokenBudget, ToolOutcomeKindData, Urgency,
     };
     pub use crate::ports::{
-        ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort,
-        ReminderControlPort, WorkflowSummaryFn, WorkflowSummarySourcePort,
+        ContextAppendPort, ContextCompactPort, ContextPorts, ContextWindowPort, ReminderControlPort,
     };
 }
 

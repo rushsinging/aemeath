@@ -96,7 +96,6 @@ impl SessionRepository for InMemorySessionRepository {
             messages: state.messages.clone().into(),
             structured_history: Some(state.history.clone()),
             active_summary: state.active_summary.clone(),
-            active_summary_step_ids: Vec::new(),
         })
     }
 
@@ -168,27 +167,18 @@ impl SessionRepository for InMemorySessionRepository {
                 ToolReceiptMutationError::SessionNotFound(mutation.identity.session_id.clone())
             })?;
         let key = mutation.identity.runtime_call_id.clone();
-        let advanced = if let Some(receipt) = state.tool_receipts.get(&key) {
-            receipt.clone().advance(mutation.clone())?
-        } else {
-            let preview = mutation.input_preview.clone().unwrap_or_default();
-            let receipt = ToolCallReceiptData::pending(mutation.identity.clone(), preview);
-            if mutation.next == crate::domain::ToolCallState::Pending {
-                ToolReceiptMutationReceiptData {
-                    receipt,
-                    changed: true,
-                }
-            } else {
-                receipt.advance(mutation.clone())?
-            }
-        };
+        if state
+            .tool_receipts
+            .get(&key)
+            .is_some_and(|receipt| receipt.identity != mutation.identity)
+        {
+            return Err(ToolReceiptMutationError::IdentityMismatch);
+        }
+        // 索引和调用方复用历史提交生成的同一份回执，避免为同一次 Agent 分配两份子档。
+        let (history, advanced) = state.history.advance_tool_receipt(mutation)?;
         if advanced.changed {
             state.revision += 1;
-            state.history = state
-                .history
-                .advance_tool_receipt(mutation)
-                .map_err(|error| ToolReceiptMutationError::Storage(error.to_string()))?
-                .0;
+            state.history = history;
             state.tool_receipts.insert(key, advanced.receipt.clone());
         }
         Ok(advanced)
@@ -302,7 +292,6 @@ impl SessionRepository for InMemorySessionRepository {
             messages: append.messages.clone().into(),
             receipts: append.receipts.clone(),
             api_input_tokens: append.api_input_tokens,
-            trace_tools_available: append.trace_tools_available,
             committed_revision: committed_revision.get(),
             fingerprint: fingerprint.as_str().to_string(),
         };

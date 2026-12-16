@@ -28,6 +28,8 @@ pub enum InvocationSource {
 pub struct ExecutionScope {
     run_id: String,
     parent_run_id: Option<String>,
+    /// 仅由当前 Agent 的持久化调用回执分配，不接受工具输入覆盖。
+    sub_session_id: Option<share::ids::SessionId>,
     workspace_id: WorkspaceId,
     workspace_root: PathBuf,
     invocation_source: InvocationSource,
@@ -49,6 +51,7 @@ impl ExecutionScope {
         ExecutionScopeBuilder(Self {
             run_id: run_id.into(),
             parent_run_id: None,
+            sub_session_id: None,
             workspace_id,
             workspace_root,
             invocation_source: InvocationSource::MainRun,
@@ -63,6 +66,13 @@ impl ExecutionScope {
     }
     pub fn parent_run_id(&self) -> Option<&str> {
         self.parent_run_id.as_deref()
+    }
+    pub fn sub_session_id(&self) -> Option<&share::ids::SessionId> {
+        self.sub_session_id.as_ref()
+    }
+    pub fn with_sub_session_id(mut self, id: share::ids::SessionId) -> Self {
+        self.sub_session_id = Some(id);
+        self
     }
     pub fn workspace_id(&self) -> &WorkspaceId {
         &self.workspace_id
@@ -258,8 +268,6 @@ pub struct ToolExecutionContext {
     /// 本 context 后设置）；工具自声明 `background_log_direct` 且会话
     /// 启用后台化时由 runtime 提供，其余为 None（行为不变）。
     background_log_path: Option<std::path::PathBuf>,
-    /// 当前 ToolCall 所属 RunStep；per-call 注入，用于生成可解析证据 locator。
-    run_step_id: Option<String>,
 }
 impl ToolExecutionContext {
     pub fn new(scope: ExecutionScope, ports: ToolExecutionPorts) -> Self {
@@ -267,27 +275,17 @@ impl ToolExecutionContext {
             scope,
             ports,
             background_log_path: None,
-            run_step_id: None,
         }
-    }
-
-    pub fn with_run_step_id(mut self, step_id: impl Into<String>) -> Self {
-        self.run_step_id = Some(step_id.into());
-        self
-    }
-
-    pub fn with_parent_session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.ports = self.ports.with_memory_context(Some(session_id.into()));
-        self
-    }
-
-    pub fn run_step_id(&self) -> Option<&str> {
-        self.run_step_id.as_deref()
     }
 
     /// 输出直绑路径注入（#1890）：per-call clone 后调用。
     pub fn with_background_log_path(mut self, path: std::path::PathBuf) -> Self {
         self.background_log_path = Some(path);
+        self
+    }
+
+    pub fn with_sub_session_id(mut self, id: share::ids::SessionId) -> Self {
+        self.scope = self.scope.with_sub_session_id(id);
         self
     }
 

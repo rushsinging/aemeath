@@ -48,6 +48,7 @@ fn resume_renders_context_run_steps_without_inventing_chats_from_user_messages()
         display_history: None,
         steps: vec![
             TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),
                 step_id: "step-1".into(),
                 messages: vec![
@@ -58,6 +59,7 @@ fn resume_renders_context_run_steps_without_inventing_chats_from_user_messages()
                 duration_ms: None,
             },
             TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),
                 step_id: "step-2".into(),
                 messages: vec![
@@ -98,6 +100,7 @@ fn resume_renders_context_run_steps_without_inventing_chats_from_user_messages()
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
         display_history: None,
         steps: vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-2".into(),
             step_id: "step-1".into(),
             messages: vec![TuiChatMessage::user_text("ANOTHER_RUN")],
@@ -130,6 +133,7 @@ fn resume_renders_bash_tool_with_typed_header_and_output() {
     harness.runtime_event(TuiRuntimeEvent::SessionResumed {
         display_history: None,
         steps: vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-bash".into(),
             step_id: "step-bash".into(),
             messages: vec![
@@ -225,6 +229,7 @@ fn resume_restores_all_answered_ask_batches() {
     harness.app.model.conversation.apply(
         crate::tui::model::conversation::intent::ResumeConversation {
             steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "history-run".into(),
                 step_id: "history-step".into(),
                 messages: vec![
@@ -517,6 +522,7 @@ fn ask_user_current_interaction_does_not_reply_with_resumed_history_answer() {
     harness.app.model.conversation.apply(
         crate::tui::model::conversation::intent::ResumeConversation {
             steps: vec![crate::tui::adapter::runtime_view::TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "history-run".into(),
                 step_id: "history-step".into(),
                 messages: vec![

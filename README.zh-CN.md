@@ -16,7 +16,6 @@ aemeath 是一个基于 Rust 的 AI 编程助手。它将交互式 TUI 与 agent
 - 🔌 **可扩展能力**：支持内置工具、skills、slash commands、MCP 与 sub-agents。
 - 🛡️ **受控工具执行**：统一权限策略提供工作区边界、写前读取与命令安全检查。
 - 🧠 **记忆与上下文管理**：支持跨会话 memory、reflection、分层 context compaction 与 token 预算。
-- 🧩 **Sub-agents 与 Workflow**：支持派生子代理，并可选用基于 DAG 的 session workflow。
 
 ## 🚀 安装与使用
 
@@ -112,7 +111,6 @@ sudo apt install libclang-common-18-dev
 - [Session](docs/design/02-modules/context-management/01-session.md) — 对话历史、持久化与恢复语义。
 - [Policy](docs/design/02-modules/policy/README.md) — 工具授权与权限模式。
 - [Tool、Skill 与 Command](docs/design/02-modules/tools/README.md) — 工具发现与执行、技能、slash commands 及 MCP 边界。
-- [Workflow](docs/design/02-modules/workflow/01-workflow-design.md) — DAG 编排、生命周期与重规划。
 - [SystemOne scoring daemon](docs/design/02-modules/systemone/04-scoring-daemon.md) — 可选本机评分服务及其惰性生命周期。
 - [TUI](docs/design/02-modules/tui/README.md) — 终端界面架构、数据流与测试。
 - [Project 与 Workspace](docs/design/02-modules/project/README.md) — 工作目录、worktree 与 Git 上下文。

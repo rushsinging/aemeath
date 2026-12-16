@@ -59,6 +59,7 @@ fn live_and_resumed_hook_notice_render_equivalent_notice() {
     let mut resumed = TuiScenarioHarness::new(120, 30);
     resumed.runtime_event(TuiRuntimeEvent::SessionResumed {
         steps: vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-hook".to_string(),
             step_id: "step-hook".to_string(),
             messages: vec![TuiChatMessage::hook_notice("LLM-only feedback", notice)],

@@ -30,6 +30,74 @@ impl DatasetSessionManagement {
         }
     }
 
+    async fn read_subrun(
+        &self,
+        id: &str,
+        project: &share::session_types::ProjectIdentityData,
+    ) -> Result<CanonicalSession, SessionManagementError> {
+        let project_dir = project_dir_segment(project);
+        let expected_name = format!("{id}.dataset");
+        let dataset_keys = self
+            .dataset
+            .list_datasets(StorageNamespaceData::Session)
+            .await
+            .map_err(|error| SessionManagementError::Storage(error.to_string()))?;
+        for dataset_key in dataset_keys {
+            let segments = dataset_key.segments();
+            if segments.len() != 4
+                || segments[0] != project_dir
+                || segments[1].as_str() != "subruns"
+                || segments[3].as_str() != expected_name
+            {
+                continue;
+            }
+            let prepared = self
+                .reader
+                .inspect_key(&dataset_key)
+                .await
+                .map_err(|error| map_reader_error(id, error))?;
+            let session = prepared.active_session;
+            if session.id != id
+                || !session_matches_project(&session, project)
+                || session.metadata.parent_session_id.as_deref() != Some(segments[2].as_str())
+            {
+                return Err(SessionManagementError::ProjectMismatch(id.to_owned()));
+            }
+            // 父会话清空后子档案仍可能存在，使用父会话历史索引检查归属。
+            let parent_id = segments[2].as_str();
+            let parent_run = session
+                .metadata
+                .parent_run_id
+                .as_deref()
+                .filter(|run| !run.is_empty())
+                .ok_or_else(|| {
+                    SessionManagementError::Corrupt(format!("{id}: missing parent run"))
+                })?;
+            let parent = self
+                .reader
+                .for_parent_run(parent_run)
+                .inspect_for_resume(Some(&project_dir), parent_id)
+                .await
+                .map_err(|error| map_reader_error(parent_id, error))?;
+            if parent.active_session.id != parent_id
+                || !session_matches_project(&parent.active_session, project)
+            {
+                return Err(SessionManagementError::ProjectMismatch(id.to_owned()));
+            }
+            if parent.parent_run_cleared
+                || !parent
+                    .display_history
+                    .steps()
+                    .iter()
+                    .any(|step| step.run_id() == parent_run)
+            {
+                return Err(SessionManagementError::NotFound(id.to_owned()));
+            }
+            return Ok(session);
+        }
+        Err(SessionManagementError::NotFound(id.to_owned()))
+    }
+
     async fn load_canonical(
         &self,
         project_dir: Option<&SafePathSegmentData>,
@@ -84,34 +152,7 @@ impl SessionManagementPort for DatasetSessionManagement {
         id: &str,
         project: &share::session_types::ProjectIdentityData,
     ) -> Result<CanonicalSession, SessionManagementError> {
-        let project_dir = project_dir_segment(project);
-        let expected_name = format!("{id}.dataset");
-        let dataset_keys = self
-            .dataset
-            .list_datasets(StorageNamespaceData::Session)
-            .await
-            .map_err(|error| SessionManagementError::Storage(error.to_string()))?;
-        for dataset_key in dataset_keys {
-            let segments = dataset_key.segments();
-            if segments.len() != 4
-                || segments[0] != project_dir
-                || segments[1].as_str() != "subruns"
-                || segments[3].as_str() != expected_name
-            {
-                continue;
-            }
-            let session = self
-                .reader
-                .load_key(&dataset_key)
-                .await
-                .map_err(|error| map_reader_error(id, error))?;
-            return if session_matches_project(&session, project) {
-                Ok(session)
-            } else {
-                Err(SessionManagementError::ProjectMismatch(id.to_owned()))
-            };
-        }
-        Err(SessionManagementError::NotFound(id.to_owned()))
+        self.read_subrun(id, project).await
     }
 
     async fn load_for_resume(

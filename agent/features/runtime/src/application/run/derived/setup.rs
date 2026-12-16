@@ -22,8 +22,8 @@ use tools::published::execution::ToolExecutionContext;
 pub struct SubRunRequest {
     pub agent_name: String,
     pub timeout: Duration,
-    /// 派发入口捕获的不可变归属，后续不得重新查询当前服务节点。
-    pub workflow_binding: Option<workflow::ServingNodeHint>,
+    /// 由父 Agent 回执分配，派发、归档和进度事件使用同一身份。
+    pub sub_session_id: sdk::SessionId,
 }
 
 /// Result of [`derive_sub_run`]: a single-source-of-truth bundle for the
@@ -98,7 +98,7 @@ impl tools::published::execution::CancellationSignal for CombinedCancellationSig
 ///   Returns `InteractionCommandOutcome::NotFound` on any register/reply/cancel attempt.
 /// - **provider**: built fresh from role config via factory; does NOT reuse parent transport.
 /// - **task/hook/reflection/config**: shared from parent.
-/// - **reasoning**: Inherit mode via factory (`workflow::inherited_reasoning`) — independent port.
+/// - **reasoning**: inherit the parent setting on an independent port.
 /// - **workspace**: isolated via `parent_workspace.derive_isolated()` — used exactly once here;
 ///   all downstream access comes from the returned `DerivedRun.instance`.
 ///   **Never call `derive_isolated` a second time.**
@@ -146,15 +146,14 @@ pub fn derive_sub_run(
         }
     };
     let resolved_spec = resolved.model.clone();
-    let isolated_session_id = sdk::SessionId::new_v7().to_string();
+    let isolated_session_id = request.sub_session_id.to_string();
     let session = SessionState::new(
         isolated_session_id,
         parent_workspace.views().read().current_workspace_root(),
         resolved_spec.clone(),
         config_snapshot.config().clone(),
     );
-    let parent_facts = ParentRunFacts::new(parent_run_id.clone(), parent_spec.clone())
-        .with_workflow_binding(request.workflow_binding.clone());
+    let parent_facts = ParentRunFacts::new(parent_run_id.clone(), parent_spec.clone());
     let parent_bindings = ParentRunBindings::from_active_run(
         Arc::new(parent_context.clone()),
         parent_workspace.clone(),
@@ -228,68 +227,15 @@ impl AgentRunner for CliAgentRunner {
             }
         };
 
-        // 角色兼容校验必须先于任何 workflow 状态写入：不兼容或未知实例被拒绝时，
-        // 当前 attempt 不能留下空草稿占位。
-        let workflow_binding = self
-            .workflow_probe
-            .as_ref()
-            .and_then(|probe| probe.serving_node());
-        if self.workflow_probe.is_some() && workflow_binding.is_none() {
+        let Some(sub_session_id) = identity.sub_session_id() else {
             return tools::published::agent::AgentRunTerminal::Failed {
-                error: "没有唯一可服务的 Active work 节点；请先 query/serve，或收口旧图后创建新图"
-                    .to_owned(),
+                error: "Agent 调用缺少父回执分配的子会话标识".to_owned(),
             };
-        }
-        if self.workflow_probe.is_some() {
-            let agents = parent_frame.context.config().config().agents();
-            let resolved = match agents.resolve_agent(agent_name) {
-                Some(share::config::ResolveAgentOutcome::Agent(agent)) => agent,
-                Some(share::config::ResolveAgentOutcome::Disabled { instance_name }) => {
-                    return tools::published::agent::AgentRunTerminal::Failed {
-                        error: format!("sub-agent `{instance_name}` is disabled"),
-                    };
-                }
-                None => {
-                    return tools::published::agent::AgentRunTerminal::Failed {
-                        error: format!(
-                            "unknown sub-agent `{agent_name}`; available: {}",
-                            agents.enabled_instance_names().join(", ")
-                        ),
-                    };
-                }
-            };
-            if let Some(serving) = workflow_binding.as_ref() {
-                let required_role = serving.role.subagent_role();
-                let compatible_instances = required_role
-                    .map(|required| {
-                        agents
-                            .enabled_instance_names()
-                            .into_iter()
-                            .filter(|name| {
-                                matches!(
-                                    agents.resolve_agent(name),
-                                    Some(share::config::ResolveAgentOutcome::Agent(agent))
-                                        if agent.role_name == required
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                if let Some(error) = role_compatibility_error(
-                    serving,
-                    agent_name,
-                    &resolved.role_name,
-                    &compatible_instances,
-                ) {
-                    return tools::published::agent::AgentRunTerminal::Failed { error };
-                }
-            }
-        }
-
+        };
         let sub_request = SubRunRequest {
             agent_name: agent_name.to_string(),
             timeout,
-            workflow_binding: workflow_binding.clone(),
+            sub_session_id: sub_session_id.clone(),
         };
         let mut derived = match derive_sub_run(
             &parent_frame.spec,
@@ -546,8 +492,6 @@ impl AgentRunner for CliAgentRunner {
                             .current_workspace_root(),
                     ),
                 runtime_cancellation: runtime_token.clone(),
-                workflow_binding: workflow_binding.clone(),
-                workflow_probe: self.workflow_probe.clone(),
                 // Sub Run 禁用自动转后台（#252 D14）：子代理收口后其占位
                 // 无处回注、通知无法语义路由；子代理整体已作为父侧后台
                 // 任务的执行体，内部保持同步语义。
@@ -681,14 +625,6 @@ impl AgentRunner for CliAgentRunner {
                             role: resolved_agent.role_name.clone(),
                             timeout_secs: timeout.as_secs(),
                             system_suffix: resolved_agent.system_suffix.clone(),
-                            workflow: workflow_binding.as_ref().map(|binding| {
-                                context::SubAgentWorkflowOwnershipData {
-                                    workflow_id: binding.workflow_id.clone(),
-                                    node_id: binding.node_id.to_string(),
-                                    attempt: binding.attempt,
-                                    node_role: format!("{:?}", binding.role),
-                                }
-                            }),
                         }),
                     },
                     None,
@@ -752,20 +688,6 @@ impl AgentRunner for CliAgentRunner {
                 progress_sink,
                 source_context,
             };
-            // #2160 D4：所有可失败准备完成、真正启动前才占用 attempt。
-            // 启动准备失败不得留下空草稿占位。
-            if let Some(binding) = workflow_binding.as_ref() {
-                let Some(sink) = self.workflow_draft_sink.as_ref() else {
-                    return tools::published::agent::AgentRunTerminal::Failed {
-                        error: "workflow 草稿写入口未装配，拒绝无归属派发".to_owned(),
-                    };
-                };
-                if let Err(error) = sink.begin_dispatch(binding) {
-                    return tools::published::agent::AgentRunTerminal::Failed {
-                        error: error.to_string(),
-                    };
-                }
-            }
             let sub_run_terminal = super::loop_run::launch_sub_run(
                 &mut derived.instance,
                 self.active_run.clone(),
@@ -786,80 +708,8 @@ impl AgentRunner for CliAgentRunner {
             // store，跨 Run 存活（#2146 方案 A）。derived 白名单不含 OneShot
             // kind（后台完成只走主 Run），因此无需收口回滚。
             runtime_context.context().reminders.drop_reminder_pipeline(&run_id);
-            // #2160 D4：agent 完成时把结论写入 main 当前服务节点的草稿位。
-            // 只写草稿、**不改节点状态**；Completed 仍由 main 显式提交。
-            // 全链 fail-open：workflow 关闭或写入失败都不影响 sub run 结果。
-            let evidence = derived.instance.run().steps().last().map(|step| workflow::EvidenceRef {
-                locator: workflow::EvidenceLocator {
-                    session_id: share::ids::SessionId::new(&session_id),
-                    run_id: run_id.clone(),
-                    step_id: step.id().clone(),
-                    message_index: 0,
-                },
-                kind: workflow::EvidenceKind::SubAgentOutput,
-            });
-            write_workflow_draft(
-                workflow_binding.as_ref(),
-                self.workflow_draft_sink.as_ref(),
-                &sub_run_terminal,
-                &evidence.into_iter().collect::<Vec<_>>(),
-            );
             sub_run_terminal
         })
         .await
-    }
-}
-
-/// 纯函数：当前节点与所选 Agent 实例的角色不兼容时生成可恢复错误。
-pub(super) fn role_compatibility_error(
-    serving: &workflow::ServingNodeHint,
-    agent_name: &str,
-    agent_role: &str,
-    compatible_instances: &[String],
-) -> Option<String> {
-    let required_role = serving.role.subagent_role();
-    if required_role == Some(agent_role) {
-        return None;
-    }
-    Some(format!(
-        "workflow node {} has role {:?} and requires sub-agent role `{}`; `{agent_name}` has role `{agent_role}`. Compatible instances: {}",
-        serving.node_id,
-        serving.role,
-        required_role.unwrap_or("none"),
-        if compatible_instances.is_empty() {
-            "none".to_owned()
-        } else {
-            compatible_instances.join(", ")
-        }
-    ))
-}
-
-/// 终态只回写派发入口捕获的归属，不重新探测服务节点。
-/// 关闭/重派后的晚到结果保留 canonical，sink 返回 orphan/abandoned 诊断。
-fn write_workflow_draft(
-    binding: Option<&workflow::ServingNodeHint>,
-    sink: Option<&Arc<dyn workflow::WorkflowDraftSink>>,
-    terminal: &tools::published::agent::AgentRunTerminal,
-    evidence: &[workflow::EvidenceRef],
-) {
-    let (Some(binding), Some(sink)) = (binding, sink) else {
-        return;
-    };
-    let terminal_state = match terminal {
-        tools::published::agent::AgentRunTerminal::Completed { .. } => {
-            workflow::AttemptTerminal::Returned
-        }
-        tools::published::agent::AgentRunTerminal::Failed { .. } => {
-            workflow::AttemptTerminal::Failed
-        }
-        tools::published::agent::AgentRunTerminal::Cancelled => {
-            workflow::AttemptTerminal::Cancelled
-        }
-    };
-    if let Err(error) = sink.finish_dispatch(binding, &terminal.output(), evidence, terminal_state)
-    {
-        log::warn!(target: crate::LOG_TARGET,
-            "workflow_orphan_result workflow_id={} node_id={} attempt={} error={error}",
-            binding.workflow_id, binding.node_id, binding.attempt);
     }
 }

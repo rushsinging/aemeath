@@ -1641,8 +1641,6 @@
         "BackgroundProcessCompletionStatus",
         "BackgroundProcessReminderItemData",
         "CanonicalSession",
-        "CommittedRunSlice",
-        "CommittedRunStep",
         "CompactBehavior",
         "CompactLlmBinding",
         "CompactMetricsData",
@@ -1677,16 +1675,12 @@
         "DisplayHistoryStepIndexData",
         "DisplayHistoryStepWindowData",
         "FinalizeCause",
-        "FinalizedOutcomeRecord",
         "InjectBehavior",
         "InvocationReminderData",
         "Language",
         "MainContextFactory",
         "MemoryRecallEntryData",
-        "NODE_SUMMARY_DIGEST_KIND",
-        "NODE_SUMMARY_KIND",
         "NoOpCanonicalSessionWriter",
-        "NodeSummaryData",
         "RefreshTrigger",
         "ReminderControlPort",
         "ReminderDedup",
@@ -1702,7 +1696,6 @@
         "ReminderSource",
         "RunStepReceiptData",
         "SessionAppendReceiptData",
-        "SessionHistory",
         "SessionManagementError",
         "SessionManagementPort",
         "SessionMetadata",
@@ -1712,7 +1705,6 @@
         "SessionResumeLoad",
         "SessionRevision",
         "SubAgentPromptData",
-        "SubAgentWorkflowOwnershipData",
         "SubRunContextFactory",
         "SubRunContextFactoryPort",
         "SubRunOriginData",
@@ -1731,22 +1723,15 @@
         "ToolReceiptMutationReceiptData",
         "ToolTerminalReceiptData",
         "Urgency",
-        "WorkflowStateModeData",
-        "WorkflowSummaryFn",
-        "WorkflowSummarySourcePort",
         "WorkspaceSkillQueryFactory",
         "assess_guidance",
         "compact_messages_with_llm",
         "estimate_messages_tokens",
         "estimate_tool_schemas_tokens",
         "init_guidance_dir",
-        "is_node_summary",
-        "merge_oldest_summaries",
         "messages_selected_for_precompact_memory",
         "new_session_id",
         "render_invocation_reminder_body",
-        "summary_region_len",
-        "test_support",
         "wire_isolated_context",
         "wire_isolated_context_with_workspace_skills",
         "wire_session_management"
@@ -1881,7 +1866,6 @@
         "AgentRunnerAssemblyData",
         "AtomicBlobToolResultStore",
         "BoundMainRun",
-        "CanonicalTraceContent",
         "CompactModelResolver",
         "CompleteReflectionResult",
         "HookInstructionsNotifier",
@@ -2115,7 +2099,6 @@
           "task",
           "tools",
           "update",
-          "workflow",
           "testkit"
         ],
         "runtime": [
@@ -2136,7 +2119,6 @@
           "task",
           "tools",
           "utils",
-          "workflow",
           "testkit"
         ],
         "config": [
@@ -2187,7 +2169,6 @@
           "systemone",
           "task",
           "utils",
-          "workflow",
           "testkit"
         ],
         "storage": [
@@ -2206,9 +2187,7 @@
           "share",
           "storage"
         ],
-        "workflow": [
-          "share"
-        ],
+        "workflow": [],
         "sdk": [
           "share",
           "tools",
@@ -2309,8 +2288,7 @@
         "systemone.rs",
         "systemone_tests.rs",
         "tools.rs",
-        "update.rs",
-        "workflow_cleanup.rs"
+        "update.rs"
       ],
       "reason": "F-8：composition 顶层文件白名单（lib_tests.rs 现状冻结；mod 声明集与文件白名单一致）",
       "profile": "fast"

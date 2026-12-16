@@ -769,6 +769,7 @@ fn session_resume_keeps_context_run_step_boundaries_and_all_terminal_causes() {
     ] {
         let mapped = sdk_event_to_tui_event(sdk::ChatEvent::SessionResumed {
             steps: vec![sdk::ResumedSessionStep {
+                agent_sub_sessions: Default::default(),
                 run_id: "run-1".into(),
                 step_id: "step-1".into(),
                 messages: vec![sdk::ChatMessage::user_text("hello")],

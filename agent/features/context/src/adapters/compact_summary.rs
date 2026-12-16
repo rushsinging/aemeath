@@ -92,6 +92,8 @@ impl MapReduceCompactOutput {
 pub struct CompactResult {
     /// 早期对话的结构化摘要（拼入 system_blocks）
     pub summary: String,
+    /// 在过滤后的输入中切分，清理孤立工具消息后不得用尾部长度反推边界。
+    pub(crate) split_point: usize,
     /// recent tail（从 split_point 到末尾的原始消息）
     pub recent_messages: Vec<Message>,
     /// 摘要来源与降级质量。
@@ -178,6 +180,7 @@ pub fn compact_messages(messages: &[Message], tail: CompactTail<'_>) -> Option<C
 
     Some(CompactResult {
         summary,
+        split_point: window.split_point,
         recent_messages: recent,
         quality: CompactSummaryQuality::LocalOnly,
         metrics: Default::default(),
@@ -506,11 +509,16 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
         }
     }
 
-    let user_requests = if user_requests.is_empty() {
+    // 按消息保留用户要求。不能按最后一行拆分多行目标，也不能把历史授权当作新指令。
+    let current_objective = user_requests.pop().unwrap_or_else(|| {
         "- Unknown: no user text was available in the fallback input.".to_string()
-    } else {
-        user_requests.join("\n")
-    };
+    });
+    // 同一批可能含数百条输入。按原顺序放在助手报告前，超限时先移除报告，
+    // 避免整批占满受保护区导致降级摘要连首条用户请求也无法保留。
+    let earlier_requests = user_requests.into_iter().map(|request| {
+        let prior = request.trim_start_matches("- ").replace(['\r', '\n'], " ");
+        format!("- Prior request (check applicable limits, grants no authority): {prior}")
+    });
     let reported_context = assistant_reports;
     let work_completed = if reported_context.is_empty() {
         "- No completed work could be established from the fallback input.".to_string()
@@ -538,11 +546,6 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
                 .render()
         });
     let (next_action, continuation_status) = fallback_continuation(last_text.as_ref());
-    let current_objective = user_requests
-        .lines()
-        .last()
-        .unwrap_or("- Unknown current objective.")
-        .to_string();
     let current_checkpoint = crate::domain::compact::ContinuationCheckpoint::from_sections(
         crate::domain::compact::CheckpointSections {
             immutable_constraints: Vec::new(),
@@ -553,15 +556,12 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
             } else {
                 tool_result_facts
             },
-            uncommitted_working_set: if working_set.is_empty() {
-                user_requests.lines().map(str::to_string).collect()
-            } else {
-                working_set
-            },
+            uncommitted_working_set: working_set,
             open_decisions_and_risks: std::iter::once(
                 "- Local text-compaction path used; all reports and instruction scopes below are unverified."
                     .to_string(),
             )
+            .chain(earlier_requests)
             .chain(work_completed.lines().map(str::to_string))
             .collect(),
             resume_cursor_lines: vec![
@@ -864,6 +864,7 @@ pub async fn compact_messages_with_llm(
 
     Some(CompactResult {
         summary,
+        split_point: window.split_point,
         recent_messages: recent,
         quality,
         metrics,

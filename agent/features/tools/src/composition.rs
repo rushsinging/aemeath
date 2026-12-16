@@ -2,7 +2,7 @@
 
 pub use crate::adapters::composition::{
     wire_builtin_catalog_execution, wire_commands, wire_skills, CatalogExecutionWiring,
-    CommandWiring, SkillWiring, WorkflowToolWiring,
+    CommandWiring, SkillWiring,
 };
 #[cfg(feature = "test-harness")]
 pub use crate::adapters::composition::{TestCatalogExecution, TestCatalogExecutionFactory};

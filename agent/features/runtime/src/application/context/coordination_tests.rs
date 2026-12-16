@@ -154,7 +154,6 @@ async fn finalized_step_appends_once_with_original_message_order() {
             messages.clone(),
             vec![],
             None,
-            None,
         )
         .await
         .unwrap();
@@ -213,7 +212,6 @@ async fn finalized_step_returns_receipt_and_preserves_every_boundary_field() {
             messages.clone(),
             receipts.clone(),
             Some(4_096),
-            None,
         )
         .await
         .unwrap();

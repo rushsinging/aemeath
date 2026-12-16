@@ -16,7 +16,6 @@ aemeath is an AI coding assistant built in Rust. It combines an interactive TUI 
 - 🔌 **Extensible capabilities:** built-in tools, skills, slash commands, MCP, and sub-agents.
 - 🛡️ **Controlled tool execution:** a shared policy enforces workspace boundaries, read-before-write, and command safety checks.
 - 🧠 **Memory and context management:** cross-session memory, reflection, layered context compaction, and token budgets.
-- 🧩 **Sub-agents and workflows:** delegate work to sub-agents and opt into DAG-based session workflows.
 
 ## 🚀 Installation & Usage
 
@@ -112,7 +111,6 @@ The current design sources live under [`docs/design/`](docs/design/README.md):
 - [Sessions](docs/design/02-modules/context-management/01-session.md) — conversation history, persistence, and restore semantics.
 - [Policy](docs/design/02-modules/policy/README.md) — tool authorization and permission modes.
 - [Tools, skills, and commands](docs/design/02-modules/tools/README.md) — tool discovery and execution, skills, slash commands, and MCP boundaries.
-- [Workflow](docs/design/02-modules/workflow/01-workflow-design.md) — DAG orchestration, lifecycle, and replanning.
 - [SystemOne scoring daemon](docs/design/02-modules/systemone/04-scoring-daemon.md) — the optional local scoring service and its lazy lifecycle.
 - [TUI](docs/design/02-modules/tui/README.md) — terminal UI architecture, data flow, and testing.
 - [Project and workspace](docs/design/02-modules/project/README.md) — working directories, worktrees, and Git context.

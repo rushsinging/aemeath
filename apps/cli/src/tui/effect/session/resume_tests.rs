@@ -22,6 +22,7 @@ fn startup_backing_keeps_window_outside_payload_out_of_conversation_model() {
     .into();
     app.restore_startup_backing(sdk::LocalSessionResumeBacking {
         steps: vec![sdk::LocalResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-1".to_string(),
             step_id: "step-1".to_string(),
             message_segments: vec![std::sync::Arc::clone(&shared_messages)],
@@ -64,6 +65,8 @@ fn startup_index_restores_input_history_from_all_display_steps() {
                     step_id: "step-1".to_string(),
                     member_name: "step-1.json".to_string(),
                     estimated_lines: 1,
+                    has_agent_call: false,
+                    last_agent_sub_session_id: None,
                     user_input_history: vec!["older input".to_string()],
                     finalize_cause: None,
                     duration_ms: None,
@@ -73,6 +76,8 @@ fn startup_index_restores_input_history_from_all_display_steps() {
                     step_id: "step-2".to_string(),
                     member_name: "step-2.json".to_string(),
                     estimated_lines: 1,
+                    has_agent_call: false,
+                    last_agent_sub_session_id: None,
                     user_input_history: vec!["latest input".to_string()],
                     finalize_cause: None,
                     duration_ms: None,
@@ -153,6 +158,7 @@ fn resume_session_history_leaves_runtime_spinner_idle() {
     app.resume_session_messages(
         "resumed-session",
         vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
             run_id: "run-1".to_string(),
             step_id: "step-1".to_string(),
             messages: vec![

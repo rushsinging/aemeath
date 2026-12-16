@@ -24,6 +24,7 @@ pub(crate) fn map_resume_view_to_sdk_backing(
                 run_id: step.run_id,
                 step_id: step.step_id,
                 message_segments: step.message_segments,
+                agent_sub_sessions: step.agent_sub_sessions,
                 finalize_cause: step.finalize_cause.map(map_finalize_cause_to_sdk),
                 duration_ms: step.duration_ms,
             })

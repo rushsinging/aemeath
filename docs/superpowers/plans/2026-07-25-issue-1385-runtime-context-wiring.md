@@ -6,7 +6,7 @@
 
 **Architecture:** RuntimeContext 只持单次 Run 使用的活契约与 cancellation scope；MainSessionWiring、Workspace composition scope、session identity、idle query、model switch、prompt bootstrap 和其他 session shell 状态继续由 Main Session shell 持有。Main 由 Composition 提供父能力并按 `RunSpec::main()` 装配；Sub 必须从父 `RunSpec` 与父 RuntimeContext 收缩派生，工具、内存、交互、事件、workspace 等能力只允许收缩或平移。本 Issue 只完成资源接线，不提取 `RunExecutionState`，不删除 fat `MainRunPort` / `SubAgentRun`。
 
-**Tech Stack:** Rust 2021、Tokio、async-trait、runtime/context/tools/memory/task/workflow/composition crates、Cargo workspace architecture guards
+**技术栈** Rust 2021、Tokio、async-trait、runtime、context、tools、memory、task、composition 和 Cargo workspace 架构守卫。
 
 **Issue:** [#1385](https://github.com/rushsinging/aemeath/issues/1385)
 
@@ -41,7 +41,6 @@
 - `Arc<dyn memory::MemoryPort>` / reflection 活契约
 - `Arc<dyn task::TaskAccess>`
 - `Arc<dyn hook::HookPort>`
-- `Arc<dyn ReasoningPort>`
 - 当前生产可用的 usage sink 或明确的 no-op adapter
 - per-Run input/event seam
 - `RunConfigSnapshot`
@@ -210,7 +209,6 @@ pub struct RuntimeContextParts {
     pub reflection_history: Arc<dyn memory::api::ReflectionHistoryStore>,
     pub task: Arc<dyn task::TaskAccess>,
     pub hooks: Arc<dyn hook::HookPort>,
-    pub reasoning: Arc<dyn workflow::api::ReasoningPort>,
     pub usage: Arc<dyn UsageSink>,
     pub input: Arc<dyn InputBuffer>,
     pub events: Arc<dyn EventSink>,

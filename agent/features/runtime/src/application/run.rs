@@ -16,7 +16,6 @@ pub(crate) mod session_reasoning;
 #[cfg(test)]
 #[path = "run/test_support_tests.rs"]
 mod test_support_tests;
-pub(crate) mod workflow_autostart;
 pub(crate) mod workspace;
 #[cfg(test)]
 pub(crate) mod workspace_test_support;

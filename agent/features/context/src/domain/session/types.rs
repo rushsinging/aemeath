@@ -28,13 +28,6 @@ pub struct SessionMetadata {
     /// sub run 的父 Run id（`origin = SubRun` 时有值）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
-    /// sub run 归属的 Workflow / Node / attempt 槽位（P3 由 workflow adaptor 填充）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attempt: Option<u32>,
 }
 
 /// Session 来源分类（#2160 P2）。

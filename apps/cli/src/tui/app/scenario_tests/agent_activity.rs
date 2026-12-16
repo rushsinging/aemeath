@@ -130,12 +130,14 @@ fn child_progress_attaches_to_parent_agent_block_without_leaking_into_main_timel
         crossterm::event::KeyCode::Char('o'),
         crossterm::event::KeyModifiers::CONTROL,
     ));
-    assert!(matches!(
-        harness.effects().last(),
-        Some(crate::tui::effect::effect::Effect::LoadSubRunHistory { sub_run_id })
-            if sub_run_id == "ses_sub_drill"
-    ));
+    let Some(crate::tui::effect::effect::Effect::LoadSubRunHistory { request }) =
+        harness.effects().last()
+    else {
+        panic!("Ctrl+O should request the child archive");
+    };
+    assert_eq!(request.as_ref(), "ses_sub_drill");
     harness.ui(crate::tui::app::UiEvent::SubRunHistoryLoaded {
+        request: request.clone(),
         history: sdk::SubRunHistoryView {
             session_id: "ses_sub_drill".to_string(),
             messages: vec![sdk::SubRunHistoryMessageView {

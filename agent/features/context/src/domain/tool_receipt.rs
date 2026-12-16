@@ -73,6 +73,9 @@ pub enum ToolCallState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallReceiptData {
     pub identity: ToolCallIdentityData,
+    /// 由父回执预分配，旧档没有可靠关联时保持缺失。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_session_id: Option<SessionId>,
     pub input_preview: String,
     pub state: ToolCallState,
 }
@@ -106,6 +109,7 @@ impl ToolCallReceiptData {
 
     pub fn pending(identity: ToolCallIdentityData, input_preview: impl Into<String>) -> Self {
         Self {
+            sub_session_id: identity.agent.then(SessionId::new_v7),
             identity,
             input_preview: input_preview.into(),
             state: ToolCallState::Pending,

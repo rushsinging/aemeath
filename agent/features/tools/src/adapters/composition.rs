@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use crate::adapters::{
     catalog::{CatalogAdapter, ToolBacking, ToolBackingError},
     execution::ExecutionAdapter,
-    registry::{profile_for, register_named_scope, BuiltinRegistryScope, BuiltinRegistryWiring},
+    registry::{profile_for, register_named_scope, BuiltinRegistryScope},
     tool_registry::ToolRegistry,
 };
 use crate::domain::{
@@ -71,19 +71,6 @@ pub(crate) fn wire_catalog_execution(
     })
 }
 
-/// Workflow 工具族装配依赖（backend + 执行轨迹索引）。
-///
-/// 打包成单个参数：工具族增长时不再持续膨胀装配函数签名。
-#[derive(Clone, Default)]
-pub struct WorkflowToolWiring {
-    /// Workflow Tool 执行后端；None 时整族不注册。
-    pub backend: Option<Arc<dyn workflow::WorkflowToolBackend>>,
-    /// 执行轨迹索引；None 时不注册 locate 工具。
-    pub trace: Option<Arc<dyn workflow::WorkflowTracePort>>,
-    /// canonical 原文只读访问；None 时不注册 fetch 工具。
-    pub content: Option<Arc<dyn workflow::WorkflowTraceContentPort>>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum BuiltinWiringError {
     #[error(transparent)]
@@ -105,35 +92,21 @@ pub fn wire_builtin_catalog_execution(
     background_source: Arc<
         dyn crate::domain::background_process_port::BackgroundProcessAccessSource,
     >,
-    workflow_tools: WorkflowToolWiring,
     role_policies: Vec<(String, share::config::RolePolicyConfig)>,
 ) -> Result<CatalogExecutionWiring, BuiltinWiringError> {
     let registry = Arc::new(ToolRegistry::new());
-    // #2160 D3（main run 永久禁写）：workflow 开启时 main 的 profile 固定收窄为
-    // 读 / WebSearch / WebFetch / Task / workflow_* / Agent / AskUserQuestion，
-    // **没有退出通道**——需要写就意味着该进 workflow 派发 sub agent。
-    let main_profile = if workflow_tools.backend.is_some() {
-        ToolProfile::baseline(main_workflow_capabilities())
-    } else {
-        ToolProfile::baseline(ToolCapabilities::all())
-    };
+    let main_profile = ToolProfile::baseline(ToolCapabilities::all());
     let mut scopes = HashMap::new();
     let mut profiles = HashMap::new();
     for scope_kind in [BuiltinRegistryScope::Main, BuiltinRegistryScope::SubAgent] {
         let scope = register_named_scope(
             &registry,
-            BuiltinRegistryWiring {
-                task_access: task_access.clone(),
-                memory_source: memory_source.clone(),
-                workspace_control: workspace_control.clone(),
-                skill_loader: skill_loader.clone(),
-                skill_catalog: skill_catalog.clone(),
-                background_source: background_source.clone(),
-                // 开关关闭（默认）或 backend 未装配时不注册 Workflow 工具族。
-                workflow_backend: workflow_tools.backend.clone(),
-                workflow_trace: workflow_tools.trace.clone(),
-                workflow_trace_content: workflow_tools.content.clone(),
-            },
+            task_access.clone(),
+            memory_source.clone(),
+            workspace_control.clone(),
+            skill_loader.clone(),
+            skill_catalog.clone(),
+            background_source.clone(),
             scope_kind,
         );
         let profile = profile_for(scope_kind, &main_profile);
@@ -385,25 +358,3 @@ fn builtin_command_descriptors(
         })
         .collect()
 }
-
-/// #2160 D3 白名单对应的 capability 集合。
-///
-/// 读（Read/Grep/Glob/Skill）= Read；WebSearch/WebFetch = NetworkAccess；
-/// Task 族 = TaskRead + TaskWrite；Agent = Dispatch；AskUserQuestion = Interact；
-/// workflow_* = Workflow；Memory 读 = Memory；ToolSearch = ToolDiscovery。
-/// **不含** Write / Execute / WorkspaceControl / All / MemoryWrite。
-fn main_workflow_capabilities() -> ToolCapabilities {
-    ToolCapabilities::Read
-        | ToolCapabilities::NetworkAccess
-        | ToolCapabilities::TaskRead
-        | ToolCapabilities::TaskWrite
-        | ToolCapabilities::Dispatch
-        | ToolCapabilities::Interact
-        | ToolCapabilities::Workflow
-        | ToolCapabilities::Memory
-        | ToolCapabilities::ToolDiscovery
-}
-
-#[cfg(test)]
-#[path = "composition_tests.rs"]
-mod tests;
