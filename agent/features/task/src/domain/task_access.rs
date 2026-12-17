@@ -1,3 +1,4 @@
+use crate::domain::tracking::{PreparedTracking, Proposal, Reject, Source};
 use crate::domain::{
     BatchCreateSpecData, BatchData, BatchIdData, TaskBatchSnapshotData, TaskCommandResultData,
     TaskCreateSpecData, TaskData, TaskIdData, TaskLifecycleSnapshotData, TaskPriorityData,
@@ -10,13 +11,29 @@ use crate::domain::{
 /// hooks. All methods are synchronous because the in-memory transaction contains
 /// no I/O; implementations must release any state guard before returning.
 ///
-/// 只发布 crate 外实际消费的 19 个命令/查询。Batch 生命周期细粒度命令
+/// 只发布外部消费者需要的命令和查询。Batch 生命周期细粒度命令
 /// （pause/resume/record_turn）、非 progress 的 transition、单条依赖增删、
 /// tag 增删、全局 batch 列表、blocked/cycle 探测与全局 stats 属于 Task-internal
 /// 能力，未发布到本 port；crate 内消费者经 [`crate::TaskStore`] 的
 /// `pub(crate)` 固有方法访问。
 pub trait TaskAccess: Send + Sync {
     fn revision(&self) -> TaskRevisionData;
+
+    /// Prepare an automatic proposal against a trusted catalog supplied separately.
+    fn prepare_tracking(
+        &self,
+        proposal: &Proposal,
+        catalog: &[Source],
+        now: u64,
+    ) -> Result<PreparedTracking<'_>, Reject>;
+
+    /// Reserved for explicit user commands. Proposals cannot select this authority.
+    fn prepare_correction(
+        &self,
+        proposal: &Proposal,
+        catalog: &[Source],
+        now: u64,
+    ) -> Result<PreparedTracking<'_>, Reject>;
 
     /// Atomically clears the complete aggregate. A non-empty clear emits one
     /// `TaskStoreCleared` event and advances revision once; an empty clear is a

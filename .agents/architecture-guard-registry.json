@@ -2016,6 +2016,7 @@
         "TaskStoreStatsData",
         "TaskViewData",
         "TaskWiring",
+        "tracking",
         "wire_task"
       ],
       "reason": "F-2：task crate 根窄 façade（#1022 登记，消费者证明制）",

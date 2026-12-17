@@ -162,6 +162,18 @@ impl TaskStoreState {
         batches
     }
 
+    fn counts_toward_progress(&self, task: &TaskData) -> bool {
+        use super::tracking::{GoalStatus, Phase};
+        task.phase() != Phase::Cancelled
+            && self.tracking.task(task.id()).is_none_or(|entry| {
+                entry.merged_into.is_none()
+                    && self
+                        .tracking
+                        .goal(entry.goal)
+                        .is_some_and(|goal| goal.status != GoalStatus::Cancelled)
+            })
+    }
+
     /// Returns an owned, coherent read model for one BatchData.
     pub fn batch_snapshot(&self, id: BatchIdData) -> Option<TaskBatchSnapshotData> {
         let batch = self.batches().get(&id)?.clone();
@@ -174,7 +186,9 @@ impl TaskStoreState {
         tasks.sort_unstable_by_key(TaskData::id);
         let mut stats = TaskStoreStatsData::default();
         for task in &tasks {
-            stats.increment(task);
+            if self.counts_toward_progress(task) {
+                stats.increment(task);
+            }
         }
         Some(TaskBatchSnapshotData {
             batch,
@@ -195,6 +209,7 @@ impl TaskStoreState {
     pub fn stats(&self) -> TaskStoreStatsData {
         self.tasks()
             .values()
+            .filter(|task| self.counts_toward_progress(task))
             .fold(TaskStoreStatsData::default(), |mut stats, task| {
                 stats.total += 1;
                 match task.status() {
@@ -222,7 +237,11 @@ impl TaskStoreState {
         let mut tasks = self
             .tasks()
             .values()
-            .filter(|task| task.batch() == batch_id && task.status() != TaskStatusData::Deleted)
+            .filter(|task| {
+                task.batch() == batch_id
+                    && task.status() != TaskStatusData::Deleted
+                    && self.counts_toward_progress(task)
+            })
             .collect::<Vec<_>>();
         tasks.sort_unstable_by_key(|task| task.id());
 
@@ -253,8 +272,20 @@ impl TaskStoreState {
         let (ready, blocked): (Vec<_>, Vec<_>) = tasks
             .iter()
             .copied()
-            .filter(|task| task.status() == TaskStatusData::Pending)
-            .partition(|task| self.blocking_ids(task.id()).is_ok_and(|ids| ids.is_empty()));
+            .filter(|task| {
+                matches!(
+                    task.phase(),
+                    super::tracking::Phase::Pending | super::tracking::Phase::Blocked
+                )
+            })
+            .partition(|task| {
+                task.phase() == super::tracking::Phase::Pending
+                    && self.tracking.task(task.id()).is_none_or(|entry| {
+                        self.tracking.goals[&entry.goal].status
+                            == super::tracking::GoalStatus::Active
+                    })
+                    && self.blocking_ids(task.id()).is_ok_and(|ids| ids.is_empty())
+            });
         let ready_omitted = ready.len().saturating_sub(READY_LIMIT);
         let ready = ready
             .into_iter()
@@ -280,7 +311,11 @@ impl TaskStoreState {
     /// Composes the existing pure lifecycle detectors over one deterministic
     /// state read. No lifecycle mutation is performed.
     pub fn lifecycle_snapshot(&self, stale_after_silence_turns: u64) -> TaskLifecycleSnapshotData {
-        let tasks = self.list();
+        let tasks: Vec<_> = self
+            .list()
+            .into_iter()
+            .filter(|t| self.counts_toward_progress(t))
+            .collect();
         let batches = self.list_batches();
         let current_batch = self.current_batch();
         TaskLifecycleSnapshotData {

@@ -473,13 +473,13 @@ Run 创建时冻结 `ReasoningLevel`。`Fixed` 使用配置、RunSpec 或用户�
 
 > **v0.1.0 scope（#921 收缩）**：Provider option resolver 领域模型已完成迁移但 Runtime **尚未**在生产链路调用 `resolve_invocation_options`；上述静态 ReasoningLevel 冻结与 clamp 链是 Target 设计，v0.1.0 未接生产链路。是否接线由 v0.2.0 [#1142](https://github.com/rushsinging/aemeath/issues/1142) 决策。
 
-以 `WorkspaceMode::Inherit` 创建的 Run，factory 实现必须在一致性 gate 下取得当前 Session 的 Context / Memory / ConfigSnapshot / TaskAccess 与 owned shared lease；返回的能力必须绑定该 lease 的逻辑生命周期，不能单独缓存或逃逸。由此 Context、MemoryTool、TaskTool 与 Reflection 看到同一实例与项目配置，而 restore authority 仍留在 composition-private session wiring。
+以 `WorkspaceMode::Inherit` 创建的 Run，factory 实现必须在一致性 gate 下取得当前 Session 的 Context / Memory / ConfigSnapshot / TaskAccess 与 owned shared lease；返回的能力必须绑定该 lease 的逻辑生命周期，不能单独缓存或逃逸。Context、MemoryTool、Runtime 的任务追踪协调器与 Reflection 共享一致的会话绑定，恢复权限仍由 composition-private session wiring 持有。模型工具不持有 TaskAccess。
 
 shared lease 必须保持到该 Run、全部 Tool、后台 Reflection job 与其派生 Run 均结束或取消收口。运行期 resume 只有取得 exclusive lease 后才可 prepare/commit；exclusive resume 前必须 join 或取消仍持 lease 的工作，旧 Memory/Task/Workspace capability 不得在切换后继续写旧项目。
 
 session wiring 内部可持有唯一 SessionSwitchCoordinator、稳定 backing、TaskPersist、active Memory slot 与 Config participant view；这些 active slot 与 commit authority **NEVER** 进入 RuntimeContext。所有 project-scoped factory 必须显式消费 `SessionSnapshot` 中冻结的 config revision/snapshot，不得回读 Composition Root 的动态 current config。
 
-`WorkspaceMode::Snapshot` 只允许从 parent capability 派生 isolated workspace，并按 `RunSpec` 创建 isolated Task/Context。`MemoryMode::Disabled` 绑定 NoOp；显式 shared memory 只能复用父 capability 所允许的 Arc，并由父 lease 覆盖派生 Run 生命周期。Registry Scope、Tool Profile、Policy、Hook 与 Interaction 能力都只能保持或收缩，不能因来源名称获得特权。
+`WorkspaceMode::Snapshot` 只允许从 parent capability 派生 isolated workspace，并按 `RunSpec` 创建隔离的 Context。子运行仅返回执行事实，主 Runtime 关联所属目标，不向派生模型暴露任务读写端口。`MemoryMode::Disabled` 绑定 NoOp；显式 shared memory 只能复用父 capability 所允许的 Arc，并由父 lease 覆盖派生 Run 生命周期。Registry Scope、Tool Profile、Policy、Hook 与 Interaction 能力都只能保持或收缩，不能因来源名称获得特权。
 
 ## 4. Composition Root
 

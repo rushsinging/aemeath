@@ -80,8 +80,8 @@ capability → 工具组映射（由工具的语义归类决定，Tools 层唯�
 | `Write` | Write, Edit |
 | `Execute` | Bash |
 | `NetworkAccess` | WebFetch, WebSearch |
-| `TaskRead` | TaskGet, TaskListGet, TaskLists |
-| `TaskWrite` | TaskCreate, TaskUpdate, TaskBlockBy, TaskListCreate, TaskListComplete, TaskStop |
+| `TaskRead` | 仅主运行的 BackgroundProcessList、BackgroundProcessStatus、BackgroundProcessLogs、BackgroundProcessWatch |
+| `TaskWrite` | 仅主运行的 BackgroundProcessStop |
 | `Interact` | AskUserQuestion |
 | `Dispatch` | Agent |
 | `WorkspaceControl` | EnterWorktree, ExitWorktree |
@@ -100,13 +100,13 @@ capability → 工具组映射（由工具的语义归类决定，Tools 层唯�
 
 | Role | capabilities | 定位 |
 |---|---|---|
-| **planner** | Read, NetworkAccess, TaskRead, TaskWrite | 规划拆解 + 任务编排；禁文件写、禁执行、禁派发 |
+| **planner** | Read, NetworkAccess | 提供规划和拆解建议，不写文件、不执行命令、不派发 |
 | **coder** | Read, Write, Execute | 执行者；禁 Dispatch（防递归派发） |
 | **explorer** | Read, NetworkAccess | 检索：本地 + 联网，最瘦 |
 | **tester** | Read, Write, Execute | 测试编写与运行 |
 | **reviewer** | Read | 只读审查 |
 
-内置 role 是**职能定义**（capability 组 + description），不含 model；内置职能没有隐式实例——派发必须命中 `names` 中的具名实例（model 取实例值或回退 `default_model`）。用户要给某职能加 `Dispatch` / `TaskWrite` / `Interact` 等，config 覆盖职能即可。
+内置 role 是**职能定义**（capability 组 + description），不含 model；内置职能没有隐式实例——派发必须命中 `names` 中的具名实例（model 取实例值或回退 `default_model`）。用户可通过配置为某职能增加 `Dispatch` 或 `Interact`。任何角色都不能经能力覆盖恢复 Task 工具，任务变化只由[自动追踪](../task/03-automatic-tracking.md)提供。后台进程控制保持独立。
 
 ## 5. 分层装配与执行
 

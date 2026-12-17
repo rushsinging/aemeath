@@ -124,7 +124,7 @@ Runtime 推送 typed 事件（Context 定义事件 PL，Runtime 实现/转发）
 | `RunStarted` | Run 启动（main / derived） | OnRunStart 类入队 + OnStepInterval 以 step=0 推进（首次注入） | ✅ |
 | `StepAdvanced` | step 边界（accept_step_input） | OnStepInterval 计数 | ✅ |
 | `CompactCommitted` | auto-compact 提交（Context `compact` 的 `Committed` 分支内部对接，不经 Runtime 推送——run_id 取自 CompactRequestData，少一次跨域往返） | 各 kind 的 compact 处置 | ✅ |
-| `TaskMutated` | task store 变更后 | TaskProgress | 未接线：OnStepInterval 周期已覆盖 task 变更反映，即时触发留后续按需接入 |
+| `TaskMutated` | 任务变化成功提交后 | TaskProgress | 目标行为见[自动任务追踪](../task/03-automatic-tracking.md)，仅投递所属 Session 未确认的净变化 |
 | `BackgroundProcessCompleted` | 后台进程终态 | BackgroundProcessEvent（见 §8） | 随后台进程模型落地 |
 | `MemoryUpdated` | memory 更新通知 | MemoryUpdated | 按 Run 启动事实 source 承载（见 §7 映射注记） |
 
@@ -136,12 +136,12 @@ Runtime 推送 typed 事件（Context 定义事件 PL，Runtime 实现/转发）
 
 | kind | 数据源 | refresh | compact | placement |
 |---|---|---|---|---|
-| TaskProgress | task 快照（计数 + 可见窗口） | `OnStepInterval(8)`（`run_started` 以 step=0 提供首次注入——0 是任意间隔的倍数，无需 OnRunStart 双声明） | Rebuild | TailUserMessage |
+| TaskProgress | 同一 Session 已提交、尚未确认的目标和任务变化 | `OnTaskMutation`，按稳定 ID 合并 | Rebuild（只重建未确认变化） | TailUserMessage |
 | GuidanceSourcesChanged | turn 边界 config diff（变更文件路径列表） | `OnRunStart` | Reinstate | SystemTail |
 | ModelGuidanceMismatch | session 冻结模型 vs run 模型 | `OnRunStart` | Reinstate | SystemTail |
 | MemoryUpdated | memory 更新通知（Run 边界一次性取走） | `OnRunStart`（reflection notice 为 Run 边界事实；`OnEvent(memory)` 留待 reflection 运行态演进接入） | Drop | TailUserMessage |
 
-迁移后快路径行为等价：Run 启动 build → 首个 invocation 注入，与现状一致；差异只在 compact 后重开、周期重注入与去重按 policy 生效。
+`OnRunStart` 类在启动时构造并随首次请求注入。`TaskProgress` 只消费待送差异。启动、步数、恢复和压缩都不能独立产生任务变化。预算延后或请求回滚保留未确认内容，已确认的内容不再入队。关闭跟踪时撤销待送提醒。
 
 ### 受众边界
 

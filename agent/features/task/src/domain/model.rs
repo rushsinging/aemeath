@@ -1,3 +1,4 @@
+use super::tracking::Phase;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -306,7 +307,7 @@ pub struct TaskData {
     tags: Vec<String>,
     blocked_by: Vec<TaskIdData>,
     blocks: Vec<TaskIdData>,
-    status: TaskStatusData,
+    phase: Phase,
     priority: TaskPriorityData,
     created_at: u64,
     updated_at: u64,
@@ -350,7 +351,7 @@ impl TaskData {
             tags: Vec::new(),
             blocked_by: Vec::new(),
             blocks: Vec::new(),
-            status: TaskStatusData::Pending,
+            phase: Phase::Pending,
             priority: spec.priority,
             created_at: timestamp,
             updated_at: timestamp,
@@ -377,7 +378,7 @@ impl TaskData {
             tags: Vec::new(),
             blocked_by: Vec::new(),
             blocks: Vec::new(),
-            status,
+            phase: status.into(),
             priority: TaskPriorityData::Normal,
             created_at: timestamp,
             updated_at: timestamp,
@@ -397,7 +398,7 @@ impl TaskData {
             tags: fields.tags,
             blocked_by: fields.blocked_by,
             blocks: Vec::new(),
-            status: fields.status,
+            phase: fields.status.into(),
             priority: fields.priority,
             created_at: fields.created_at,
             updated_at: fields.updated_at,
@@ -513,11 +514,31 @@ impl TaskData {
         }
     }
     pub(crate) fn mark_deleted(&mut self, updated_at: u64) {
-        self.status = TaskStatusData::Deleted;
+        self.phase = Phase::Deleted;
         self.updated_at = updated_at;
     }
+    pub(super) fn record_phase(&mut self, to: Phase, now: u64) {
+        self.phase = to;
+        self.updated_at = now;
+        if matches!(to, Phase::InProgress | Phase::Completed) {
+            self.started_at.get_or_insert(now);
+        }
+        self.completed_at = (to == Phase::Completed).then_some(now);
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    /// Compatibility projection for the original four-state Task tools.
     pub fn status(&self) -> TaskStatusData {
-        self.status
+        match self.phase {
+            Phase::Pending | Phase::Paused | Phase::Blocked | Phase::Cancelled => {
+                TaskStatusData::Pending
+            }
+            Phase::InProgress => TaskStatusData::InProgress,
+            Phase::Completed => TaskStatusData::Completed,
+            Phase::Deleted => TaskStatusData::Deleted,
+        }
     }
     pub fn priority(&self) -> TaskPriorityData {
         self.priority
@@ -561,13 +582,13 @@ impl TaskData {
         to: TaskStatusData,
         updated_at: u64,
     ) -> Result<TaskCommandResultData<Self>, share::error::DomainError> {
-        let from = self.status;
+        let from = self.status();
         if from != TaskStatusData::Completed
             || !matches!(to, TaskStatusData::Pending | TaskStatusData::InProgress)
         {
             return Err(TaskCommandError::IllegalTransition { from, to }.into());
         }
-        self.status = to;
+        self.phase = to.into();
         self.updated_at = updated_at;
         self.completed_at = None;
         self.started_at = (to == TaskStatusData::InProgress).then_some(updated_at);
@@ -586,7 +607,7 @@ impl TaskData {
         to: TaskStatusData,
         updated_at: u64,
     ) -> Result<TaskCommandResultData<Self>, share::error::DomainError> {
-        let from = self.status;
+        let from = self.status();
         if to == TaskStatusData::Deleted {
             return Err(TaskCommandError::DeletedOnlyViaDelete.into());
         }
@@ -602,7 +623,7 @@ impl TaskData {
         ) {
             return Err(TaskCommandError::IllegalTransition { from, to }.into());
         }
-        self.status = to;
+        self.phase = to.into();
         self.updated_at = updated_at;
         if to == TaskStatusData::Pending {
             self.started_at = None;
@@ -646,7 +667,7 @@ impl TaskViewData {
             id: task.id(),
             subject: task.subject.clone(),
             description: task.description.clone(),
-            status: task.status,
+            status: task.status(),
             blocked_by,
             priority: task.priority,
             created_at: task.created_at,
