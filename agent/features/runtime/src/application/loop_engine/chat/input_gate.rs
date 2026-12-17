@@ -312,12 +312,28 @@ where
     buffer.extend(input_events.drain_input_events().await);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn apply_gate<S>(
+pub(crate) trait TaskReset: Sync {
+    fn reset_tasks(&self) -> Result<(), share::error::DomainError>;
+}
+
+#[cfg(test)]
+impl<T: task::TaskAccess + ?Sized> TaskReset for T {
+    fn reset_tasks(&self) -> Result<(), share::error::DomainError> {
+        self.clear().map(|_| ())
+    }
+}
+
+impl TaskReset for crate::application::session::task_tracking::Binding {
+    fn reset_tasks(&self) -> Result<(), share::error::DomainError> {
+        self.clear()
+    }
+}
+
+pub(crate) async fn apply_gate<S>(
     kind: GateKind,
     buffer: &PendingInputBuffer,
     sink: &S,
-    task_access: &dyn task::TaskAccess,
+    task_access: &(impl TaskReset + ?Sized),
     is_idle: bool,
 ) -> GateOutcome
 where
@@ -412,7 +428,7 @@ where
                     // TaskAccess is authoritative since #889. Complete the only
                     // fallible reset mutation before clearing conversation state,
                     // so revision exhaustion cannot leave a partial reset.
-                    if let Err(error) = task_access.clear() {
+                    if let Err(error) = task_access.reset_tasks() {
                         // Clear is atomic; failure (only revision exhaustion for
                         // the in-memory backing) leaves authoritative state
                         // untouched. Do not emit SessionReset or clear the

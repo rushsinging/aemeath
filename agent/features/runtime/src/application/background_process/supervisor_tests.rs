@@ -612,3 +612,302 @@ fn append_activity_line_unknown_call_id_returns_false() {
         "无匹配任务应安静失败"
     );
 }
+
+// 后台任务终态按登记时的会话绑定上送，仅接受首次终态与已知结果。
+
+#[derive(Default)]
+struct TrackingAnalyzer {
+    batches: std::sync::Mutex<Vec<crate::application::session::task_tracking::AnalysisBatch>>,
+}
+
+#[async_trait::async_trait]
+impl crate::application::session::task_tracking::TaskAnalyzer for TrackingAnalyzer {
+    fn input_tokens(
+        &self,
+        batch: &crate::application::session::task_tracking::AnalysisBatch,
+    ) -> u32 {
+        10 + batch.facts.len() as u32
+    }
+
+    async fn analyze(
+        &self,
+        _request: crate::application::session::task_analysis::AnalysisRequest,
+        batch: crate::application::session::task_tracking::AnalysisBatch,
+    ) -> Result<
+        crate::application::session::task_analysis::AnalysisOutput<
+            crate::application::session::task_tracking::Decision,
+        >,
+        sdk::task::TaskAnalysisReason,
+    > {
+        self.batches.lock().unwrap().push(batch);
+        Ok(crate::application::session::task_analysis::AnalysisOutput {
+            value: crate::application::session::task_tracking::Decision::NoChange,
+            input_tokens: 10,
+            output_tokens: 1,
+        })
+    }
+}
+
+struct NoopCheckpoint;
+
+impl crate::application::session::task_tracking::TaskCheckpoint for NoopCheckpoint {
+    fn stage(
+        &self,
+        _commit: &crate::application::session::task_tracking::TaskCommit<'_>,
+    ) -> Result<
+        crate::application::session::task_tracking::InstallCheckpoint<'_>,
+        task::tracking::Reject,
+    > {
+        Ok(Box::new(|| Ok(())))
+    }
+
+    fn published(&self, _commit: &crate::application::session::task_tracking::TaskCommit<'_>) {}
+}
+
+type TrackingFixture = (
+    std::sync::Arc<crate::application::session::task_tracking::Binding>,
+    std::sync::Arc<TrackingAnalyzer>,
+    tokio::sync::watch::Sender<share::config::domain::snapshot::ConfigSnapshot>,
+);
+
+fn tracking_session() -> String {
+    identity("fixture").session_id.as_str().to_string()
+}
+
+fn tracking_fixture() -> TrackingFixture {
+    use share::config::{
+        domain::snapshot::ConfigSnapshot, task::TaskMode, Config, ModelEntryConfig,
+        ProviderModelsConfig,
+    };
+    let mut config = Config::default();
+    config.task.mode = TaskMode::Llm;
+    config.task.model = Some("analysis/small".into());
+    config.models.providers.insert(
+        "analysis".into(),
+        ProviderModelsConfig {
+            base_url: "http://127.0.0.1:9191/v1".into(),
+            driver: "openai".into(),
+            api_key: "test-only".into(),
+            models: vec![ModelEntryConfig {
+                id: "small".into(),
+                max_tokens: 4096,
+                context_window: 8192,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let snapshot = ConfigSnapshot::new(config);
+    let (tx, rx) = tokio::sync::watch::channel(snapshot.clone());
+    let analyzer = std::sync::Arc::new(TrackingAnalyzer::default());
+    let analysis = std::sync::Arc::new(
+        crate::application::session::task_analysis::TaskAnalysis::new(
+            rx,
+            snapshot.scoring().clone(),
+            None,
+        )
+        .with_tracking(analyzer.clone(), std::sync::Arc::new(NoopCheckpoint)),
+    );
+    let session = tracking_session();
+    let binding = crate::application::session::task_tracking::Binding::new(
+        analysis,
+        task::wire_task().access(),
+        &session,
+    );
+    (binding, analyzer, tx)
+}
+
+async fn settle_tracking() {
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn agent_identity(call_suffix: &str) -> ToolCallIdentityData {
+    let mut value = identity(call_suffix);
+    value.tool_name = "Agent".to_string();
+    value.agent = true;
+    value.provider_call_id = Some(format!("provider-call-{call_suffix}"));
+    value
+}
+
+#[test]
+fn tracking_terminal_outcome_strings_are_closed_and_call_id_matches_step_receipt() {
+    assert_eq!(
+        terminal_tracking_outcome(&BackgroundProcessTerminalKind::Success),
+        Some("success")
+    );
+    assert_eq!(
+        terminal_tracking_outcome(&BackgroundProcessTerminalKind::Failure),
+        Some("failure")
+    );
+    assert_eq!(
+        terminal_tracking_outcome(&BackgroundProcessTerminalKind::TimedOut),
+        Some("timed out")
+    );
+    assert_eq!(
+        terminal_tracking_outcome(&BackgroundProcessTerminalKind::Stopped),
+        Some("cancelled")
+    );
+    assert_eq!(
+        terminal_tracking_outcome(&BackgroundProcessTerminalKind::Invalidated {
+            reason: BackgroundInvalidationReason::ProcessExit
+        }),
+        None
+    );
+
+    let provider_first = identity("a");
+    let mut with_provider = provider_first.clone();
+    with_provider.provider_call_id = Some("provider-a".to_string());
+    assert_eq!(tracking_call_id(&with_provider), "provider-a");
+    let mut runtime_fallback = provider_first;
+    runtime_fallback.provider_call_id = None;
+    assert_eq!(tracking_call_id(&runtime_fallback), "runtime-call-a");
+}
+
+#[tokio::test]
+async fn background_terminal_emits_once_with_closed_outcome_and_frozen_lane() {
+    let (binding, analyzer, _tx) = tracking_fixture();
+    let frozen_lane = binding.current(&tracking_session()).unwrap();
+    let supervisor = BackgroundProcessSupervisor::new();
+    supervisor.bind_tracking(std::sync::Arc::downgrade(&binding));
+
+    let call_identity = agent_identity("bg");
+    let parent_run = call_identity.run_id.as_str().to_string();
+    let task_id = supervisor.register_with_cancellation(
+        call_identity,
+        "agent task",
+        tokio_util::sync::CancellationToken::new(),
+        SystemTime::now(),
+    );
+    {
+        let tasks = supervisor.tasks.lock().unwrap();
+        let frozen = tasks
+            .get(&task_id)
+            .unwrap()
+            .tracking_lane
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&frozen, &frozen_lane));
+    }
+    supervisor.mark_backgrounded(&task_id, None).unwrap();
+    let changed = supervisor
+        .finish(
+            &task_id,
+            BackgroundProcessTerminalKind::Success,
+            Some("RAW-SECRET-OUTPUT".to_string()),
+        )
+        .unwrap();
+    assert!(changed);
+    settle_tracking().await;
+
+    let batches = analyzer.batches.lock().unwrap().clone();
+    assert_eq!(batches.len(), 1, "首次后台终态应上送一次");
+    let facts = &batches[0].facts;
+    assert_eq!(facts.len(), 1);
+    let fact = &facts[0];
+    assert_eq!(
+        fact.source.event,
+        format!("terminal:{parent_run}:{}", task_id.as_str())
+    );
+    assert_eq!(fact.run, parent_run);
+    assert_eq!(
+        fact.execution.as_deref(),
+        Some("provider-call-bg"),
+        "call_id 与 StepReceipt.call_id 同口径（provider 优先）"
+    );
+    assert_eq!(fact.source.kind, task::tracking::SourceKind::AgentExited);
+    assert!(fact.source.summary.contains("Agent success"));
+    assert!(
+        !fact.source.summary.contains("RAW-SECRET-OUTPUT"),
+        "绝不透传原始结果文本"
+    );
+
+    // 重复 finish 幂等，不再产生终态事实。
+    let changed_again = supervisor
+        .finish(&task_id, BackgroundProcessTerminalKind::Success, None)
+        .unwrap();
+    assert!(!changed_again);
+    settle_tracking().await;
+    assert_eq!(analyzer.batches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn foreground_finish_and_unbound_registration_emit_no_tracking_terminal() {
+    let supervisor = BackgroundProcessSupervisor::new();
+    let unbound = supervisor.register_with_cancellation(
+        identity("unbound"),
+        "command=x",
+        tokio_util::sync::CancellationToken::new(),
+        SystemTime::now(),
+    );
+    supervisor.mark_backgrounded(&unbound, None).unwrap();
+    supervisor
+        .finish(&unbound, BackgroundProcessTerminalKind::Success, None)
+        .unwrap();
+
+    let (binding, analyzer, _tx) = tracking_fixture();
+    supervisor.bind_tracking(std::sync::Arc::downgrade(&binding));
+
+    let foreground = supervisor.register_with_cancellation(
+        identity("foreground"),
+        "command=x",
+        tokio_util::sync::CancellationToken::new(),
+        SystemTime::now(),
+    );
+    supervisor
+        .finish(&foreground, BackgroundProcessTerminalKind::Success, None)
+        .unwrap();
+    settle_tracking().await;
+    assert!(
+        analyzer.batches.lock().unwrap().is_empty(),
+        "未转后台或登记时未绑定均不得产生后台终态事实"
+    );
+}
+
+#[tokio::test]
+async fn tracking_terminal_does_not_requery_current_lane_after_rebind() {
+    let (binding, analyzer, _tx) = tracking_fixture();
+    let session = tracking_session();
+    let old_lane = binding.current(&session).unwrap();
+    let supervisor = BackgroundProcessSupervisor::new();
+    supervisor.bind_tracking(std::sync::Arc::downgrade(&binding));
+
+    let task_id = supervisor.register_with_cancellation(
+        identity("frozen"),
+        "command=x",
+        tokio_util::sync::CancellationToken::new(),
+        SystemTime::now(),
+    );
+    // clear + resume：绑定换成新 lane（旧 lane 关闭）。
+    binding.rebind(&session);
+    let new_lane = binding.current(&session).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&old_lane, &new_lane));
+    {
+        let tasks = supervisor.tasks.lock().unwrap();
+        let frozen = tasks
+            .get(&task_id)
+            .unwrap()
+            .tracking_lane
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&frozen, &old_lane),
+            "任务保存的始终是登记时冻结的 lane，不得指向新 current"
+        );
+    }
+
+    supervisor.mark_backgrounded(&task_id, None).unwrap();
+    supervisor
+        .finish(&task_id, BackgroundProcessTerminalKind::Success, None)
+        .unwrap();
+    settle_tracking().await;
+    assert!(
+        analyzer.batches.lock().unwrap().is_empty(),
+        "clear/resume 后不得重查当前 lane 补发终态"
+    );
+}

@@ -21,6 +21,7 @@ pub(crate) struct NoopAcceptedInputObserver;
 impl AcceptedInputObserver for NoopAcceptedInputObserver {}
 
 pub(crate) struct StepPersistenceCoordinator {
+    tracking: Option<std::sync::Arc<crate::application::session::task_tracking::Lane>>,
     context: ContextCoordinator,
     usage: crate::application::run::context::RunUsageTracker,
 }
@@ -28,6 +29,7 @@ pub(crate) struct StepPersistenceCoordinator {
 impl StepPersistenceCoordinator {
     pub(crate) fn from_context(runtime_context: &RuntimeContext) -> Self {
         Self {
+            tracking: runtime_context.tracking.clone(),
             context: ContextCoordinator::new(runtime_context.context().clone()),
             usage: runtime_context.usage(),
         }
@@ -54,6 +56,9 @@ impl StepPersistenceCoordinator {
             .append_accepted_input(request, accepted)
             .await
             .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
+        if let Some(tracking) = &self.tracking {
+            tracking.accepted(request, execution.accepted_input());
+        }
         observer.on_accepted_input(execution).await
     }
 
@@ -93,6 +98,12 @@ impl StepPersistenceCoordinator {
             &request.session_id,
             &commit.step_id,
         );
+        if let Some(tracking) = &self.tracking {
+            if commit.cause != crate::ports::FinalizeCause::Completed {
+                tracking.cancel_step(request.run_id.as_str(), request.step_id.as_str());
+            }
+        }
+        let tracked_receipts = self.tracking.as_ref().map(|_| receipts.clone());
         self.context
             .append_finalized(
                 request,
@@ -105,8 +116,13 @@ impl StepPersistenceCoordinator {
                 self.usage.get(),
             )
             .await
-            .map(|_| ())
-            .map_err(|error| LoopEngineError::Adapter(error.to_string()))
+            .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
+        if let (Some(tracking), Some(receipts)) = (&self.tracking, tracked_receipts) {
+            if commit.cause == crate::ports::FinalizeCause::Completed {
+                tracking.finalized(request, &commit.messages, &receipts);
+            }
+        }
+        Ok(())
     }
 }
 

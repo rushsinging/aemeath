@@ -5,6 +5,10 @@ pub use crate::application::session::task_analysis::{
     task_scoring_enabled, AnalysisBackend, AnalysisOutput, AnalysisRequest, TaskAnalysis,
     TaskCapture,
 };
+pub use crate::application::session::task_tracking::{
+    AnalysisBatch, Decision, Fact, GoalView, InstallCheckpoint, TaskAnalyzer, TaskCheckpoint,
+    TaskCommit, WorkView,
+};
 
 /// 只构造回放请求，复用主循环的窗口投影，避免装配工具执行器。
 #[cfg(feature = "dev")]

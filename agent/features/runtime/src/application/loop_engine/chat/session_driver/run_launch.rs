@@ -72,6 +72,11 @@ where
             let provider_factory = shell.provider_factory.clone();
             let config_query_for_switch = shell.config_query.clone();
             let task_access = shell.runtime_context_factory.services().task.clone();
+            let tracking = wiring.tracking.get_or_init(|| {
+                crate::application::session::task_tracking::Binding::new(
+                    shell.task_analysis.clone(), task_access.clone(), &wiring.committed_session().id,
+                )
+            }).clone();
 
             let binding = shell.model_state.binding();
             // #2032：会话级 reasoning 控制（resume metadata 恢复优先，
@@ -462,7 +467,7 @@ where
                                   GateKind::BeforeLlm,
                                   &pending_input,
                                   &sink,
-                                  task_access.as_ref(),
+                                  tracking.as_ref(),
                                   true,
                               )
                               .await;
@@ -482,7 +487,7 @@ where
                                                                   &input_events,
                                                                   &sink,
                                                                   &mut pending_input,
-                                                                  task_access.as_ref(),
+                                                                  tracking.as_ref(),
                                                                   background_wakeup.as_mut(),
                                                                   &immediate_query,
                                                               )
@@ -1091,7 +1096,7 @@ where
                         crate::application::loop_engine::run_ports::StepScopeRegistration::Active(
                             active_run.as_ref(),
                         ),
-                    );
+                    ).with_tracking(runtime_context.tracking.as_deref());
                 let mut stuck =
                     crate::application::loop_engine::run_ports::StuckReminderObserver::new(
                         std::sync::Arc::clone(&runtime_context.context().reminders),
@@ -1157,6 +1162,13 @@ where
                     &mut loop_context,
                 )
                 .await;
+                if let Some(tracking) = &runtime_context.tracking {
+                    if cancel.is_cancelled() {
+                        tracking.cancel(run_id.to_string());
+                    } else {
+                        tracking.flush();
+                    }
+                }
                 heartbeat_cancel.cancel();
                 let _ = heartbeat_task.await;
 

@@ -497,6 +497,18 @@ pub async fn wire_agent_client_from_args(
         runtime_context_factory,
     );
 
+    let tracking = coordinator.tracking.get_or_init(|| {
+        crate::application::session::task_tracking::Binding::new(
+            shell.task_analysis.clone(),
+            shell.runtime_context_factory.services().task.clone(),
+            &session_id,
+        )
+    });
+    shell
+        .background_processes
+        .supervisor()
+        .bind_tracking(Arc::downgrade(tracking));
+
     // #252 PR3：session 就绪后绑定后台进程端口（查询 tool 的数据源）、
     // 绑定账本持久化并恢复快照（非终态任务标 Invalidated(ProcessExit)）。
     if let Some(slot) = background_slot {

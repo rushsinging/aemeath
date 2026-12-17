@@ -208,6 +208,10 @@ impl TaskAccess for TaskStore {
         self.lock().revision()
     }
 
+    fn tracking_snapshot(&self) -> TaskSnapshotData {
+        self.capture_snapshot()
+    }
+
     fn prepare_tracking(
         &self,
         proposal: &Proposal,

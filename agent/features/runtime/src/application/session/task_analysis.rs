@@ -47,7 +47,70 @@ impl AnalysisBackend {
 pub struct TaskCapture {
     session: String,
     config: watch::Receiver<ConfigSnapshot>,
+    epoch: u64,
     candidates: bool,
+}
+
+/// A denial can invalidate queued input only while its configuration is current.
+pub(super) struct TaskDenial {
+    pub(super) reason: Reason,
+    config: watch::Receiver<ConfigSnapshot>,
+}
+
+impl TaskDenial {
+    pub(super) fn superseded(&self) -> bool {
+        self.config.has_changed().unwrap_or(false)
+    }
+}
+
+impl TaskCapture {
+    pub(super) fn stale(&self) -> bool {
+        self.config.has_changed().unwrap_or(true)
+    }
+
+    pub(super) fn disconnected(&self) -> bool {
+        self.config.has_changed().is_err()
+    }
+
+    pub(super) fn same_window(&self, other: &Self) -> bool {
+        self.epoch == other.epoch
+    }
+
+    pub(super) fn for_batch(&self, candidates: bool) -> Self {
+        Self {
+            session: self.session.clone(),
+            config: self.config.clone(),
+            epoch: self.epoch,
+            candidates,
+        }
+    }
+
+    pub(super) fn guarded<T>(&self, publish: impl FnOnce() -> T) -> Result<T, Reason> {
+        let _committed = self.config.borrow();
+        if self.stale() {
+            return Err(Reason::Stale);
+        }
+        Ok(publish())
+    }
+
+    pub(super) fn input_limit(
+        &self,
+        analysis: &TaskAnalysis,
+        candidates: bool,
+    ) -> Result<u32, Reason> {
+        let config = self.config.borrow();
+        if self.stale() {
+            return Err(Reason::Stale);
+        }
+        let usage = analysis
+            .sessions
+            .lock()
+            .get(&self.session)
+            .cloned()
+            .unwrap_or_default();
+        let backend = analysis.for_input(&config, candidates, &usage.lock(), 1)?;
+        Ok(backend.limits(&config).0)
+    }
 }
 
 pub struct AnalysisRequest {
@@ -67,6 +130,7 @@ pub struct TaskAnalysis {
     config: watch::Receiver<ConfigSnapshot>,
     scoring_binding: scoring::Binding,
     sessions: Mutex<HashMap<String, Arc<Mutex<Usage>>>>,
+    pub(super) tracking: Option<super::task_tracking::Ports>,
 }
 
 impl TaskAnalysis {
@@ -80,6 +144,7 @@ impl TaskAnalysis {
             config,
             scoring_binding: scoring::Binding::new(bound_scoring, port, attempted),
             sessions: Mutex::default(),
+            tracking: None,
         }
     }
 
@@ -133,26 +198,59 @@ impl TaskAnalysis {
 
     /// 在采集内容前调用。只有已有候选的工作才能交给评分端口。
     pub fn capture(&self, session: &str, candidates: bool) -> Result<TaskCapture, Reason> {
+        self.admit(session, candidates, false)
+            .map_err(|denial| denial.reason)
+    }
+
+    // A busy slot or a rolling rate window delays dispatch. Neither closes
+    // collection of later receipts in an already authorized session.
+    pub(super) fn admit(
+        &self,
+        session: &str,
+        candidates: bool,
+        buffer: bool,
+    ) -> Result<TaskCapture, TaskDenial> {
         self.refresh_scoring();
         let mut config = self.config.clone();
-        {
+        let admission = {
             let snapshot = config.borrow_and_update();
-            let usage = self
-                .sessions
-                .lock()
-                .get(session)
-                .cloned()
-                .unwrap_or_default();
-            let mut counters = usage.lock();
-            let backend = self.for_input(&snapshot, candidates, &counters, 1)?;
-            let (input, output) = backend.limits(&snapshot);
-            counters.check(snapshot.task(), input.min(1), output)?;
+            self.check_admission(&snapshot, session, candidates, buffer)
+                .map(|()| snapshot.task_epoch())
+        };
+        match admission {
+            Ok(epoch) => Ok(TaskCapture {
+                session: session.to_owned(),
+                config,
+                epoch,
+                candidates,
+            }),
+            Err(reason) => Err(TaskDenial { reason, config }),
         }
-        Ok(TaskCapture {
-            session: session.to_owned(),
-            config,
-            candidates,
-        })
+    }
+
+    fn check_admission(
+        &self,
+        snapshot: &ConfigSnapshot,
+        session: &str,
+        candidates: bool,
+        buffer: bool,
+    ) -> Result<(), Reason> {
+        let usage = self
+            .sessions
+            .lock()
+            .get(session)
+            .cloned()
+            .unwrap_or_default();
+        let mut counters = usage.lock();
+        let backend = self.for_input(snapshot, candidates, &counters, 1)?;
+        let (input, output) = backend.limits(snapshot);
+        let policy = snapshot.task();
+        match counters.check(policy, input.min(1), output) {
+            Err(Reason::ConcurrencyLimit) if buffer && policy.max_concurrency > 0 => Ok(()),
+            Err(Reason::RateLimit) if buffer && policy.requests_per_minute > 0 => Ok(()),
+            Err(Reason::Timeout | Reason::Unavailable) if buffer && policy.timeout_ms > 0 => Ok(()),
+            result => result,
+        }
     }
 
     /// 派发和发布分别与配置提交互斥。两个同步回调不得写配置或阻塞，异步 I/O 在锁外执行。

@@ -128,7 +128,7 @@ pub(crate) async fn idle_until_resume_or_shutdown<I, S>(
     input_events: &I,
     sink: &S,
     pending: &mut PendingInputBuffer,
-    task_access: &dyn task::TaskAccess,
+    task_access: &(impl super::input_gate::TaskReset + ?Sized),
     mut wakeup: Option<&mut crate::application::session::wakeup::WakeupWaiter>,
     immediate_query: &ImmediateQueryDispatcher,
 ) -> IdleResult

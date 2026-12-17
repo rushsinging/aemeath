@@ -1,5 +1,7 @@
 use super::{TaskStore, TaskStoreState};
-use crate::domain::tracking::{PreparedTracking, Proposal, Reject, Source, TrackingPublisher};
+use crate::domain::tracking::{
+    PreparedTracking, Proposal, Reject, Source, TrackingEvent, TrackingPublisher,
+};
 
 impl TrackingPublisher for TaskStore {
     fn publish(
@@ -12,6 +14,27 @@ impl TrackingPublisher for TaskStore {
         if *live != *baseline {
             return Err(Reject::Stale);
         }
+        if let Some(state) = next {
+            *live = state;
+        }
+        Ok(())
+    }
+
+    fn publish_after_save(
+        &self,
+        baseline: &TaskStoreState,
+        next: Option<TaskStoreState>,
+        events: &[TrackingEvent],
+        save: &mut crate::domain::tracking::SaveTracking<'_>,
+    ) -> Result<(), Reject> {
+        let mut live = self.lock();
+        // A restore may install different content at the same revision.
+        if *live != *baseline {
+            return Err(Reject::Stale);
+        }
+        let snapshot = next.as_ref().unwrap_or(baseline).capture_snapshot();
+        save(&snapshot, events).map_err(|_| Reject::Persistence)?;
+        // Publishing after a successful save is a single infallible assignment.
         if let Some(state) = next {
             *live = state;
         }

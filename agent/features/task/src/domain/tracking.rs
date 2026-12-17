@@ -218,7 +218,12 @@ pub enum Reject {
     Ownership,
     #[error("标识或修订号已耗尽")]
     Exhausted,
+    #[error("无法保存已准备的变更")]
+    Persistence,
 }
+
+pub(crate) type SaveTracking<'a> =
+    dyn FnMut(&super::TaskSnapshotData, &[TrackingEvent]) -> Result<(), Reject> + 'a;
 
 /// Publish only to the store that prepared the candidate. The baseline check
 /// and replacement must occur under a single lock.
@@ -227,6 +232,20 @@ pub(crate) trait TrackingPublisher: Sync {
         &self,
         baseline: &super::TaskStoreState,
         next: Option<super::TaskStoreState>,
+    ) -> Result<(), Reject>;
+
+    /// Under one lock acquisition, verify the full baseline, hand the candidate
+    /// snapshot and emitted events to `save`, and publish only after `save`
+    /// succeeds. A stale baseline returns [`Reject::Stale`] without calling
+    /// `save`. `save` runs synchronously while the lock is held and must not
+    /// re-enter the store. Any `save` failure is reported as
+    /// [`Reject::Persistence`] and publishes nothing.
+    fn publish_after_save(
+        &self,
+        baseline: &super::TaskStoreState,
+        next: Option<super::TaskStoreState>,
+        events: &[TrackingEvent],
+        save: &mut SaveTracking<'_>,
     ) -> Result<(), Reject>;
 }
 
@@ -240,6 +259,12 @@ pub struct PreparedTracking<'a> {
 }
 
 impl PreparedTracking<'_> {
+    /// Changes belonging to this candidate. They are private to the staged
+    /// checkpoint until the store confirms the baseline and publishes it.
+    pub fn events(&self) -> &[TrackingEvent] {
+        &self.events
+    }
+
     pub fn snapshot(&self) -> super::TaskSnapshotData {
         self.next
             .as_ref()
@@ -249,6 +274,26 @@ impl PreparedTracking<'_> {
 
     pub fn confirm(self) -> Result<Vec<TrackingEvent>, Reject> {
         self.store.publish(&self.baseline, self.next)?;
+        Ok(self.events)
+    }
+
+    /// Save the candidate snapshot (or the unchanged baseline snapshot for a
+    /// no-op) before publishing it. Baseline validation, `save`, and the
+    /// infallible publish all happen under one store lock. A stale baseline
+    /// never invokes `save`; a `save` failure returns [`Reject::Persistence`]
+    /// and leaves the shared state untouched.
+    pub fn confirm_after(
+        self,
+        save: impl FnOnce(&super::TaskSnapshotData, &[TrackingEvent]) -> Result<(), Reject>,
+    ) -> Result<Vec<TrackingEvent>, Reject> {
+        let mut save = Some(save);
+        let mut once =
+            |snapshot: &super::TaskSnapshotData, events: &[TrackingEvent]| match save.take() {
+                Some(save) => save(snapshot, events),
+                None => Err(Reject::Persistence),
+            };
+        self.store
+            .publish_after_save(&self.baseline, self.next, &self.events, &mut once)?;
         Ok(self.events)
     }
 }

@@ -6,6 +6,10 @@ use std::time::Duration;
 
 /// Task 请求频率窗口，同时作为服务故障的最短重试间隔。
 pub(crate) const TASK_REQUEST_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const TASK_MERGE_WINDOW: Duration = Duration::from_millis(250);
+pub(crate) const TASK_FACT_LIMIT: usize = 4096;
+pub(crate) const TASK_BATCH_SIZE: usize = 32;
+pub(crate) const SUMMARY_BYTES: usize = 512;
 
 /// 反思解析失败的结构化预览字符预算；所有正文字符均被遮蔽。
 pub(crate) const REFLECTION_RESPONSE_PREVIEW_CHARS: usize = 200;

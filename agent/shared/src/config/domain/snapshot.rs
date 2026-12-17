@@ -182,6 +182,7 @@ impl ConfigRevision {
 #[derive(Debug, Clone)]
 pub struct ConfigSnapshot {
     revision: ConfigRevision,
+    task_epoch: u64,
     inner: Arc<Config>,
 }
 
@@ -207,8 +208,24 @@ impl ConfigSnapshot {
     pub fn new_with_revision(revision: ConfigRevision, config: Config) -> Self {
         Self {
             revision,
+            task_epoch: 0,
             inner: Arc::new(config),
         }
+    }
+
+    /// Carry the last Task shutdown across coalesced configuration updates.
+    /// This is process-local metadata, never an editable configuration field.
+    pub fn following_task_policy(&self, previous: &Self) -> Self {
+        use super::task::TaskMode;
+        let stopped = previous.task().mode != TaskMode::Off && self.task().mode == TaskMode::Off;
+        Self {
+            task_epoch: previous.task_epoch.saturating_add(u64::from(stopped)),
+            ..self.clone()
+        }
+    }
+
+    pub fn task_epoch(&self) -> u64 {
+        self.task_epoch
     }
 
     /// Create a new snapshot carrying the same config but a different revision.
@@ -218,7 +235,7 @@ impl ConfigSnapshot {
     pub fn with_revision(&self, revision: ConfigRevision) -> Self {
         Self {
             revision,
-            inner: Arc::clone(&self.inner),
+            ..self.clone()
         }
     }
 
@@ -226,6 +243,7 @@ impl ConfigSnapshot {
     pub fn from_arc(config: Arc<Config>) -> Self {
         Self {
             revision: ConfigRevision::default(),
+            task_epoch: 0,
             inner: config,
         }
     }

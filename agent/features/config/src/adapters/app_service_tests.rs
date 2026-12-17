@@ -307,10 +307,18 @@ async fn task_policy_is_merged_from_files_and_published_on_reload() {
         ),
         (64, 8)
     );
-    std::fs::write(local, r#"{"task":{"mode":"off"}}"#).unwrap();
+    std::fs::write(&local, r#"{"task":{"mode":"off"}}"#).unwrap();
     service.refresh_if_sources_changed().await.unwrap();
     assert_eq!(rx.borrow().task().mode, TaskMode::Off);
     assert!(rx.borrow().revision() > initial.revision());
+    let disabled = rx.borrow().task_epoch();
+    assert_ne!(disabled, initial.task_epoch());
+    for mode in ["llm", "auto"] {
+        std::fs::write(&local, format!(r#"{{"task":{{"mode":"{mode}"}}}}"#)).unwrap();
+        service.refresh_if_sources_changed().await.unwrap();
+        assert_ne!(rx.borrow().task().mode, TaskMode::Off);
+        assert_eq!(rx.borrow().task_epoch(), disabled);
+    }
 }
 
 #[tokio::test]

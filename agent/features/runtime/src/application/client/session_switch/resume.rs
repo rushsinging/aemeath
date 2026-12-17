@@ -143,6 +143,9 @@ impl SessionSwitchCoordinator {
 
         // ════════ 全部 prepare 成功 — commit 阶段（同步、无 await）════════
 
+        if let Some(tracking) = self.tracking.get() {
+            tracking.suspend();
+        }
         self.workspace_persist.commit_restore(prepared_workspace);
         self.task_restore.commit_session_restore(prepared_task);
 
@@ -157,6 +160,9 @@ impl SessionSwitchCoordinator {
         self.config_participant
             .commit_project(prepared_config)
             .await;
+        if let Some(tracking) = self.tracking.get() {
+            tracking.rebind(&session_arc.id);
+        }
         *self.pending_session_restart_revision.write().unwrap() = None;
 
         Ok(())

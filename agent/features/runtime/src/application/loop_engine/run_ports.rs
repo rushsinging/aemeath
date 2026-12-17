@@ -39,6 +39,7 @@ pub(crate) enum StepScopeRegistration<'a> {
 
 pub(crate) struct ActiveRunLifecycle<'a> {
     step_scope: StepScopeRegistration<'a>,
+    tracking: Option<&'a crate::application::session::task_tracking::Lane>,
 }
 
 impl<'a> ActiveRunLifecycle<'a> {
@@ -46,7 +47,18 @@ impl<'a> ActiveRunLifecycle<'a> {
         _active_run: &'a dyn ActiveRunPort,
         step_scope: StepScopeRegistration<'a>,
     ) -> Self {
-        Self { step_scope }
+        Self {
+            step_scope,
+            tracking: None,
+        }
+    }
+
+    pub(crate) fn with_tracking(
+        mut self,
+        lane: Option<&'a crate::application::session::task_tracking::Lane>,
+    ) -> Self {
+        self.tracking = lane;
+        self
     }
 }
 
@@ -58,6 +70,9 @@ impl RunLifecyclePort for ActiveRunLifecycle<'_> {
         cancel: CancellationToken,
     ) {
         if let StepScopeRegistration::Active(active_run) = self.step_scope {
+            if let Some(lane) = self.tracking {
+                lane.step_started(run_id.as_str(), step_id.as_str(), cancel.clone());
+            }
             active_run.set_main_active_step(run_id, step_id, cancel);
         }
     }
@@ -65,6 +80,9 @@ impl RunLifecyclePort for ActiveRunLifecycle<'_> {
     fn clear_step_scope(&self, run_id: &sdk::RunId, step_id: &sdk::RunStepId) {
         if let StepScopeRegistration::Active(active_run) = self.step_scope {
             active_run.clear_main_active_step(run_id, step_id);
+            if let Some(lane) = self.tracking {
+                lane.step_finished(run_id.as_str(), step_id.as_str());
+            }
         }
     }
 }

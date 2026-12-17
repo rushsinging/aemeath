@@ -57,6 +57,8 @@ pub struct SessionSwitchCoordinatorBuilder {
 /// config snapshot）的原子切换协议。config / workspace / task port 仅在
 /// 协议内部使用（prepare / commit），NEVER 向外转发。
 pub struct SessionSwitchCoordinator {
+    pub(crate) tracking:
+        std::sync::OnceLock<Arc<crate::application::session::task_tracking::Binding>>,
     pub(super) gate: SessionSwitchGate,
     pub(super) workspace_read: Arc<dyn WorkspaceReader>,
     pub(super) workspace_persist: Arc<dyn WorkspaceWriter>,
@@ -86,6 +88,7 @@ impl SessionSwitchCoordinator {
         );
         let pending_session_restart_revision = Arc::new(StdRwLock::new(None));
         Self {
+            tracking: std::sync::OnceLock::new(),
             gate: SessionSwitchGate::new(),
             workspace_read: builder.workspace_read,
             workspace_persist: builder.workspace_persist,
@@ -113,6 +116,7 @@ impl SessionSwitchCoordinator {
         let mutation_gate = Arc::new(tokio::sync::Mutex::new(()));
         let pending_session_restart_revision = Arc::new(StdRwLock::new(None));
         Self {
+            tracking: std::sync::OnceLock::new(),
             gate: SessionSwitchGate::new(),
             workspace_read: builder.workspace_read,
             workspace_persist: builder.workspace_persist,

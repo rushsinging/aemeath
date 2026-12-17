@@ -58,6 +58,7 @@ impl ToolCatalogPort for RestrictedToolCatalog {
 // ── Factory ──
 
 struct SessionResolution {
+    tracking: Option<Arc<crate::application::session::task_tracking::Lane>>,
     snapshot: SessionItem,
     lease: Option<crate::OwnedSessionSharedPermit>,
 }
@@ -352,10 +353,11 @@ impl RuntimeContextFactory {
             ),
             RuntimeContextAssemblyToken::new(),
         );
-        let context = match resources.session.lease {
+        let mut context = match resources.session.lease {
             Some(lease) => context.hold_session_lease(lease),
             None => context,
         };
+        context.tracking = resources.session.tracking;
         Ok((
             context,
             resources.session.snapshot,
@@ -376,6 +378,7 @@ impl RuntimeContextFactory {
                 return Err(RunCreationError::ContextAssembly);
             }
             return Ok(SessionResolution {
+                tracking: None,
                 snapshot: request.session().clone(),
                 lease: None,
             });
@@ -399,6 +402,10 @@ impl RuntimeContextFactory {
             )
         };
         Ok(SessionResolution {
+            tracking: session_switch
+                .tracking
+                .get()
+                .and_then(|binding| binding.current(&committed.id)),
             snapshot,
             lease: Some(lease),
         })

@@ -2,7 +2,7 @@ use crate::domain::tracking::{PreparedTracking, Proposal, Reject, Source};
 use crate::domain::{
     BatchCreateSpecData, BatchData, BatchIdData, TaskBatchSnapshotData, TaskCommandResultData,
     TaskCreateSpecData, TaskData, TaskIdData, TaskLifecycleSnapshotData, TaskPriorityData,
-    TaskProgressSnapshotData, TaskRevisionData, TaskStatusData,
+    TaskProgressSnapshotData, TaskRevisionData, TaskSnapshotData, TaskStatusData,
 };
 
 /// Narrow, TaskData-owned capability for typed TaskData commands and queries.
@@ -18,6 +18,10 @@ use crate::domain::{
 /// `pub(crate)` 固有方法访问。
 pub trait TaskAccess: Send + Sync {
     fn revision(&self) -> TaskRevisionData;
+
+    /// Coherent persistence image of the aggregate captured under one lock, so
+    /// `revision()` and `tracking()` describe the same point in time.
+    fn tracking_snapshot(&self) -> TaskSnapshotData;
 
     /// Prepare an automatic proposal against a trusted catalog supplied separately.
     fn prepare_tracking(

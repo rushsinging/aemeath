@@ -386,3 +386,194 @@ fn correction_wins_against_prepared_and_rebased_results_and_noop_is_silent() {
         .transition_with_progress(TaskIdData::new(1), TaskStatusData::Completed, 13)
         .is_err());
 }
+
+#[test]
+fn confirm_after_never_saves_a_stale_candidate() {
+    let store = setup();
+    let pending = store
+        .prepare_tracking(
+            &proposal(1, "raced", vec![Rename(task(1), "自动".into())]),
+            &[source("raced", ModelReport)],
+            11,
+        )
+        .unwrap();
+    apply(
+        &store,
+        1,
+        "raced-other",
+        vec![Rename(task(1), "并发".into())],
+        ModelReport,
+    )
+    .unwrap();
+    let after_race = store.state_snapshot();
+    let mut called = false;
+    assert_eq!(
+        pending.confirm_after(|_, _| {
+            called = true;
+            Ok(())
+        }),
+        Err(Reject::Stale)
+    );
+    assert!(!called);
+    assert_eq!(store.state_snapshot(), after_race);
+
+    // A restore installing different content at the same revision is stale too.
+    let pending = store
+        .prepare_tracking(
+            &proposal(2, "restored", vec![Rename(task(1), "恢复前".into())]),
+            &[source("restored", ModelReport)],
+            13,
+        )
+        .unwrap();
+    let other = TaskStore::new();
+    apply(&other, 0, "other-a", create("换会话"), UserRequest).unwrap();
+    apply(&other, 1, "other-b", create("再换"), UserRequest).unwrap();
+    let snapshot = other.collect_snapshot();
+    assert_eq!(snapshot.revision().get(), 2);
+    store.commit_restore(store.prepare_restore(&snapshot).unwrap());
+    let mut called = false;
+    assert_eq!(
+        pending.confirm_after(|_, _| {
+            called = true;
+            Ok(())
+        }),
+        Err(Reject::Stale)
+    );
+    assert!(!called);
+    assert_eq!(store.collect_snapshot(), snapshot);
+}
+
+#[test]
+fn confirm_after_maps_save_failure_to_persistence_without_publishing() {
+    let store = setup();
+    let access: &dyn TaskAccess = &store;
+    let before = access.tracking_snapshot();
+    assert_eq!(before.revision(), access.revision());
+    assert_eq!(before.tracking().focus(), Some(GoalId(1)));
+    let pending = store
+        .prepare_tracking(
+            &proposal(1, "save-fail", vec![Rename(task(1), "不会发布".into())]),
+            &[source("save-fail", ModelReport)],
+            11,
+        )
+        .unwrap();
+    let mut called = 0;
+    assert_eq!(
+        pending.confirm_after(|_, _| {
+            called += 1;
+            Err(Reject::Stale)
+        }),
+        Err(Reject::Persistence)
+    );
+    assert_eq!(called, 1);
+    assert_eq!(access.revision(), TaskRevisionData::new(1));
+    assert_eq!(access.tracking_snapshot(), before);
+    assert_eq!(store.get(TaskIdData::new(1)).unwrap().subject(), "运行测试");
+
+    let pending = store
+        .prepare_tracking(
+            &proposal(1, "save-retry", vec![Rename(task(1), "恢复保存".into())]),
+            &[source("save-retry", ModelReport)],
+            12,
+        )
+        .unwrap();
+    let mut saved = None;
+    let events = pending
+        .confirm_after(|snapshot, events| {
+            saved = Some((snapshot.revision(), events.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(saved.unwrap().0, TaskRevisionData::new(2));
+    assert_eq!(access.revision(), TaskRevisionData::new(2));
+    assert_eq!(access.tracking_snapshot().tasks()[0].subject(), "恢复保存");
+    assert!(!events.is_empty());
+}
+
+#[test]
+fn confirm_after_saves_then_publishes_the_same_revision() {
+    let store = setup();
+    let access: &dyn TaskAccess = &store;
+    let pending = store
+        .prepare_tracking(
+            &proposal(1, "save-ok", vec![Rename(task(1), "保存后发布".into())]),
+            &[source("save-ok", ModelReport)],
+            11,
+        )
+        .unwrap();
+    let mut saved = None;
+    let events = pending
+        .confirm_after(|snapshot, events| {
+            saved = Some((snapshot.clone(), events.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    let (saved_snapshot, saved_events) = saved.expect("save runs once");
+    assert_eq!(saved_events, events);
+    assert_eq!(saved_snapshot.revision(), TaskRevisionData::new(2));
+    assert_eq!(saved_snapshot.tasks()[0].subject(), "保存后发布");
+    assert_eq!(access.revision(), saved_snapshot.revision());
+    assert_eq!(access.tracking_snapshot(), saved_snapshot);
+}
+
+#[test]
+fn confirm_after_saves_noop_position_without_advancing_revision() {
+    let store = setup();
+    let access: &dyn TaskAccess = &store;
+    let before = access.tracking_snapshot();
+    let pending = store
+        .prepare_tracking(
+            &proposal(1, "noop", Vec::new()),
+            &[source("noop", ModelReport)],
+            11,
+        )
+        .unwrap();
+    let mut saved = None;
+    let events = pending
+        .confirm_after(|snapshot, events| {
+            saved = Some((snapshot.revision(), events.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert!(events.is_empty());
+    let (saved_revision, saved_events) = saved.expect("no-op still saves");
+    assert!(saved_events.is_empty());
+    assert_eq!(saved_revision, TaskRevisionData::new(1));
+    assert_eq!(access.revision(), TaskRevisionData::new(1));
+    assert_eq!(access.tracking_snapshot(), before);
+
+    // Replaying an applied key is also a no-op that still reaches `save`.
+    let pending = store
+        .prepare_tracking(
+            &proposal(0, "a", create("登录")),
+            &[source("a", UserRequest)],
+            10,
+        )
+        .unwrap();
+    let mut replayed = false;
+    let events = pending
+        .confirm_after(|snapshot, events| {
+            replayed = true;
+            assert_eq!(snapshot.revision(), TaskRevisionData::new(1));
+            assert!(events.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert!(replayed);
+    assert!(events.is_empty());
+    assert_eq!(access.tracking_snapshot(), before);
+
+    // A failed save on a no-op reports Persistence and publishes nothing.
+    let pending = store
+        .prepare_tracking(
+            &proposal(1, "noop-fail", Vec::new()),
+            &[source("noop-fail", ModelReport)],
+            13,
+        )
+        .unwrap();
+    assert_eq!(
+        pending.confirm_after(|_, _| Err(Reject::Evidence)),
+        Err(Reject::Persistence)
+    );
+    assert_eq!(access.tracking_snapshot(), before);
+}

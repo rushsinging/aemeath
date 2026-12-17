@@ -1075,3 +1075,443 @@ impl ScriptedLlmProvider for GatedProvider {
         "test-provider"
     }
 }
+
+/// 真实 Chat 驱动通过 StepPersistenceCoordinator 将会话事实交给任务追踪器。
+/// 阻塞分析器期间主回合仍应结束，释放后的提交也不能触发新的 Run 或模型回合。
+mod task_tracking_regression {
+    use super::*;
+    use crate::application::loop_engine::chat::run_session_command_driver;
+    use crate::application::session::task_analysis::{
+        AnalysisOutput, AnalysisRequest, TaskAnalysis,
+    };
+    use crate::application::session::task_tracking::{
+        AnalysisBatch, Binding, Decision, TaskAnalyzer, TaskCheckpoint, TaskCommit,
+    };
+    use async_trait::async_trait;
+    use share::config::{task::TaskMode, Config, ModelEntryConfig, ProviderModelsConfig};
+    use share::message::Role;
+    use std::sync::{Arc, Mutex};
+    use task::tracking::{Change, Operation, Reject, SourceKind};
+
+    struct TrackingCall {
+        batch: AnalysisBatch,
+        respond: tokio::sync::oneshot::Sender<Decision>,
+    }
+
+    /// 首次批次挂起等待测试释放；后续批次（如 finalized 末批）自动 NoChange。
+    struct BlockingAnalyzer {
+        calls: tokio::sync::mpsc::UnboundedSender<TrackingCall>,
+        first: Mutex<bool>,
+        seen: Mutex<usize>,
+    }
+
+    impl BlockingAnalyzer {
+        fn seen_facts(&self) -> usize {
+            *self.seen.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl TaskAnalyzer for BlockingAnalyzer {
+        fn input_tokens(&self, batch: &AnalysisBatch) -> u32 {
+            10 + batch.facts.len() as u32
+        }
+
+        async fn analyze(
+            &self,
+            _: AnalysisRequest,
+            batch: AnalysisBatch,
+        ) -> Result<AnalysisOutput<Decision>, sdk::task::TaskAnalysisReason> {
+            *self.seen.lock().unwrap() += batch.facts.len();
+            let first = {
+                let mut slot = self.first.lock().unwrap();
+                std::mem::take(&mut *slot)
+            };
+            let decision = if first {
+                let (respond, wait) = tokio::sync::oneshot::channel();
+                self.calls
+                    .send(TrackingCall { batch, respond })
+                    .map_err(|_| sdk::task::TaskAnalysisReason::Unavailable)?;
+                wait.await
+                    .map_err(|_| sdk::task::TaskAnalysisReason::Unavailable)?
+            } else {
+                Decision::NoChange
+            };
+            Ok(AnalysisOutput {
+                value: decision,
+                input_tokens: 10,
+                output_tokens: 1,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingCheckpoint {
+        saved: Mutex<Vec<(String, u64, u64)>>,
+        published: Mutex<Vec<(String, u64, u64)>>,
+    }
+
+    impl RecordingCheckpoint {
+        fn record(commit: &TaskCommit<'_>) -> (String, u64, u64) {
+            (
+                commit.session.to_owned(),
+                commit.through,
+                commit.snapshot.revision().get(),
+            )
+        }
+    }
+
+    impl TaskCheckpoint for RecordingCheckpoint {
+        fn stage(&self, commit: &TaskCommit<'_>) -> Result<crate::application::session::task_tracking::InstallCheckpoint<'_>, Reject> {
+            let record = Self::record(commit);
+            Ok(Box::new(move || {
+                self.saved.lock().unwrap().push(record);
+                Ok(())
+            }))
+        }
+
+        fn published(&self, commit: &TaskCommit<'_>) {
+            assert!(
+                !commit.events.is_empty(),
+                "published task commit must carry events"
+            );
+            self.published.lock().unwrap().push(Self::record(commit));
+        }
+    }
+
+    fn tracking_config_snapshot() -> share::config::domain::snapshot::ConfigSnapshot {
+        let mut config = Config::default();
+        config.task.mode = TaskMode::Llm;
+        config.task.model = Some("analysis/small".into());
+        config.task.timeout_ms = 60_000;
+        config.models.providers.insert(
+            "analysis".into(),
+            ProviderModelsConfig {
+                base_url: "http://127.0.0.1:9191/v1".into(),
+                driver: "openai".into(),
+                api_key: "test-only".into(),
+                models: vec![ModelEntryConfig {
+                    id: "small".into(),
+                    max_tokens: 4096,
+                    context_window: 8192,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        share::config::domain::snapshot::ConfigSnapshot::new(config)
+    }
+
+    async fn wait_for_tracking(description: &str, condition: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !condition() {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+    }
+
+    #[tokio::test]
+    async fn main_run_finishes_while_task_analyzer_blocked_and_final_batch_commits_without_loop() {
+        let snapshot = tracking_config_snapshot();
+        let (config_tx, config_rx) = tokio::sync::watch::channel(snapshot.clone());
+        let (calls_tx, mut calls_rx) = tokio::sync::mpsc::unbounded_channel();
+        let checkpoint = Arc::new(RecordingCheckpoint::default());
+        let analyzer = Arc::new(BlockingAnalyzer {
+            calls: calls_tx,
+            first: Mutex::new(true),
+            seen: Mutex::new(0),
+        });
+        let analysis = Arc::new(
+            TaskAnalysis::new(config_rx, snapshot.scoring().clone(), None)
+                .with_tracking(analyzer.clone(), checkpoint.clone()),
+        );
+
+        let task_store = Arc::new(task::TaskStore::new());
+        let task_access: Arc<dyn task::TaskAccess> = task_store.clone();
+        let mut shell = test_shell_with_task_store(noop_hook_port(), task_store.clone());
+        let wiring = shell.session_switch.clone();
+        let session_id = wiring.committed_session().id.clone();
+        assert!(
+            wiring.tracking.get().is_none(),
+            "coordinator tracking slot must start empty"
+        );
+        let binding = Binding::new(analysis.clone(), task_access.clone(), &session_id);
+        assert!(
+            wiring.tracking.set(binding.clone()).is_ok(),
+            "fresh coordinator must accept the task tracking binding"
+        );
+        assert!(binding.current(&session_id).is_some());
+        shell.task_analysis = analysis.clone();
+
+        let provider = Arc::new(SequenceProvider::new(vec!["tracked final"]));
+        shell.model_state.update_binding(
+            crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
+        );
+        shell.set_test_session_id("test-task-tracking");
+
+        let sink = RecordingSink::default();
+        let (input_tx, input_events) = ChannelInputEvents::new();
+        input_tx
+            .send(sdk::ChatInputEvent::user_message(
+                "track background",
+                Vec::new(),
+            ))
+            .unwrap();
+        let ctx = test_session_driver_input(sink.clone(), input_events, shell);
+        let driver = tokio::spawn(run_session_command_driver(ctx));
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(15), calls_rx.recv())
+            .await
+            .expect("blocked TaskAnalyzer must receive the accepted user request")
+            .expect("TaskAnalyzer call channel must stay open");
+        assert!(
+            first
+                .batch
+                .facts
+                .iter()
+                .any(|fact| fact.source.kind == SourceKind::UserRequest),
+            "the first analysis batch must carry the accepted user request: {:?}",
+            first.batch.facts
+        );
+
+        wait_for_tracking("Main Run completion while TaskAnalyzer is blocked", || {
+            sink.events()
+                .iter()
+                .any(|event| event.as_str() == "DoneWithDuration")
+        })
+        .await;
+        wait_for_tracking("Main Run finalized step in committed session", || {
+            wiring
+                .committed_session()
+                .run_slices
+                .iter()
+                .flat_map(|slice| slice.steps.iter())
+                .any(|step| {
+                    step.outcome.as_ref().is_some_and(|outcome| {
+                        outcome.finalize_cause == crate::ports::FinalizeCause::Completed
+                    })
+                })
+        })
+        .await;
+
+        let committed = wiring.committed_session();
+        let mut accepted_user = false;
+        let mut completed_assistant = false;
+        for slice in committed.run_slices.iter() {
+            for step in &slice.steps {
+                if let Some(accepted) = &step.accepted_input {
+                    accepted_user |= accepted.messages.iter().any(|message| {
+                        message.role == Role::User
+                            && message.text_content().contains("track background")
+                    });
+                }
+                if let Some(outcome) = &step.outcome {
+                    completed_assistant |= outcome.finalize_cause
+                        == crate::ports::FinalizeCause::Completed
+                        && outcome.messages.iter().any(|message| {
+                            message.role == Role::Assistant
+                                && message.text_content().contains("tracked final")
+                        });
+                }
+            }
+        }
+        assert!(
+            accepted_user,
+            "Main Run must persist the accepted user input before finishing"
+        );
+        assert!(
+            completed_assistant,
+            "Main Run must persist its finalized Assistant outcome before finishing"
+        );
+
+        let blocked_events = sink.events();
+        assert_eq!(
+            blocked_events
+                .iter()
+                .filter(|event| event.as_str() == "DoneWithDuration")
+                .count(),
+            1,
+            "Main Run must complete exactly once while TaskAnalyzer is blocked: {blocked_events:?}"
+        );
+        assert!(
+            blocked_events
+                .iter()
+                .any(|event| event.as_str() == "Text:tracked final"),
+            "Main Run must deliver its final text while TaskAnalyzer is blocked: {blocked_events:?}"
+        );
+        assert!(
+            !blocked_events
+                .iter()
+                .any(|event| event.starts_with("ApiError:")),
+            "blocked TaskAnalyzer must not fail the Main Run: {blocked_events:?}"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "Main Run must invoke the model exactly once while TaskAnalyzer is blocked"
+        );
+        assert!(
+            checkpoint.saved.lock().unwrap().is_empty(),
+            "no task snapshot may be saved before the blocked analyzer is released"
+        );
+        assert!(
+            checkpoint.published.lock().unwrap().is_empty(),
+            "no task publication may happen before the blocked analyzer is released"
+        );
+        assert_eq!(
+            task_access.revision().get(),
+            0,
+            "task store must stay untouched while the analyzer is blocked"
+        );
+        assert_eq!(
+            analysis.status(&session_id).in_flight,
+            1,
+            "the blocked analysis request must be the only in-flight request"
+        );
+
+        let user_source = first
+            .batch
+            .facts
+            .iter()
+            .find(|fact| fact.source.kind == SourceKind::UserRequest)
+            .expect("first batch must contain the accepted user request fact")
+            .source
+            .event
+            .clone();
+        first
+            .respond
+            .send(Decision::Changes(vec![Operation {
+                source: user_source,
+                change: Change::AddGoal {
+                    local: 1,
+                    description: "track background".into(),
+                    criteria: vec!["device-isolated regression".into()],
+                },
+            }]))
+            .unwrap_or_else(|_| panic!("blocked analyzer must accept the released decision"));
+
+        wait_for_tracking("final task tracking batch commit", || {
+            let seen = analyzer.seen_facts();
+            let saved = checkpoint.saved.lock().unwrap();
+            let published = checkpoint.published.lock().unwrap();
+            !published.is_empty()
+                && seen >= 2
+                && saved.last().is_some_and(|(session, through, _)| {
+                    session == &session_id && *through == seen as u64
+                })
+        })
+        .await;
+
+        // 给任何可能的反馈回环留出触发窗口。
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let seen = analyzer.seen_facts();
+        let saved = checkpoint.saved.lock().unwrap().clone();
+        let published = checkpoint.published.lock().unwrap().clone();
+        assert!(
+            seen >= 2,
+            "accepted and finalized facts must be analyzed: {seen}"
+        );
+        assert!(
+            saved
+                .last()
+                .is_some_and(|(session, through, _)| session == &session_id
+                    && *through == seen as u64),
+            "last saved batch must consume every analyzed fact: {saved:?} seen={seen}"
+        );
+        assert!(
+            saved.iter().all(|(session, _, _)| session == &session_id),
+            "task checkpoints must target the committed session: {saved:?}"
+        );
+        assert!(
+            !published.is_empty()
+                && published
+                    .iter()
+                    .all(|(session, _, revision)| session == &session_id && *revision >= 1),
+            "published task commits must advance the committed session revision: {published:?}"
+        );
+        let task_revision = task_access.revision().get();
+        assert!(
+            task_revision >= 1,
+            "committed proposal must advance task revision"
+        );
+        let task_snapshot = task_access.tracking_snapshot();
+        assert_eq!(
+            task_snapshot.revision().get(),
+            task_revision,
+            "tracking snapshot must describe the committed revision"
+        );
+        let goals = task_snapshot.tracking().goals().collect::<Vec<_>>();
+        assert_eq!(
+            goals.len(),
+            1,
+            "the released AddGoal must be committed once"
+        );
+        assert_eq!(goals[0].description.as_str(), "track background");
+        assert_eq!(
+            analysis.status(&session_id).in_flight,
+            0,
+            "all task analysis requests must be settled after the final batch"
+        );
+
+        let events = sink.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.as_str() == "DoneWithDuration")
+                .count(),
+            1,
+            "task tracking commit must not start another main turn: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("TurnStarted"))
+                .count(),
+            1,
+            "task tracking commit must not trigger a feedback model turn: {events:?}"
+        );
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "task tracking commit must not invoke the model again"
+        );
+        assert!(
+            !events.iter().any(|event| event.starts_with("ApiError:")),
+            "task tracking commit must not surface an API error: {events:?}"
+        );
+        let committed = wiring.committed_session();
+        assert_eq!(
+            committed.run_slices.len(),
+            1,
+            "task tracking commit must not create another Run slice"
+        );
+        let run_ids = sink
+            .lifecycle_events()
+            .iter()
+            .filter_map(|event| match event {
+                crate::domain::agent_run::RuntimeLifecycleEvent::Transitioned {
+                    run_id, ..
+                }
+                | crate::domain::agent_run::RuntimeLifecycleEvent::Started { run_id, .. } => {
+                    Some(run_id.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            run_ids.len(),
+            1,
+            "only the Main Run may exist after task tracking commits: {run_ids:?}"
+        );
+
+        drop(input_tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), driver)
+            .await
+            .expect("session driver should shut down after input channel closes")
+            .expect("session driver should not panic");
+        drop(config_tx);
+    }
+}
