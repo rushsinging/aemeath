@@ -13,9 +13,21 @@ aemeath 是一个基于 Rust 的 AI 编程助手。它将交互式 TUI 与 agent
 - 🪶 **轻量低占用**：单一本地二进制、组件按需拉起，评分引擎为可选独立 daemon，无需常驻一整套重型服务。
 - 🖥️ **终端优先的 TUI**：在交互界面中查看对话、工具调用与运行状态。
 - 🌐 **多 Provider、多模型**：通过统一调用层适配 Anthropic、OpenAI-compatible API、Ollama 等。
-- 🔌 **可扩展能力**：支持内置工具、skills、slash commands、MCP 与 sub-agents。
+- 🔌 **可扩展能力**：支持内置工具、skills、slash commands 与 sub-agents。
 - 🛡️ **受控工具执行**：统一权限策略提供工作区边界、写前读取与命令安全检查。
 - 🧠 **记忆与上下文管理**：支持跨会话 memory、reflection、分层 context compaction 与 token 预算。
+
+## 🧪 测试中功能
+
+以下能力仍在测试与打磨阶段，行为与接口可能随版本调整：
+
+- **Memory 与 Reflect（记忆与反思）**：跨会话持久记忆的保存与检索，以及用于整理、合并与淘汰记忆条目的反思（支持自动触发与手动 `/reflect-now`）。
+- **Scoring（SystemOne 本机评分）**：可选的独立评分 daemon，默认关闭；需以 `composition/systemone-daemon` feature 构建（仅 macOS arm64），并通过 `aemeath systemone serve` 启动。
+- **RSI（Harness 自我改进）**：独立的维护 daemon，定时或手动审查并改进 harness 组件（overlay、guardrails、tool guidance 等），通过 `aemeath rsi serve` 启动。
+
+**待做**：
+
+- **MCP**：规划中，尚未开放。
 
 ## 🚀 安装与使用
 
