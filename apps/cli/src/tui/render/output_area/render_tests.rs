@@ -107,7 +107,7 @@ fn test_render_reserves_scrollbar_column_and_wraps_long_lines() {
 fn test_content_area_width_matches_output_document_width_when_scrollbar_visible() {
     let area_rect = Rect::new(0, 0, 80, 10);
 
-    let content_area = content_area_for_scrollbar(area_rect, true);
+    let content_area = content_area_for_scrollbar(area_rect);
 
     assert_eq!(
         content_area.width,

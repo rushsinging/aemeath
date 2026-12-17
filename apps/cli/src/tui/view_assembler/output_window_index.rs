@@ -56,6 +56,8 @@ pub(crate) struct OutputWindowIndex {
     entries: Vec<OutputWindowEntry>,
     positions: HashMap<String, usize>,
     prefix_lines: Vec<usize>,
+    /// 仅记录用户输入的位置，可二分定位被历史窗口折叠的问题。
+    prompt_positions: Vec<usize>,
     #[cfg(test)]
     selection_entry_reads: std::cell::Cell<usize>,
 }
@@ -109,10 +111,20 @@ impl OutputWindowIndex {
                     return;
                 };
                 self.entries.remove(position);
+                let after = self
+                    .prompt_positions
+                    .partition_point(|index| *index < position);
+                if self.prompt_positions.get(after) == Some(&position) {
+                    self.prompt_positions.remove(after);
+                }
+                for index in &mut self.prompt_positions[after..] {
+                    *index -= 1;
+                }
                 self.reindex_from(position);
                 self.rebuild_prefix_from(position);
             }
             OutputWindowIndexChange::Reset { entries } => {
+                self.prompt_positions.clear();
                 self.entries = entries
                     .into_iter()
                     .map(|(item_id, estimated_lines)| OutputWindowEntry {
@@ -125,6 +137,31 @@ impl OutputWindowIndex {
                 self.rebuild_prefix_from(0);
             }
         }
+    }
+
+    pub(crate) fn mark_prompt_id(&mut self, item_id: &str) {
+        if let Some(&position) = self.positions.get(item_id) {
+            self.mark_prompt(position);
+        }
+    }
+
+    pub(crate) fn mark_prompt(&mut self, position: usize) {
+        if self
+            .prompt_positions
+            .last()
+            .is_none_or(|last| *last < position)
+        {
+            self.prompt_positions.push(position);
+        } else if let Err(index) = self.prompt_positions.binary_search(&position) {
+            self.prompt_positions.insert(index, position);
+        }
+    }
+
+    pub(crate) fn prompt_before(&self, start: usize) -> Option<usize> {
+        let count = self
+            .prompt_positions
+            .partition_point(|position| *position < start);
+        self.prompt_positions[..count].last().copied()
     }
 
     pub(crate) fn entry_id(&self, position: usize) -> Option<&str> {
@@ -168,6 +205,13 @@ impl OutputWindowIndex {
             return;
         };
         self.entries[position].exact_layout = Some(ExactRootLayout { width, line_count });
+    }
+
+    /// 请求的尾偏移可能落在大块内部，只统计完全位于窗口之后的块。
+    pub(crate) fn lines_after(&self, end: usize) -> usize {
+        let total = self.prefix_lines.last().copied().unwrap_or_default();
+        let included = self.prefix_lines[..end].last().copied().unwrap_or_default();
+        total.saturating_sub(included)
     }
 
     pub(crate) fn select_window(&self, request: OutputRenderWindow) -> OutputWindowSelection {

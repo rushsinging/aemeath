@@ -2,6 +2,9 @@ impl super::OutputArea {
     /// 清空所有内容
     pub fn clear(&mut self) {
         self.document = Default::default();
+        self.prompts = Default::default();
+        self.folded_newer_lines = 0;
+        self.queued_layout = Default::default();
         self.reset_runtime_state();
     }
 

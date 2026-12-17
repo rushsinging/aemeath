@@ -16,13 +16,11 @@ impl App {
         // resize 之后的 document 重建拿到新宽度，而不是等 draw 结束后的 update_areas。
         self.layout.output_area_rect.width = width;
         self.output_area.handle_resize(width);
-        let visible_height = crate::tui::app::update::output_visible_height(
-            self.layout
-                .output_area_rect
-                .height
-                .max(height.saturating_sub(7)),
-            &self.live_status_view_model(),
-        );
+        let mut area = self.layout.output_area_rect;
+        area.height = area.height.max(height.saturating_sub(7));
+        let visible_height = self
+            .output_area
+            .visible_height(area, &self.live_status_view_model());
         self.view_state
             .output
             .sync_document_metrics(self.output_area.document().total_lines(), visible_height);

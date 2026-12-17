@@ -78,15 +78,22 @@ impl OutputArea {
             .as_ref()
             .map(|spinner| self.build_spinner_line(spinner, live_status.compact_progress.as_ref()));
 
-        let visible_lines = view.last_visible_height;
+        let visible_lines = view
+            .last_visible_height
+            .min(self.visible_height(area, live_status));
         let total_lines = self.document.total_lines();
-        let content_area = content_area_for_scrollbar(area, false);
-        let (start, end) = visible_range(
+        let content_area = content_area_for_scrollbar(area);
+        let (top, end) = visible_range(
             total_lines,
             visible_lines,
             view.auto_scroll,
             view.scroll_offset,
         );
+        // 视口底边由滚动快照决定。先分配标题行，再遍历正文，保持贴尾、选区和链接同源。
+        let prompt = self
+            .prompts
+            .header(top..end, content_area.width, view.auto_scroll);
+        let start = top + usize::from(prompt.is_some());
         self.max_horizontal_offset = self
             .document
             .lines_in_range(start..end)
@@ -148,6 +155,12 @@ impl OutputArea {
         let mut display_lines = Vec::new();
         let mut line_fill_styles = Vec::new();
         let mut has_links = false;
+        if let Some(header) = prompt {
+            // 与 spinner 共用不可选行标记，正文始终映射到原始逻辑行。
+            screen_map.push((usize::MAX, CharIdx::ZERO, CharIdx::ZERO));
+            line_fill_styles.push(Some(header.style));
+            display_lines.push(header);
+        }
 
         #[cfg(test)]
         {
@@ -279,13 +292,18 @@ impl OutputArea {
             self.collect_visible_links(content_area, buf);
         }
 
+        let body = Rect {
+            y: area.y.saturating_add((start - top) as u16),
+            height: (end - start) as u16,
+            ..area
+        };
         render_scrollbar(
-            area,
+            body,
             buf,
             total_lines,
-            visible_lines,
-            view.auto_scroll,
-            view.scroll_offset,
+            view,
+            self.prompts.folded_lines,
+            self.folded_newer_lines,
         );
         #[cfg(test)]
         crate::tui::render::performance::record_viewport_render(

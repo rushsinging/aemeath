@@ -1,5 +1,7 @@
 //! 纯值常量（#1146 placement 归位）。
 
+pub(crate) const SCROLLBAR_DURATION: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 pub(crate) const MAX_RENDER_LINES: usize = 3_000;
 
 pub(crate) const MIN_HISTORY_LOAD_BATCH_LINES: usize = 15;

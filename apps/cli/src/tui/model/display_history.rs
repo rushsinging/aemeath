@@ -49,6 +49,10 @@ impl DisplayHistoryModel {
         self.backing.latest_sub_run_session_id()
     }
 
+    pub(crate) fn last_indexed_input(&self, step_index: usize) -> Option<&str> {
+        self.backing.last_indexed_input(step_index)
+    }
+
     pub(crate) fn items(&self) -> &[ResumedHistoryItem] {
         self.backing.items()
     }

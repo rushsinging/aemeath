@@ -31,6 +31,8 @@ pub struct CellSelection {
 pub struct OutputViewState {
     pub scroll_offset: usize,
     pub auto_scroll: bool,
+    /// 仅手动滚动延长显示时间，流式增长和窗口重建不触发。
+    pub(crate) scrollbar_until: Option<std::time::Instant>,
     pub is_selecting: bool,
     pub selection_start: Option<SelectionAnchor>,
     pub selection_end: Option<SelectionAnchor>,
@@ -57,6 +59,7 @@ impl Default for OutputViewState {
         Self {
             scroll_offset: 0,
             auto_scroll: true,
+            scrollbar_until: None,
             is_selecting: false,
             selection_start: None,
             selection_end: None,
@@ -89,6 +92,25 @@ impl OutputViewState {
             .max(MIN_HISTORY_LOAD_BATCH_LINES)
     }
 
+    /// 相邻两屏至少衔接一行，即使翻页过程中出现吸顶标题也不会跳过正文。
+    pub(crate) fn scroll_step(&self, requested: usize) -> usize {
+        match self.last_visible_height {
+            0 => requested, // 首帧前尚未测得视口高度。
+            height => requested.min((height - 1).max(1)),
+        }
+    }
+
+    pub(crate) fn show_scrollbar(&mut self) {
+        self.scrollbar_until =
+            Some(std::time::Instant::now() + super::constants::SCROLLBAR_DURATION);
+    }
+
+    pub(crate) fn expire_scrollbar(&mut self, now: std::time::Instant) -> bool {
+        self.scrollbar_until
+            .take_if(|deadline| now >= *deadline)
+            .is_some()
+    }
+
     /// 向上滚动指定行数。
     ///
     /// view_state 是滚动真相；不持有 document，故总行数由调用方传入。
@@ -96,6 +118,7 @@ impl OutputViewState {
     /// - `max_offset == 0`（内容不超过可见高度）时复位 offset=0 并恢复 auto_scroll；
     /// - 否则关闭 auto_scroll，并将 offset 钳制到 `max_offset`。
     pub fn scroll_up(&mut self, amount: usize, total_lines: usize) {
+        self.show_scrollbar();
         let before_offset = self.scroll_offset;
         let before_auto_scroll = self.auto_scroll;
         self.auto_scroll = false;
@@ -128,6 +151,7 @@ impl OutputViewState {
     /// `scroll_offset`，使视口连续跨窗。仅在最新窗口底部恢复 `auto_scroll`。
     /// 返回值表示历史窗口是否发生变化，调用方据此重建 document。
     pub fn scroll_down(&mut self, amount: usize) -> bool {
+        self.show_scrollbar();
         let before_offset = self.scroll_offset;
         let before_auto_scroll = self.auto_scroll;
         let before_limit = self.render_line_limit;
@@ -387,6 +411,25 @@ impl OutputViewState {
             return;
         }
         self.selection_end = Some((line, col));
+    }
+
+    /// 历史窗口移动时同时重定位两个端点。任一端点已离开窗口就取消选区，避免误复制。
+    pub(crate) fn remap_selection_lines(&mut self, resolve: impl Fn(usize) -> Option<usize>) {
+        let (start, end) = if let Some(cells) = &mut self.cell_selection {
+            (&mut cells.anchor.line, &mut cells.focus.line)
+        } else if let (Some(start), Some(end)) =
+            (&mut self.selection_start, &mut self.selection_end)
+        {
+            (&mut start.0, &mut end.0)
+        } else {
+            return;
+        };
+        if let (Some(first), Some(last)) = (resolve(*start), resolve(*end)) {
+            *start = first;
+            *end = last;
+        } else {
+            self.clear_selection();
+        }
     }
 
     /// 结束选区拖拽：清 `is_selecting` 标志并返回归一化后的锚点对（供调用方取文本）。

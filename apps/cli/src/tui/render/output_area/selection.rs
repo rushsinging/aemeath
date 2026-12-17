@@ -58,6 +58,9 @@ impl super::OutputArea {
             return None;
         }
         let (logic_idx, char_start, _char_end) = self.screen_line_map.get(rel_row).copied()?;
+        if logic_idx == usize::MAX {
+            return None;
+        }
         // 减去 gutter 显示列：gutter 不进 plain，点击 gutter 区间映射到 plain 字符 0。
         let content_col = rel_col.saturating_sub(self.gutter_cols_for_line(logic_idx));
         let line = self.get_line_content(logic_idx, live_status)?;
@@ -69,11 +72,27 @@ impl super::OutputArea {
         Some((logic_idx, char_start.advance(char_col.as_usize())))
     }
 
-    /// 拖拽超出可见范围时的兜底锚点：最后一个屏幕行对应逻辑行的末尾。
-    /// 只读，供 mouse_handler 在 `screen_to_anchor` 返回 None 时（行超界）补位。
+    /// 向上拖到吸顶行时停在首个正文字符，向下越界则停在末尾。跳过不可选装饰行。
+    pub(crate) fn drag_boundary_anchor(
+        &self,
+        row: u16,
+        rect: &ratatui::layout::Rect,
+    ) -> Option<(usize, CharIdx)> {
+        if row <= rect.top() {
+            return self
+                .screen_line_map
+                .iter()
+                .find(|entry| entry.0 != usize::MAX)
+                .map(|&(line, start, _)| (line, start));
+        }
+        self.last_visible_anchor()
+    }
+
     pub fn last_visible_anchor(&self) -> Option<(usize, CharIdx)> {
         self.screen_line_map
-            .last()
+            .iter()
+            .rev()
+            .find(|entry| entry.0 != usize::MAX)
             .map(|&(logic_idx, _, char_end)| (logic_idx, char_end))
     }
 

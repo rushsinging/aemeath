@@ -14,7 +14,53 @@ use crate::tui::view_model::LiveStatusViewModel;
 use crate::tui::view_model::SpinnerLineView;
 use crate::tui::view_state::output::OutputViewState;
 
+/// 高度计算和绘制共享折行结果。仅排队内容或可用宽度变化时重新排版。
+#[derive(Default)]
+pub(crate) struct QueuedLayout {
+    width: usize,
+    source: Vec<String>,
+    rows: Vec<Vec<crate::tui::render::output::RenderedLine>>,
+}
+
+impl QueuedLayout {
+    fn prepare(&mut self, width: usize, source: &[String]) {
+        if self.width == width && self.source == source {
+            return;
+        }
+        self.width = width;
+        source.clone_into(&mut self.source);
+        let style = Style::default().fg(theme::TEXT_DIM);
+        self.rows = source
+            .iter()
+            .map(|text| {
+                wrap_spans_with_prefix(
+                    vec![ratatui::text::Span::styled(text.clone(), style)],
+                    width,
+                    Some(ratatui::text::Span::styled("  ", style)),
+                    WrapMode::Char,
+                )
+            })
+            .collect();
+    }
+}
+
 impl OutputArea {
+    pub(crate) fn visible_height(
+        &mut self,
+        area: ratatui::layout::Rect,
+        status: &LiveStatusViewModel,
+    ) -> usize {
+        let width = crate::tui::render::output_area::render::content_area_for_scrollbar(area).width;
+        self.queued_layout
+            .prepare(usize::from(width), &status.queued_lines);
+        let queued = self.queued_layout.rows.iter().map(Vec::len).sum::<usize>();
+        let activity = status
+            .spinner
+            .as_ref()
+            .map_or(0, |_| 1 + status.task_lines.len());
+        usize::from(area.height).saturating_sub(queued + activity)
+    }
+
     pub(crate) fn append_status_lines(
         &mut self,
         lines: &mut Vec<Line<'static>>,
@@ -25,21 +71,14 @@ impl OutputArea {
         // 排队输入预览行（固定在 spinner 上方）
         if !live_status.queued_lines.is_empty() {
             let base_idx = self.document.total_lines();
-            let style = Style::default().fg(theme::TEXT_DIM);
-            for (i, text) in live_status.queued_lines.iter().enumerate() {
-                let wrapped = wrap_spans_with_prefix(
-                    vec![ratatui::text::Span::styled(text.clone(), style)],
-                    self.term_width,
-                    Some(ratatui::text::Span::styled("  ".to_string(), style)),
-                    WrapMode::Char,
-                );
-                for (wrap_idx, rendered) in wrapped.into_iter().enumerate() {
+            for (i, wrapped) in self.queued_layout.rows.iter().enumerate() {
+                for (wrap_idx, rendered) in wrapped.iter().enumerate() {
                     let logic_idx = base_idx + i;
                     let char_count = rendered.plain.chars().count();
                     self.screen_line_map
                         .push((logic_idx, CharIdx::ZERO, CharIdx::new(char_count)));
                     let line = Line::from(apply_selection_overlay_with_fg(
-                        &rendered,
+                        rendered,
                         selection_range_for_virtual_line(view, logic_idx + wrap_idx, char_count),
                         theme::SELECTION_FG,
                     ));

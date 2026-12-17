@@ -21,6 +21,23 @@ fn test_default_enables_auto_scroll_for_follow_tail() {
 }
 
 #[test]
+fn remap_selection_keeps_table_columns_and_cancels_when_an_endpoint_leaves() {
+    let mut state = OutputViewState::default();
+    state.begin_cell_selection(CellAnchor { line: 4, col: 2 });
+    state.update_cell_selection(CellAnchor { line: 7, col: 5 });
+    state.remap_selection_lines(|line| Some(line + 10));
+    assert_eq!(
+        state.cell_selection_range(),
+        Some((
+            CellAnchor { line: 14, col: 2 },
+            CellAnchor { line: 17, col: 5 }
+        ))
+    );
+    state.remap_selection_lines(|line| line.checked_sub(15));
+    assert!(state.cell_selection_range().is_none());
+}
+
+#[test]
 fn test_scroll_up_clamps_and_disables_auto_scroll() {
     let mut state = OutputViewState {
         last_visible_height: 10,

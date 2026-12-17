@@ -340,6 +340,14 @@ impl ResumedHistoryBacking {
             .count()
     }
 
+    pub(crate) fn last_indexed_input(&self, step_index: usize) -> Option<&str> {
+        self.step_slots
+            .get(step_index)?
+            .user_input_history
+            .last()
+            .map(String::as_str)
+    }
+
     pub(crate) fn user_input_history(&self) -> Vec<String> {
         if !self.step_slots.is_empty() {
             return self
