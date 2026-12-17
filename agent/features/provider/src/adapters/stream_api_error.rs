@@ -178,6 +178,7 @@ fn message_failure(message: &str) -> Option<HttpFailureKind> {
         || message.ends_with(": unexpected eof")
         || [
             "connection reset by peer",
+            "connection lost mid-reply",
             "upstream request timeout",
             "upstream timeout",
             "upstream timed out",
