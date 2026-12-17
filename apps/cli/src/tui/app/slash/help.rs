@@ -24,8 +24,8 @@ pub(crate) fn command_help_lines(catalog: &dyn sdk::CommandCatalogPort) -> Vec<S
     lines.extend([
         String::new(),
         "Scrolling:".to_string(),
-        "  Mouse wheel     - scroll 3 lines".to_string(),
-        "  PageUp/PageDown - scroll 10 lines".to_string(),
+        "  Mouse wheel     - scroll up to 3 lines".to_string(),
+        "  PageUp/PageDown - scroll up to 10 lines".to_string(),
         "  Shift+Up/Down   - scroll 1 line".to_string(),
         "  Shift+Left/Right - scroll wide diagram".to_string(),
         "  Shift+Home      - scroll to top".to_string(),

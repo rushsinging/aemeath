@@ -304,6 +304,40 @@ fn test_spinner_tick_idle_does_not_mark_output_dirty() {
 }
 
 #[test]
+fn scrollbar_timeout_requests_one_idle_redraw_without_rebuilding_history() {
+    use crate::tui::app::event::UiEvent;
+    use crate::tui::effect::session::processing::SpawnContextRefs;
+    use crate::tui::update::msg::TuiMsg;
+    let mut app = make_app();
+    app.view_state.dirty.clear_output();
+    let (ui_tx, _ui_rx) = tokio::sync::mpsc::channel::<UiEvent>(8);
+    let spawn_refs = SpawnContextRefs { agent_client: None };
+    app.view_state.output.scroll_up(2, 50);
+    let deadline = app
+        .view_state
+        .output
+        .scrollbar_until
+        .expect("scroll starts timer");
+    assert!(!app
+        .view_state
+        .output
+        .expire_scrollbar(deadline - std::time::Duration::from_millis(1)));
+    app.view_state.output.scrollbar_until = Some(std::time::Instant::now());
+    for expected in [true, false] {
+        let result = app.update(TuiMsg::SpinnerTick, &ui_tx, &spawn_refs);
+        assert_eq!(
+            result
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, crate::tui::effect::effect::Effect::RequestRender)),
+            expected
+        );
+        assert!(!app.view_state.dirty.output);
+        assert!(app.view_state.output.scrollbar_until.is_none());
+    }
+}
+
+#[test]
 fn test_spinner_tick_active_requests_redraw_without_marking_output_dirty() {
     use crate::tui::app::event::UiEvent;
     use crate::tui::effect::session::processing::SpawnContextRefs;

@@ -41,10 +41,11 @@ impl crate::tui::app::App {
                     let before_offset = view.scroll_offset;
                     let before_auto_scroll = view.auto_scroll;
                     let before_tail_offset = view.history_window_tail_offset;
-                    view.scroll_up(3, total_lines);
+                    let amount = view.scroll_step(3);
+                    view.scroll_up(amount, total_lines);
                     let expanded = view.try_load_older_near_top(total_lines);
                     crate::tui::log_debug!(
-                        "tui.output.scroll_input source=mouse action=up amount=3 row={} col={} total_lines={} visible_height={} expanded={} before_limit={} after_limit={} before_offset={} after_offset={} before_auto_scroll={} after_auto_scroll={} before_tail_offset={} after_tail_offset={} source_total_lines={} pending_load_older={}",
+                        "tui.output.scroll_input source=mouse action=up amount={amount} row={} col={} total_lines={} visible_height={} expanded={} before_limit={} after_limit={} before_offset={} after_offset={} before_auto_scroll={} after_auto_scroll={} before_tail_offset={} after_tail_offset={} source_total_lines={} pending_load_older={}",
                         row,
                         col,
                         total_lines,
@@ -70,9 +71,10 @@ impl crate::tui::app::App {
                     let before_offset = view.scroll_offset;
                     let before_auto_scroll = view.auto_scroll;
                     let before_tail_offset = view.history_window_tail_offset;
-                    let window_changed = view.scroll_down(3);
+                    let amount = view.scroll_step(3);
+                    let window_changed = view.scroll_down(amount);
                     crate::tui::log_debug!(
-                        "tui.output.scroll_input source=mouse action=down amount=3 row={} col={} total_lines={} visible_height={} window_changed={} before_offset={} after_offset={} before_auto_scroll={} after_auto_scroll={} before_tail_offset={} after_tail_offset={} source_total_lines={}",
+                        "tui.output.scroll_input source=mouse action=down amount={amount} row={} col={} total_lines={} visible_height={} window_changed={} before_offset={} after_offset={} before_auto_scroll={} after_auto_scroll={} before_tail_offset={} after_tail_offset={} source_total_lines={}",
                         row,
                         col,
                         total_lines,
@@ -113,7 +115,10 @@ impl crate::tui::app::App {
                     }
                 }
 
-                if point_in_rect(row, col, &output_area) {
+                let content = crate::tui::render::output_area::render::content_area_for_scrollbar(
+                    output_area,
+                );
+                if point_in_rect(row, col, &content) {
                     // 双击检测
                     let now = Instant::now();
                     let is_double = self
@@ -219,7 +224,9 @@ impl crate::tui::app::App {
                             .screen_to_anchor(row, col, &output_area, &live_status)
                     {
                         self.view_state.output.update_selection(line, anchor);
-                    } else if let Some((line, anchor)) = self.output_area.last_visible_anchor() {
+                    } else if let Some((line, anchor)) =
+                        self.output_area.drag_boundary_anchor(row, &output_area)
+                    {
                         self.view_state.output.update_selection(line, anchor);
                     }
                 } else if self.view_state.input_sel.is_selecting() {

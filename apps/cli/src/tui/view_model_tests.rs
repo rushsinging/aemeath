@@ -33,7 +33,7 @@ fn test_output_view_model_accepts_tool_block() {
         roots: vec![node.into()],
         version: 1,
         source_total_lines: None,
-        folded_earlier_lines: 0,
+        ..Default::default()
     };
     assert_eq!(model.roots.len(), 1);
 }

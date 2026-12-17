@@ -24,7 +24,6 @@ use crate::tui::render::output_area::SCROLLBAR_RESERVE_COLS;
 use crate::tui::update::intent::AgentIntent;
 use crate::tui::update::msg::TuiMsg;
 use crate::tui::update::root_reducer::reduce_agent_event;
-use crate::tui::view_model::LiveStatusViewModel;
 use tokio::sync::mpsc;
 
 fn markdown_spacing_overrides_to_sdk(
@@ -146,22 +145,6 @@ fn format_reflection_history(
         }
     }
     lines.join("\n")
-}
-
-pub(crate) fn output_visible_height(area_height: u16, live_status: &LiveStatusViewModel) -> usize {
-    let spinner_line_count = usize::from(live_status.spinner.is_some());
-    let task_line_count = if live_status.spinner.is_some() {
-        live_status.task_lines.len()
-    } else {
-        0
-    };
-    // No-spinner path reserves exactly queued line count; empty queue naturally reserves 0.
-    let reserved = if live_status.spinner.is_some() {
-        live_status.queued_lines.len() + spinner_line_count + task_line_count
-    } else {
-        live_status.queued_lines.len()
-    };
-    (area_height as usize).saturating_sub(reserved)
 }
 
 /// Return type for update: effects plus optional spawn continuation.
@@ -286,7 +269,11 @@ impl App {
                 {
                     self.mark_output_dirty();
                 }
-                let request_render = self.view_state.run_activity.is_active();
+                let scrollbar_hidden = self
+                    .view_state
+                    .output
+                    .expire_scrollbar(std::time::Instant::now());
+                let request_render = scrollbar_hidden || self.view_state.run_activity.is_active();
                 crate::tui::log_trace!(
                     "tui.spinner.tick before_frame={} after_frame={} before_version={} after_version={} anim_frame={} active={} verb={} dirty_output={}",
                     before_frame,
@@ -930,7 +917,15 @@ impl App {
             after_lines,
             need_rebuild
         );
-        self.output_area.replace_document(document);
+        self.view_state.output.remap_selection_lines(|line| {
+            let old = self.output_area.document();
+            if line >= old.total_lines() {
+                // 状态栏虚拟行位于文档末尾之后。
+                return Some(document.total_lines() + (line - old.total_lines()));
+            }
+            document.line_index_for_anchor(&old.line_anchor_at(line)?)
+        });
+        self.output_area.replace_window(document, view_model);
         None
     }
 
@@ -1088,10 +1083,9 @@ impl App {
     /// 根据当前 document 与 layout/live-status 投影同步 OutputViewState 滚动真相。
     /// 每帧渲染前调用；OutputArea render 直接消费 view_state.output，不再写 widget 镜像。
     pub(crate) fn refresh_output_scroll_from_view_state(&mut self) {
-        let visible_height = output_visible_height(
-            self.layout.output_area_rect.height,
-            &self.live_status_view_model(),
-        );
+        let visible_height = self
+            .output_area
+            .visible_height(self.layout.output_area_rect, &self.live_status_view_model());
         self.view_state
             .output
             .sync_document_metrics(self.output_area.document().total_lines(), visible_height);

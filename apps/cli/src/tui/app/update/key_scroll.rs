@@ -33,10 +33,12 @@ pub(super) fn handle_scroll_key(app: &mut App, key: KeyEvent, modifiers: KeyModi
     let before_tail_offset = view.history_window_tail_offset;
     let (action, window_changed) = match (modifiers, key.code) {
         (KeyModifiers::NONE, KeyCode::PageUp) => {
-            view.scroll_up(10, total_lines);
+            view.scroll_up(view.scroll_step(10), total_lines);
             ("page_up", view.try_load_older_near_top(total_lines))
         }
-        (KeyModifiers::NONE, KeyCode::PageDown) => ("page_down", view.scroll_down(10)),
+        (KeyModifiers::NONE, KeyCode::PageDown) => {
+            ("page_down", view.scroll_down(view.scroll_step(10)))
+        }
         (KeyModifiers::SHIFT, KeyCode::Up) => {
             view.scroll_up(1, total_lines);
             ("line_up", view.try_load_older_near_top(total_lines))
@@ -44,6 +46,7 @@ pub(super) fn handle_scroll_key(app: &mut App, key: KeyEvent, modifiers: KeyModi
         (KeyModifiers::SHIFT, KeyCode::Down) => ("line_down", view.scroll_down(1)),
         (KeyModifiers::SHIFT, KeyCode::Home) => ("top", view.scroll_to_top(total_lines)),
         (KeyModifiers::SHIFT, KeyCode::End) => {
+            view.show_scrollbar();
             view.scroll_to_bottom();
             (
                 "bottom",

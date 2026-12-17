@@ -14,6 +14,88 @@ fn context(index: usize) -> TuiRunContext {
     }
 }
 
+#[test]
+fn sticky_prompt_survives_stream_resize_and_keyboard_history_navigation() {
+    let mut harness = TuiScenarioHarness::new(64, 16);
+    harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
+        display_history: None,
+        steps: vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
+            run_id: "history-chat-0".into(),
+            step_id: "history-turn-0".into(),
+            messages: vec![
+                TuiChatMessage::user_text("sticky-question"),
+                TuiChatMessage::assistant_text("short"),
+            ],
+            finalize_cause: None,
+            duration_ms: None,
+        }],
+        session_id: "resumed-question".into(),
+        created_at: 0,
+        compacted: false,
+    });
+    harness.render();
+    assert_eq!(harness.screen().matches("sticky-question").count(), 1);
+    assert!(!harness.screen().contains('▌'));
+    harness.runtime_event(TuiRuntimeEvent::AssistantTextDelta {
+        context: context(1),
+        delta: format!("{}TAIL", "line\n\n".repeat(18)),
+    });
+    harness.render();
+    assert!(
+        harness.screen().contains("▌ sticky-question"),
+        "{}",
+        harness.screen()
+    );
+    assert!(harness.screen().contains("TAIL"));
+    harness
+        .app
+        .enqueue_submission_echo("pending", "preview ".repeat(14));
+    harness.render();
+    assert!(
+        harness.screen().contains("▌ sticky-question"),
+        "{}",
+        harness.screen()
+    );
+    assert!(harness.screen().contains("TAIL"));
+    assert!(harness.screen().contains("> preview"));
+    harness.app.clear_queued_submission_echo_by_id("pending");
+    harness.resize(64, 15);
+    harness.render();
+    let first_body_line = harness.app.output_area.screen_line_map[1].0;
+    harness.key(input::press(KeyCode::PageUp, KeyModifiers::NONE));
+    harness.render();
+    let last_body_line = harness.app.output_area.screen_line_map.last().unwrap().0;
+    assert_eq!(last_body_line + 1, first_body_line, "吸顶后向上翻页应连续");
+    harness.key(input::press(KeyCode::PageDown, KeyModifiers::NONE));
+    harness.render();
+    assert_eq!(
+        harness.app.output_area.screen_line_map[1].0,
+        first_body_line
+    );
+    harness.key(input::press(KeyCode::PageUp, KeyModifiers::NONE));
+    harness.render();
+    let area = harness.app.layout.output_area_rect;
+    assert!((area.top()..area.bottom())
+        .any(|row| harness.screen_buffer()[(area.right() - 1, row)].symbol() == "┃"));
+    assert!(!harness.screen().contains("TAIL"));
+    harness.runtime_event(TuiRuntimeEvent::AssistantTextDelta {
+        context: context(1),
+        delta: "\n\nNEW-END".into(),
+    });
+    harness.render();
+    assert!(!harness.screen().contains("NEW-END"));
+    harness.key(input::press(KeyCode::End, KeyModifiers::SHIFT));
+    harness.render();
+    assert!(harness.screen().contains("NEW-END"));
+    harness.resize(90, 72);
+    harness.render();
+    assert_eq!(harness.screen().matches("sticky-question").count(), 1);
+    assert!(!harness.screen().contains('▌'));
+    assert!(harness.screen().contains("NEW-END"));
+}
+
 fn seed_history(harness: &mut TuiScenarioHarness, count: usize) {
     for index in 0..count {
         let context = context(index);
@@ -813,6 +895,32 @@ fn sliding_window_rebuild_keeps_visible_history_rows_fixed_in_same_frame() {
     let before_rows = visible_rows_with_prefix(&harness.screen(), "ANCHOR-QUESTION-");
     assert!(!before_rows.is_empty());
     let before_tail_offset = harness.app.view_state.output.history_window_tail_offset;
+    let (selected, _, _) = harness
+        .app
+        .output_area
+        .screen_line_map
+        .iter()
+        .copied()
+        .find(|(line, _, _)| {
+            harness
+                .app
+                .output_area
+                .document()
+                .line_at(*line)
+                .is_some_and(|row| row.plain.contains("ANCHOR-QUESTION-"))
+        })
+        .expect("visible question");
+    let anchor = harness
+        .app
+        .output_area
+        .document()
+        .line_anchor_at(selected)
+        .unwrap();
+    harness
+        .app
+        .view_state
+        .output
+        .begin_selection(selected, sdk::CharIdx::ZERO);
 
     assert!(harness.app.view_state.output.request_load_older_at_top());
     harness.app.mark_output_dirty();
@@ -824,6 +932,14 @@ fn sliding_window_rebuild_keeps_visible_history_rows_fixed_in_same_frame() {
         before_rows,
         "历史窗口重建帧必须保持当前可见历史文字的屏幕行不变"
     );
+    let (line, _) = harness.app.view_state.output.selection_start.unwrap();
+    assert_eq!(
+        harness.app.output_area.document().line_anchor_at(line),
+        Some(anchor)
+    );
+    harness.key(input::press(KeyCode::End, KeyModifiers::SHIFT));
+    harness.render();
+    assert!(harness.app.view_state.output.selection_range().is_none());
 }
 
 #[test]

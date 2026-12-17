@@ -26,6 +26,10 @@ pub struct OutputViewModel {
     pub version: u64,
     pub source_total_lines: Option<usize>,
     pub folded_earlier_lines: usize,
+    /// 窗口末块之后未加载的行数，按完整块边界计算。
+    pub(crate) folded_newer_lines: usize,
+    /// 首个可渲染块所承接的窗口外用户输入，不占正文行数。
+    pub(crate) folded_prompt: Option<Arc<str>>,
 }
 
 impl OutputViewModel {
@@ -34,8 +38,7 @@ impl OutputViewModel {
         Self {
             roots: roots.into_iter().map(Arc::new).collect(),
             version,
-            source_total_lines: None,
-            folded_earlier_lines: 0,
+            ..Default::default()
         }
     }
 }

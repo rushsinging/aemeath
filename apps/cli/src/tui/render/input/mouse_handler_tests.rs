@@ -71,6 +71,23 @@ fn scroll_down() -> MouseEvent {
 }
 
 #[test]
+fn scrollbar_gutter_never_starts_selection_or_a_double_click() {
+    let mut app = app_with_link();
+    let area = app.layout.output_area_rect;
+    for column in [area.right() - 1, area.right() - 2] {
+        let event = MouseEvent {
+            column,
+            ..left_click(KeyModifiers::NONE)
+        };
+        assert!(app.handle_mouse_event(event, area).is_empty());
+        assert!(!app.view_state.output.is_selecting);
+        assert!(app.input.last_click.is_none());
+    }
+    app.handle_mouse_event(left_click(KeyModifiers::NONE), area);
+    assert!(app.view_state.output.is_selecting);
+}
+
+#[test]
 fn consecutive_mouse_scroll_up_events_load_multiple_viewport_sized_batches() {
     let mut app = app_with_link();
     app.view_state.output.last_visible_height = 20;
@@ -81,6 +98,18 @@ fn consecutive_mouse_scroll_up_events_load_multiple_viewport_sized_batches() {
 
     app.handle_mouse_event(scroll_up(), Rect::new(0, 0, 80, 10));
     assert_eq!(app.view_state.output.render_line_limit(), 1_030);
+}
+
+#[test]
+fn wheel_scroll_keeps_body_contiguous_when_status_leaves_only_two_rows() {
+    let mut app = app_with_link();
+    let area = app.layout.output_area_rect;
+    app.output_area.set_plain_document_lines(12);
+    app.view_state.output.last_visible_height = 2;
+    app.handle_mouse_event(scroll_up(), area);
+    assert_eq!(app.view_state.output.scroll_offset, 1);
+    app.handle_mouse_event(scroll_down(), area);
+    assert_eq!(app.view_state.output.scroll_offset, 0);
 }
 
 #[test]

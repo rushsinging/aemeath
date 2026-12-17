@@ -9,6 +9,7 @@ pub(crate) mod constants;
 pub mod content;
 pub mod display;
 mod links;
+mod prompts;
 pub(crate) use links::ScreenLink;
 pub mod render;
 #[cfg(test)]
@@ -18,6 +19,8 @@ pub mod selection;
 pub mod spinner;
 pub(crate) mod table_cells;
 pub mod types;
+#[cfg(test)]
+mod viewport_tests;
 
 // 重新导出核心类型，方便外部使用
 pub(crate) use constants::HORIZONTAL_SCROLL_COLS;
@@ -38,6 +41,9 @@ pub struct OutputArea {
     pub todo_subject_cache: std::collections::HashMap<String, String>,
     /// 新输出渲染管线产物（spans + plain）。
     pub document: RenderedDocument,
+    prompts: prompts::PromptIndex,
+    folded_newer_lines: usize,
+    pub(crate) queued_layout: crate::tui::render::output::status_line::QueuedLayout,
     /// 超宽 Mermaid 图的水平滚动列偏移，只影响视口显示，不改变源码与选区坐标。
     horizontal_offset: usize,
     /// 当前可见超宽图允许的最大水平偏移；由每帧按实际内容宽度计算。
@@ -66,6 +72,9 @@ impl OutputArea {
             rendered_line_content: HashMap::new(),
             todo_subject_cache: std::collections::HashMap::new(),
             document: RenderedDocument::default(),
+            prompts: Default::default(),
+            folded_newer_lines: 0,
+            queued_layout: Default::default(),
             horizontal_offset: 0,
             max_horizontal_offset: 0,
             #[cfg(test)]
@@ -73,10 +82,21 @@ impl OutputArea {
         }
     }
 
-    pub(crate) fn replace_document(&mut self, mut document: RenderedDocument) {
-        document.rebuild_line_index();
+    pub(crate) fn replace_window(
+        &mut self,
+        document: RenderedDocument,
+        model: &crate::tui::view_model::OutputViewModel,
+    ) {
+        self.prompts = prompts::PromptIndex::new(&document, model);
+        self.folded_newer_lines = model.folded_newer_lines;
         self.document = document;
         self.max_horizontal_offset = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_document(&mut self, mut document: RenderedDocument) {
+        document.rebuild_line_index();
+        self.replace_window(document, &Default::default());
     }
 
     pub(crate) fn reset_horizontal_scroll(&mut self) {

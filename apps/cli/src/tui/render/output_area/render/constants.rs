@@ -1,7 +1,6 @@
 //! 纯值常量（#1146 placement 归位）。
 
-/// 输出区右侧保留的呼吸空间列数（原 scrollbar 占位，现仅保留间距）。
-/// 输出区右侧保留的呼吸空间列数（原 scrollbar 占位，现仅保留间距）。
+/// 一列间距和一列滚动条。隐藏时仍然预留，避免正文重新折行。
 pub(crate) const SCROLLBAR_RESERVE_COLS: u16 = 2;
 
 // ─── diagnostics.rs ───

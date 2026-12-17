@@ -2,7 +2,9 @@ use crate::tui::model::conversation::model::ConversationModel;
 use crate::tui::model::conversation::output_view_change::{
     OutputViewChange, OutputViewChanges, OutputViewCursor,
 };
+use crate::tui::model::conversation::resumed_history::ResumedHistoryItemKind;
 use crate::tui::model::display_history::DisplayHistoryModel;
+use crate::tui::model::output_timeline::OutputTimelineItem;
 use crate::tui::view_assembler::output::OutputViewAssembler;
 use crate::tui::view_assembler::output_tool_lookup::ConversationToolLookup;
 use crate::tui::view_assembler::output_window_index::{OutputWindowIndex, OutputWindowIndexChange};
@@ -119,11 +121,40 @@ impl RetainedOutputView {
         stats.touched_roots = roots.len().saturating_sub(reused_roots);
         stats.created_roots = roots.len().saturating_sub(reused_roots);
         stats.reused_roots = reused_roots;
+        let folded_prompt = self
+            .window_index
+            .prompt_before(selection.item_range.start)
+            .and_then(|position| {
+                if let Some(item) = display_history.items().get(position) {
+                    if matches!(item.kind, ResumedHistoryItemKind::StepPlaceholder) {
+                        return display_history
+                            .last_indexed_input(item.step_index)
+                            .map(Arc::from);
+                    }
+                    let node =
+                        crate::tui::view_assembler::resumed_history::assemble_resumed_history_item(
+                            display_history,
+                            item,
+                        )?;
+                    let crate::tui::view_model::OutputBlockKind::UserMessage(message) = node.kind
+                    else {
+                        return None;
+                    };
+                    return Some(Arc::from(message.text));
+                }
+                let item_id = self.window_index.entry_id(position)?;
+                match conversation.timeline.item(item_id)? {
+                    OutputTimelineItem::UserMessage { text, .. } => Some(Arc::from(text.as_str())),
+                    _ => None,
+                }
+            });
         let view_model = crate::tui::view_model::OutputViewModel {
+            folded_prompt,
             roots,
             version: conversation.revision(),
             source_total_lines: Some(selection.source_total_lines),
             folded_earlier_lines: selection.folded_earlier_lines,
+            folded_newer_lines: self.window_index.lines_after(selection.item_range.end),
         };
         self.current_window = view_model.clone();
         MaterializedOutputWindow {
@@ -166,6 +197,21 @@ impl RetainedOutputView {
             .collect::<Vec<_>>();
         self.window_index
             .apply_change(OutputWindowIndexChange::Reset { entries });
+        for (position, item) in display_history.items().iter().enumerate() {
+            if matches!(item.kind, ResumedHistoryItemKind::UserMessage { .. })
+                || (matches!(item.kind, ResumedHistoryItemKind::StepPlaceholder)
+                    && display_history
+                        .last_indexed_input(item.step_index)
+                        .is_some())
+            {
+                self.window_index.mark_prompt(position);
+            }
+        }
+        for item in conversation.timeline.items() {
+            if let OutputTimelineItem::UserMessage { id, .. } = item {
+                self.window_index.mark_prompt_id(id);
+            }
+        }
         self.root_cache.clear();
         self.cursor = Some(conversation.output_view_cursor());
         self.workspace_root = workspace_root;
@@ -210,6 +256,9 @@ impl RetainedOutputView {
                                             estimated_lines,
                                         },
                                     );
+                                    if let OutputTimelineItem::UserMessage { id, .. } = item {
+                                        self.window_index.mark_prompt_id(id);
+                                    }
                                 }
                             }
                         }
@@ -222,6 +271,9 @@ impl RetainedOutputView {
                                         estimated_lines:
                                             OutputWindowIndex::estimated_lines_for_item(item),
                                     });
+                                if let OutputTimelineItem::UserMessage { id, .. } = item {
+                                    self.window_index.mark_prompt_id(id);
+                                }
                             }
                         }
                         OutputViewChange::Remove { item_id } => {

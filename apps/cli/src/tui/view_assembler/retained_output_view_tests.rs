@@ -46,7 +46,7 @@ fn indexed_resume_requests_only_selected_window_members() {
                     step_id: format!("step-{step_index}"),
                     member_name: format!("step-{step_index}.json"),
                     estimated_lines: 10,
-                    user_input_history: Vec::new(),
+                    user_input_history: vec![format!("question-{step_index}")],
                     has_agent_call: false,
                     last_agent_sub_session_id: None,
                     finalize_cause: None,
@@ -73,6 +73,10 @@ fn indexed_resume_requests_only_selected_window_members() {
     assert_eq!(request.session_id, "session-window");
     assert_eq!(request.generation_revision, 13);
     assert_eq!(request.member_names, ["step-98.json", "step-99.json"]);
+    assert_eq!(
+        window.view_model.folded_prompt.as_deref(),
+        Some("question-97")
+    );
     assert!(window.view_model.roots.is_empty());
 }
 
@@ -230,6 +234,46 @@ fn append_reuses_existing_roots_and_creates_only_the_new_root() {
         .iter()
         .zip(view.roots())
         .all(|(before, after)| Arc::ptr_eq(before, after)));
+}
+
+#[test]
+fn folded_prompt_keeps_the_correct_question_outside_the_render_budget() {
+    let mut model = ConversationModel::default();
+    let history = crate::tui::model::display_history::DisplayHistoryModel::default();
+    let mut view = RetainedOutputView::default();
+    for question in ["first", "second"] {
+        model.apply(AppendUserMessage {
+            text: question.to_owned(),
+        });
+        model.apply(AssistantText {
+            chat_id: ChatId::new("chat-1"),
+            run_id: ChatRunId::new(question),
+            text: "long answer\n".repeat(30),
+        });
+        let window = view.materialize_window(
+            &model,
+            &history,
+            None,
+            OutputRenderWindow {
+                line_limit: 10,
+                tail_offset: 0,
+            },
+        );
+        assert_eq!(window.view_model.roots.len(), 1);
+        assert_eq!(window.view_model.folded_prompt.as_deref(), Some(question));
+    }
+    let older = view.materialize_window(
+        &model,
+        &history,
+        None,
+        OutputRenderWindow {
+            line_limit: 10,
+            tail_offset: 34,
+        },
+    );
+    assert_eq!(older.view_model.folded_prompt.as_deref(), Some("first"));
+    let all = materialize_all(&mut view, &model, &history, None);
+    assert_eq!(all.view_model.folded_prompt, None);
 }
 
 #[test]

@@ -29,6 +29,31 @@ fn tail_selection_does_not_scan_every_historical_entry() {
 }
 
 #[test]
+fn prompt_lookup_tracks_removal_before_and_at_a_turn_boundary() {
+    let mut index = OutputWindowIndex::default();
+    index.apply_change(OutputWindowIndexChange::Reset {
+        entries: ["first", "answer", "second", "tail"]
+            .map(|id| (id.into(), 2))
+            .to_vec(),
+    });
+    index.mark_prompt_id("first");
+    index.mark_prompt_id("second");
+    assert_eq!(index.prompt_before(2), Some(0));
+    index.apply_change(OutputWindowIndexChange::Remove {
+        item_id: "answer".into(),
+    });
+    assert_eq!(index.prompt_before(2), Some(1));
+    index.apply_change(OutputWindowIndexChange::Remove {
+        item_id: "second".into(),
+    });
+    assert_eq!(index.prompt_before(2), Some(0));
+    index.apply_change(OutputWindowIndexChange::Reset {
+        entries: Vec::new(),
+    });
+    assert_eq!(index.prompt_before(2), None);
+}
+
+#[test]
 fn changes_update_only_lightweight_window_entries() {
     let mut index = OutputWindowIndex::default();
 
@@ -99,6 +124,13 @@ fn tail_window_uses_complete_entries_and_honors_tail_offset() {
     assert_eq!(older.item_range, 0..2);
     assert_eq!(older.source_total_lines, 26);
     assert_eq!(older.folded_earlier_lines, 0);
+    assert_eq!(index.lines_after(older.item_range.end), 18);
+    let inside = index.select_window(OutputRenderWindow {
+        line_limit: 8,
+        tail_offset: 14,
+    });
+    assert_eq!(inside.item_range.end, 3);
+    assert_eq!(index.lines_after(inside.item_range.end), 11);
 }
 
 #[test]
