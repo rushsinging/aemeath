@@ -13,9 +13,21 @@ aemeath is an AI coding assistant built in Rust. It combines an interactive TUI 
 - 🪶 **Lightweight by design:** one local binary with on-demand components; the optional scoring engine runs as a separate daemon, so there is no heavy always-on service stack.
 - 🖥️ **Terminal-first TUI:** follow conversations, tool calls, and runtime state in an interactive interface.
 - 🌐 **Multiple providers and models:** a unified invocation layer adapts Anthropic, OpenAI-compatible APIs, Ollama, and more.
-- 🔌 **Extensible capabilities:** built-in tools, skills, slash commands, MCP, and sub-agents.
+- 🔌 **Extensible capabilities:** built-in tools, skills, slash commands, and sub-agents.
 - 🛡️ **Controlled tool execution:** a shared policy enforces workspace boundaries, read-before-write, and command safety checks.
 - 🧠 **Memory and context management:** cross-session memory, reflection, layered context compaction, and token budgets.
+
+## 🧪 Features in testing
+
+The following capabilities are still under testing and polish; their behavior and interfaces may change between versions:
+
+- **Memory and Reflect:** cross-session persistent memory storage and retrieval, plus reflection (automatic triggers and manual `/reflect-now`) to organize, merge, and retire memory entries.
+- **Scoring (SystemOne local scoring):** optional separate scoring daemon, disabled by default; requires building with the `composition/systemone-daemon` feature (macOS arm64 only) and starting via `aemeath systemone serve`.
+- **RSI (Harness self-improvement):** an independent maintenance daemon that reviews and improves harness components (overlay, guardrails, tool guidance, etc.) on a schedule or on demand, started via `aemeath rsi serve`.
+
+**Planned:**
+
+- **MCP:** planned, not yet available.
 
 ## 🚀 Installation & Usage
 
