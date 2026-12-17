@@ -7,10 +7,29 @@
 //! - tools 扁平格式 `{ type:"function", name, description, parameters }`
 
 use super::OpenAICompatibleProvider;
+use crate::adapters::constants::RESPONSES_MIN_MAX_OUTPUT_TOKENS;
+use crate::adapters::endpoint::{self, ProviderEndpoint};
 use crate::domain::capability::ReasoningLevel;
 use share::message::Message;
 
 impl OpenAICompatibleProvider {
+    /// Responses API 的输出 token 下限校验：预算低于下限时拒绝请求，
+    /// 禁止静默抬高到下限（会超出调用方配置的输出预算）。
+    pub(crate) fn validate_responses_output_budget(
+        resolved: &crate::ports::ResolvedInvocation,
+    ) -> Result<(), crate::ProviderError> {
+        if resolved.max_tokens < RESPONSES_MIN_MAX_OUTPUT_TOKENS {
+            return Err(crate::ProviderError::fatal(
+                crate::ProviderErrorKind::InvalidRequest,
+                format!(
+                    "responses max_output_tokens must be at least {RESPONSES_MIN_MAX_OUTPUT_TOKENS}, got {}",
+                    resolved.max_tokens
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// 构造 Responses API 请求 body
     pub(crate) fn build_responses_request_body(
         &self,
@@ -26,7 +45,7 @@ impl OpenAICompatibleProvider {
         // 将 messages 转换为 input 格式
         let input = messages_to_responses_input(messages);
 
-        let max_tokens = resolved.max_tokens.max(16);
+        let max_tokens = resolved.max_tokens;
 
         let mut body = serde_json::json!({
             "model": resolved.model.as_str(),
@@ -84,9 +103,21 @@ impl OpenAICompatibleProvider {
         body
     }
 
-    /// Responses API URL
+    /// Responses API URL：`finalUrl` 原样直连；base URL 按 OpenAI 约定拼接，
+    /// 已有 `/responses`（主链 finalUrl 合并到 base_url）或 `/v1` 时不重复拼接。
     pub(crate) fn responses_url(&self) -> String {
-        format!("{}/v1/responses", self.base_url)
+        match &self.endpoint {
+            ProviderEndpoint::FinalUrl(url) => url.clone(),
+            ProviderEndpoint::BaseUrl(base_url) => {
+                if endpoint::path_ends_with(base_url, "/responses") {
+                    endpoint::trim_path_trailing_slashes(base_url)
+                } else if endpoint::path_ends_with(base_url, "/v1") {
+                    endpoint::join_url(base_url, "responses")
+                } else {
+                    endpoint::join_url(base_url, "v1/responses")
+                }
+            }
+        }
     }
 }
 

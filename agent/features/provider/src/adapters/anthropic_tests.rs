@@ -104,6 +104,7 @@ async fn llm_client_invocation_stream_reaches_anthropic_without_callback() {
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
             "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"production\"}}\n\n",
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
             "data: {\"type\":\"message_stop\"}\n\n"
         );
     let response = format!(
@@ -380,29 +381,6 @@ async fn invocation_stream_returns_retryable_rate_limited_on_429() {
 // signal without touching production code.
 // -----------------------------------------------------------------
 
-thread_local! {
-    static CAPTURED_LLM_API_ERROR_LOGS: std::cell::RefCell<Vec<(log::Level, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct ThreadLocalCapturingLogger;
-
-impl log::Log for ThreadLocalCapturingLogger {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record) {
-        if record.target() == crate::adapters::constants::LLM_API_ERROR_TARGET {
-            let level = record.level();
-            let payload = format!("{}", record.args());
-            CAPTURED_LLM_API_ERROR_LOGS.with(|cell| cell.borrow_mut().push((level, payload)));
-        }
-    }
-
-    fn flush(&self) {}
-}
-
 /// Installs the capturing logger exactly once per test process. Safe to
 /// call from every test in this module: `log::set_logger` only succeeds
 /// once, subsequent calls are no-ops via `Once`. Capture storage itself
@@ -411,19 +389,14 @@ impl log::Log for ThreadLocalCapturingLogger {
 /// default `current_thread` runtime flavor) never observe each other's
 /// captured records.
 fn install_capturing_logger() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        log::set_boxed_logger(Box::new(ThreadLocalCapturingLogger))
-            .expect("capturing logger must install exactly once per process");
-        log::set_max_level(log::LevelFilter::Trace);
-    });
+    crate::adapters::test_log_capture::install();
 }
 
 /// Drains (and clears) whatever `llm_api_error` records this thread has
 /// captured so far, guarding against leftover records from an earlier
 /// test sharing the same OS thread.
 fn drain_captured_logs() -> Vec<(log::Level, String)> {
-    CAPTURED_LLM_API_ERROR_LOGS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+    crate::adapters::test_log_capture::drain_llm_api_error_logs()
 }
 
 #[tokio::test]

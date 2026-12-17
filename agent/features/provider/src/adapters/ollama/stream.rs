@@ -22,6 +22,7 @@ pub(crate) async fn parse_ollama_stream(
     handler: &mut dyn InvocationSink,
     cancel: &CancellationToken,
 ) -> Result<StreamResponse, crate::LlmError> {
+    let diagnostics_enabled = handler.diagnostics_enabled();
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut current_text = String::new();
     let mut reasoning_normalizer = ReasoningDeltaNormalizer::new();
@@ -37,6 +38,8 @@ pub(crate) async fn parse_ollama_stream(
         total_tokens: None,
     };
     let mut stop_reason = crate::published_language::StopReason::EndTurn;
+    // Ollama 只在 done=true 帧给出协议终态（usage + done_reason）；裸 EOF 属异常终止。
+    let mut saw_done = false;
 
     let byte_stream = response.bytes_stream().map(|r| r.map_err(io::Error::other));
     let reader = StreamReader::new(byte_stream);
@@ -65,14 +68,18 @@ pub(crate) async fn parse_ollama_stream(
         if line.trim().is_empty() {
             continue;
         }
-        log::trace!(target: crate::LOG_TARGET, "[ollama stream] <- {}", line);
+        if diagnostics_enabled {
+            log::trace!(target: crate::LOG_TARGET, "[ollama stream] <- {}", line);
+        }
         handler.on_raw_line(&line);
 
         // Native NDJSON: parse each non-empty line as a JSON object
         let chunk: serde_json::Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(e) => {
-                log::debug!(target: crate::LOG_TARGET, "[ollama stream] unparseable line ({}): {}", e, line);
+                if diagnostics_enabled {
+                    log::debug!(target: crate::LOG_TARGET, "[ollama stream] unparseable line ({}): {}", e, line);
+                }
                 continue;
             }
         };
@@ -94,14 +101,16 @@ pub(crate) async fn parse_ollama_stream(
                     if !result.delta.is_empty() {
                         handler.emit_thinking(result.delta);
                     }
-                    log::trace!(target: crate::LOG_TARGET,
-                        "[ollama stream] reasoning dedup_action={:?} \
-                         raw_chars={} emitted_chars={} acc_chars={}",
-                        result.action,
-                        thinking.chars().count(),
-                        result.delta.chars().count(),
-                        reasoning_normalizer.accumulated_char_count(),
-                    );
+                    if diagnostics_enabled {
+                        log::trace!(target: crate::LOG_TARGET,
+                            "[ollama stream] reasoning dedup_action={:?} \
+                             raw_chars={} emitted_chars={} acc_chars={}",
+                            result.action,
+                            thinking.chars().count(),
+                            result.delta.chars().count(),
+                            reasoning_normalizer.accumulated_char_count(),
+                        );
+                    }
                 }
             }
 
@@ -137,10 +146,12 @@ pub(crate) async fn parse_ollama_stream(
                             }
                             None => {
                                 if !name.is_empty() {
-                                    log::warn!(target: crate::LOG_TARGET,
-                                        "[ollama stream] tool_call '{}' (id={}) has no arguments field — emitting unparseable payload",
-                                        name, id
-                                    );
+                                    if diagnostics_enabled {
+                                        log::warn!(target: crate::LOG_TARGET,
+                                            "[ollama stream] tool_call '{}' (id={}) has no arguments field — emitting unparseable payload",
+                                            name, id
+                                        );
+                                    }
                                     unparseable_tool_calls.push((idx, id, name));
                                 }
                             }
@@ -152,11 +163,15 @@ pub(crate) async fn parse_ollama_stream(
 
         // Final chunk: done=true carries usage + done_reason
         if chunk.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
+            saw_done = true;
             if let Some(reason) = chunk.get("done_reason").and_then(|v| v.as_str()) {
                 stop_reason = match reason {
                     "stop" => crate::published_language::StopReason::EndTurn,
                     "length" => crate::published_language::StopReason::MaxOutputTokens,
-                    _ => crate::published_language::StopReason::EndTurn,
+                    "content_filter" => crate::published_language::StopReason::ContentFiltered,
+                    "tool_calls" => crate::published_language::StopReason::ToolUse,
+                    // 未知/厂商扩展 done_reason 保留原始码，禁止静默归为 EndTurn。
+                    other => crate::published_language::StopReason::Other(other.to_string()),
                 };
             }
             if let Some(n) = chunk.get("prompt_eval_count").and_then(|v| v.as_u64()) {
@@ -165,12 +180,21 @@ pub(crate) async fn parse_ollama_stream(
             if let Some(n) = chunk.get("eval_count").and_then(|v| v.as_u64()) {
                 usage.output_tokens = n as u32;
             }
-            // Tool calls override the stop reason
-            if !final_tool_calls.is_empty() {
+            // Tool calls infer ToolUse only when done_reason did not already carry a
+            // more specific terminal reason (length/content_filter/unknown).
+            if !final_tool_calls.is_empty()
+                && stop_reason == crate::published_language::StopReason::EndTurn
+            {
                 stop_reason = crate::published_language::StopReason::ToolUse;
             }
             break;
         }
+    }
+
+    if !saw_done {
+        return Err(crate::LlmError::StreamInterrupted(
+            "ollama stream ended before done=true — provider closed the stream early".to_string(),
+        ));
     }
 
     let text_len = current_text.len();
@@ -180,13 +204,15 @@ pub(crate) async fn parse_ollama_stream(
     // Thinking 块必须在 Text 之前（与 openai_compatible 一致）
     if !reasoning_normalizer.accumulated().is_empty() {
         let stats = &reasoning_normalizer.stats;
-        log::debug!(target: crate::LOG_TARGET,
-            "[ollama stream] reasoning summary: thinking_chars={} thinking_bytes={} \
-             dedup={{none:{},snapshot_suffix:{},duplicate_drop:{},overlap_trim:{}}}",
-            reasoning_normalizer.accumulated_char_count(),
-            reasoning_normalizer.accumulated_byte_count(),
-            stats.none, stats.snapshot_suffix, stats.duplicate_drop, stats.overlap_trim,
-        );
+        if diagnostics_enabled {
+            log::debug!(target: crate::LOG_TARGET,
+                "[ollama stream] reasoning summary: thinking_chars={} thinking_bytes={} \
+                 dedup={{none:{},snapshot_suffix:{},duplicate_drop:{},overlap_trim:{}}}",
+                reasoning_normalizer.accumulated_char_count(),
+                reasoning_normalizer.accumulated_byte_count(),
+                stats.none, stats.snapshot_suffix, stats.duplicate_drop, stats.overlap_trim,
+            );
+        }
         content_blocks.push(ContentBlock::Thinking {
             thinking: reasoning_normalizer.accumulated().to_string(),
             signature: None,
@@ -221,14 +247,16 @@ pub(crate) async fn parse_ollama_stream(
         );
     }
 
-    log::debug!(target: crate::LOG_TARGET,
-        "[ollama stream] done text_bytes={} tool_calls={} stop={:?} in_tok={} out_tok={}",
-        text_len,
-        tool_count,
-        stop_reason,
-        usage.input_tokens,
-        usage.output_tokens
-    );
+    if diagnostics_enabled {
+        log::debug!(target: crate::LOG_TARGET,
+            "[ollama stream] done text_bytes={} tool_calls={} stop={:?} in_tok={} out_tok={}",
+            text_len,
+            tool_count,
+            stop_reason,
+            usage.input_tokens,
+            usage.output_tokens
+        );
+    }
 
     Ok(StreamResponse {
         assistant_message: Message {

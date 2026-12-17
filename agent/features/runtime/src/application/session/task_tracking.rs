@@ -30,18 +30,22 @@ pub(super) struct Ports {
 }
 
 impl TaskAnalysis {
-    /// Both adapters must be present. An absent analyzer must never silently
-    /// consume the session's input as NoChange.
+    pub fn with_analyzer(mut self, analyzer: Arc<dyn TaskAnalyzer>) -> Self {
+        self.analyzer = Some(analyzer);
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: Arc<dyn TaskCheckpoint>) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
     pub fn with_tracking(
-        mut self,
+        self,
         analyzer: Arc<dyn TaskAnalyzer>,
         checkpoint: Arc<dyn TaskCheckpoint>,
     ) -> Self {
-        self.tracking = Some(Ports {
-            analyzer,
-            checkpoint,
-        });
-        self
+        self.with_analyzer(analyzer).with_checkpoint(checkpoint)
     }
 }
 
@@ -105,21 +109,24 @@ impl Binding {
     }
 
     fn new_lane(&self, session: &str) -> Option<Arc<Lane>> {
-        self.analysis.tracking.clone().map(|ports| {
-            Arc::new(Lane {
-                session: session.to_owned(),
-                binding: Uuid::now_v7(),
-                ports,
-                analysis: self.analysis.clone(),
-                task: self.task.clone(),
-                state: Mutex::default(),
-                commit_gate: Mutex::new(()),
-                wake: Notify::new(),
-                closed: CancellationToken::new(),
-                #[cfg(test)]
-                after_denial: Mutex::default(),
-            })
-        })
+        // Never start collection until both real adapters are installed.
+        let ports = Ports {
+            analyzer: self.analysis.analyzer.clone()?,
+            checkpoint: self.analysis.checkpoint.clone()?,
+        };
+        Some(Arc::new(Lane {
+            session: session.to_owned(),
+            binding: Uuid::now_v7(),
+            ports,
+            analysis: self.analysis.clone(),
+            task: self.task.clone(),
+            state: Mutex::default(),
+            commit_gate: Mutex::new(()),
+            wake: Notify::new(),
+            closed: CancellationToken::new(),
+            #[cfg(test)]
+            after_denial: Mutex::default(),
+        }))
     }
 }
 

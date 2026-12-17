@@ -118,6 +118,7 @@ pub(crate) async fn parse_openai_stream(
     handler: &mut dyn InvocationSink,
     cancel: &CancellationToken,
 ) -> Result<StreamResponse, crate::LlmError> {
+    let diagnostics_enabled = handler.diagnostics_enabled();
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut current_text = String::new();
     let mut reasoning_normalizer = ReasoningDeltaNormalizer::new();
@@ -136,6 +137,9 @@ pub(crate) async fn parse_openai_stream(
         total_tokens: None,
     };
     let mut stop_reason = crate::published_language::StopReason::EndTurn;
+    // 有效终态：非空 finish_reason，或收到 [DONE] 传输终止帧。
+    // 仅有内容后裸 EOF 的流不得视为成功提案。
+    let mut saw_terminal_signal = false;
     let mut last_event_time: Option<std::time::Instant> = None;
     let mut chunk_index: u64 = 0;
 
@@ -165,10 +169,12 @@ pub(crate) async fn parse_openai_stream(
                               let snapshot = format_stream_snapshot(
                                   &current_text, reasoning_normalizer.accumulated(), &current_tool_calls,
                               );
-                              log::warn!(target: crate::LOG_TARGET,
-                                  "[openai-compat stream] idle timeout: no data for {}s — {snapshot}",
-                                  STREAM_IDLE_TIMEOUT.as_secs(),
-                              );
+                              if diagnostics_enabled {
+                                  log::warn!(target: crate::LOG_TARGET,
+                                      "[openai-compat stream] idle timeout: no data for {}s — {snapshot}",
+                                      STREAM_IDLE_TIMEOUT.as_secs(),
+                                  );
+                              }
                               handler.on_diagnostic(&format!(
                                   "Stream idle timeout: no data for {}s — {snapshot}",
                                   STREAM_IDLE_TIMEOUT.as_secs(),
@@ -182,7 +188,9 @@ pub(crate) async fn parse_openai_stream(
                     Ok(Some(line)) => line,
                     Ok(None) => break,
                     Err(e) => {
-                        log::warn!(target: crate::LOG_TARGET, "[openai-compat stream] failed to read SSE line: {}", e);
+                        if diagnostics_enabled {
+                            log::warn!(target: crate::LOG_TARGET, "[openai-compat stream] failed to read SSE line: {}", e);
+                        }
                         return Err(crate::adapters::stream::stream_read_error(e));
                     }
                 }            }
@@ -204,6 +212,7 @@ pub(crate) async fn parse_openai_stream(
         };
 
         if data == "[DONE]" {
+            saw_terminal_signal = true;
             break;
         }
 
@@ -232,12 +241,21 @@ pub(crate) async fn parse_openai_stream(
         if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {
             for choice in choices {
                 // 检查 finish_reason
-                if let Some(finish) = choice.get("finish_reason").and_then(|f| f.as_str()) {
+                if let Some(finish) = choice
+                    .get("finish_reason")
+                    .and_then(|f| f.as_str())
+                    .filter(|finish| !finish.is_empty())
+                {
+                    saw_terminal_signal = true;
                     stop_reason = match finish {
                         "stop" => crate::published_language::StopReason::EndTurn,
-                        "tool_calls" => crate::published_language::StopReason::ToolUse,
+                        "tool_calls" | "function_call" => {
+                            crate::published_language::StopReason::ToolUse
+                        }
                         "length" => crate::published_language::StopReason::MaxOutputTokens,
-                        _ => crate::published_language::StopReason::EndTurn,
+                        "content_filter" => crate::published_language::StopReason::ContentFiltered,
+                        // 未知/厂商扩展 finish_reason 保留原始码，禁止静默归为 EndTurn。
+                        other => crate::published_language::StopReason::Other(other.to_string()),
                     };
                 }
 
@@ -251,17 +269,19 @@ pub(crate) async fn parse_openai_stream(
                             let raw_chars = reasoning.chars().count();
                             let raw_bytes = reasoning.len();
                             let acc_chars_before = reasoning_normalizer.accumulated_char_count();
-                            log::trace!(target: crate::LOG_TARGET,
-                                "[reasoning chunk] idx={} raw_chars={} raw_bytes={} \
-                                 acc_chars_before={} acc_chars_after={}",
-                                chunk_index, raw_chars, raw_bytes,
-                                acc_chars_before, acc_chars_before + raw_chars,
-                            );
-                            if log::log_enabled!(log::Level::Trace) {
+                            if diagnostics_enabled {
                                 log::trace!(target: crate::LOG_TARGET,
-                                    "[reasoning chunk] idx={} preview={}",
-                                    chunk_index, reasoning_normalizer::safe_preview(reasoning),
+                                    "[reasoning chunk] idx={} raw_chars={} raw_bytes={} \
+                                     acc_chars_before={} acc_chars_after={}",
+                                    chunk_index, raw_chars, raw_bytes,
+                                    acc_chars_before, acc_chars_before + raw_chars,
                                 );
+                                if log::log_enabled!(log::Level::Trace) {
+                                    log::trace!(target: crate::LOG_TARGET,
+                                        "[reasoning chunk] idx={} preview={}",
+                                        chunk_index, reasoning_normalizer::safe_preview(reasoning),
+                                    );
+                                }
                             }
 
                             // 归一化：处理 snapshot / 重复片段
@@ -269,23 +289,27 @@ pub(crate) async fn parse_openai_stream(
                             if !result.delta.is_empty() {
                                 handler.emit_thinking(result.delta);
                             }
-                            log::debug!(target: crate::LOG_TARGET,
-                                "[reasoning chunk] idx={} dedup_action={:?} \
-                                 raw_chars={} emitted_chars={} acc_chars={}",
-                                chunk_index, result.action, raw_chars,
-                                result.delta.chars().count(),
-                                reasoning_normalizer.accumulated_char_count(),
-                            );
+                            if diagnostics_enabled {
+                                log::debug!(target: crate::LOG_TARGET,
+                                    "[reasoning chunk] idx={} dedup_action={:?} \
+                                     raw_chars={} emitted_chars={} acc_chars={}",
+                                    chunk_index, result.action, raw_chars,
+                                    result.delta.chars().count(),
+                                    reasoning_normalizer.accumulated_char_count(),
+                                );
+                            }
                         }
                     }
 
                     // 文本内容
                     if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
                         if !content.is_empty() {
-                            log::trace!(target: crate::LOG_TARGET,
-                                "[content chunk] idx={} content_chars={} content_bytes={}",
-                                chunk_index, content.chars().count(), content.len(),
-                            );
+                            if diagnostics_enabled {
+                                log::trace!(target: crate::LOG_TARGET,
+                                    "[content chunk] idx={} content_chars={} content_bytes={}",
+                                    chunk_index, content.chars().count(), content.len(),
+                                );
+                            }
                             handler.emit_text(content);
                             current_text.push_str(content);
                         }
@@ -337,15 +361,17 @@ pub(crate) async fn parse_openai_stream(
                             if outcome.name_is_new {
                                 // 建卡前补齐跨层 id（provider 可能只发 name 不发 id）。
                                 entry.ensure_id(index);
-                                log::debug!(target: crate::LOG_TARGET,
-                                    "[openai-compat stream] tool_use_start: name={} id={} index={}",
-                                    entry.name, entry.id, index,
-                                );
+                                if diagnostics_enabled {
+                                    log::debug!(target: crate::LOG_TARGET,
+                                        "[openai-compat stream] tool_use_start: name={} id={} index={}",
+                                        entry.name, entry.id, index,
+                                    );
+                                }
                                 handler.emit_tool_use_start(&entry.name, Some(&entry.id), index);
                             }
 
                             if outcome.has_arguments && !entry.name.is_empty() {
-                                if entry.delta_count == 1 {
+                                if entry.delta_count == 1 && diagnostics_enabled {
                                     log::debug!(target: crate::LOG_TARGET,
                                         "[openai-compat stream] tool_args_first_delta: name={} index={} delta_bytes={}",
                                         entry.name, index, entry.arguments.len(),
@@ -376,14 +402,16 @@ pub(crate) async fn parse_openai_stream(
     let total_chunks = chunk_index;
     if !current_reasoning.is_empty() {
         let reasoning_chars = current_reasoning.chars().count();
-        log::debug!(target: crate::LOG_TARGET,
-            "[openai-compat stream] reasoning summary: total_chunks={} \
-             thinking_chars={} thinking_bytes={} \
-             dedup={{none:{},snapshot_suffix:{},duplicate_drop:{},overlap_trim:{}}}",
-            total_chunks, reasoning_chars, current_reasoning.len(),
-            reasoning_stats.none, reasoning_stats.snapshot_suffix,
-            reasoning_stats.duplicate_drop, reasoning_stats.overlap_trim,
-        );
+        if diagnostics_enabled {
+            log::debug!(target: crate::LOG_TARGET,
+                "[openai-compat stream] reasoning summary: total_chunks={} \
+                 thinking_chars={} thinking_bytes={} \
+                 dedup={{none:{},snapshot_suffix:{},duplicate_drop:{},overlap_trim:{}}}",
+                total_chunks, reasoning_chars, current_reasoning.len(),
+                reasoning_stats.none, reasoning_stats.snapshot_suffix,
+                reasoning_stats.duplicate_drop, reasoning_stats.overlap_trim,
+            );
+        }
         content_blocks.push(ContentBlock::Thinking {
             thinking: current_reasoning,
             signature: None,
@@ -409,10 +437,12 @@ pub(crate) async fn parse_openai_stream(
             delta_count,
         } = accum;
         if name.is_empty() {
-            log::warn!(target: crate::LOG_TARGET,
-                "[openai-compat stream] tool_call entry with empty name: id={}, args_bytes={}, delta_count={} — skipping",
-                id, arguments.len(), delta_count
-            );
+            if diagnostics_enabled {
+                log::warn!(target: crate::LOG_TARGET,
+                    "[openai-compat stream] tool_call entry with empty name: id={}, args_bytes={}, delta_count={} — skipping",
+                    id, arguments.len(), delta_count
+                );
+            }
             continue;
         }
         // Note: on_tool_use_start was already called during streaming
@@ -425,10 +455,12 @@ pub(crate) async fn parse_openai_stream(
             Unparseable { diagnostic: String },
         }
         let outcome: ArgumentsOutcome = if arguments.is_empty() {
-            log::warn!(target: crate::LOG_TARGET,
-                "[openai-compat stream] tool_call '{}' (id={}) had NO arguments delta after {} chunks — model emitted name only. Emitting unparseable payload.",
-                name, id, delta_count
-            );
+            if diagnostics_enabled {
+                log::warn!(target: crate::LOG_TARGET,
+                    "[openai-compat stream] tool_call '{}' (id={}) had NO arguments delta after {} chunks — model emitted name only. Emitting unparseable payload.",
+                    name, id, delta_count
+                );
+            }
             ArgumentsOutcome::Unparseable {
                 diagnostic: "model emitted tool name only; no arguments were provided".to_string(),
             }
@@ -442,20 +474,24 @@ pub(crate) async fn parse_openai_stream(
                     if let Some(recovered) =
                         crate::adapters::json_recovery::try_complete_truncated_json(&arguments)
                     {
-                        log::warn!(target: crate::LOG_TARGET,
-                            "[openai-compat stream] tool_call '{}' (id={}) arguments truncated mid-string but heuristic recovery succeeded after {} delta chunks ({} bytes) — using recovered JSON. (Original error: {})",
-                            name, id, delta_count, arguments.len(), e
-                        );
+                        if diagnostics_enabled {
+                            log::warn!(target: crate::LOG_TARGET,
+                                "[openai-compat stream] tool_call '{}' (id={}) arguments truncated mid-string but heuristic recovery succeeded after {} delta chunks ({} bytes) — using recovered JSON. (Original error: {})",
+                                name, id, delta_count, arguments.len(), e
+                            );
+                        }
                         ArgumentsOutcome::Parsed(recovered)
                     } else {
                         let head: String = arguments.chars().take(300).collect();
                         let tail_rev: String =
                             arguments.chars().rev().take(200).collect::<String>();
                         let tail: String = tail_rev.chars().rev().collect();
-                        log::warn!(target: crate::LOG_TARGET,
-                            "[openai-compat stream] tool_call '{}' (id={}) arguments parse failed after {} delta chunks ({} bytes): {} — heuristic recovery also failed. head: {} | tail: {}",
-                            name, id, delta_count, arguments.len(), e, head, tail
-                        );
+                        if diagnostics_enabled {
+                            log::warn!(target: crate::LOG_TARGET,
+                                "[openai-compat stream] tool_call '{}' (id={}) arguments parse failed after {} delta chunks ({} bytes): {} — heuristic recovery also failed. head: {} | tail: {}",
+                                name, id, delta_count, arguments.len(), e, head, tail
+                            );
+                        }
                         if is_eof {
                             if truncated_tool.is_none() {
                                 truncated_tool = Some((
@@ -526,6 +562,15 @@ pub(crate) async fn parse_openai_stream(
         });
     }
 
+    // 既没有 finish_reason 也没有 [DONE] 的裸 EOF 属于异常终止，
+    // 不能把已拼出的文本当作完整成功提案提交。
+    if !saw_terminal_signal {
+        return Err(crate::LlmError::StreamInterrupted(
+            "openai chat stream ended before finish_reason or [DONE] — provider closed the stream early"
+                .to_string(),
+        ));
+    }
+
     usage.finalize_total_tokens(0);
 
     Ok(StreamResponse {
@@ -562,10 +607,12 @@ fn try_emit_completed_tool_call(
             match crate::adapters::json_recovery::try_complete_truncated_json(arguments) {
                 Some(recovered) => recovered,
                 None => {
-                    log::debug!(target: crate::LOG_TARGET,
-                        "[openai-compat stream] tool_call index={} name={} args not complete yet ({}) — deferring ToolCallCompleted to stream end",
-                        index, name, error
-                    );
+                    if handler.diagnostics_enabled() {
+                        log::debug!(target: crate::LOG_TARGET,
+                            "[openai-compat stream] tool_call index={} name={} args not complete yet ({}) — deferring ToolCallCompleted to stream end",
+                            index, name, error
+                        );
+                    }
                     return false;
                 }
             }

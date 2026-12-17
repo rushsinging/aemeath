@@ -540,7 +540,8 @@ pub(crate) async fn from_args_with_gateways(
                 snapshot.scoring().clone(),
                 scoring_ports.for_task,
             )
-            .with_scoring_factory(crate::systemone::reload_task_scoring),
+            .with_scoring_factory(crate::systemone::reload_task_scoring)
+            .with_analyzer(Arc::new(crate::task_analyzer::Analyzer::new())),
         ),
         runtime::RuntimeToolAssemblyDependenciesData::new(
             tool_assembly.catalog,

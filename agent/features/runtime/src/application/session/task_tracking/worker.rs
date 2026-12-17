@@ -82,6 +82,7 @@ impl Lane {
                 }
                 Outcome::Rebase | Outcome::Failed(Reason::Stale) => continue,
                 Outcome::Failed(reason) => {
+                    self.analysis.note_rejection(&self.session, reason);
                     log::warn!(target: crate::LOG_TARGET, "Task analysis deferred: {reason:?}");
                     match reason {
                         Reason::Unavailable | Reason::Timeout | Reason::RateLimit => {
@@ -92,6 +93,15 @@ impl Lane {
                     }
                 }
                 Outcome::Rejected(reason) => {
+                    self.analysis.note_rejection(
+                        &self.session,
+                        match reason {
+                            Reject::Reference | Reject::Ownership => Reason::InvalidReference,
+                            Reject::Evidence | Reject::Protected => Reason::InsufficientEvidence,
+                            Reject::Persistence => Reason::Unavailable,
+                            _ => Reason::InvalidProposal,
+                        },
+                    );
                     log::warn!(target: crate::LOG_TARGET, "Task update rejected: {reason:?}");
                     (reason == Reject::Persistence).then_some(Duration::from_secs(1))
                 }
@@ -115,14 +125,21 @@ impl Lane {
     }
 
     async fn analyze(self: &Arc<Self>, mut window: Window) -> Outcome {
+        if window.capture.wait_for_scoring().await {
+            // Re-authorize the unchanged queue after the factory completes or
+            // the configuration changes. Only the worker waits, never chat.
+            return Outcome::Rebase;
+        }
         let snapshot = self.task.tracking_snapshot();
         window.base = snapshot.revision();
-        let candidates = snapshot.tracking().goals().next().is_some();
-        let limit = match window.capture.input_limit(&self.analysis, candidates) {
-            Ok(limit) => limit,
-            Err(reason) => return Outcome::Failed(reason),
-        };
         let analyzer = &self.ports.analyzer;
+        let measure = |batch: &AnalysisBatch| {
+            window.capture.measure(
+                &self.analysis,
+                analyzer.input_tokens(batch),
+                analyzer.scoring_tokens(batch),
+            )
+        };
         let mut batch = AnalysisBatch::new(
             &snapshot,
             window
@@ -132,7 +149,7 @@ impl Lane {
                 .collect(),
         );
         batch.first = window.entries[0].seq;
-        let tokens = loop {
+        let (tokens, candidates) = 'measure: loop {
             batch.through = window.entries.last().expect("nonempty window").seq;
             batch.later_requests = window
                 .pending_users
@@ -140,27 +157,50 @@ impl Lane {
                 .filter(|entry| entry.seq > batch.through)
                 .map(|entry| entry.fact.source.summary.clone())
                 .collect();
-            let tokens = analyzer.input_tokens(&batch);
-            if tokens <= limit {
-                break tokens;
+            match measure(&batch) {
+                Ok(measured) => break measured,
+                Err(Reason::ScoringOnly)
+                    if batch
+                        .facts
+                        .iter()
+                        .all(|f| f.source.kind != SourceKind::UserRequest) =>
+                {
+                    // Plain tool reports have no scoring target. Do not invent
+                    // a successful model decision or hold up the next user turn.
+                    let mut state = self.state.lock();
+                    if state.generation != window.generation || window.capture.stale() {
+                        return Outcome::Rebase;
+                    }
+                    state.consume(window.entries.len(), batch.through);
+                    return Outcome::Consumed;
+                }
+                Err(Reason::ScoringOnly)
+                    if batch
+                        .facts
+                        .iter()
+                        .filter(|f| f.source.kind == SourceKind::UserRequest)
+                        .count()
+                        > 1 => {}
+                Err(Reason::InputLimit) => (),
+                Err(reason) => return Outcome::Failed(reason),
             }
             if window.entries.len() == 1 {
-                // Keep the newest context that fits. Earlier requests remain in
-                // the queue. Missing context cannot authorize a state change.
+                // Keep the newest context that fits. Missing context cannot
+                // authorize a state change, even after a route change.
                 batch.later_requests_omitted = true;
-                while !batch.later_requests.is_empty() {
+                loop {
+                    if batch.later_requests.is_empty() {
+                        return Outcome::Failed(Reason::InputLimit);
+                    }
                     batch
                         .later_requests
                         .drain(..batch.later_requests.len().div_ceil(2));
-                    if analyzer.input_tokens(&batch) <= limit {
-                        break;
+                    match measure(&batch) {
+                        Ok(measured) => break 'measure measured,
+                        Err(Reason::InputLimit) => (),
+                        Err(reason) => return Outcome::Failed(reason),
                     }
                 }
-                let tokens = analyzer.input_tokens(&batch);
-                if tokens > limit {
-                    return Outcome::Failed(Reason::InputLimit);
-                }
-                break tokens;
             }
             window.entries.pop();
             batch.facts.pop();
@@ -201,6 +241,7 @@ impl Lane {
             decision,
         } = publication;
         let changes = match decision {
+            Decision::Rejected(reason) => return Outcome::Failed(reason),
             Decision::NoChange => Vec::new(),
             Decision::Changes(changes) if changes.is_empty() => {
                 return Outcome::Rejected(Reject::Content)

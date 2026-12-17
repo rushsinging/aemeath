@@ -7,6 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, USER_AGENT};
 use share::message::Message;
 use tokio_util::sync::CancellationToken;
 
+use crate::adapters::endpoint::{self, ProviderEndpoint};
 use crate::adapters::http_attempt::{
     AttemptDisposition, HttpAttemptContext, HttpAttemptExecutor, HttpAttemptFailure,
 };
@@ -18,10 +19,11 @@ use message_conversion::{apply_message_cache_breakpoint, convert_messages, sanit
 
 pub struct AnthropicProvider {
     api_key: String,
-    base_url: String,
+    endpoint: ProviderEndpoint,
     model: String,
     user_agent: String,
     http: reqwest::Client,
+    diagnostics_enabled: bool,
 }
 
 impl AnthropicProvider {
@@ -56,24 +58,50 @@ impl AnthropicProvider {
         let base_url = base_url.expect("Provider construction 必须传入已解析 base URL");
         let model = model.expect("Provider construction 必须传入已解析模型");
         let http = crate::adapters::transport::build_http_client_for_endpoint(Some(&base_url));
-        Self::from_shared_http(api_key, Some(base_url), Some(model), user_agent, http)
+        Self::from_shared_http(
+            api_key,
+            ProviderEndpoint::base_url(base_url),
+            Some(model),
+            user_agent,
+            http,
+            true,
+        )
     }
 
     /// 基于共享（pool 复用的）HTTP client 构造 driver；连接事实由
     /// `ProviderTransport` 持有，本结构只保存引用与展示字段。
     pub(crate) fn from_shared_http(
         api_key: String,
-        base_url: Option<String>,
+        endpoint: ProviderEndpoint,
         model: Option<String>,
         user_agent: String,
         http: reqwest::Client,
+        diagnostics_enabled: bool,
     ) -> Self {
         Self {
             api_key,
-            base_url: base_url.expect("Provider construction 必须传入已解析 base URL"),
+            endpoint,
             model: model.expect("Provider construction 必须传入已解析模型"),
             user_agent,
             http,
+            diagnostics_enabled,
+        }
+    }
+
+    /// 最终请求 URL：`finalUrl` 原样直连；base URL 按 Anthropic 约定拼接，
+    /// 已有 `/v1/messages`（主链 finalUrl 合并到 base_url）或 `/v1` 时不重复拼接。
+    pub(crate) fn messages_url(&self) -> String {
+        match &self.endpoint {
+            ProviderEndpoint::FinalUrl(url) => url.clone(),
+            ProviderEndpoint::BaseUrl(base_url) => {
+                if endpoint::path_ends_with(base_url, "/messages") {
+                    endpoint::trim_path_trailing_slashes(base_url)
+                } else if endpoint::path_ends_with(base_url, "/v1") {
+                    endpoint::join_url(base_url, "messages")
+                } else {
+                    endpoint::join_url(base_url, "v1/messages")
+                }
+            }
         }
     }
 
@@ -135,7 +163,7 @@ impl AnthropicProvider {
             true,
         );
         let request_json = request.into_json();
-        let endpoint = format!("{}/v1/messages", self.base_url);
+        let endpoint = self.messages_url();
         let request_bytes = serde_json::to_string(&request_json)
             .map(|value| value.len())
             .unwrap_or(0);
@@ -165,7 +193,9 @@ impl AnthropicProvider {
         )
         .await
         .map_err(|failure| {
-            failure.log(AttemptDisposition::FinalFailure);
+            if self.diagnostics_enabled {
+                failure.log(AttemptDisposition::FinalFailure);
+            }
             provider_error_from_attempt(failure)
         })?
         .response;
@@ -173,6 +203,7 @@ impl AnthropicProvider {
             response,
             resolved.effective_reasoning,
             cancel.child_token(),
+            self.diagnostics_enabled,
         ))
     }
 }

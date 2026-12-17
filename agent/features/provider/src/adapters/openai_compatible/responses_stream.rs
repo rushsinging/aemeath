@@ -23,6 +23,7 @@ pub(crate) async fn parse_responses_stream(
     handler: &mut dyn InvocationSink,
     cancel: &CancellationToken,
 ) -> Result<StreamResponse, crate::LlmError> {
+    let diagnostics_enabled = handler.diagnostics_enabled();
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
     let mut current_text = String::new();
     // (output_index → (call_id, name, arguments))
@@ -40,6 +41,10 @@ pub(crate) async fn parse_responses_stream(
         total_tokens: None,
     };
     let mut stop_reason = StopReason::EndTurn;
+    // 终态：response.completed / response.incomplete（failed 走 ApiError）。
+    let mut saw_terminal_event = false;
+    // 截断终态的 stop_reason，优先于流内 function_call 推导出的 ToolUse。
+    let mut incomplete_stop_reason: Option<StopReason> = None;
 
     let byte_stream = response.bytes_stream().map(|r| {
         r.map_err(|e| {
@@ -88,10 +93,12 @@ pub(crate) async fn parse_responses_stream(
         let event: serde_json::Value = match serde_json::from_str(data) {
             Ok(v) => v,
             Err(e) => {
-                log::debug!(target: crate::LOG_TARGET,
-                    "[responses-stream] JSON parse error: {} | line: {}",
-                    e, &data[..data.floor_char_boundary(200)]
-                );
+                if diagnostics_enabled {
+                    log::debug!(target: crate::LOG_TARGET,
+                        "[responses-stream] JSON parse error: {} | line: {}",
+                        e, &data[..data.floor_char_boundary(200)]
+                    );
+                }
                 continue;
             }
         };
@@ -205,10 +212,12 @@ pub(crate) async fn parse_responses_stream(
                                         completed_tool_indices.insert(output_index);
                                     }
                                     None => {
-                                        log::warn!(target: crate::LOG_TARGET,
-                                            "[responses stream] function_call arguments parse failed ({} bytes): {} — emitting unparseable payload",
-                                            full_args.len(), parse_error
-                                        );
+                                        if diagnostics_enabled {
+                                            log::warn!(target: crate::LOG_TARGET,
+                                                "[responses stream] function_call arguments parse failed ({} bytes): {} — emitting unparseable payload",
+                                                full_args.len(), parse_error
+                                            );
+                                        }
                                         handler.emit_tool_call_arguments_unparseable(
                                             output_index,
                                             call_id,
@@ -226,31 +235,60 @@ pub(crate) async fn parse_responses_stream(
                 }
             }
 
-            "response.completed" => {
-                // 提取 usage
+            "response.completed" | "response.incomplete" => {
+                // response.completed 是正常终态；response.incomplete 是合法但截断的
+                // 终态（典型原因为 max_output_tokens / content_filter）。两者都必须
+                // 保留 usage 与终止原因，不能把 incomplete 静默忽略成 EndTurn 成功。
+                saw_terminal_event = true;
+                let is_completed_event = event_type == "response.completed";
+                let mut has_output_tool_calls = false;
+                let mut incomplete_override: Option<StopReason> = if is_completed_event {
+                    None
+                } else {
+                    Some(StopReason::MaxOutputTokens)
+                };
+                let mut response_status = if is_completed_event {
+                    "completed"
+                } else {
+                    "incomplete"
+                };
+
                 if let Some(resp_obj) = event.get("response") {
                     if let Some(u) = resp_obj.get("usage") {
                         usage = parse_responses_usage(u);
                     }
 
-                    // 检查 status 判断 stop_reason
-                    let status = resp_obj
+                    response_status = resp_obj
                         .get("status")
                         .and_then(|s| s.as_str())
-                        .unwrap_or("completed");
-                    if status == "incomplete" {
-                        stop_reason = StopReason::MaxOutputTokens;
+                        .unwrap_or(response_status);
+                    let incomplete_details_reason = resp_obj
+                        .get("incomplete_details")
+                        .and_then(|d| d.get("reason"))
+                        .and_then(|r| r.as_str());
+                    if !is_completed_event || response_status == "incomplete" {
+                        incomplete_override = Some(match incomplete_details_reason {
+                            Some("max_output_tokens") => StopReason::MaxOutputTokens,
+                            Some("content_filter") => StopReason::ContentFiltered,
+                            Some(other) => StopReason::Other(other.to_string()),
+                            None => StopReason::MaxOutputTokens,
+                        });
                     }
 
                     // 检查 output items 判断是否有 tool calls
                     if let Some(output) = resp_obj.get("output").and_then(|o| o.as_array()) {
-                        let has_tool_calls = output.iter().any(|item| {
+                        has_output_tool_calls = output.iter().any(|item| {
                             item.get("type").and_then(|t| t.as_str()) == Some("function_call")
                         });
-                        if has_tool_calls {
-                            stop_reason = StopReason::ToolUse;
-                        }
                     }
+                }
+
+                if let Some(truncated) = incomplete_override {
+                    // 截断原因优先于 ToolUse，避免丢失“为什么停下来”。
+                    incomplete_stop_reason = Some(truncated.clone());
+                    stop_reason = truncated;
+                } else if has_output_tool_calls {
+                    stop_reason = StopReason::ToolUse;
                 }
             }
 
@@ -260,9 +298,19 @@ pub(crate) async fn parse_responses_stream(
         }
     }
 
+    if !saw_terminal_event {
+        return Err(crate::LlmError::StreamInterrupted(
+            "responses stream ended before response.completed or response.incomplete — provider closed the stream early"
+                .to_string(),
+        ));
+    }
+
     // 流中的 function_call 是权威信号：部分 Responses 兼容端点不会在
     // response.completed.response.output 中重复列出它们。
-    if !function_calls.is_empty() && stop_reason != StopReason::MaxOutputTokens {
+    if !function_calls.is_empty()
+        && incomplete_stop_reason.is_none()
+        && stop_reason != StopReason::MaxOutputTokens
+    {
         stop_reason = StopReason::ToolUse;
     }
 
@@ -298,10 +346,12 @@ pub(crate) async fn parse_responses_stream(
                         input: serde_json::Value::Object(serde_json::Map::new()),
                     });
                     if !completed_tool_indices.contains(&idx) {
-                        log::warn!(target: crate::LOG_TARGET,
-                            "[responses stream] function_call arguments parse failed at stream end ({} bytes): {} — emitting unparseable payload",
-                            args_str.len(), parse_error
-                        );
+                        if diagnostics_enabled {
+                            log::warn!(target: crate::LOG_TARGET,
+                                "[responses stream] function_call arguments parse failed at stream end ({} bytes): {} — emitting unparseable payload",
+                                args_str.len(), parse_error
+                            );
+                        }
                         handler.emit_tool_call_arguments_unparseable(
                             idx,
                             id,

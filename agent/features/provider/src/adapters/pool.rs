@@ -22,15 +22,28 @@ struct PoolState {
 /// 生命周期与 Composition Root 装配的 provider factory 一致（进程级）。
 pub struct TransportPool {
     state: RwLock<PoolState>,
+    isolated: bool,
 }
 
 impl TransportPool {
     pub fn new() -> Self {
+        Self::with_isolation(false)
+    }
+
+    /// 独立 Task 分析器专用池：transport 使用禁止重定向、禁用代理且无重试的
+    /// HTTP client，并关闭包含请求/响应内容的 provider 诊断日志。
+    /// 与默认池完全独立，不共享任何连接或 transport 实例。
+    pub fn isolated() -> Self {
+        Self::with_isolation(true)
+    }
+
+    fn with_isolation(isolated: bool) -> Self {
         Self {
             state: RwLock::new(PoolState {
                 next_transport_id: 0,
                 entries: HashMap::new(),
             }),
+            isolated,
         }
     }
 
@@ -54,10 +67,16 @@ impl TransportPool {
         let transport = Arc::new(ProviderTransport::new(
             state.next_transport_id,
             key.base_url.as_deref(),
+            self.isolated,
         ));
         state.next_transport_id += 1;
         state.entries.insert(key, Arc::clone(&transport));
         transport
+    }
+
+    /// 该 pool 是否为独立调用专用隔离池。
+    pub fn is_isolated(&self) -> bool {
+        self.isolated
     }
 
     /// 当前缓存的不同 transport 数量；诊断与契约测试用（例如证明
@@ -79,3 +98,7 @@ impl Default for TransportPool {
 #[cfg(test)]
 #[path = "pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "isolated_transport_tests.rs"]
+mod isolated_transport_tests;

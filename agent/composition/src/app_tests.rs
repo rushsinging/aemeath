@@ -1399,12 +1399,29 @@ async fn bootstrap_assembly_has_no_scoring_notice_when_scenarios_disabled() {
         on_disk["scoring"] = serde_json::json!({"enabled":true,"backend":"bailian","memory_recall":memory,"bailian":{"api_key":"test-scoring-key","base_url":"https://example.invalid/v1"}});
         std::fs::write(&config_path, on_disk.to_string()).unwrap();
         reader.refresh_if_sources_changed().await.unwrap();
-        let view = client.task_analysis_status().await.unwrap();
+        // The first status read starts a non-blocking reload. A cached port may
+        // already be ready when only the memory scenario changed.
+        use sdk::task::{TaskAnalysisReason as Reason, TaskBackend};
+        use std::time::Duration;
+        let view = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let view = client.task_analysis_status().await.unwrap();
+                assert_eq!(view.requests, 0);
+                assert!(!serde_json::to_string(&view)
+                    .unwrap()
+                    .contains("test-scoring-key"));
+                if view.status != Status::Unavailable {
+                    break view;
+                }
+                assert_eq!(view.reason, Reason::Unavailable);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Task scoring port did not load after configuration refresh");
         assert_eq!(view.status, expected);
-        assert_eq!(view.requests, 0);
-        assert!(!serde_json::to_string(&view)
-            .unwrap()
-            .contains("test-scoring-key"));
+        assert_eq!(view.reason, Reason::ScoringOnly);
+        assert_eq!(view.backend, Some(TaskBackend::SystemOne));
     }
     on_disk["task"]["allow_cloud"] = false.into();
     std::fs::write(&config_path, on_disk.to_string()).unwrap();

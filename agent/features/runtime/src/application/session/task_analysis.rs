@@ -49,6 +49,7 @@ pub struct TaskCapture {
     config: watch::Receiver<ConfigSnapshot>,
     epoch: u64,
     candidates: bool,
+    loading: Option<watch::Receiver<()>>,
 }
 
 /// A denial can invalidate queued input only while its configuration is current.
@@ -82,7 +83,19 @@ impl TaskCapture {
             config: self.config.clone(),
             epoch: self.epoch,
             candidates,
+            loading: self.loading.clone(),
         }
+    }
+
+    pub(super) async fn wait_for_scoring(&mut self) -> bool {
+        let Some(mut loading) = self.loading.take() else {
+            return false;
+        };
+        tokio::select! {
+            _ = loading.changed() => (),
+            _ = self.config.changed() => (),
+        }
+        true
     }
 
     pub(super) fn guarded<T>(&self, publish: impl FnOnce() -> T) -> Result<T, Reason> {
@@ -93,11 +106,12 @@ impl TaskCapture {
         Ok(publish())
     }
 
-    pub(super) fn input_limit(
+    pub(super) fn measure(
         &self,
         analysis: &TaskAnalysis,
-        candidates: bool,
-    ) -> Result<u32, Reason> {
+        llm: u32,
+        scoring: Option<u32>,
+    ) -> Result<(u32, bool), Reason> {
         let config = self.config.borrow();
         if self.stale() {
             return Err(Reason::Stale);
@@ -108,13 +122,32 @@ impl TaskCapture {
             .get(&self.session)
             .cloned()
             .unwrap_or_default();
-        let backend = analysis.for_input(&config, candidates, &usage.lock(), 1)?;
-        Ok(backend.limits(&config).0)
+        // A free-form user turn can combine a status change with new work.
+        // If extraction is authorized, a scorer alone cannot acknowledge it.
+        let usage = usage.lock();
+        let backend = match analysis.for_input(&config, false, &usage, llm) {
+            Err(Reason::ScoringOnly) => {
+                analysis.for_input(&config, scoring.is_some(), &usage, scoring.unwrap_or(llm))?
+            }
+            result => result?,
+        };
+        let score = matches!(backend, AnalysisBackend::SystemOne(_));
+        let size = if score {
+            scoring.ok_or(Reason::ScoringOnly)?
+        } else {
+            llm
+        };
+        if size > backend.limits(&config).0 {
+            return Err(Reason::InputLimit);
+        }
+        Ok((size, score))
     }
 }
 
 pub struct AnalysisRequest {
     pub backend: AnalysisBackend,
+    pub user_agent: Option<String>,
+    pub timeout: Duration,
     pub reasoning: share::reasoning::ReasoningLevel,
     pub max_input_tokens: u32,
     pub max_output_tokens: u32,
@@ -130,7 +163,8 @@ pub struct TaskAnalysis {
     config: watch::Receiver<ConfigSnapshot>,
     scoring_binding: scoring::Binding,
     sessions: Mutex<HashMap<String, Arc<Mutex<Usage>>>>,
-    pub(super) tracking: Option<super::task_tracking::Ports>,
+    pub(super) analyzer: Option<Arc<dyn super::task_tracking::TaskAnalyzer>>,
+    pub(super) checkpoint: Option<Arc<dyn super::task_tracking::TaskCheckpoint>>,
 }
 
 impl TaskAnalysis {
@@ -144,7 +178,8 @@ impl TaskAnalysis {
             config,
             scoring_binding: scoring::Binding::new(bound_scoring, port, attempted),
             sessions: Mutex::default(),
-            tracking: None,
+            analyzer: None,
+            checkpoint: None,
         }
     }
 
@@ -155,6 +190,8 @@ impl TaskAnalysis {
             status: Status::Unavailable,
             backend: None,
             last_backend: None,
+            last_elapsed_ms: None,
+            last_failure: None,
             reason: Reason::Unavailable,
             requests: 0,
             input_tokens: 0,
@@ -215,14 +252,15 @@ impl TaskAnalysis {
         let admission = {
             let snapshot = config.borrow_and_update();
             self.check_admission(&snapshot, session, candidates, buffer)
-                .map(|()| snapshot.task_epoch())
+                .map(|loading| (snapshot.task_epoch(), loading))
         };
         match admission {
-            Ok(epoch) => Ok(TaskCapture {
+            Ok((epoch, loading)) => Ok(TaskCapture {
                 session: session.to_owned(),
                 config,
                 epoch,
                 candidates,
+                loading,
             }),
             Err(reason) => Err(TaskDenial { reason, config }),
         }
@@ -234,7 +272,7 @@ impl TaskAnalysis {
         session: &str,
         candidates: bool,
         buffer: bool,
-    ) -> Result<(), Reason> {
+    ) -> Result<Option<watch::Receiver<()>>, Reason> {
         let usage = self
             .sessions
             .lock()
@@ -242,15 +280,31 @@ impl TaskAnalysis {
             .cloned()
             .unwrap_or_default();
         let mut counters = usage.lock();
-        let backend = self.for_input(snapshot, candidates, &counters, 1)?;
-        let (input, output) = backend.limits(snapshot);
         let policy = snapshot.task();
+        // Subscribe before selection so a concurrent completion cannot be lost.
+        // A loading port may buffer an authorized candidate, never dispatch it.
+        let mut loading = None;
+        let pending = (buffer && task_scoring_enabled(snapshot))
+            .then(|| self.scoring_binding.pending(snapshot.scoring()))
+            .flatten();
+        let (input, output) = match self.for_input(snapshot, candidates, &counters, 1) {
+            Ok(backend) => backend.limits(snapshot),
+            Err(_) if pending.is_some() => {
+                if !candidates {
+                    return Err(Reason::ScoringOnly);
+                }
+                loading = pending;
+                (policy.max_input_tokens, policy.max_output_tokens)
+            }
+            Err(reason) => return Err(reason),
+        };
         match counters.check(policy, input.min(1), output) {
             Err(Reason::ConcurrencyLimit) if buffer && policy.max_concurrency > 0 => Ok(()),
             Err(Reason::RateLimit) if buffer && policy.requests_per_minute > 0 => Ok(()),
             Err(Reason::Timeout | Reason::Unavailable) if buffer && policy.timeout_ms > 0 => Ok(()),
             result => result,
         }
+        .map(|()| loading)
     }
 
     /// 派发和发布分别与配置提交互斥。两个同步回调不得写配置或阻塞，异步 I/O 在锁外执行。
@@ -289,8 +343,16 @@ impl TaskAnalysis {
                 max_output_tokens,
                 backend.kind(),
             )?;
+            let user_agent = match &backend {
+                AnalysisBackend::Llm(model) => {
+                    Some(config::resolve_provider_runtime(&snapshot, model, None).user_agent)
+                }
+                AnalysisBackend::SystemOne(_) => None,
+            };
             let request = AnalysisRequest {
                 backend,
+                user_agent,
+                timeout: Duration::from_millis(snapshot.task().timeout_ms),
                 reasoning: snapshot.task().reasoning,
                 max_input_tokens,
                 max_output_tokens,
@@ -320,12 +382,14 @@ impl TaskAnalysis {
         }
         // 响应与计时器同轮就绪时，Tokio 可能先返回响应。发布前按派发时刻复核。
         if started.elapsed() >= timeout {
+            reservation.failure = Some(Reason::Timeout);
             reservation.pause(Reason::Timeout, capture.config);
             return Err(Reason::Timeout);
         }
         let result = match result {
             Ok(result) => result,
             Err(reason) => {
+                reservation.failure = Some(reason);
                 if matches!(reason, Reason::Unavailable | Reason::Timeout) {
                     reservation.pause(reason, capture.config);
                 }
@@ -333,11 +397,20 @@ impl TaskAnalysis {
             }
         };
         if result.input_tokens > u64::from(input_tokens) {
+            reservation.failure = Some(Reason::InputLimit);
             return Err(Reason::InputLimit);
         }
         if result.output_tokens > u64::from(max_output_tokens) {
+            reservation.failure = Some(Reason::OutputLimit);
             return Err(Reason::OutputLimit);
         }
+        reservation.failure = None;
         Ok(publish(result.value))
+    }
+
+    pub(super) fn note_rejection(&self, session: &str, reason: Reason) {
+        if let Some(usage) = self.sessions.lock().get(session) {
+            usage.lock().last_failure = Some(reason);
+        }
     }
 }

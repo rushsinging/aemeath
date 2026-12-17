@@ -96,9 +96,9 @@ impl SystemOneHttpTransport {
         let wire_response: SystemOneHttpResponse = response.json().await.map_err(|error| {
             ScoringUnavailable::new(UnavailableKind::Schema, format!("响应 JSON 非法：{error}"))
         })?;
-        systemone_http_wire::parse_answers(&wire_response, questions).map_err(|wire_error| {
-            ScoringUnavailable::new(UnavailableKind::Schema, wire_error.to_string())
-        })
+        systemone_http_wire::parse_for_state(&wire_response, questions, state).map_err(
+            |wire_error| ScoringUnavailable::new(UnavailableKind::Schema, wire_error.to_string()),
+        )
     }
 }
 

@@ -36,6 +36,13 @@ pub enum TaskAnalysisReason {
     ConcurrencyLimit,
     Timeout,
     Stale,
+    Truncated,
+    EmptyResponse,
+    InvalidResponse,
+    InvalidProposal,
+    InvalidReference,
+    InsufficientEvidence,
+    MissingUsage,
 }
 
 /// 会话累计用量。requests 包含已派发但未返回用量的调用。
@@ -45,6 +52,11 @@ pub struct TaskAnalysisView {
     /// 当前首选能力，与最近实际派发的候选评分可能不同。
     pub backend: Option<TaskBackend>,
     pub last_backend: Option<TaskBackend>,
+    /// 最近一次分析调用的耗时与失败原因，不含内容、地址或凭据。
+    #[serde(default)]
+    pub last_elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub last_failure: Option<TaskAnalysisReason>,
     pub reason: TaskAnalysisReason,
     pub requests: u64,
     pub input_tokens: u64,

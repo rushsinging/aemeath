@@ -698,3 +698,260 @@ async fn disabling_drops_pending_future_even_when_snapshot_revision_is_reused() 
     );
     assert_eq!(service.status("one").in_flight, 0);
 }
+
+#[tokio::test]
+async fn slow_scoring_factory_never_blocks_hot_path_and_loads_once() {
+    use std::sync::mpsc;
+    use std::sync::Mutex as StdMutex;
+    use std::time::{Duration, Instant as StdInstant};
+
+    let mut cfg = config(TaskMode::SystemOne);
+    cfg.scoring.enabled = false;
+    let (tx, service) = setup(cfg.clone(), false);
+
+    let calls = Arc::new(AtomicU64::new(0));
+    let calls_in_factory = Arc::clone(&calls);
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = StdMutex::new(release_rx);
+    let watchdog = release_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = watchdog.send(());
+    });
+    let service = service.with_scoring_factory(move |_| {
+        calls_in_factory.fetch_add(1, Ordering::SeqCst);
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv();
+        Some(Arc::new(systemone::NullScoringAdapter::new()) as Arc<dyn systemone::ScoringPort>)
+    });
+
+    let mut enabled = cfg;
+    enabled.scoring.enabled = true;
+    tx.send_replace(ConfigSnapshot::new(enabled));
+
+    let hot_path = StdInstant::now();
+    let view = service.status("one");
+    assert_eq!(
+        (view.status, view.reason),
+        (Status::Unavailable, Reason::Unavailable)
+    );
+    assert_eq!(
+        service.capture("one", true).err(),
+        Some(Reason::Unavailable)
+    );
+    assert!(
+        hot_path.elapsed() < Duration::from_millis(500),
+        "慢评分工厂不得阻塞热路径"
+    );
+
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("慢工厂应已启动")
+        .expect("启动信号");
+    for _ in 0..3 {
+        let _ = service.status("one");
+        assert_eq!(
+            service.capture("one", true).err(),
+            Some(Reason::Unavailable)
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "并发加载必须去重");
+
+    release_tx.send(()).unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let view = service.status("one");
+            if view.reason == Reason::ScoringOnly {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("后台加载完成后端口应可用");
+    assert_eq!(ready.backend, Some(Backend::SystemOne));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(service.capture("one", true).is_ok());
+}
+
+#[tokio::test]
+async fn slow_scoring_factory_does_not_delay_task_timeout() {
+    use std::sync::mpsc;
+    use std::sync::Mutex as StdMutex;
+    use std::time::{Duration, Instant as StdInstant};
+
+    let mut cfg = config(TaskMode::Auto);
+    cfg.task.allow_llm = true;
+    cfg.task.allow_systemone = true;
+    cfg.task.timeout_ms = 50;
+    cfg.scoring.enabled = false;
+    let (tx, service) = setup(cfg.clone(), false);
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = StdMutex::new(release_rx);
+    let watchdog = release_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = watchdog.send(());
+    });
+    let service = service.with_scoring_factory(move |_| {
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv();
+        Some(Arc::new(systemone::NullScoringAdapter::new()) as Arc<dyn systemone::ScoringPort>)
+    });
+
+    let mut enabled = cfg;
+    enabled.scoring.enabled = true;
+    tx.send_replace(ConfigSnapshot::new(enabled));
+
+    let captured = service.capture("one", true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("慢工厂应已启动")
+        .expect("启动信号");
+
+    let started = StdInstant::now();
+    let result = service
+        .execute(
+            captured,
+            10,
+            |_| std::future::pending::<Result<AnalysisOutput<()>, Reason>>(),
+            |()| (),
+        )
+        .await;
+    assert_eq!(result, Err(Reason::Timeout));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "Task 超时必须正常覆盖慢评分工厂"
+    );
+    release_tx.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn late_scoring_result_for_old_configuration_is_discarded() {
+    use std::sync::mpsc;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    let mut cfg = config(TaskMode::SystemOne);
+    cfg.scoring.enabled = false;
+    let (tx, service) = setup(cfg.clone(), false);
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = StdMutex::new(release_rx);
+    let watchdog = release_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = watchdog.send(());
+    });
+    let service = service.with_scoring_factory(move |scoring| {
+        if scoring.http_listen == "127.0.0.1:9101" {
+            let _ = started_tx.send(());
+            let _ = release_rx.lock().unwrap().recv();
+            let _ = done_tx.send(());
+            None
+        } else {
+            Some(Arc::new(systemone::NullScoringAdapter::new()) as Arc<dyn systemone::ScoringPort>)
+        }
+    });
+
+    let mut old = cfg.clone();
+    old.scoring.enabled = true;
+    old.scoring.http_listen = "127.0.0.1:9101".into();
+    tx.send_replace(ConfigSnapshot::new(old));
+    assert_eq!(service.status("one").reason, Reason::Unavailable);
+    tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+        .await
+        .expect("旧配置加载应已启动")
+        .expect("启动信号");
+
+    let mut fresh = cfg;
+    fresh.scoring.enabled = true;
+    fresh.scoring.http_listen = "127.0.0.1:9102".into();
+    tx.send_replace(ConfigSnapshot::new(fresh));
+
+    let ready = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let view = service.status("one");
+            if view.reason == Reason::ScoringOnly {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("新配置应完成加载");
+    assert_eq!(ready.backend, Some(Backend::SystemOne));
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+        .await
+        .expect("旧配置加载应结束")
+        .expect("结束信号");
+    for _ in 0..10 {
+        let view = service.status("one");
+        assert_eq!(view.backend, Some(Backend::SystemOne));
+        assert_eq!(view.reason, Reason::ScoringOnly);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(service.capture("one", true).is_ok());
+}
+
+#[tokio::test]
+async fn blocking_status_query_does_not_swallow_factory_reload() {
+    use std::time::Duration;
+
+    let mut cfg = config(TaskMode::SystemOne);
+    cfg.scoring.enabled = false;
+    let (tx, service) = setup(cfg.clone(), false);
+    // Keep the port pending until the first query returns, regardless of how
+    // quickly Tokio schedules the second blocking worker.
+    let (started, mut loading) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let service = Arc::new(service.with_scoring_factory(move |_| {
+        started.send(()).ok()?;
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .ok()?;
+        Some(Arc::new(systemone::NullScoringAdapter::new()) as Arc<dyn systemone::ScoringPort>)
+    }));
+
+    let mut enabled = cfg;
+    enabled.scoring.enabled = true;
+    tx.send_replace(ConfigSnapshot::new(enabled));
+
+    // 模拟客户端通过 spawn_blocking 查询状态的实际调用路径。
+    let query = Arc::clone(&service);
+    let view = tokio::task::spawn_blocking(move || query.status("one"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (view.status, view.reason),
+        (Status::Unavailable, Reason::Unavailable)
+    );
+    tokio::time::timeout(Duration::from_secs(1), loading.recv())
+        .await
+        .expect("首次阻塞查询应触发加载")
+        .expect("加载信号");
+    release.send(()).unwrap();
+
+    let ready = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let view = service.status("one");
+            if view.reason == Reason::ScoringOnly {
+                break view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("阻塞查询触发的后台加载应完成");
+    assert_eq!(ready.backend, Some(Backend::SystemOne));
+}

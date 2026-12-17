@@ -34,6 +34,16 @@ impl TaskAnalyzer for Analyzer {
             .sum::<u32>()
             + batch.later_requests.len() as u32
     }
+    fn scoring_tokens(&self, batch: &AnalysisBatch) -> Option<u32> {
+        (batch
+            .facts
+            .iter()
+            .filter(|f| f.source.kind == SourceKind::UserRequest)
+            .count()
+            == 1
+            && !batch.goals.is_empty())
+        .then_some(18)
+    }
     async fn analyze(
         &self,
         _: AnalysisRequest,
@@ -274,6 +284,116 @@ async fn new_user_input_and_external_correction_invalidate_inflight_result() {
     settle().await;
     assert_eq!(h.checkpoint.saved.lock().as_slice(), [("one".into(), 2, 1)]);
     assert!(h.checkpoint.notified.lock().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn charged_rejection_keeps_unacknowledged_facts_and_reports_failure() {
+    let mut h = setup();
+    h.lane.collect(|| vec![fact("new", true)]);
+    let call = h.calls.recv().await.unwrap();
+    assert!(call
+        .respond
+        .send(Decision::Rejected(Reason::Truncated))
+        .is_ok());
+    settle().await;
+    let view = h.analysis.status("one");
+    assert_eq!((view.input_tokens, view.output_tokens), (10, 1));
+    assert_eq!(view.last_failure, Some(Reason::Truncated));
+    assert!(view.last_elapsed_ms.is_some());
+    assert_eq!(h.lane.state.lock().through, 0);
+    assert!(h.checkpoint.saved.lock().is_empty());
+}
+
+#[tokio::test]
+async fn scoring_reload_keeps_first_authorized_request_until_ready() {
+    let initial = ConfigSnapshot::new(Config::default());
+    let (tx, rx) = watch::channel(initial.clone());
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let analysis = Arc::new(
+        TaskAnalysis::new(rx, initial.scoring().clone(), None)
+            .with_scoring_factory(move |_| {
+                wait.lock().recv_timeout(Duration::from_secs(3)).ok()?;
+                Some(Arc::new(systemone::NullScoringAdapter::new()))
+            })
+            .with_tracking(Arc::new(Analyzer(send)), Arc::new(Checkpoint::default())),
+    );
+    let binding = Binding::new(analysis.clone(), task::wire_task().access(), "reload");
+    let lane = binding.current("reload").unwrap();
+    let proposal = Proposal {
+        key: "seed".into(),
+        base: lane.task.revision(),
+        changes: vec![add_goal("seed")],
+    };
+    lane.task
+        .prepare_tracking(&proposal, &[fact("seed", true).source], 1)
+        .unwrap()
+        .confirm()
+        .unwrap();
+    let mut config = Config::default();
+    config.task.mode = TaskMode::SystemOne;
+    config.scoring.enabled = true;
+    tx.send(ConfigSnapshot::new(config)).unwrap();
+    lane.collect(|| vec![fact("pause", true)]);
+    tokio::task::yield_now().await;
+    assert_eq!(analysis.status("reload").requests, 0);
+    release.send(()).unwrap();
+    let call = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.batch.facts, [fact("pause", true)]);
+    assert!(call.respond.send(Decision::NoChange).is_ok());
+    assert_eq!(analysis.status("reload").requests, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn scoring_only_skips_reports_and_splits_user_facts_with_lookahead() {
+    let mut config = Config::default();
+    config.task.mode = TaskMode::SystemOne;
+    config.scoring.enabled = true;
+    let snapshot = ConfigSnapshot::new(config);
+    let (_tx, rx) = watch::channel(snapshot.clone());
+    let (send, mut calls) = mpsc::unbounded_channel();
+    let checkpoint = Arc::new(Checkpoint::default());
+    let analysis = Arc::new(
+        TaskAnalysis::new(
+            rx,
+            snapshot.scoring().clone(),
+            Some(Arc::new(systemone::NullScoringAdapter::new())),
+        )
+        .with_tracking(Arc::new(Analyzer(send)), checkpoint.clone()),
+    );
+    let binding = Binding::new(analysis.clone(), task::wire_task().access(), "score");
+    let lane = binding.current("score").unwrap();
+    let proposal = Proposal {
+        key: "seed".into(),
+        base: lane.task.revision(),
+        changes: vec![add_goal("seed")],
+    };
+    lane.task
+        .prepare_tracking(&proposal, &[fact("seed", true).source], 1)
+        .unwrap()
+        .confirm()
+        .unwrap();
+    lane.collect(|| vec![fact("report", false)]);
+    lane.flush();
+    settle().await;
+    assert_eq!(analysis.status("score").requests, 0);
+    lane.collect(|| vec![fact("pause", true), fact("cancel", true)]);
+    for (index, name) in ["pause", "cancel"].iter().enumerate() {
+        let call = tokio::time::timeout(Duration::from_secs(3), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(call.batch.facts.last().unwrap().source.event, *name);
+        assert_eq!(call.batch.later_requests.len(), 1 - index);
+        assert!(call.respond.send(Decision::NoChange).is_ok());
+    }
+    settle().await;
+    assert_eq!(analysis.status("score").requests, 2);
+    assert_eq!(lane.state.lock().through, 3);
 }
 
 #[tokio::test(start_paused = true)]

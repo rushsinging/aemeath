@@ -104,10 +104,17 @@ fn transport_key_for(
 
 /// 按 protocol family 构造 driver（注入给定 HTTP client）与默认 scope；
 /// `from_config` 与 `from_config_with_pool` 的共用实现。
+///
+/// `final_url` 为 `Some` 时表示调用方传入精确完整 endpoint（独立 Task
+/// 分析器路径），driver 原样直连；为 `None` 时沿用 `base_url` 规范化与
+/// suffix 拼接语义（主链；`base_url` 已由 config 合并 finalUrl 时由 driver
+/// 识别已有 suffix 避免重复拼接）。
 fn build_provider_and_scope(
     spec: crate::domain::driver_acl::DriverSpec,
     options: ProviderClientSpecData,
     http: reqwest::Client,
+    diagnostics_enabled: bool,
+    final_url: Option<&str>,
 ) -> Result<
     (
         Arc<dyn LlmProvider>,
@@ -124,23 +131,34 @@ fn build_provider_and_scope(
     let resolved_user_agent = options
         .user_agent
         .unwrap_or_else(|| share::config::Config::default().api.user_agent);
+    let endpoint = match final_url {
+        Some(final_url) => crate::adapters::endpoint::ProviderEndpoint::final_url(final_url),
+        None => crate::adapters::endpoint::ProviderEndpoint::base_url(
+            options
+                .base_url
+                .clone()
+                .expect("Provider construction 必须传入已解析 base URL"),
+        ),
+    };
     let provider_impl: Arc<dyn LlmProvider> = match spec.family() {
         ProtocolFamily::AnthropicMessages => {
             Arc::new(crate::adapters::AnthropicProvider::from_shared_http(
                 options.api_key,
-                options.base_url,
+                endpoint,
                 Some(options.model),
                 resolved_user_agent,
                 http,
+                diagnostics_enabled,
             ))
         }
         ProtocolFamily::OllamaNative => {
             Arc::new(crate::adapters::OllamaProvider::from_shared_http(
                 options.api_key,
-                options.base_url,
+                endpoint,
                 Some(options.model),
                 resolved_user_agent,
                 http,
+                diagnostics_enabled,
             ))
         }
         ProtocolFamily::OpenAi(api_style) => {
@@ -149,11 +167,12 @@ fn build_provider_and_scope(
             Arc::new(crate::adapters::OpenAICompatibleProvider::from_shared_http(
                 config,
                 options.api_key,
-                options.base_url,
+                endpoint,
                 Some(options.model),
                 options.reasoning_config,
                 resolved_user_agent,
                 http,
+                diagnostics_enabled,
             ))
         }
     };
@@ -181,9 +200,34 @@ pub(crate) fn assemble_client(
     pool: &crate::adapters::pool::TransportPool,
     default_reasoning: ReasoningLevel,
 ) -> Result<Arc<LlmClient>, crate::ProviderError> {
-    let client = LlmClient::from_config_with_pool(options, pool)?;
+    assemble_client_with_final_url(options, pool, default_reasoning, None)
+}
+
+fn assemble_client_with_final_url(
+    options: ProviderClientSpecData,
+    pool: &crate::adapters::pool::TransportPool,
+    default_reasoning: ReasoningLevel,
+    final_url: Option<&str>,
+) -> Result<Arc<LlmClient>, crate::ProviderError> {
+    let client = LlmClient::from_config_with_pool_final_url(options, pool, final_url)?;
     let client = client.with_default_reasoning(default_reasoning)?;
     Ok(Arc::new(client))
+}
+
+fn model_with_client_capabilities(
+    client: &LlmClient,
+    model: crate::published_language::ModelInfo,
+) -> crate::published_language::ModelInfo {
+    crate::published_language::ModelInfo {
+        supported_reasoning: crate::domain::capability::supported_reasoning_from_max(
+            client.max_reasoning_level(),
+        ),
+        server_effort_map: ReasoningLevel::ALL
+            .into_iter()
+            .map(|level| (level, client.effective_reasoning_for(level)))
+            .collect(),
+        ..model
+    }
 }
 
 /// factory build 的 provider 侧装配单入口（#1861 v4：构造配置 + 模型元数据
@@ -204,16 +248,45 @@ pub fn wire_provider_client(
     let default_reasoning =
         reasoning_level_from_options(config.reasoning, config.reasoning_config.as_ref());
     let client = assemble_client(config, pool, default_reasoning)?;
-    let model = crate::published_language::ModelInfo {
-        supported_reasoning: crate::domain::capability::supported_reasoning_from_max(
-            client.max_reasoning_level(),
-        ),
-        server_effort_map: ReasoningLevel::ALL
-            .into_iter()
-            .map(|level| (level, client.effective_reasoning_for(level)))
-            .collect(),
-        ..model
-    };
+    let model = model_with_client_capabilities(client.as_ref(), model);
+    Ok((client, model))
+}
+
+/// 独立 Task 分析器专用精确 endpoint 装配入口。
+///
+/// 与 [`wire_provider_client`] 相同的返回契约，但 `final_url` 是完整请求
+/// endpoint（例如 `http://127.0.0.1:PORT/v1/responses` 或任意网关自定义
+/// 路径）：driver 原样直连，绝不剥尾或重复拼接 `/v1/responses`、
+/// `/v1/messages`、`/api/chat` 等 suffix；`config.base_url` 会被 `final_url`
+/// 覆盖，确保 transport key 与请求 endpoint 是同一事实。
+///
+/// 调用方 MUST 传入 [`crate::adapters::pool::TransportPool::isolated`]
+/// 建立的隔离池（禁止重定向/代理/重试，关闭含请求响应内容的诊断日志），
+/// 否则返回 Configuration 错误。
+pub fn wire_isolated_provider_client(
+    mut config: ProviderClientSpecData,
+    model: crate::published_language::ModelInfo,
+    pool: &crate::adapters::pool::TransportPool,
+    final_url: &str,
+) -> Result<(Arc<LlmClient>, crate::published_language::ModelInfo), crate::ProviderError> {
+    if !pool.is_isolated() {
+        return Err(crate::ProviderError::fatal(
+            crate::ProviderErrorKind::Configuration,
+            "独立 Provider 装配必须使用 TransportPool::isolated()",
+        ));
+    }
+    let final_url = final_url.trim();
+    if final_url.is_empty() {
+        return Err(crate::ProviderError::fatal(
+            crate::ProviderErrorKind::Configuration,
+            "Provider finalUrl 未解析：调用方必须传入精确 endpoint",
+        ));
+    }
+    config.base_url = Some(final_url.to_string());
+    let default_reasoning =
+        reasoning_level_from_options(config.reasoning, config.reasoning_config.as_ref());
+    let client = assemble_client_with_final_url(config, pool, default_reasoning, Some(final_url))?;
+    let model = model_with_client_capabilities(client.as_ref(), model);
     Ok((client, model))
 }
 
@@ -298,6 +371,8 @@ pub struct LlmClient {
     default_scope: crate::domain::invoke::InvocationScopeData,
     /// 底层共享 transport 的诊断 id；`None` 表示独占（非 pool）HTTP client。
     transport_id: Option<u64>,
+    /// 隔离 transport 关闭包含请求/响应内容的 provider 诊断日志。
+    diagnostics_enabled: bool,
 }
 
 impl LlmClient {
@@ -314,6 +389,7 @@ impl LlmClient {
             provider,
             default_scope,
             transport_id: None,
+            diagnostics_enabled: true,
         }
     }
 }
@@ -324,11 +400,12 @@ impl LlmClient {
         let spec = parse_driver_spec(&options)?;
         let http =
             crate::adapters::transport::build_http_client_for_endpoint(options.base_url.as_deref());
-        let (provider, default_scope) = build_provider_and_scope(spec, options, http)?;
+        let (provider, default_scope) = build_provider_and_scope(spec, options, http, true, None)?;
         Ok(Self {
             provider,
             default_scope,
             transport_id: None,
+            diagnostics_enabled: true,
         })
     }
 
@@ -340,16 +417,33 @@ impl LlmClient {
         options: ProviderClientSpecData,
         pool: &crate::adapters::pool::TransportPool,
     ) -> Result<Self, crate::ProviderError> {
+        Self::from_config_with_pool_final_url(options, pool, None)
+    }
+
+    /// [`Self::from_config_with_pool`] 的精确 endpoint 变体；仅
+    /// [`wire_isolated_provider_client`] 使用，`final_url` 非空时原样直连。
+    pub(crate) fn from_config_with_pool_final_url(
+        options: ProviderClientSpecData,
+        pool: &crate::adapters::pool::TransportPool,
+        final_url: Option<&str>,
+    ) -> Result<Self, crate::ProviderError> {
         ensure_resolved_invocation_inputs(&options)?;
         let spec = parse_driver_spec(&options)?;
         let key = transport_key_for(&options, &spec);
         let transport = pool.acquire(key);
-        let (provider, default_scope) =
-            build_provider_and_scope(spec, options, transport.http().clone())?;
+        let diagnostics_enabled = transport.diagnostics_enabled();
+        let (provider, default_scope) = build_provider_and_scope(
+            spec,
+            options,
+            transport.http().clone(),
+            diagnostics_enabled,
+            final_url,
+        )?;
         Ok(Self {
             provider,
             default_scope,
             transport_id: Some(transport.id()),
+            diagnostics_enabled,
         })
     }
 
@@ -505,11 +599,13 @@ impl LlmClient {
         // request.tools 已是 wire-ready tool 定义（context::ToolSchemaData 投影产物）。
         let tool_schemas = request.tools.clone();
 
-        log::debug!(target: crate::LOG_TARGET,
-            "[LLM REQUEST] invocation params: model={} max_tokens={} requested_reasoning={:?} effective_reasoning={:?}",
-            request.model, request.max_output_tokens, resolved.requested_reasoning, resolved.effective_reasoning,
-        );
-        self.log_request(&request.system, &request.messages, &request.tools);
+        if self.diagnostics_enabled {
+            log::debug!(target: crate::LOG_TARGET,
+                "[LLM REQUEST] invocation params: model={} max_tokens={} requested_reasoning={:?} effective_reasoning={:?}",
+                request.model, request.max_output_tokens, resolved.requested_reasoning, resolved.effective_reasoning,
+            );
+            self.log_request(&request.system, &request.messages, &request.tools);
+        }
         // request 携带的 token 与调用方信号竞速 establishment。
         let cancel_token = request.cancellation.clone();
         let establishment = Box::pin(self.invocation_stream(
@@ -533,7 +629,7 @@ impl LlmClient {
     }
 
     fn log_request(&self, system: &str, messages: &[Message], tool_schemas: &[serde_json::Value]) {
-        if !log::log_enabled!(log::Level::Debug) {
+        if !self.diagnostics_enabled || !log::log_enabled!(log::Level::Debug) {
             return;
         }
         let msg_summary: Vec<serde_json::Value> = messages.iter().enumerate().map(|(i, msg)| {

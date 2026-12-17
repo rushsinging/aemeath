@@ -9,6 +9,8 @@ use tokio::time::Instant;
 pub(super) struct Usage {
     requests: u64,
     last_backend: Option<sdk::task::TaskBackend>,
+    last_elapsed_ms: Option<u64>,
+    pub(super) last_failure: Option<Reason>,
     input: u64,
     output: u64,
     in_flight: u64,
@@ -27,6 +29,8 @@ impl Usage {
     pub(super) fn fill(&self, view: &mut TaskAnalysisView) {
         view.requests = self.requests;
         view.last_backend = self.last_backend;
+        view.last_elapsed_ms = self.last_elapsed_ms;
+        view.last_failure = self.last_failure;
         view.input_tokens = self.input;
         view.output_tokens = self.output;
         view.in_flight = self.in_flight;
@@ -90,6 +94,8 @@ pub(super) struct Reservation<'a> {
     usage: &'a Mutex<Usage>,
     tokens: u64,
     reported: Option<(u64, u64)>,
+    started: Instant,
+    pub(super) failure: Option<Reason>,
 }
 
 impl<'a> Reservation<'a> {
@@ -112,6 +118,8 @@ impl<'a> Reservation<'a> {
             usage,
             tokens,
             reported: None,
+            started: Instant::now(),
+            failure: Some(Reason::Stale),
         })
     }
 
@@ -132,8 +140,20 @@ impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         let mut counters = self.usage.lock();
         counters.in_flight -= 1;
+        counters.last_elapsed_ms = Some(
+            self.started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+        counters.last_failure = self.failure;
         counters.reserved -= self.tokens;
-        if let Some((input, output)) = self.reported {
+        if let Some((input, output)) = self.reported.filter(|usage| {
+            // ScoringPort returns probabilities only. A zero pair on that
+            // backend carries no measured usage, so keep its full reservation.
+            *usage != (0, 0) || counters.last_backend != Some(sdk::task::TaskBackend::SystemOne)
+        }) {
             counters.input = counters.input.saturating_add(input);
             counters.output = counters.output.saturating_add(output);
         } else {

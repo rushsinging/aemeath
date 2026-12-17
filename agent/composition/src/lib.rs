@@ -17,6 +17,7 @@ pub mod provider;
 pub mod runtime;
 pub mod state_layout_migration;
 pub mod systemone;
+mod task_analyzer;
 pub mod tools;
 pub mod update;
 

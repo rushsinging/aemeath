@@ -9,8 +9,8 @@
 //!
 //! 领域转换语义：
 //! - 云端无温度校准，`calibration` 恒 [`CalibrationLevel::Raw`]（引擎原始输出）；
-//! - `probabilities` 按**请求** criteria/档位顺序还原，响应缺失项补 0——
-//!   确定性输出不依赖 JSON map 迭代序。
+//! - 普通评分按请求顺序还原稀疏分布，缺项补 0。状态变更要求完整分布，
+//!   校准前拒绝缺失、额外或矛盾的概率项。
 
 use std::collections::BTreeMap;
 
@@ -183,10 +183,30 @@ fn to_question_wire(question: &ScoringQuestion) -> SystemOneQuestionWire {
     }
 }
 
-/// 按请求 qid 顺序解析答案为领域类型（缺失候选/档位补 0，calibration=Raw）。
-pub fn parse_answers(
+/// Validate before calibration can normalize an incomplete response.
+pub(crate) fn parse_for_state(
     response: &SystemOneHttpResponse,
     questions: &[ScoringQuestion],
+    state: &ScoringState,
+) -> Result<Vec<ScoringAnswer>, SystemOneHttpWireError> {
+    if state.needs_complete_distribution() {
+        parse_distributions(response, questions, true)
+    } else {
+        parse_answers(response, questions)
+    }
+}
+
+pub(crate) fn parse_answers(
+    response: &SystemOneHttpResponse,
+    questions: &[ScoringQuestion],
+) -> Result<Vec<ScoringAnswer>, SystemOneHttpWireError> {
+    parse_distributions(response, questions, false)
+}
+
+fn parse_distributions(
+    response: &SystemOneHttpResponse,
+    questions: &[ScoringQuestion],
+    strict: bool,
 ) -> Result<Vec<ScoringAnswer>, SystemOneHttpWireError> {
     questions
         .iter()
@@ -210,12 +230,29 @@ pub fn parse_answers(
                         probabilities,
                     },
                 ) => {
+                    if let Some(unknown) = probabilities
+                        .keys()
+                        .find(|key| !criteria.iter().any(|(candidate, _)| candidate == *key))
+                    {
+                        return Err(SystemOneHttpWireError::InvalidAnswer {
+                            question_id: question_id.clone(),
+                            reason: format!("choice probabilities 包含未知候选：{unknown}"),
+                        });
+                    }
                     let restored = criteria
                         .iter()
                         .map(|(key, _)| {
-                            (key.clone(), probabilities.get(key).copied().unwrap_or(0.0))
+                            probabilities
+                                .get(key)
+                                .copied()
+                                .or_else(|| (!strict).then_some(0.0))
+                                .map(|probability| (key.clone(), probability))
+                                .ok_or_else(|| SystemOneHttpWireError::InvalidAnswer {
+                                    question_id: question_id.clone(),
+                                    reason: format!("choice probabilities 缺少候选：{key}"),
+                                })
                         })
-                        .collect::<Vec<_>>();
+                        .collect::<Result<Vec<_>, _>>()?;
                     ScoringAnswer::choice(
                         choice.clone(),
                         restored,
@@ -232,26 +269,90 @@ pub fn parse_answers(
                         ..
                     },
                 ) => {
-                    let restored = (0..levels.len())
-                        .map(|level| {
-                            probabilities
-                                .get(&level.to_string())
-                                .copied()
-                                .unwrap_or(0.0)
-                        })
+                    let valid_keys = (0..levels.len())
+                        .map(|index| index.to_string())
                         .collect::<Vec<_>>();
+                    if let Some(unknown) = probabilities
+                        .keys()
+                        .find(|key| !valid_keys.iter().any(|valid| valid == *key))
+                    {
+                        return Err(SystemOneHttpWireError::InvalidAnswer {
+                            question_id: question_id.clone(),
+                            reason: format!("score probabilities 包含未知档位键：{unknown}"),
+                        });
+                    }
+                    let restored = valid_keys
+                        .iter()
+                        .map(|key| {
+                            probabilities
+                                .get(key)
+                                .copied()
+                                .or_else(|| (!strict).then_some(0.0))
+                                .ok_or_else(|| SystemOneHttpWireError::InvalidAnswer {
+                                    question_id: question_id.clone(),
+                                    reason: format!("score probabilities 缺少档位键：{key}"),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     ScoringAnswer::score(*score, restored, *confidence, CalibrationLevel::Raw)
                 }
                 _ => {
                     return Err(SystemOneHttpWireError::TypeMismatch { question_id });
                 }
             };
-            parsed.map_err(|rejected| SystemOneHttpWireError::InvalidAnswer {
-                question_id,
+            let answer = parsed.map_err(|rejected| SystemOneHttpWireError::InvalidAnswer {
+                question_id: question_id.clone(),
                 reason: format!("{rejected:?}"),
-            })
+            })?;
+            if strict && !consistent_distribution(&answer) {
+                return Err(SystemOneHttpWireError::InvalidAnswer {
+                    question_id,
+                    reason: "评分与原始概率分布不一致".into(),
+                });
+            }
+            Ok(answer)
         })
         .collect()
+}
+
+fn consistent_distribution(answer: &ScoringAnswer) -> bool {
+    use crate::constants::DISTRIBUTION_TOLERANCE as TOLERANCE;
+    match answer {
+        ScoringAnswer::Noul { .. } => true,
+        ScoringAnswer::Choice {
+            probabilities,
+            choice,
+            ..
+        } => {
+            let sum: f64 = probabilities
+                .iter()
+                .map(|(_, probability)| probability)
+                .sum();
+            let chosen = probabilities
+                .iter()
+                .find(|(key, _)| key == choice)
+                .map(|(_, probability)| *probability);
+            (sum - 1.0).abs() <= TOLERANCE
+                && chosen.is_some_and(|selected| {
+                    probabilities
+                        .iter()
+                        .all(|(key, value)| key == choice || *value < selected)
+                })
+        }
+        ScoringAnswer::Score {
+            score,
+            probabilities,
+            ..
+        } => {
+            let expected: f64 = probabilities
+                .iter()
+                .enumerate()
+                .map(|(level, probability)| level as f64 * probability)
+                .sum();
+            (probabilities.iter().sum::<f64>() - 1.0).abs() <= TOLERANCE
+                && (score - expected).abs() <= TOLERANCE
+        }
+    }
 }
 
 #[cfg(test)]

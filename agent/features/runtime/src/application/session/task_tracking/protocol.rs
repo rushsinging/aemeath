@@ -25,12 +25,14 @@ pub struct WorkView {
     pub goal: GoalId,
     pub subject: String,
     pub status: TaskStatusData,
+    pub phase: task::tracking::Phase,
 }
 
 /// No credentials, raw session history, task receipts or write capability.
 #[derive(Clone, Debug)]
 pub struct AnalysisBatch {
     pub goals: Vec<GoalView>,
+    pub focus: Option<GoalId>,
     pub tasks: Vec<WorkView>,
     pub base: TaskRevisionData,
     pub first: u64,
@@ -44,10 +46,11 @@ pub struct AnalysisBatch {
 }
 
 impl AnalysisBatch {
-    pub(super) fn new(snapshot: &TaskSnapshotData, facts: Vec<Fact>) -> Self {
+    pub fn new(snapshot: &TaskSnapshotData, facts: Vec<Fact>) -> Self {
         let tracking = snapshot.tracking();
         let goals = tracking
             .goals()
+            .filter(|goal| Some(goal.batch) == snapshot.current_batch())
             .map(|goal| GoalView {
                 id: goal.id,
                 description: sanitized(&goal.description),
@@ -59,6 +62,7 @@ impl AnalysisBatch {
         let tasks = snapshot
             .tasks()
             .iter()
+            .filter(|item| Some(item.batch()) == snapshot.current_batch())
             .filter_map(|item| {
                 let tracked = tracking.task(item.id())?;
                 tracked.merged_into.is_none().then(|| WorkView {
@@ -66,11 +70,17 @@ impl AnalysisBatch {
                     goal: tracked.goal,
                     subject: sanitized(item.subject()),
                     status: item.status(),
+                    phase: item.phase(),
                 })
             })
             .collect();
         Self {
             goals,
+            focus: tracking.focus().filter(|id| {
+                tracking
+                    .goal(*id)
+                    .is_some_and(|goal| Some(goal.batch) == snapshot.current_batch())
+            }),
             tasks,
             facts,
             base: snapshot.revision(),
@@ -86,13 +96,20 @@ impl AnalysisBatch {
 /// acknowledge a batch without proposing any operation.
 pub enum Decision {
     NoChange,
+    /// A billed response without a usable proposal. Never acknowledges input.
+    Rejected(Reason),
     Changes(Vec<Operation>),
 }
 
 #[async_trait::async_trait]
 pub trait TaskAnalyzer: Send + Sync {
-    /// Upper bound for the complete encoded input including protocol overhead.
+    /// Reservation for the complete encoded input including protocol overhead.
+    /// Usage above the reservation is charged but never published.
     fn input_tokens(&self, batch: &AnalysisBatch) -> u32;
+    /// None means that this batch cannot be answered by a candidate scorer.
+    fn scoring_tokens(&self, batch: &AnalysisBatch) -> Option<u32> {
+        (!batch.goals.is_empty()).then(|| self.input_tokens(batch))
+    }
     async fn analyze(
         &self,
         request: AnalysisRequest,

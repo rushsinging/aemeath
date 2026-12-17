@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// **NEVER 传 JSON 原文**——评分头按散文训练，结构化输入先渲染为 prose。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScoringState(String);
+#[serde(transparent)]
+pub struct ScoringState(String, #[serde(skip)] bool);
 
 impl ScoringState {
     /// 构造评分上下文；`text` 为纯空白时返回 `None`。
@@ -18,7 +19,18 @@ impl ScoringState {
         if text.trim().is_empty() {
             return None;
         }
-        Some(Self(text))
+        Some(Self(text, false))
+    }
+
+    /// Only a complete distribution can authorize a state change. This flag
+    /// controls local response validation and never enters the wire payload.
+    pub fn require_complete_distribution(mut self) -> Self {
+        self.1 = true;
+        self
+    }
+
+    pub(crate) fn needs_complete_distribution(&self) -> bool {
+        self.1
     }
 
     pub fn as_str(&self) -> &str {

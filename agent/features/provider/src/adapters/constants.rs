@@ -6,6 +6,10 @@ pub(crate) const SOURCE_CHAIN_LIMIT: usize = 8;
 
 pub(crate) const ERROR_BODY_LIMIT: usize = 16 * 1024;
 
+/// OpenAI Responses API 的 `max_output_tokens` 最低值。
+/// T4 请求门槛与 Connect 探测（按协议选最低合法值）共用同一真相源。
+pub(crate) const RESPONSES_MIN_MAX_OUTPUT_TOKENS: u32 = 16;
+
 pub(crate) const REQUEST_ID_HEADERS: [&str; 4] = [
     "request-id",
     "x-request-id",

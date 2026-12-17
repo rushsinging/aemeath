@@ -348,6 +348,18 @@
       "tracking_issue": 1861
     },
     {
+      "id": "construction.provider.wire-isolated-provider-client",
+      "symbol": "wire_isolated_provider_client",
+      "owner_crate": "provider",
+      "kind": "wire",
+      "allowed_paths": [
+        "agent/composition/src"
+      ],
+      "guard": "check-cross-bc-construction-registry.sh",
+      "reason": "Only composition may assemble the dedicated Task model with an exact endpoint and a redirect-free transport pool",
+      "tracking_issue": 2279
+    },
+    {
       "id": "construction.provider.wire-test-provider-client",
       "symbol": "wire_test_provider_client",
       "owner_crate": "provider",
@@ -1847,6 +1859,7 @@
         "ResponseStopReason",
         "TokenUsageData",
         "TransportPool",
+        "wire_isolated_provider_client",
         "wire_provider_client",
         "wire_test_provider_client"
       ],
@@ -2289,6 +2302,8 @@
         "state_layout_migration.rs",
         "systemone.rs",
         "systemone_tests.rs",
+        "task_analyzer",
+        "task_analyzer.rs",
         "tools.rs",
         "update.rs"
       ],

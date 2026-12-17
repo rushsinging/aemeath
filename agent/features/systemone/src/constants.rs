@@ -1,4 +1,6 @@
 pub(crate) const LOG_TARGET: &str = "aemeath:agent:systemone";
+pub(crate) const PROBE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const DISTRIBUTION_TOLERANCE: f64 = 1e-6;
 
 /// 火山方舟 System One beta 必需请求头（#2095 云端驱动）。
 pub(crate) const VOLCENGINE_BETA_HEADER: (&str, &str) = ("ark-beta-systemone-api", "true");
