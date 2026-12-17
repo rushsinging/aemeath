@@ -39,6 +39,33 @@ async fn gateway_eof_in_successful_http_stream_retries_as_502() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_mid_reply_disconnect_retries_without_inventing_http_status() {
+    for (decoder, body, reason) in [
+        (
+            InvocationDecoder::OpenAiChat,
+            "data: {\"error\":{\"type\":\"api_error\",\"message\":\"ChatGPT: connection lost mid-reply (unexpected EOF)\"}}\n\n",
+            "ChatGPT: connection lost mid-reply (unexpected EOF)",
+        ),
+        (
+            InvocationDecoder::OpenAiResponses,
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"Volcengine Ark: connection lost mid-reply (http2: client connection lost)\"}}}\n\n",
+            "Volcengine Ark: connection lost mid-reply (http2: client connection lost)",
+        ),
+        (
+            InvocationDecoder::Anthropic,
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Connection lost mid-reply\"}}\n\n",
+            "Connection lost mid-reply",
+        ),
+    ] {
+        let error = stream_error(decoder, body).await;
+        assert!(error.retryable, "{error:?}");
+        assert_eq!(error.kind, ProviderErrorKind::UpstreamUnavailable);
+        assert_eq!(error.provider_code, None);
+        assert!(error.safe_message.contains(reason), "{error:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_status_and_error_type_survive_decoding() {
     for (decoder, body) in [
         (InvocationDecoder::OpenAiChat, "data: {\"error\":{\"status\":500,\"message\":\"failed\"}}\n\n"),
@@ -75,6 +102,9 @@ async fn gateway_text_fallback_recognizes_transient_errors_only() {
         "data: {\"error\":{\"message\":\"invalid API key. You can retry your request with another key\"}}\n\n",
         "data: {\"error\":{\"message\":\"invalid request: unexpected EOF\"}}\n\n",
         "data: {\"error\":{\"message\":\"unexpected EOF while parsing JSON\"}}\n\n",
+        "data: {\"error\":{\"message\":\"invalid request: connection lost mid-reply (unexpected EOF)\"}}\n\n",
+        "data: {\"error\":{\"status\":401,\"message\":\"connection lost mid-reply (unexpected EOF)\"}}\n\n",
+        "data: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"connection lost mid-reply\"}}\n\n",
         "data: {\"error\":{\"message\":\"unknown upstream error\"}}\n\n",
         "data: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unexpected EOF\"}}\n\n",
         "data: {\"error\":{\"code\":\"invalid_api_key\",\"message\":\"you can retry your request\"}}\n\n",
