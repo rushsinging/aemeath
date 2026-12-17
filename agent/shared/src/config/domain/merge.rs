@@ -66,6 +66,8 @@ pub struct ConfigPatch {
     #[serde(default)]
     pub scoring: Option<ScoringConfigPatch>,
     #[serde(default)]
+    pub task: Option<super::task::TaskConfigPatch>,
+    #[serde(default)]
     pub hooks: Option<HooksConfig>,
     #[serde(default)]
     pub memory: Option<MemoryConfigPatch>,
@@ -104,6 +106,7 @@ impl ConfigPatch {
             && self.cleanup.is_none()
             && self.storage.is_none()
             && self.scoring.is_none()
+            && self.task.is_none()
             && self.memory.is_none()
             && self.harness.is_none()
             && self.logging.is_none()
@@ -500,6 +503,9 @@ pub fn apply_patch(mut base: Config, patch: ConfigPatch) -> Config {
     }
     if let Some(scoring) = patch.scoring {
         base.scoring = apply_scoring_patch(base.scoring, scoring);
+    }
+    if let Some(task) = patch.task {
+        base.task = task.apply(base.task);
     }
     if let Some(hooks) = patch.hooks {
         base.hooks = merge_hooks(base.hooks, hooks);

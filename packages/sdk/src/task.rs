@@ -1,6 +1,59 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Task 自动分析的当前能力。System One 只能对已有候选评分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAnalysisStatus {
+    Off,
+    Available,
+    Limited,
+    Unavailable,
+    BudgetExhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskBackend {
+    Llm,
+    SystemOne,
+}
+
+/// 诊断保持封闭枚举，避免将提供商原始错误、地址或凭证带入客户端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAnalysisReason {
+    Disabled,
+    Ready,
+    ScoringOnly,
+    MissingModel,
+    Unauthorized,
+    Unavailable,
+    InputLimit,
+    OutputLimit,
+    SessionLimit,
+    RateLimit,
+    ConcurrencyLimit,
+    Timeout,
+    Stale,
+}
+
+/// 会话累计用量。requests 包含已派发但未返回用量的调用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskAnalysisView {
+    pub status: TaskAnalysisStatus,
+    /// 当前首选能力，与最近实际派发的候选评分可能不同。
+    pub backend: Option<TaskBackend>,
+    pub last_backend: Option<TaskBackend>,
+    pub reason: TaskAnalysisReason,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// 已派发但没有返回用量的请求保留的额度，不计入已报告 token。
+    pub unreported_token_reserve: u64,
+    pub in_flight: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TaskStateView {
     pub session_id: String,

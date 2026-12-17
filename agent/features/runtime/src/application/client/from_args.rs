@@ -71,9 +71,18 @@ pub struct RuntimeCoreDependenciesData {
     session_switch: Arc<crate::SessionSwitchCoordinator>,
     provider_factory: Arc<dyn ProviderFactory>,
     session_management: Arc<dyn context::SessionManagementPort>,
+    task_analysis: Option<crate::application::session::task_analysis::TaskAnalysis>,
 }
 
 impl RuntimeCoreDependenciesData {
+    pub fn with_task_analysis(
+        mut self,
+        analysis: crate::application::session::task_analysis::TaskAnalysis,
+    ) -> Self {
+        self.task_analysis = Some(analysis);
+        self
+    }
+
     pub fn new(
         workspace: project::Workspace,
         session_switch: Arc<crate::SessionSwitchCoordinator>,
@@ -85,6 +94,7 @@ impl RuntimeCoreDependenciesData {
             session_switch,
             provider_factory,
             session_management,
+            task_analysis: None,
         }
     }
 }
@@ -314,6 +324,7 @@ pub async fn wire_agent_client_from_args(
         session_switch: coordinator,
         provider_factory,
         session_management,
+        task_analysis,
     } = core;
     let RuntimeToolAssemblyDependenciesData {
         tool_catalog: _,
@@ -447,6 +458,13 @@ pub async fn wire_agent_client_from_args(
         workspace.clone(),
         coordinator.clone(),
         config_query.clone(),
+        Arc::new(task_analysis.unwrap_or_else(|| {
+            crate::application::session::task_analysis::TaskAnalysis::new(
+                config_query.subscribe_committed(),
+                snapshot.scoring().clone(),
+                None,
+            )
+        })),
         config_writer.clone(),
         session_management.clone(),
         provider_factory.clone(),

@@ -21,7 +21,7 @@ use crate::ports::ScoringPort;
 /// 额外请求头，请求/响应语义完全一致。
 #[derive(Debug, Clone)]
 struct SystemOneHttpTransport {
-    http: reqwest::Client,
+    http: super::scoring_http::ScoringHttp,
     endpoint: String,
     api_key: String,
     model: String,
@@ -38,7 +38,7 @@ impl SystemOneHttpTransport {
         extra_headers: Vec<(String, String)>,
     ) -> Self {
         Self {
-            http: reqwest::Client::builder().build().unwrap_or_default(),
+            http: super::scoring_http::ScoringHttp::new(reqwest::Client::builder()),
             endpoint,
             api_key,
             model,
@@ -67,7 +67,7 @@ impl SystemOneHttpTransport {
         let request_body = systemone_http_wire::build_request(&self.model, state, questions);
         let mut request = self
             .http
-            .post(&self.endpoint)
+            .post(&self.endpoint)?
             .bearer_auth(&self.api_key)
             .timeout(self.infer_timeout);
         for (name, value) in &self.extra_headers {

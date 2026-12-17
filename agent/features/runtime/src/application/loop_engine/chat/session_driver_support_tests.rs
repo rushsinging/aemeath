@@ -349,9 +349,14 @@ fn test_shell_with_catalog(
             ),
         )),
         workspace,
+        task_analysis: Arc::new(crate::application::session::task_analysis::TaskAnalysis::new(
+            wiring.gate_aware_config_reader().subscribe_committed(),
+            Default::default(),
+            None,
+        )),
+        config_query: wiring.gate_aware_config_reader(),
+        config_writer: wiring.gate_aware_config_writer(),
         session_switch: wiring,
-        config_query: Arc::new(config::ConfigAppService::with_global_path(None, std::path::PathBuf::from("/nonexistent/test-isolated-config.json"))),
-        config_writer: Arc::new(config::ConfigAppService::with_global_path(None, std::path::PathBuf::from("/nonexistent/test-isolated-config.json"))),
         session_management: Arc::new(testkit::context::UnavailableSessionManagement),
         provider_factory: crate::application::model::fakes::constant_factory(
             binding.clone(),
@@ -459,9 +464,14 @@ fn test_shell_with_task_store(
             ),
         )),
         workspace,
+        task_analysis: Arc::new(crate::application::session::task_analysis::TaskAnalysis::new(
+            wiring.gate_aware_config_reader().subscribe_committed(),
+            Default::default(),
+            None,
+        )),
+        config_query: wiring.gate_aware_config_reader(),
+        config_writer: wiring.gate_aware_config_writer(),
         session_switch: wiring,
-        config_query: Arc::new(config::ConfigAppService::with_global_path(None, std::path::PathBuf::from("/nonexistent/test-isolated-config.json"))),
-        config_writer: Arc::new(config::ConfigAppService::with_global_path(None, std::path::PathBuf::from("/nonexistent/test-isolated-config.json"))),
         session_management: Arc::new(testkit::context::UnavailableSessionManagement),
         provider_factory: crate::application::model::fakes::constant_factory(
             binding.clone(),

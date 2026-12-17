@@ -80,6 +80,13 @@ pub trait ConnectClient: Send + Sync + 'static {
 /// - **结果回传** → `ChatEvent` 流（事件驱动，TUI 监听）
 #[async_trait]
 pub trait AgentClient: Send + Sync + 'static {
+    /// 查询当前会话的 Task 分析能力与累计用量，不启动分析请求。
+    async fn task_analysis_status(&self) -> Result<crate::task::TaskAnalysisView, super::SdkError> {
+        Err(super::SdkError::Internal(
+            "当前客户端不支持 Task 分析状态查询".into(),
+        ))
+    }
+
     /// 同步、幂等地取消当前 Main Run 的当前 Step。
     ///
     /// 调用方无需观察或缓存 Run identity；当前 Main Run 的选择由 Runtime 控制面负责。

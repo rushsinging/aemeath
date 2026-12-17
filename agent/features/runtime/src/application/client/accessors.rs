@@ -140,6 +140,7 @@ pub struct SessionRuntime {
 
     // ── Config ──
     pub config_query: Arc<dyn config::ports::ConfigReader>,
+    pub(crate) task_analysis: Arc<crate::application::session::task_analysis::TaskAnalysis>,
     pub config_writer: Arc<dyn config::ports::ConfigWriter>,
     pub session_management: Arc<dyn context::SessionManagementPort>,
 
@@ -217,6 +218,7 @@ impl SessionRuntime {
         workspace: project::Workspace,
         session_switch: Arc<crate::application::client::session_switch::SessionSwitchCoordinator>,
         config_query: Arc<dyn config::ports::ConfigReader>,
+        task_analysis: Arc<crate::application::session::task_analysis::TaskAnalysis>,
         config_writer: Arc<dyn config::ports::ConfigWriter>,
         session_management: Arc<dyn context::SessionManagementPort>,
         provider_factory: Arc<dyn crate::ports::ProviderFactory>,
@@ -265,6 +267,7 @@ impl SessionRuntime {
             workspace,
             session_switch,
             config_query,
+            task_analysis,
             config_writer,
             session_management,
             provider_factory,

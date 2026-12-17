@@ -258,10 +258,9 @@ async fn wrap_calibrated_audited_appends_scoring_event_with_manifest_revision() 
     assert_eq!(events[0]["scenario"], "memory_rerank");
 }
 
-/// 设计 §6 / §10：四场景生产装配路径（`wrap_calibrated_audited`）各至少 emit 一条，
-/// 且 `scenario` 标签与装配注入一致（含 Unavailable 终态）。
+/// 逐个场景验证生产装配产生的评分事件，含 Unavailable 终态和 Task 的元数据边界。
 #[tokio::test]
-async fn wrap_calibrated_audited_emits_for_all_four_scenarios_including_unavailable() {
+async fn wrap_calibrated_audited_emits_for_all_scenarios_including_unavailable() {
     struct OkPort;
     struct UnavailablePort;
 
@@ -297,6 +296,7 @@ async fn wrap_calibrated_audited_emits_for_all_four_scenarios_including_unavaila
         ("memory_recall", true),
         ("skill_match", true),
         ("policy_triage", false), // Unavailable 终态也必须 emit
+        ("task", true),
     ];
 
     let temp = tempfile::TempDir::new().expect("临时目录");
@@ -344,7 +344,15 @@ async fn wrap_calibrated_audited_emits_for_all_four_scenarios_including_unavaila
         .lines()
         .map(|line| serde_json::from_str(line).expect("合法 JSON"))
         .collect();
-    assert_eq!(events.len(), 4, "四场景各一条事件");
+    assert_eq!(events.len(), scenarios.len(), "每个场景各一条事件");
+    let task = events
+        .iter()
+        .find(|event| event["scenario"] == "task")
+        .unwrap();
+    assert_eq!(task["state_text"], "");
+    assert_eq!(task["question_count"], 1);
+    assert_eq!(task["questions"], serde_json::json!([]));
+    assert_eq!(task["answers"], serde_json::json!([]));
 
     let emitted: std::collections::BTreeSet<&str> = events
         .iter()

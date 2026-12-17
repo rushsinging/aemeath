@@ -26,7 +26,8 @@ pub struct ScoringEvent {
     pub ts_unix_ms: u64,
     /// RFC3339 时间串（与现审计字段兼容）。
     pub timestamp: String,
-    /// 场景标签：memory_rerank | memory_recall | skill_match | policy_triage。
+    /// 场景标签包括 memory_rerank、memory_recall、skill_match、policy_triage、task。
+    /// task 仅记录元数据，state_text、questions 和 answers 为空，question_count 保留实际题数。
     pub scenario: String,
     /// 引擎 revision。
     pub engine_revision: String,

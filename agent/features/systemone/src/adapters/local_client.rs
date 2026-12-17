@@ -15,7 +15,7 @@ use crate::ports::ScoringPort;
 /// local daemon HTTP 客户端。
 #[derive(Debug, Clone)]
 pub struct LocalSystemOneClient {
-    http: reqwest::Client,
+    http: super::scoring_http::ScoringHttp,
     endpoint: String,
     model: String,
     infer_timeout: Duration,
@@ -26,7 +26,7 @@ impl LocalSystemOneClient {
     /// `model` 为请求回显字段（daemon 侧按本地引擎 revision 回显，不强制匹配）。
     pub fn new(endpoint: String, model: String, infer_timeout: Duration) -> Self {
         Self {
-            http: reqwest::Client::builder().build().unwrap_or_default(),
+            http: super::scoring_http::ScoringHttp::new(reqwest::Client::builder().no_proxy()),
             endpoint,
             model,
             infer_timeout,
@@ -66,7 +66,7 @@ impl ScoringPort for LocalSystemOneClient {
         let request_body = systemone_http_wire::build_request(&self.model, state, questions);
         let response = self
             .http
-            .post(&self.endpoint)
+            .post(&self.endpoint)?
             .json(&request_body)
             .timeout(self.infer_timeout)
             .send()

@@ -1,6 +1,10 @@
 //! Runtime adapter-facing composition façade.
 
 pub use crate::adapters::chat_ingress::wire_sdk_chat_ingress;
+pub use crate::application::session::task_analysis::{
+    task_scoring_enabled, AnalysisBackend, AnalysisOutput, AnalysisRequest, TaskAnalysis,
+    TaskCapture,
+};
 
 /// 只构造回放请求，复用主循环的窗口投影，避免装配工具执行器。
 #[cfg(feature = "dev")]

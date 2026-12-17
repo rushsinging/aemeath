@@ -31,6 +31,7 @@ pub mod model_assets;
 pub mod null;
 #[cfg(feature = "embedded")]
 pub mod pointer_head_loader;
+mod scoring_http;
 
 // 79-case 真机门禁（--ignored 显式运行；见模块注释的模型探测顺序）。
 #[cfg(all(test, feature = "embedded"))]

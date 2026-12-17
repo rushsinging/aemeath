@@ -149,6 +149,55 @@ async fn daemon_assembly_ready_when_launcher_succeeds() {
     assert!(scoring_startup_notices(&assembly.outcome).is_empty());
 }
 
+#[tokio::test]
+async fn task_port_is_independent_and_requires_a_ready_service() {
+    for (task, memory, ready) in [
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let source = RecordingSource::with_manifest(fixture_manifest());
+        let launcher = RecordingDaemonLauncher {
+            calls: AtomicUsize::new(0),
+            result: if ready {
+                Ok(())
+            } else {
+                Err("unreachable".into())
+            },
+        };
+        let scoring = share::config::ScoringConfig {
+            memory_recall: memory,
+            ..Default::default()
+        };
+        let assembly = assemble_daemon_scoring_ports_with_task(&scoring, task, &source, &launcher);
+        assert_eq!(assembly.assignment.for_task.is_some(), task && ready);
+        assert_eq!(assembly.assignment.for_memory_recall.is_some(), memory);
+        assert!(assembly.assignment.for_memory_rerank.is_none());
+        assert_eq!(
+            launcher.calls.load(Ordering::SeqCst),
+            usize::from(task || memory)
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_cloud_slot_needs_explicit_authorization_for_each_driver() {
+    use share::config::{domain::snapshot::ConfigSnapshot, task::TaskMode, Config};
+    for scoring in [bailian_enabled(), volcengine_enabled()] {
+        let mut config = Config {
+            scoring,
+            ..Default::default()
+        };
+        config.task.mode = TaskMode::SystemOne;
+        for allow in [false, true] {
+            config.task.allow_cloud = allow;
+            let assembly = assemble_scoring_ports(&ConfigSnapshot::new(config.clone())).await;
+            assert_eq!(assembly.assignment.for_task.is_some(), allow);
+        }
+    }
+}
+
 // ── bailian backend 装配矩阵（#2095）──
 
 fn bailian_enabled() -> share::config::ScoringConfig {
@@ -341,10 +390,10 @@ fn production_scoring_sources_never_reference_http_scoring_factory() {
         "会话生产装配必须构造 LocalSystemOneClient（#2096：UDS 退役，HTTP 替代）"
     );
     // `pub async fn assemble_scoring_ports` 本体不得再委托 ProductionEmbeddedFactory。
-    let start = systemone
-        .find("pub async fn assemble_scoring_ports(")
+    let (_, function) = systemone
+        .split_once("pub async fn assemble_scoring_ports(")
         .expect("assemble_scoring_ports 应存在");
-    let body = &systemone[start..start + 350];
+    let (body, _) = function.split_once("\n}").expect("装配函数应完整闭合");
     assert!(
         body.contains("assemble_daemon_scoring_ports_with"),
         "assemble_scoring_ports 必须委托 daemon 装配：{body}"

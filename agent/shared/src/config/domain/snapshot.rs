@@ -622,6 +622,10 @@ impl ConfigSnapshot {
         &self.inner.scoring
     }
 
+    pub fn task(&self) -> &super::task::TaskConfig {
+        &self.inner.task
+    }
+
     /// 返回完整 `SkillsConfig`，供 `load_configured_skills` 消费。
     pub fn skills(&self) -> &SkillsConfig {
         &self.inner.skills

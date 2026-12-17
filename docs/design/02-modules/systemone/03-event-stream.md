@@ -96,7 +96,7 @@ struct ScoringEvent {
     schema_version: u32,          // 初始 1
     event_id: String,             // typed id 或 UUIDv7
     ts_unix_ms: u64,              // 或保留 RFC3339 timestamp 字段并双写过渡
-    scenario: String,             // memory_rerank|memory_recall|skill_match|policy_triage
+    scenario: String,             // memory_rerank|memory_recall|skill_match|policy_triage|task
     outcome: ScoringEventOutcome, // Ok | Unavailable { kind }
     engine_revision: String,
     prompt_sha256: String,        // 与现指纹算法同源（state + questions 序列化）
@@ -159,7 +159,7 @@ struct ScoringCallContext {
 
 ## 6. 场景映射（emit 覆盖面）
 
-四场景共用引擎、装配期注入 `scenario` 标签——事件逐条可归因。映射表（实施契约测试的强制清单）：
+装配时通过 `scenario` 标识评分用途。下表列出各场景的审计范围。Task 评分遵循[自动追踪的数据授权边界](../task/03-automatic-tracking.md#2-模式与成本)，只保留元数据。本文的全量记录约定适用于原有四个场景。
 
 | scenario | 典型消费点 | 现场要点 |
 |---|---|---|
@@ -167,6 +167,7 @@ struct ScoringCallContext {
 | `memory_recall` | Memory 召回筛选 | state + 候选项；noul/score 结果 |
 | `skill_match` | ToolSearch 语义重排 | state=用户意图；选项=skill 描述全文；before/after |
 | `policy_triage` | Policy 预筛 | state=工具名+能力位等；noul 概率 + 阈值指纹 |
+| `task` | 已有任务候选的评分 | 保留请求指纹、题数、延迟、结果与不可用类别。`state_text` 为空字符串，`questions` 和 `answers` 为空数组。 |
 
 **MUST**：每个 scenario 至少一处生产装配路径在 `answer` 终态后产生事件（含 `Unavailable`）。开关关闭导致不调用 `ScoringPort` 的路径 **不** 要求伪造事件。
 
