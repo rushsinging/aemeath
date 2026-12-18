@@ -17,25 +17,45 @@ impl App {
             return self.cancel_ask_user_batch();
         }
 
+        if super::key_scroll::handle_scroll_key(self, key, key.modifiers) {
+            return Some(UpdateResult::none());
+        }
         let snapshot = self.model.conversation.ask_user_snapshot();
+        if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Esc | KeyCode::Char(' ')
+        ) || snapshot.as_ref().is_some_and(|s| s.chat_input_active)
+        {
+            if self.view_state.output.history_window_tail_offset != 0 {
+                self.mark_output_dirty();
+            }
+            self.view_state.output.request_ask_focus_visible();
+        }
 
-        // Chat-input 子态：用户在 Type something 中输入自由文本
-        let chat_input_active = snapshot
-            .as_ref()
-            .map(|s| s.chat_input_active)
-            .unwrap_or(false);
-        if chat_input_active {
-            // Esc in chat-input exits chat-input mode (not cancel)
-            if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Esc {
+        if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Esc {
+            let snap = snapshot.as_ref()?;
+            if snap.chat_input_active && snap.options_count > 0 {
                 self.set_ask_user_chat_input(false);
                 return Some(UpdateResult::none());
             }
-            return self.update_ask_user_chat_input_key(key);
+            let previous = match snap.phase {
+                AskUserPhase::Confirming => self
+                    .model
+                    .conversation
+                    .ask_user_slot_count()?
+                    .checked_sub(1),
+                AskUserPhase::Answering => snap.active_index.checked_sub(1),
+            };
+            let Some(index) = previous else {
+                return self.cancel_ask_user_batch();
+            };
+            self.apply_agent_intent(AgentIntent::Conversation(
+                ConversationIntent::NavigateAskUserTo(NavigateAskUserTo { index }),
+            ));
+            return Some(UpdateResult::none());
         }
-
-        // Esc in answering/confirming: cancel the interaction
-        if key.modifiers == KeyModifiers::NONE && key.code == KeyCode::Esc {
-            return self.cancel_ask_user_batch();
+        if snapshot.as_ref().is_some_and(|s| s.chat_input_active) {
+            return self.update_ask_user_chat_input_key(key);
         }
 
         let phase = snapshot
@@ -103,14 +123,9 @@ impl App {
                         .filter_map(|(i, _)| self.model.conversation.ask_user_batch_option_text(i))
                         .collect();
                     if chosen.is_empty() {
-                        // 未勾选：回退到 cursor 指定的选项
-                        self.model
-                            .conversation
-                            .ask_user_batch_option_text(cursor)
-                            .unwrap_or_default()
-                    } else {
-                        chosen.join(", ")
+                        return Some(UpdateResult::none());
                     }
+                    chosen.join(", ")
                 } else if options_count > 0 {
                     self.model
                         .conversation
@@ -187,6 +202,7 @@ impl App {
     }
 
     fn confirm_ask_user_batch(&mut self) -> Option<UpdateResult> {
+        self.view_state.output.scroll_to_bottom();
         let interaction = self
             .model
             .conversation
@@ -286,13 +302,12 @@ impl App {
                     .conversation
                     .ask_user_chat_text()
                     .unwrap_or_default();
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     let answer_length = text.chars().count();
                     log::debug!(
                         target: crate::LOG_TARGET,
                         "[ask_user] free-text answer committed answer_length={answer_length}",
                     );
-                    self.set_ask_user_chat_input(false);
                     self.apply_agent_intent(AgentIntent::Conversation(
                         ConversationIntent::AnswerCurrentAskUser(AnswerCurrentAskUser {
                             answer: text,
@@ -378,8 +393,7 @@ impl App {
                 ));
             }
             KeyCode::Up => {
-                // ↑ 无条件退出自由输入子态回到选项列表（含选项 cursor 为 0 的
-                // 无 LLM 选项问题），避免子态把交互卡死。
+                // 选择题返回选项列表，开放题保持编辑。
                 self.set_ask_user_chat_input(false);
             }
             _ => {}

@@ -977,6 +977,8 @@ fn interaction_request(value: sdk::InteractionRequest) -> TuiInteractionRequest 
                                 })
                                 .collect(),
                             allow_multi: question.allow_multi,
+                            allow_free_input: question.allow_free_input,
+                            default: question.default,
                         })
                         .collect(),
                 )

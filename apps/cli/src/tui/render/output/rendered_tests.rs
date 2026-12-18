@@ -175,3 +175,45 @@ fn test_with_plain_normalizes_spans_and_plain_symmetrically() {
             .collect::<String>()
     );
 }
+
+#[test]
+fn rendered_line_defaults_to_not_asking_focus_and_builder_marks_it() {
+    assert!(!RenderedLine::default().ask_focus);
+    assert!(!RenderedLine::new(vec![Span::raw("option")]).ask_focus);
+    assert!(
+        RenderedLine::from_plain("option")
+            .with_ask_focus(true)
+            .ask_focus
+    );
+}
+
+#[test]
+fn last_ask_focus_line_returns_final_marked_physical_line_across_blocks() {
+    let doc = RenderedDocument::new(vec![
+        RenderedBlock {
+            block_id: "earlier".into(),
+            lines: Rc::new(vec![
+                RenderedLine::from_plain("question"),
+                RenderedLine::from_plain("option a").with_ask_focus(true),
+            ]),
+        },
+        RenderedBlock {
+            block_id: "active".into(),
+            lines: Rc::new(vec![
+                RenderedLine::from_plain("prompt line"),
+                RenderedLine::from_plain("prompt cursor").with_ask_focus(true),
+                RenderedLine::from_plain("hint"),
+            ]),
+        },
+    ]);
+
+    assert_eq!(doc.last_ask_focus_line(), Some(3));
+    assert_eq!(
+        RenderedDocument::new(vec![RenderedBlock {
+            block_id: "plain".into(),
+            lines: Rc::new(vec![RenderedLine::from_plain("only")]),
+        }])
+        .last_ask_focus_line(),
+        None
+    );
+}

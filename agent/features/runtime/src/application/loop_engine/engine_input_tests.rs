@@ -649,6 +649,8 @@ mod interaction_routing {
                     sdk::OptionItem::new("no", "decline"),
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 
@@ -697,11 +699,15 @@ mod interaction_routing {
                     prompt: "q1".to_string(),
                     options: vec![sdk::OptionItem::new("a", "first")],
                     allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
                 },
                 SuspendedQuestion {
                     prompt: "q2".to_string(),
                     options: vec![sdk::OptionItem::new("b", "second")],
                     allow_multi: true,
+                    allow_free_input: true,
+                    default: None,
                 },
             ],
         };
@@ -744,6 +750,206 @@ mod interaction_routing {
         }
     }
 
+    /// 首题转换必须保留 allow_free_input 与 default。
+    #[tokio::test]
+    async fn user_questions_suspension_preserves_input_constraints() {
+        let call = call("AskUserQuestion", json!({"question": "continue?"}));
+        let suspended = SuspendedToolCall {
+            call: call.clone(),
+            questions: vec![SuspendedQuestion {
+                prompt: "continue?".to_string(),
+                options: vec![sdk::OptionItem::new("yes", "approve")],
+                allow_multi: false,
+                allow_free_input: false,
+                default: Some("yes".to_string()),
+            }],
+        };
+
+        let (mut run, root, mut port) = setup_tool_run(
+            ModelStep::Tools {
+                text: String::new(),
+                calls: vec![call],
+            },
+            ToolStep::InteractionSuspended {
+                completed_results: Vec::new(),
+                fuse_bypassed: Vec::new(),
+                suspended: vec![suspended],
+            },
+        );
+
+        let directive = run_loop(
+            &mut run,
+            &mut crate::application::run::execution_state::RunExecutionState::new(),
+            &root,
+            &mut scripted_run_loop(&mut port),
+        )
+        .await
+        .unwrap();
+        assert_eq!(directive, LoopDirective::AwaitUser);
+
+        let published = port.published_interactions.lock().unwrap();
+        assert_eq!(published.len(), 1);
+        match &published[0].body {
+            sdk::InteractionRequestBody::UserQuestions(questions) => {
+                assert_eq!(questions.len(), 1);
+                assert!(
+                    !questions[0].allow_free_input,
+                    "首题 allow_free_input 必须保真"
+                );
+                assert_eq!(
+                    questions[0].default.as_deref(),
+                    Some("yes"),
+                    "首题 default 必须保真"
+                );
+            }
+            other => panic!("expected UserQuestions body, got {other:?}"),
+        }
+    }
+
+    /// 队列中的下一题也必须走同一转换并保留输入约束。
+    #[tokio::test]
+    async fn queued_user_questions_preserve_input_constraints() {
+        let mut run = Run::new(RunSpec::main(), None);
+        let cancel = CancellationToken::new();
+
+        let call1 = call("AskUserQuestion", json!({"question": "q1"}));
+        let call2 = call("AskUserQuestion", json!({"question": "q2"}));
+        let suspended1 = SuspendedToolCall {
+            call: call1.clone(),
+            questions: vec![SuspendedQuestion {
+                prompt: "q1".to_string(),
+                options: vec![sdk::OptionItem::new("a", "first")],
+                allow_multi: false,
+                allow_free_input: false,
+                default: Some("a".to_string()),
+            }],
+        };
+        let suspended2 = SuspendedToolCall {
+            call: call2.clone(),
+            questions: vec![SuspendedQuestion {
+                prompt: "q2".to_string(),
+                options: vec![sdk::OptionItem::new("b", "second")],
+                allow_multi: true,
+                allow_free_input: true,
+                default: None,
+            }],
+        };
+
+        let mut drain_q = VecDeque::new();
+        drain_q.push_back(DrainOutcome::ready(
+            vec![LoopInput {
+                text: "ask two".to_string(),
+                input_id: None,
+                images: Vec::new(),
+                accepted: None,
+            }],
+            DrainEpoch(0),
+        ));
+        drain_q.push_back(DrainOutcome::EmptyAndSealed {
+            epoch: DrainEpoch(1),
+        });
+
+        let mut port = ScriptedScenario {
+            model_steps: VecDeque::from([ModelStep::Tools {
+                text: String::new(),
+                calls: vec![call1.clone(), call2.clone()],
+            }]),
+            tool_steps: VecDeque::from([ToolStep::InteractionSuspended {
+                completed_results: Vec::new(),
+                fuse_bypassed: Vec::new(),
+                suspended: vec![suspended1, suspended2],
+            }]),
+            drain_outcomes: drain_q,
+            ..Default::default()
+        };
+
+        let mut execution = crate::application::run::execution_state::RunExecutionState::new();
+        let directive = run_loop(
+            &mut run,
+            &mut execution,
+            &cancel,
+            &mut scripted_run_loop(&mut port),
+        )
+        .await
+        .unwrap();
+        assert_eq!(directive, LoopDirective::AwaitUser);
+
+        {
+            let published = port.published_interactions.lock().unwrap();
+            assert_eq!(published.len(), 1);
+            match &published[0].body {
+                sdk::InteractionRequestBody::UserQuestions(questions) => {
+                    assert!(!questions[0].allow_free_input);
+                    assert_eq!(questions[0].default.as_deref(), Some("a"));
+                }
+                other => panic!("expected first UserQuestions body, got {other:?}"),
+            }
+        }
+
+        let request_id1 = execution
+            .interaction_metadata()
+            .first()
+            .expect("should have stored metadata")
+            .request_id
+            .clone();
+        let reply1 = sdk::InteractionReply::UserQuestions(vec![sdk::UserAnswer("a".to_string())]);
+        assert_eq!(
+            port.interaction_bridge.reply(&request_id1, reply1),
+            sdk::InteractionCommandOutcome::Accepted
+        );
+
+        port.drain_outcomes = VecDeque::from([DrainOutcome::NoInput {
+            epoch: DrainEpoch(1),
+        }]);
+        port.sync_inputs();
+        let directive = run_loop(
+            &mut run,
+            &mut execution,
+            &cancel,
+            &mut scripted_run_loop(&mut port),
+        )
+        .await
+        .unwrap();
+        assert_eq!(directive, LoopDirective::AwaitUser);
+
+        let published = port.published_interactions.lock().unwrap();
+        assert_eq!(published.len(), 2, "第二题应作为独立交互发布");
+        match &published[1].body {
+            sdk::InteractionRequestBody::UserQuestions(questions) => {
+                assert!(
+                    questions[0].allow_free_input,
+                    "队列题 allow_free_input 必须保真"
+                );
+                assert_eq!(questions[0].default, None, "队列题 default 必须保真");
+            }
+            other => panic!("expected queued UserQuestions body, got {other:?}"),
+        }
+    }
+
+    /// 旧版 wire 载荷缺少输入约束字段时必须回落到默认允许自由输入且无默认值。
+    #[test]
+    fn legacy_user_question_wire_payload_defaults_input_constraints() {
+        let legacy = json!({
+            "UserQuestions": [{
+                "prompt": "continue?",
+                "options": [{"title": "yes", "description": "continue"}],
+                "allow_multi": false
+            }]
+        });
+        let body: sdk::InteractionRequestBody =
+            serde_json::from_value(legacy).expect("legacy interaction body");
+        match body {
+            sdk::InteractionRequestBody::UserQuestions(questions) => {
+                assert!(
+                    questions[0].allow_free_input,
+                    "缺失 allow_free_input 默认 true"
+                );
+                assert_eq!(questions[0].default, None, "缺失 default 默认 None");
+            }
+            other => panic!("expected UserQuestions body, got {other:?}"),
+        }
+    }
+
     // ── Continuation identity ──
 
     /// InteractionSuspended preserves CompleteToolCall continuation with
@@ -765,6 +971,8 @@ mod interaction_routing {
                 prompt: "q".to_string(),
                 options: vec![sdk::OptionItem::new("a", "approve now")],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 
@@ -875,6 +1083,8 @@ mod interaction_routing {
                 prompt: "q1".to_string(),
                 options: vec![sdk::OptionItem::new("a", "first")],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
         let suspended2 = SuspendedToolCall {
@@ -883,6 +1093,8 @@ mod interaction_routing {
                 prompt: "q2".to_string(),
                 options: vec![sdk::OptionItem::new("b", "second")],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 
@@ -933,6 +1145,8 @@ mod interaction_routing {
                     sdk::OptionItem::new("no", "decline"),
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 
@@ -1268,6 +1482,8 @@ mod interaction_routing {
                     sdk::OptionItem::new("no", "decline"),
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
         let mut port = ScriptedScenario {
@@ -1349,6 +1565,8 @@ mod interaction_routing {
                     sdk::OptionItem::new("no", "decline"),
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 
@@ -1445,6 +1663,8 @@ mod interaction_routing {
                     sdk::OptionItem::new("no", "decline"),
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
         let mut port = ScriptedScenario {
@@ -1540,6 +1760,8 @@ mod interaction_routing {
                 prompt: "q1".to_string(),
                 options: vec![sdk::OptionItem::new("a", "first")],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
         let suspended2 = SuspendedToolCall {
@@ -1548,6 +1770,8 @@ mod interaction_routing {
                 prompt: "q2".to_string(),
                 options: vec![sdk::OptionItem::new("b", "second")],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 
@@ -1704,6 +1928,8 @@ mod interaction_routing {
                 prompt: "go?".to_string(),
                 options: vec![sdk::OptionItem::new("yes", "approve")],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }],
         };
 

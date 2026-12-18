@@ -124,6 +124,8 @@ where
                                 })
                                 .collect(),
                             allow_multi: q.allow_multi,
+                            allow_free_input: q.allow_free_input,
+                            default: q.default.clone(),
                         })
                         .collect(),
                 };

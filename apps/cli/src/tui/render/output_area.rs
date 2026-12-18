@@ -41,6 +41,8 @@ pub struct OutputArea {
     pub todo_subject_cache: std::collections::HashMap<String, String>,
     /// 新输出渲染管线产物（spans + plain）。
     pub document: RenderedDocument,
+    /// 当前问答活动行在 `document` 中的最终物理行索引；无活动问答时为 None。
+    ask_focus_line: Option<usize>,
     prompts: prompts::PromptIndex,
     folded_newer_lines: usize,
     pub(crate) queued_layout: crate::tui::render::output::status_line::QueuedLayout,
@@ -72,6 +74,7 @@ impl OutputArea {
             rendered_line_content: HashMap::new(),
             todo_subject_cache: std::collections::HashMap::new(),
             document: RenderedDocument::default(),
+            ask_focus_line: None,
             prompts: Default::default(),
             folded_newer_lines: 0,
             queued_layout: Default::default(),
@@ -89,8 +92,16 @@ impl OutputArea {
     ) {
         self.prompts = prompts::PromptIndex::new(&document, model);
         self.folded_newer_lines = model.folded_newer_lines;
+        self.ask_focus_line = track_ask_focus_line(model)
+            .then(|| document.last_ask_focus_line())
+            .flatten();
         self.document = document;
         self.max_horizontal_offset = 0;
+    }
+
+    /// 当前问答活动行的文档物理行索引；仅活动问答期间有值。
+    pub(crate) fn ask_focus_line(&self) -> Option<usize> {
+        self.ask_focus_line
     }
 
     #[cfg(test)]
@@ -149,3 +160,15 @@ impl OutputArea {
 #[cfg(test)]
 #[path = "output_area_tests.rs"]
 mod tests;
+
+fn track_ask_focus_line(model: &crate::tui::view_model::OutputViewModel) -> bool {
+    model.roots.is_empty()
+        || model.roots.iter().any(|root| {
+            matches!(
+                &root.kind,
+                crate::tui::view_model::OutputBlockKind::AskUserBatch(batch)
+                    if batch.completion
+                        == crate::tui::view_model::output::AskUserCompletionView::Active
+            )
+        })
+}

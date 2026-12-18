@@ -138,6 +138,82 @@ fn loaded_display_history_rebuilds_the_same_window_without_conversation_change()
 }
 
 #[test]
+fn indexed_ask_user_history_restores_multiple_answers_after_window_load() {
+    use crate::tui::adapter::runtime_view::{
+        TuiChatMessage, TuiContentBlock, TuiDisplayHistoryWindow, TuiResumedSessionStep,
+    };
+    use crate::tui::view_model::OutputBlockKind;
+    let mut history = crate::tui::model::display_history::DisplayHistoryModel::default();
+    history.replace(ResumedHistoryBacking::from_index(
+        sdk::DisplayHistoryIndex {
+            session_id: "ask-index".into(),
+            generation_revision: 3,
+            steps: vec![sdk::DisplayHistoryStepReference {
+                run_id: "run".into(),
+                step_id: "step".into(),
+                member_name: "s.json".into(),
+                estimated_lines: 20,
+                user_input_history: vec![],
+                has_agent_call: false,
+                last_agent_sub_session_id: None,
+                finalize_cause: None,
+                duration_ms: None,
+            }],
+        },
+    ));
+    let mut call = TuiChatMessage::assistant_text("ask");
+    call.content = vec![TuiContentBlock::ToolUse {
+        id: "ask-pair".into(),
+        name: "AskUserQuestion".into(),
+        input: serde_json::json!({"questions":[{"question":"**A**"},{"question":"B"}]}),
+    }];
+    let mut result = call.clone();
+    result.role = "user".into();
+    result.content = vec![TuiContentBlock::ToolResult {
+        tool_use_id: "ask-pair".into(),
+        content: serde_json::json!({"status":"ok","answers":["first","last"]}),
+        text: Some("Q1: first\nQ2: last".into()),
+        is_error: false,
+    }];
+    let model = ConversationModel::default();
+    let mut view = RetainedOutputView::default();
+    assert!(materialize_all(&mut view, &model, &history, None)
+        .missing_history_request
+        .is_some());
+    assert!(history.apply_window(TuiDisplayHistoryWindow {
+        session_id: "ask-index".into(),
+        generation_revision: 3,
+        steps: vec![TuiResumedSessionStep {
+            agent_sub_sessions: Default::default(),
+            run_id: "run".into(),
+            step_id: "step".into(),
+            messages: vec![call, result],
+            finalize_cause: None,
+            duration_ms: None
+        }]
+    }));
+    view.invalidate_display_history();
+    let loaded = materialize_all(&mut view, &model, &history, None);
+    let batches = loaded
+        .view_model
+        .roots
+        .iter()
+        .filter_map(|root| match &root.kind {
+            OutputBlockKind::AskUserBatch(batch) => Some(batch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0].completion,
+        crate::tui::view_model::output::AskUserCompletionView::Answered
+    );
+    assert_eq!(batches[0].slots[0].answer.as_deref(), Some("first"));
+    assert_eq!(batches[0].slots[1].answer.as_deref(), Some("last"));
+    assert!(model.ask_user_snapshot().is_none());
+}
+
+#[test]
 fn cold_window_materializes_only_tail_candidates() {
     let mut model = ConversationModel::default();
     for index in 0..100_000 {

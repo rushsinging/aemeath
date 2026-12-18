@@ -99,6 +99,7 @@ impl App {
         request_id: crate::tui::model::conversation::interaction::UiInteractionRequestId,
         slots: Vec<crate::tui::model::conversation::block::AskUserSlot>,
     ) {
+        self.view_state.output.request_ask_focus_visible();
         self.apply_agent_intent(AgentIntent::Conversation(
             ConversationIntent::ShowAskUserBatch(ShowAskUserBatch { request_id, slots }),
         ));

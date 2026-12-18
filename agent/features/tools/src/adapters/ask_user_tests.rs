@@ -30,6 +30,41 @@ fn ask_user_parses_validated_input_directly_into_pure_suspension() {
 }
 
 #[test]
+fn ask_user_rejects_questions_with_no_possible_answer() {
+    for input in [
+        serde_json::json!({"question":"Choose", "allow_free_input":false}),
+        serde_json::json!({"questions":[{"question":"Choose", "options":[], "allow_free_input":false}]}),
+    ] {
+        let error = AskUserQuestionTool
+            .suspension(&input)
+            .unwrap()
+            .expect_err("no allowed answer");
+        assert!(error.contains("allow_free_input"));
+    }
+}
+
+#[test]
+fn ask_user_rejects_blank_prompt_title_and_description_before_dispatch() {
+    for (input, field) in [
+        (serde_json::json!({"question":"　 \n"}), "Question"),
+        (
+            serde_json::json!({"question":"Choose", "options":[{"title":" \t", "description":"item"}]}),
+            "title",
+        ),
+        (
+            serde_json::json!({"questions":[{"question":"Choose", "options":[{"title":"A", "description":"　"}]}]}),
+            "description",
+        ),
+    ] {
+        let error = AskUserQuestionTool
+            .suspension(&input)
+            .unwrap()
+            .expect_err("blank required field");
+        assert!(error.contains(field), "{error}");
+    }
+}
+
+#[test]
 fn ask_user_rejects_plain_string_options() {
     let result = AskUserQuestionTool
         .suspension(&serde_json::json!({

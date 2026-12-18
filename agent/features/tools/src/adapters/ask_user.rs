@@ -111,7 +111,7 @@ fn build_user_question(
     allow_free_input: Option<bool>,
     default: Option<String>,
 ) -> Result<UserQuestion, String> {
-    if question.is_empty() {
+    if question.trim().is_empty() {
         return Err("Question is required".to_string());
     }
     let options = options
@@ -128,23 +128,27 @@ fn build_user_question(
             let title = option
                 .get("title")
                 .and_then(Value::as_str)
-                .filter(|title| !title.is_empty())
+                .filter(|title| !title.trim().is_empty())
                 .ok_or_else(|| format!("{position}: `title` is required and must be non-empty"))?;
             let description = option
                 .get("description")
                 .and_then(Value::as_str)
-                .filter(|description| !description.is_empty())
+                .filter(|description| !description.trim().is_empty())
                 .ok_or_else(|| {
                     format!("{position}: `description` is required and must be non-empty")
                 })?;
             Ok(UserOption::new(title, description))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let allow_free_input = allow_free_input.unwrap_or(true);
+    if !allow_free_input && options.is_empty() {
+        return Err("options must be non-empty when allow_free_input is false".to_string());
+    }
     Ok(UserQuestion::new(
         question,
         options,
         multi_select.unwrap_or(false),
-        allow_free_input.unwrap_or(true),
+        allow_free_input,
         default,
     ))
 }

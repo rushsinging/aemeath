@@ -145,6 +145,8 @@ fn accepted_reply_completes_only_the_ask_tool_bound_to_the_matching_request() {
                 description: Some("日料的描述".to_string()),
             }],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
     });
     assert_eq!(
@@ -217,6 +219,8 @@ fn accepted_cancel_cancels_only_the_ask_tool_bound_to_the_matching_request() {
                 description: Some("日料的描述".to_string()),
             }],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
     });
     model.apply(ConversationIntent::InteractionCancelAccepted(
@@ -261,6 +265,8 @@ fn rejected_reply_keeps_the_ask_tool_running() {
                 description: Some("日料的描述".to_string()),
             }],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
     });
     model.apply(ConversationIntent::InteractionReplyRejected(
@@ -302,6 +308,8 @@ fn rejected_cancel_restores_the_ask_batch_for_retry() {
                 description: Some("日料的描述".to_string()),
             }],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
     });
     model.apply(ConversationIntent::InteractionCancelRejected(

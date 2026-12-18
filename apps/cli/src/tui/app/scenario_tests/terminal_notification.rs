@@ -22,6 +22,99 @@ fn notification_effects(harness: &TuiScenarioHarness) -> Vec<(String, String)> {
 }
 
 #[test]
+fn ask_user_notifies_once_without_context_and_repeated_requests_keep_drafts() {
+    use crate::tui::adapter::tui_runtime_event::{
+        TuiInteractionBody, TuiInteractionRequest, TuiUserQuestion,
+    };
+    use crate::tui::app::testing::input;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let mut harness = TuiScenarioHarness::new(100, 30);
+    harness.app.chat.start_processing();
+    let request = |id: &str| {
+        TuiRuntimeEvent::InteractionRequested(TuiInteractionRequest {
+            request_id: id.into(),
+            run_id: "run".into(),
+            tool_call_id: None,
+            body: TuiInteractionBody::UserQuestions(
+                ["保密题干", "第二题"]
+                    .into_iter()
+                    .map(|prompt| TuiUserQuestion {
+                        prompt: prompt.into(),
+                        options: vec![],
+                        allow_multi: false,
+                        allow_free_input: true,
+                        default: None,
+                    })
+                    .collect(),
+            ),
+        })
+    };
+    harness.runtime_event(request("current"));
+    let expected = vec![("aemeath".to_string(), "等待你的回答".to_string())];
+    assert_eq!(notification_effects(&harness), expected);
+    harness.paste("第一题回答");
+    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
+    harness.paste("未提交的内容");
+    harness.runtime_event(request("current"));
+    harness.runtime_event(request("conflicting"));
+    harness.tick();
+    harness.resize(57, 29);
+    harness.render();
+    assert_eq!(
+        harness
+            .app
+            .model
+            .conversation
+            .ask_user_chat_text()
+            .as_deref(),
+        Some("未提交的内容")
+    );
+    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
+    harness.render();
+    assert_eq!(
+        harness
+            .app
+            .model
+            .conversation
+            .ask_user_snapshot()
+            .unwrap()
+            .phase,
+        crate::tui::model::conversation::block::AskUserPhase::Confirming,
+        "{}",
+        harness.screen()
+    );
+    assert!(
+        harness.screen().replace(' ', "").contains("全部确认提交"),
+        "{}",
+        harness.screen()
+    );
+    assert_eq!(notification_effects(&harness), expected);
+    harness.assert_idle();
+}
+
+#[test]
+fn tool_approval_does_not_send_an_ask_user_notification() {
+    use crate::tui::adapter::tui_runtime_event::{
+        TuiInteractionBody, TuiInteractionRequest, TuiRiskLevel, TuiToolApprovalPrompt,
+    };
+    let mut harness = TuiScenarioHarness::new(100, 30);
+    harness.runtime_event(TuiRuntimeEvent::InteractionRequested(
+        TuiInteractionRequest {
+            request_id: "approval".into(),
+            run_id: "run".into(),
+            tool_call_id: None,
+            body: TuiInteractionBody::ToolApproval(TuiToolApprovalPrompt {
+                tool_name: "Read".into(),
+                args_summary: "file".into(),
+                risk_level: TuiRiskLevel::Low,
+            }),
+        },
+    ));
+    assert!(notification_effects(&harness).is_empty());
+}
+
+#[test]
 fn done_event_emits_terminal_notification_with_duration() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     harness.runtime_event(TuiRuntimeEvent::TurnStarted { messages: vec![] });

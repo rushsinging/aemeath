@@ -49,6 +49,14 @@ pub struct OutputViewState {
     pub(crate) pending_load_older: bool,
     /// 已向更早历史移动的窗口尾部行数（窗口达到上限后的滑动偏移）。
     pub(crate) history_window_tail_offset: usize,
+    /// 下一次同步是否强制恢复问答活动行可见。
+    pub(crate) ask_focus_reveal_pending: bool,
+    /// 手动翻阅期间忽略文档重排，直到用户操作问答或调整窗口尺寸。
+    pub(crate) ask_focus_escaped: bool,
+    /// 上次同步看到的问答活动行索引，用于检测焦点变化。
+    pub(crate) last_ask_focus_line: Option<usize>,
+    /// 上次同步的视口 (宽度, 可见高度)，用于检测 resize。
+    pub(crate) last_ask_focus_viewport: Option<(usize, usize)>,
 }
 
 impl Default for OutputViewState {
@@ -71,6 +79,10 @@ impl Default for OutputViewState {
             source_total_lines: 0,
             pending_load_older: false,
             history_window_tail_offset: 0,
+            ask_focus_reveal_pending: false,
+            ask_focus_escaped: false,
+            last_ask_focus_line: None,
+            last_ask_focus_viewport: None,
         }
     }
 }
@@ -111,6 +123,101 @@ impl OutputViewState {
             .is_some()
     }
 
+    /// 当前滚动快照下文档的可见物理行范围 `[start, end)`。
+    pub fn visible_line_range(&self, total_lines: usize, visible_height: usize) -> (usize, usize) {
+        if self.auto_scroll {
+            (total_lines.saturating_sub(visible_height), total_lines)
+        } else {
+            let max_start = total_lines.saturating_sub(visible_height);
+            let start = max_start.saturating_sub(self.scroll_offset).min(max_start);
+            (start, (start + visible_height).min(total_lines))
+        }
+    }
+
+    /// 请求在下一次同步时恢复问答活动行可见；焦点变化、输入、切题时调用。
+    pub fn request_ask_focus_visible(&mut self) {
+        // 翻到更早的窗口后，当前问题可能已不在渲染范围内。
+        if self.history_window_tail_offset != 0 {
+            self.scroll_to_bottom();
+        }
+        self.ask_focus_reveal_pending = true;
+        self.ask_focus_escaped = false;
+    }
+
+    fn suppress_ask_focus_follow(&mut self) {
+        self.ask_focus_reveal_pending = false;
+        self.ask_focus_escaped = true;
+    }
+
+    /// 按文档最终物理行坐标把问答活动行带回可见正文区。
+    ///
+    /// - 手动翻页（`scroll_up` / `scroll_down` / `scroll_to_bottom`）会抑制自动跟随，
+    ///   直到显式请求 `request_ask_focus_visible`、焦点行变化或视口 resize；
+    /// - `sticky_rows_for_range(start, end, follow_tail)` 返回该范围顶部被吸顶标题占用的行数，
+    ///   活动行不得落在吸顶行下；
+    /// - 只在需要恢复可见时计算并调整 `scroll_offset` / `auto_scroll`，不改变历史窗口预算。
+    pub fn sync_ask_focus_visibility<F>(
+        &mut self,
+        focus_line: Option<usize>,
+        total_lines: usize,
+        visible_height: usize,
+        viewport: (usize, usize),
+        mut sticky_rows_for_range: F,
+    ) where
+        F: FnMut(usize, usize, bool) -> usize,
+    {
+        let viewport_changed = self.last_ask_focus_viewport.replace(viewport) != Some(viewport);
+        let focus_changed = focus_line != self.last_ask_focus_line;
+        let pending = std::mem::take(&mut self.ask_focus_reveal_pending);
+        let Some(focus_line) = focus_line else {
+            self.last_ask_focus_line = None;
+            self.ask_focus_escaped = false;
+            return;
+        };
+        self.last_ask_focus_line = Some(focus_line);
+        if viewport_changed {
+            self.ask_focus_escaped = false;
+        }
+        if self.ask_focus_escaped
+            || total_lines == 0
+            || visible_height == 0
+            || focus_line >= total_lines
+            || !(pending || focus_changed || viewport_changed)
+        {
+            return;
+        }
+
+        let (current_start, current_end) = self.visible_line_range(total_lines, visible_height);
+        let current_rows = current_end.saturating_sub(current_start);
+        let sticky_rows = sticky_rows_for_range(current_start, current_end, self.auto_scroll)
+            .min(current_rows.saturating_sub(1));
+        let body_top = current_start.saturating_add(sticky_rows);
+        if focus_line >= body_top && focus_line < current_end {
+            return;
+        }
+
+        let max_start = total_lines.saturating_sub(visible_height);
+        let target_start = if focus_line < body_top {
+            let mut candidate = focus_line;
+            for _ in 0..3 {
+                let candidate_end = (candidate + visible_height).min(total_lines);
+                let follow_tail = candidate == max_start;
+                let rows = sticky_rows_for_range(candidate, candidate_end, follow_tail)
+                    .min(candidate_end.saturating_sub(candidate).saturating_sub(1));
+                if candidate + rows <= focus_line || candidate == 0 {
+                    break;
+                }
+                candidate -= 1;
+            }
+            candidate
+        } else {
+            (focus_line + 1).saturating_sub(visible_height)
+        };
+        let target_offset = max_start.saturating_sub(target_start);
+        self.scroll_offset = target_offset;
+        self.auto_scroll = target_offset == 0 && self.history_window_tail_offset == 0;
+    }
+
     /// 向上滚动指定行数。
     ///
     /// view_state 是滚动真相；不持有 document，故总行数由调用方传入。
@@ -118,6 +225,7 @@ impl OutputViewState {
     /// - `max_offset == 0`（内容不超过可见高度）时复位 offset=0 并恢复 auto_scroll；
     /// - 否则关闭 auto_scroll，并将 offset 钳制到 `max_offset`。
     pub fn scroll_up(&mut self, amount: usize, total_lines: usize) {
+        self.suppress_ask_focus_follow();
         self.show_scrollbar();
         let before_offset = self.scroll_offset;
         let before_auto_scroll = self.auto_scroll;
@@ -151,6 +259,7 @@ impl OutputViewState {
     /// `scroll_offset`，使视口连续跨窗。仅在最新窗口底部恢复 `auto_scroll`。
     /// 返回值表示历史窗口是否发生变化，调用方据此重建 document。
     pub fn scroll_down(&mut self, amount: usize) -> bool {
+        self.suppress_ask_focus_follow();
         self.show_scrollbar();
         let before_offset = self.scroll_offset;
         let before_auto_scroll = self.auto_scroll;
@@ -204,6 +313,7 @@ impl OutputViewState {
 
     /// 滚动到底部：offset 归零、恢复 auto_scroll，并恢复默认历史窗口预算。
     pub fn scroll_to_bottom(&mut self) {
+        self.suppress_ask_focus_follow();
         let before_offset = self.scroll_offset;
         let before_auto_scroll = self.auto_scroll;
         let before_limit = self.render_line_limit;

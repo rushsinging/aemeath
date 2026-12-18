@@ -715,3 +715,158 @@ fn test_clear_selection_drops_cell_selection() {
     assert!(!state.is_cell_selecting());
     assert_eq!(state.cell_selection_range(), None);
 }
+
+fn sync_ask_focus(
+    state: &mut OutputViewState,
+    focus_line: Option<usize>,
+    total_lines: usize,
+    visible_height: usize,
+    viewport: (usize, usize),
+) {
+    state.sync_ask_focus_visibility(
+        focus_line,
+        total_lines,
+        visible_height,
+        viewport,
+        |_, _, _| 0,
+    );
+}
+
+#[test]
+fn ask_focus_below_viewport_scrolls_to_last_visible_row() {
+    let mut state = OutputViewState {
+        last_visible_height: 10,
+        scroll_offset: 20,
+        auto_scroll: false,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    state.request_ask_focus_visible();
+    sync_ask_focus(&mut state, Some(25), 40, 10, (80, 10));
+
+    assert_eq!(state.visible_line_range(40, 10), (16, 26));
+    assert_eq!(state.scroll_offset, 14);
+    assert!(!state.auto_scroll);
+}
+
+#[test]
+fn ask_focus_above_viewport_scrolls_up_to_first_visible_row() {
+    let mut state = OutputViewState {
+        last_visible_height: 10,
+        auto_scroll: true,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    sync_ask_focus(&mut state, Some(21), 40, 10, (80, 10));
+
+    assert_eq!(state.visible_line_range(40, 10), (21, 31));
+    assert_eq!(state.scroll_offset, 9);
+    assert!(!state.auto_scroll);
+}
+
+#[test]
+fn ask_focus_already_visible_keeps_follow_tail_and_offset() {
+    let mut state = OutputViewState {
+        last_visible_height: 10,
+        auto_scroll: true,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    sync_ask_focus(&mut state, Some(35), 40, 10, (80, 10));
+
+    assert!(state.auto_scroll);
+    assert_eq!(state.scroll_offset, 0);
+
+    let mut scrolled = OutputViewState {
+        last_visible_height: 10,
+        scroll_offset: 7,
+        auto_scroll: false,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    sync_ask_focus(&mut scrolled, Some(27), 40, 10, (80, 10));
+    assert!(!scrolled.auto_scroll);
+    assert_eq!(scrolled.scroll_offset, 7);
+}
+
+#[test]
+fn sticky_prompt_header_reserves_a_row_when_revealing_ask_focus() {
+    let mut state = OutputViewState {
+        last_visible_height: 10,
+        scroll_offset: 10,
+        auto_scroll: false,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    state.request_ask_focus_visible();
+    state.sync_ask_focus_visibility(Some(20), 40, 10, (80, 10), |start, _end, _| {
+        usize::from((15..=25).contains(&start))
+    });
+
+    assert_eq!(state.visible_line_range(40, 10), (19, 29));
+    assert_eq!(state.scroll_offset, 11);
+    assert!(!state.auto_scroll);
+}
+
+#[test]
+fn ask_focus_navigation_restores_the_latest_history_window() {
+    let mut state = OutputViewState {
+        history_window_tail_offset: 100,
+        scroll_offset: 2900,
+        auto_scroll: false,
+        source_total_lines: 5000,
+        ..Default::default()
+    };
+    state.request_ask_focus_visible();
+    assert_eq!(state.history_window_tail_offset, 0);
+    sync_ask_focus(&mut state, Some(995), 1000, 10, (60, 10));
+    assert_eq!(state.visible_line_range(1000, 10), (990, 1000));
+}
+
+#[test]
+fn manual_scroll_suppresses_follow_until_ask_focus_changes() {
+    let mut state = OutputViewState {
+        last_visible_height: 10,
+        auto_scroll: true,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    sync_ask_focus(&mut state, Some(25), 40, 10, (80, 10));
+    assert_eq!(state.visible_line_range(40, 10), (25, 35));
+
+    state.scroll_to_top(40);
+    let manual_offset = state.scroll_offset;
+    assert_eq!(state.visible_line_range(40, 10), (0, 10));
+
+    sync_ask_focus(&mut state, Some(25), 40, 10, (80, 10));
+    assert_eq!(state.scroll_offset, manual_offset);
+    assert_eq!(state.visible_line_range(40, 10), (0, 10));
+    assert!(!state.auto_scroll);
+
+    state.request_ask_focus_visible();
+    sync_ask_focus(&mut state, Some(25), 40, 10, (80, 10));
+    assert_eq!(state.visible_line_range(40, 10), (16, 26));
+    assert_eq!(state.scroll_offset, 14);
+}
+
+#[test]
+fn resize_reveals_ask_focus_after_manual_scroll() {
+    let mut state = OutputViewState {
+        last_visible_height: 10,
+        auto_scroll: true,
+        last_document_total_lines: 40,
+        ..Default::default()
+    };
+    sync_ask_focus(&mut state, Some(25), 40, 10, (80, 10));
+    state.scroll_to_top(40);
+    assert_eq!(state.visible_line_range(40, 10), (0, 10));
+
+    sync_ask_focus(&mut state, Some(25), 40, 10, (60, 10));
+    assert_eq!(state.visible_line_range(40, 10), (16, 26));
+
+    state.scroll_to_top(40);
+    let mut resized = state;
+    sync_ask_focus(&mut resized, Some(25), 40, 6, (60, 6));
+    assert_eq!(resized.visible_line_range(40, 6), (20, 26));
+    assert_eq!(resized.scroll_offset, 14);
+}

@@ -53,7 +53,11 @@ pub(super) fn paragraph(
 }
 
 /// 容器前缀进入 plain，链接和表格选区按同一字符数平移。
-pub(super) fn prepend_marker(marker: &str, line: &mut RenderedLine, base_style: Style) {
+pub(in crate::tui::render::output) fn prepend_marker(
+    marker: &str,
+    line: &mut RenderedLine,
+    base_style: Style,
+) {
     if marker.is_empty() {
         return;
     }

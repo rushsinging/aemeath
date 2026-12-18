@@ -41,6 +41,7 @@ impl App {
                     "paste target=ask_user_free_input chars={}",
                     text.chars().count()
                 );
+                self.view_state.output.request_ask_focus_visible();
                 self.apply_agent_intent(AgentIntent::Conversation(
                     ConversationIntent::InsertAskUserChatText(InsertAskUserChatText { text }),
                 ));

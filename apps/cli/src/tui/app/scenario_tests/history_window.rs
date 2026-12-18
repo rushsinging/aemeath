@@ -514,6 +514,77 @@ fn resumed_history_initial_window_keeps_real_conclusion_tail_shape() {
 }
 
 #[test]
+fn ask_user_navigation_and_resize_reveal_the_question_beyond_the_history_window() {
+    use crate::tui::adapter::tui_runtime_event::{
+        TuiInteractionBody, TuiInteractionRequest, TuiOptionItem, TuiUserQuestion,
+    };
+    let mut harness = TuiScenarioHarness::new(100, 30);
+    harness.runtime_event(TuiRuntimeEvent::SessionResumed {
+        workspace: super::test_workspace(),
+        display_history: None,
+        steps: (0..2_000)
+            .map(|index| TuiResumedSessionStep {
+                agent_sub_sessions: Default::default(),
+                run_id: "history".into(),
+                step_id: format!("step-{index}"),
+                messages: vec![TuiChatMessage::assistant_text(format!("history {index}"))],
+                finalize_cause: None,
+                duration_ms: None,
+            })
+            .collect(),
+        session_id: "older".into(),
+        created_at: 0,
+        compacted: false,
+    });
+    harness.app.chat.start_processing();
+    harness.runtime_event(TuiRuntimeEvent::InteractionRequested(
+        TuiInteractionRequest {
+            request_id: "ask-window".into(),
+            run_id: "run".into(),
+            tool_call_id: None,
+            body: TuiInteractionBody::UserQuestions(vec![TuiUserQuestion {
+                prompt: "current question".into(),
+                options: ["alpha", "beta"]
+                    .into_iter()
+                    .map(|title| TuiOptionItem {
+                        title: title.into(),
+                        description: None,
+                    })
+                    .collect(),
+                allow_multi: false,
+                allow_free_input: false,
+                default: None,
+            }]),
+        },
+    ));
+    harness.render();
+    assert!(harness.screen().contains("❯ 1. alpha"));
+    assert!(harness.app.view_state.output.source_total_lines > 3_000);
+    for resize in [false, true] {
+        load_to_sliding_window(&mut harness);
+        harness.key(input::press(KeyCode::Home, KeyModifiers::SHIFT));
+        harness.render();
+        assert!(harness.app.view_state.output.history_window_tail_offset > 0);
+        assert!(!harness.screen().contains("current question"));
+        if resize {
+            harness.resize(57, 29);
+        } else {
+            harness.key(input::press(KeyCode::Down, KeyModifiers::NONE));
+        }
+        harness.render();
+        assert_eq!(
+            harness.app.view_state.output.history_window_tail_offset, 0,
+            "resize={resize}"
+        );
+        assert!(
+            harness.screen().contains("❯ 2. beta"),
+            "{}",
+            harness.screen()
+        );
+    }
+}
+
+#[test]
 fn resumed_history_window_never_splits_edit_call_and_diff_result() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     for index in 0..180 {
@@ -571,6 +642,16 @@ fn resumed_history_window_reaches_oldest_history_without_folded_hint() {
     assert!(
         !harness.screen().contains("更早的消息已折叠"),
         "到达最早历史后不应显示更早消息折叠提示"
+    );
+    assert!(harness.screen().contains("OLDEST-QUESTION-0000"));
+
+    // 没有活动问卷时，缩放不应把普通历史重置到最新一页。
+    let previous_tail = harness.app.view_state.output.history_window_tail_offset;
+    harness.resize(57, 29);
+    harness.render();
+    assert_eq!(
+        harness.app.view_state.output.history_window_tail_offset,
+        previous_tail
     );
     assert!(harness.screen().contains("OLDEST-QUESTION-0000"));
 }

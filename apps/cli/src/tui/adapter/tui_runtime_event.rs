@@ -337,6 +337,8 @@ pub(crate) struct TuiUserQuestion {
     pub(crate) prompt: String,
     pub(crate) options: Vec<TuiOptionItem>,
     pub(crate) allow_multi: bool,
+    pub(crate) allow_free_input: bool,
+    pub(crate) default: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -24,6 +24,8 @@ fn request_with_options(request_id: &str) -> TuiRuntimeEvent {
                 description: Some("A的描述".to_string()),
             }],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
     })
 }
@@ -37,6 +39,8 @@ fn request_without_options(request_id: &str) -> TuiRuntimeEvent {
             prompt: "自由输入问题".to_string(),
             options: vec![],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
     })
 }
@@ -45,10 +49,9 @@ fn request_without_options(request_id: &str) -> TuiRuntimeEvent {
 fn paste_during_free_input_targets_ask_box_not_main_input() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     harness.app.chat.start_processing();
-    // 无 LLM 选项 → Enter 直接进入 Type something 子态
+    // 开放问题首帧就可粘贴。
     harness.runtime_event(request_without_options("test-paste-free"));
     harness.render();
-    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         harness
             .app

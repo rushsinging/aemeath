@@ -62,6 +62,8 @@ fn question_body() -> (sdk::InteractionRequestBody, InteractionContinuation) {
             prompt: "继续？".to_string(),
             options: vec![sdk::OptionItem::new("是", "同意")],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         }]),
         InteractionContinuation::CompleteToolCall(sdk::ids::ToolCallId::from_legacy_or_new(
             "test-call",
@@ -243,6 +245,8 @@ fn shared_validate_user_questions_accepts_matching_reply() {
         prompt: "Q".into(),
         options: vec![],
         allow_multi: false,
+        allow_free_input: true,
+        default: None,
     }]);
     let reply = InteractionReply::UserQuestions(vec![UserAnswer("A".into())]);
     assert!(validate_reply(&body, &reply).is_ok());
@@ -255,11 +259,15 @@ fn shared_validate_user_questions_rejects_wrong_count() {
             prompt: "Q1".into(),
             options: vec![],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         },
         UserQuestion {
             prompt: "Q2".into(),
             options: vec![],
             allow_multi: false,
+            allow_free_input: true,
+            default: None,
         },
     ]);
     let reply = InteractionReply::UserQuestions(vec![UserAnswer("A1".into())]);
@@ -275,6 +283,8 @@ fn shared_validate_rejects_variant_mismatch() {
         prompt: "Q".into(),
         options: vec![],
         allow_multi: false,
+        allow_free_input: true,
+        default: None,
     }]);
     let reply = InteractionReply::ToolApproval(sdk::ApprovalDecision::Approve);
     assert_eq!(

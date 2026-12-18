@@ -581,10 +581,18 @@ impl App {
                     id, kind, message
                 );
             }
-            TuiRuntimeEvent::InteractionRequested(ref req) => {
-                self.mark_output_dirty();
-                // 桥接到已有的 ask_user_batch inline block 渲染
+            // 进行中的请求冲突由 show_interaction 处理，保留当前问卷和输入。
+            TuiRuntimeEvent::InteractionRequested(req)
+                if self.model.conversation.active_interaction().is_none() =>
+            {
                 if let TuiInteractionBody::UserQuestions(questions) = &req.body {
+                    if self
+                        .model
+                        .conversation
+                        .ask_user_request_completed(&req.request_id)
+                    {
+                        return UpdateResult::none();
+                    }
                     let slots: Vec<AskUserSlot> = questions
                         .iter()
                         .enumerate()
@@ -598,11 +606,12 @@ impl App {
                                     description: o.description.clone(),
                                 })
                                 .collect();
-                            // 追加 "Type something..." 内建选项 —— cursor 超出
-                            // llm_option_count 时切换到自由输入子态
-                            options.push(sdk::OptionItem::title_only(
-                                "Type something… (自由输入)".to_string(),
-                            ));
+                            // 开放题直接编辑，仅允许补充回答的选择题需要额外入口。
+                            if q.allow_free_input && llm_count > 0 {
+                                options.push(sdk::OptionItem::title_only(
+                                    "Type something… (自由输入)".to_string(),
+                                ));
+                            }
                             AskUserSlot {
                                 id: req
                                     .tool_call_id
@@ -613,13 +622,20 @@ impl App {
                                 options,
                                 llm_option_count: llm_count,
                                 multi_select: q.allow_multi,
-                                default: None,
+                                default: q.default.clone(),
                                 answer: None,
                             }
                         })
                         .collect();
                     self.show_ask_user_batch(req.request_id.clone(), slots);
+                    if !questions.is_empty() {
+                        extra_effects.push(Effect::SendTerminalNotification {
+                            title: "aemeath".into(),
+                            body: "等待你的回答".into(),
+                        });
+                    }
                 }
+                self.mark_output_dirty();
             }
             // RunStep Started 不再用于取消 identity（取消统一经无 identity 的
             // `CancelCurrentRun`，Runtime 控制面裁决当前执行单元）；该事件仅经

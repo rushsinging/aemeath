@@ -369,6 +369,18 @@ impl App {
                     .output
                     .sync_document_metrics(self.output_area.document().total_lines(), visible);
             }
+            let focus_line = self.output_area.ask_focus_line();
+            let total_lines = self.output_area.document().total_lines();
+            let output_area = &self.output_area;
+            self.view_state.output.sync_ask_focus_visibility(
+                focus_line,
+                total_lines,
+                visible,
+                (usize::from(output_rect.width), visible),
+                |start, end, follow_tail| {
+                    output_area.sticky_prompt_rows(start..end, output_rect.width, follow_tail)
+                },
+            );
             let mut status_view = self.status_view_model();
             let buf = f.buffer_mut();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

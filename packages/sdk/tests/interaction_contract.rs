@@ -45,6 +45,8 @@ fn every_interaction_request_body_round_trips() {
                 OptionItem::new("b", "second choice"),
             ],
             allow_multi: true,
+            allow_free_input: false,
+            default: Some("b".to_string()),
         }]),
         InteractionRequestBody::ToolApproval(ToolApprovalPrompt {
             tool_name: "Bash".to_string(),
@@ -64,6 +66,8 @@ fn user_question_options_serialize_with_title_and_description() {
         prompt: "choose".to_string(),
         options: vec![OptionItem::new("a", "first choice")],
         allow_multi: false,
+        allow_free_input: true,
+        default: None,
     };
     let value = serde_json::to_value(&question).expect("serialize question");
     assert_eq!(value["options"][0]["title"], "a");
@@ -95,6 +99,62 @@ fn user_question_options_still_deserialize_object_without_description() {
     let question: UserQuestion = serde_json::from_value(legacy).expect("legacy object options");
     assert_eq!(question.options[0].title, "yes");
     assert!(question.options[0].description.is_none());
+}
+
+#[test]
+fn user_question_input_constraints_serialize_with_original_names() {
+    let question = UserQuestion {
+        prompt: "choose".to_string(),
+        options: vec![OptionItem::new("a", "first choice")],
+        allow_multi: false,
+        allow_free_input: false,
+        default: Some("a".to_string()),
+    };
+    let value = serde_json::to_value(&question).expect("serialize question");
+    assert_eq!(value["allow_free_input"], false);
+    assert_eq!(value["default"], "a");
+    assert_json_round_trip(&question);
+
+    let unrestricted = UserQuestion {
+        prompt: "describe".to_string(),
+        options: Vec::new(),
+        allow_multi: false,
+        allow_free_input: true,
+        default: None,
+    };
+    let value = serde_json::to_value(&unrestricted).expect("serialize unrestricted question");
+    assert_eq!(value["allow_free_input"], true);
+    assert!(value["default"].is_null());
+    assert_json_round_trip(&unrestricted);
+}
+
+#[test]
+fn user_question_legacy_payload_without_input_constraints_defaults_to_free_input() {
+    // 旧版 wire JSON 缺 allow_free_input/default：必须默认允许输入且无默认值。
+    let legacy = serde_json::json!({
+        "prompt": "continue?",
+        "options": [
+            {"title": "yes", "description": "continue"},
+            {"title": "no", "description": "stop"}
+        ],
+        "allow_multi": false
+    });
+    let question: UserQuestion = serde_json::from_value(legacy).expect("legacy question");
+    assert!(question.allow_free_input);
+    assert_eq!(question.default, None);
+}
+
+#[test]
+fn user_question_legacy_payload_with_empty_options_defaults_to_free_input() {
+    let legacy = serde_json::json!({
+        "prompt": "continue?",
+        "options": [],
+        "allow_multi": false,
+        "allow_free_input": false
+    });
+    let question: UserQuestion = serde_json::from_value(legacy).expect("legacy question");
+    assert!(!question.allow_free_input);
+    assert_eq!(question.default, None);
 }
 
 #[test]

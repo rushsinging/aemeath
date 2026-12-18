@@ -2,8 +2,9 @@ use super::map_runtime_event;
 use crate::tui::adapter::tui_runtime_event::{
     TuiActivityAudience, TuiActivityChangeKind, TuiActivityDetail, TuiActivityKind,
     TuiActivityObservation, TuiActivitySnapshot, TuiActivitySource, TuiActivityState,
-    TuiActivityTiming, TuiInteractionBody, TuiInteractionRequest, TuiRunEvent, TuiRunPurpose,
-    TuiRunStepEvent, TuiRuntimeEvent, TuiToolApprovalPrompt, TuiWorkspaceSnapshot, UiActivityId,
+    TuiActivityTiming, TuiInteractionBody, TuiInteractionRequest, TuiOptionItem, TuiRunEvent,
+    TuiRunPurpose, TuiRunStepEvent, TuiRuntimeEvent, TuiToolApprovalPrompt, TuiUserQuestion,
+    TuiWorkspaceSnapshot, UiActivityId,
 };
 use crate::tui::model::conversation::intent::{
     ConversationIntent, ObserveActivityChange, PresentCancelledStep, ReplaceActivitySnapshot,
@@ -116,6 +117,38 @@ fn child_cancelled_step_remains_observational_only() {
     });
 
     assert!(mapping.conversation.is_empty());
+}
+
+#[test]
+fn runtime_user_questions_preserve_input_constraints() {
+    let mapping = map_runtime_event(&TuiRuntimeEvent::InteractionRequested(
+        TuiInteractionRequest {
+            request_id: UiInteractionRequestId::from("request-2"),
+            run_id: UiRunId::from("run-1"),
+            tool_call_id: Some("call-1".to_string()),
+            body: TuiInteractionBody::UserQuestions(vec![TuiUserQuestion {
+                prompt: "describe".to_string(),
+                options: vec![TuiOptionItem {
+                    title: "yes".to_string(),
+                    description: Some("ok".to_string()),
+                }],
+                allow_multi: false,
+                allow_free_input: false,
+                default: Some("yes".to_string()),
+            }]),
+        },
+    ));
+
+    assert!(matches!(
+        mapping.conversation.as_slice(),
+        [ConversationIntent::ShowInteraction(ShowInteraction { request })]
+            if matches!(
+                &request.body,
+                crate::tui::model::conversation::interaction::InteractionBody::UserQuestions(questions)
+                    if !questions[0].allow_free_input
+                        && questions[0].default.as_deref() == Some("yes")
+            )
+    ));
 }
 
 #[test]

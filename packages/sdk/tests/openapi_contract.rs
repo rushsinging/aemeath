@@ -67,3 +67,31 @@ fn wire_components_document_preserves_interaction_and_run_control_references() {
 
     let _: &Value = &document;
 }
+
+#[test]
+fn wire_components_user_question_exposes_input_constraints_as_optional_wire_fields() {
+    let document = sdk::wire::components_document();
+    let question = &document["$defs"]["UserQuestion"];
+    let required = question["required"]
+        .as_array()
+        .expect("UserQuestion.required must be an array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        question["properties"]["allow_free_input"]["type"],
+        "boolean"
+    );
+    assert_eq!(question["properties"]["allow_free_input"]["default"], true);
+    assert_eq!(question["properties"]["default"]["default"], Value::Null);
+    assert_eq!(
+        question["properties"]["default"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert!(!required.contains(&"allow_free_input"));
+    assert!(!required.contains(&"default"));
+    assert!(required.contains(&"prompt"));
+    assert!(required.contains(&"options"));
+    assert!(required.contains(&"allow_multi"));
+}

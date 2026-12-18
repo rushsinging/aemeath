@@ -22,8 +22,8 @@ use diagnostics::diagnostic_plain;
 use paint::{clear_area, paint_line_fill_styles, trim_line_fill_styles};
 use selection::sel_range_for_line;
 
+use scrollbar::render_scrollbar;
 pub(crate) use scrollbar::{content_area_for_scrollbar, SCROLLBAR_RESERVE_COLS};
-use scrollbar::{render_scrollbar, visible_range};
 pub(crate) use selection::sel_range_for_bounds;
 
 fn animate_visible_line(line: &RenderedLine, frame: u64) -> Option<RenderedLine> {
@@ -83,12 +83,7 @@ impl OutputArea {
             .min(self.visible_height(area, live_status));
         let total_lines = self.document.total_lines();
         let content_area = content_area_for_scrollbar(area);
-        let (top, end) = visible_range(
-            total_lines,
-            visible_lines,
-            view.auto_scroll,
-            view.scroll_offset,
-        );
+        let (top, end) = view.visible_line_range(total_lines, visible_lines);
         // 视口底边由滚动快照决定。先分配标题行，再遍历正文，保持贴尾、选区和链接同源。
         let prompt = self
             .prompts

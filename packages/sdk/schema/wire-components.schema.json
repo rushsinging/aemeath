@@ -3160,8 +3160,21 @@
     },
     "UserQuestion": {
       "properties": {
+        "allow_free_input": {
+          "default": true,
+          "description": "是否允许用户自由输入文本（旧版 wire JSON 缺字段时默认允许）。",
+          "type": "boolean"
+        },
         "allow_multi": {
           "type": "boolean"
+        },
+        "default": {
+          "default": null,
+          "description": "用户跳过时的可选默认答案。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "options": {
           "items": {
