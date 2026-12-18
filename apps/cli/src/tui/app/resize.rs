@@ -12,6 +12,10 @@ impl App {
         }
 
         self.layout.last_terminal_size = Some(size);
+        // 先让当前问卷回到待渲染的历史窗口，再按新尺寸定位焦点行。
+        if self.model.conversation.ask_user_slot_count().is_some() {
+            self.view_state.output.request_ask_focus_visible();
+        }
         // 垂直布局不变式：output 区域宽度恒等于终端宽度。这里立即同步 rect，使紧随
         // resize 之后的 document 重建拿到新宽度，而不是等 draw 结束后的 update_areas。
         self.layout.output_area_rect.width = width;

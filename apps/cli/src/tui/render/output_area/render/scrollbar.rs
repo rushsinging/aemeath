@@ -16,28 +16,6 @@ pub(crate) fn content_area_for_scrollbar(area: Rect) -> Rect {
     }
 }
 
-/// 根据 `OutputViewState` 提供的滚动快照计算可见范围。
-///
-/// `should_auto_scroll` / `current_scroll_offset` 是调用方从 view_state 传入的只读投影，
-/// 本模块不存储、不修改滚动真相，避免 render widget 重新持有 app/domain mirror 状态。
-pub(super) fn visible_range(
-    total_lines: usize,
-    visible_lines: usize,
-    should_auto_scroll: bool,
-    current_scroll_offset: usize,
-) -> (usize, usize) {
-    if should_auto_scroll {
-        let start = total_lines.saturating_sub(visible_lines);
-        (start, total_lines)
-    } else {
-        let max_start = total_lines.saturating_sub(visible_lines);
-        let start = max_start
-            .saturating_sub(current_scroll_offset)
-            .min(max_start);
-        (start, (start + visible_lines).min(total_lines))
-    }
-}
-
 /// 窗口内采用真实折行数，窗口两侧采用历史索引的估算行数。
 pub(super) fn render_scrollbar(
     area: Rect,

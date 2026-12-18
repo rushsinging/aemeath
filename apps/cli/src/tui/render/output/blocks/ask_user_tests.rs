@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::view_model::output::AskUserSlotView;
 
 fn make_slot(question: &str, options: &[&str]) -> AskUserSlotView {
     let llm_count = options.len();
@@ -42,6 +43,80 @@ fn batch_view(
         chat_input_cursor: 0,
         confirm_cursor: 0,
         completion: AskUserCompletionView::Active,
+    }
+}
+
+#[test]
+fn ask_user_focus_is_not_a_checkmark() {
+    let mut slot = make_slot("选择", &["导入", "导出"]);
+    slot.multi_select = true;
+    let mut view = batch_view(vec![slot], 0, AskUserPhaseView::Answering);
+    view.selected[0] = true;
+    view.cursor = 1;
+    let block = render_ask_user_batch("ask", &view, &RenderCtx::for_width(57));
+    let text = block
+        .lines
+        .iter()
+        .map(|l| l.plain.as_str())
+        .collect::<String>();
+    assert_eq!(text.matches("[✓]").count(), 1);
+    assert!(text.contains("❯ [ ] 2. 导出"));
+}
+
+#[test]
+fn ask_user_markdown_and_long_options_keep_links_and_suffixes() {
+    let mut slot = make_slot("## 标题\n\n**[查看](https://example.org)**\n\n|甲|乙|\n|---|---|\n|壹|贰|\n\n```json\n{}\n```", &["一"]);
+    slot.options[0] = sdk::OptionItem::new(
+        "自动合并没有冲突的段落，仅在两端同时编辑同一段时请求人工确认",
+        "先看 **本地** `[a]` 与 [文档](docs/a.md#章节)",
+    );
+    let view = batch_view(vec![slot], 0, AskUserPhaseView::Answering);
+    let block = render_ask_user_batch("ask", &view, &RenderCtx::for_width(38));
+    let text = block
+        .lines
+        .iter()
+        .map(|l| l.plain.trim())
+        .collect::<String>();
+    assert!(!text.contains("**") && !text.contains("## 标题"));
+    assert!(text.contains("同一段时请求人工确认"));
+    assert!(block.lines.iter().all(|line| line.plain.width() <= 38));
+    assert!(text.contains("壹") && text.contains("贰"));
+    assert!(block.lines.iter().all(|line| line.table_row.is_none()));
+    let wide = render_ask_user_batch("ask", &view, &RenderCtx::for_width(120));
+    assert!(wide.lines.iter().any(|line| line.table_row.is_some()));
+    for (target, label) in [("https://example.org", "查看"), ("docs/a.md#章节", "文档")] {
+        assert!(block
+            .lines
+            .iter()
+            .any(|line| line.links.iter().any(|link| link.url == target
+                && line
+                    .plain
+                    .chars()
+                    .skip(link.col_start)
+                    .take(link.col_end - link.col_start)
+                    .collect::<String>()
+                    == label)));
+    }
+}
+
+#[test]
+fn ask_user_confirmation_preserves_full_answer() {
+    let mut slot = make_slot("**问题**", &[]);
+    slot.answer = Some(format!("{}末尾青松", "试用说明".repeat(35)));
+    let mut view = batch_view(vec![slot], 0, AskUserPhaseView::Confirming);
+    for state in [
+        AskUserCompletionView::Active,
+        AskUserCompletionView::Answered,
+    ] {
+        view.completion = state;
+        let block = render_ask_user_batch("ask", &view, &RenderCtx::for_width(32));
+        assert!(block
+            .lines
+            .iter()
+            .map(|l| l.plain.trim())
+            .collect::<String>()
+            .contains("末尾青松"));
+        assert!(block.lines.iter().all(|line| line.plain.width() <= 32));
     }
 }
 
@@ -238,7 +313,10 @@ fn test_answering_wraps_long_option_description() {
 fn test_option_lines_wraps_description_with_continuation_indent() {
     // 续行应与 title 文本起始列对齐（prefix 宽度）
     let opt = sdk::OptionItem::new("标题", "aaa bbb ccc ddd eee fff");
-    let lines = option_lines(0, &opt, true, Style::default(), false, 12);
+    let ctx = RenderCtx::for_width(12);
+    let mut layout = AskLayout::new("ask", &ctx);
+    layout.option(0, &opt, true, None);
+    let lines = layout.lines;
     // 第一行是 title
     assert!(lines[0].plain.contains("1. 标题"));
     // 后续行是 description 续行，应以空格缩进对齐

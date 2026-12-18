@@ -84,6 +84,7 @@ pub enum OutputTimelineItem {
         id: String,
         request_id: Option<crate::tui::model::conversation::interaction::UiInteractionRequestId>,
         slots: Vec<crate::tui::model::conversation::block::AskUserSlot>,
+        selections: Vec<Option<crate::tui::model::conversation::block::AskUserSelection>>,
         active_index: usize,
         phase: crate::tui::model::conversation::block::AskUserPhase,
         cursor: usize,

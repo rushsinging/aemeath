@@ -191,6 +191,34 @@ fn test_navigate_ask_user_to_resets_cursor_and_selected() {
 }
 
 #[test]
+fn ask_user_edit_restores_exact_selection_and_free_text() {
+    let mut model = ConversationModel::default();
+    let mut first = make_slot("q1", "多选", &["A, B", "A", "B"]);
+    first.multi_select = true;
+    show_batch(&mut model, vec![first, make_slot("q2", "说明", &[])]);
+    model.toggle_ask_user_selected(1);
+    model.toggle_ask_user_selected(2);
+    model.set_ask_user_cursor(2);
+    model.answer_current_ask_user("A, B".into());
+    model.answer_current_ask_user("中文草稿".into());
+    model.navigate_ask_user_to(0);
+    let snap = model.ask_user_snapshot().unwrap();
+    assert_eq!(snap.selected, vec![false, true, true, false]);
+    assert_eq!(snap.cursor, 2);
+    model.answer_current_ask_user("A, B".into());
+    assert_eq!(
+        model.ask_user_snapshot().unwrap().phase,
+        AskUserPhase::Confirming
+    );
+    model.navigate_ask_user_to(1);
+    assert_eq!(model.ask_user_chat_text().as_deref(), Some("中文草稿"));
+    assert_eq!(
+        model.ask_user_snapshot().unwrap().chat_input_cursor,
+        "中文草稿".len()
+    );
+}
+
+#[test]
 fn test_set_cursor_without_batch_is_noop() {
     let mut model = ConversationModel::default();
     let changes = model.apply(SetAskUserCursor { cursor: 0 });

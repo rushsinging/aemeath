@@ -8,6 +8,8 @@ use super::model::ConversationModel;
 use super::tool_observe::ToolCallUpdateObservation;
 use super::update::ConversationUpdate;
 
+use super::ask_user_history;
+
 // ════════════════════════════════════════════════════════════════════
 //  Conversation intent impls
 // ════════════════════════════════════════════════════════════════════
@@ -15,7 +17,7 @@ use super::update::ConversationUpdate;
 impl ConversationUpdate for ResumeConversation {
     fn update(self, model: &mut ConversationModel) -> Vec<ConversationChange> {
         use super::history_parse::{
-            collect_following_tool_results, normalize_tool_result_content, restored_ask_answer,
+            collect_following_tool_results, normalize_tool_result_content,
             tool_result_display_text, tool_result_image_count, HistoryAssistantBlock,
             HistoryDisplayMessage,
         };
@@ -33,7 +35,7 @@ impl ConversationUpdate for ResumeConversation {
             let run_id = ChatRunId::from_legacy_or_new(&step.step_id);
             model.ensure_runtime_turn(chat_id.clone(), run_id.clone());
             for (index, msg) in step.messages.iter().enumerate() {
-                let subsequent = step.messages.get(index + 1);
+                let subsequent = &step.messages[index + 1..];
                 match HistoryDisplayMessage::parse(msg) {
                     Ok(HistoryDisplayMessage::User { text }) => {
                         all_changes.extend(model.apply(AppendUserMessage { text }));
@@ -44,7 +46,7 @@ impl ConversationUpdate for ResumeConversation {
                     Ok(HistoryDisplayMessage::ToolResults) => {}
                     Ok(HistoryDisplayMessage::Assistant { blocks }) => {
                         let tool_results = collect_following_tool_results(subsequent);
-                        let mut restored_ask_slots = Vec::new();
+                        let mut restored_ask_batches = Vec::new();
                         for (block_index, block) in blocks.into_iter().enumerate() {
                             match block {
                                 HistoryAssistantBlock::Text(text) => {
@@ -70,17 +72,17 @@ impl ConversationUpdate for ResumeConversation {
                                     }));
                                 }
                                 HistoryAssistantBlock::ToolUse { id, name, input } => {
-                                    let ask_question = (name == "AskUserQuestion")
-                                        .then(|| {
-                                            input.get("question").and_then(|value| value.as_str())
-                                        })
-                                        .flatten()
-                                        .filter(|question| !question.trim().is_empty())
-                                        .map(ToOwned::to_owned);
-                                    let restored_answer = tool_results
-                                        .get(id.as_str())
-                                        .copied()
-                                        .and_then(restored_ask_answer);
+                                    if name == "AskUserQuestion" {
+                                        if let Some(slots) =
+                                            ask_user_history::restored_ask_user_batch(
+                                                &id,
+                                                &input,
+                                                tool_results.get(id.as_str()).copied(),
+                                            )
+                                        {
+                                            restored_ask_batches.push(slots);
+                                        }
+                                    }
                                     let input_json = input.to_string();
                                     let tool_call_id = ToolCallId::from_legacy_or_new(&id);
                                     all_changes.extend(model.apply(ToolCallStart {
@@ -101,20 +103,6 @@ impl ConversationUpdate for ResumeConversation {
                                         arguments: Some(input_json),
                                         status: ToolCallStatus::Ready,
                                     }));
-                                    if let (Some(question), Some(answer)) =
-                                        (ask_question, restored_answer)
-                                    {
-                                        restored_ask_slots.push(super::block::AskUserSlot {
-                                            id: id.clone(),
-                                            question_seq: 0,
-                                            question,
-                                            options: Vec::new(),
-                                            llm_option_count: 0,
-                                            multi_select: false,
-                                            default: None,
-                                            answer: Some(answer),
-                                        });
-                                    }
                                     if let Some(result) = tool_results.get(id.as_str()) {
                                         all_changes.extend(model.apply(ToolResult {
                                             chat_id: chat_id.clone(),
@@ -146,9 +134,8 @@ impl ConversationUpdate for ResumeConversation {
                                 }
                             }
                         }
-                        if !restored_ask_slots.is_empty() {
-                            all_changes
-                                .extend(model.restore_answered_ask_user_batch(restored_ask_slots));
+                        for slots in restored_ask_batches {
+                            all_changes.extend(model.restore_answered_ask_user_batch(slots));
                         }
                     }
                     Err(super::history_parse::HistoryDisplayParseError::NonUserVisibleMessage) => {}
@@ -683,3 +670,7 @@ impl ConversationUpdate for ConversationIntent {
 #[cfg(test)]
 #[path = "intent_impls_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ask_user_history_tests.rs"]
+mod ask_user_history_tests;

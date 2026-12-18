@@ -1,12 +1,16 @@
 use super::OutputArea;
 use crate::tui::render::output::document_renderer::OutputDocumentRenderer;
+use crate::tui::render::output::rendered::{RenderedBlock, RenderedDocument, RenderedLine};
 use crate::tui::render::output_area::selection::output_selection_view_for_test;
 use crate::tui::render::theme;
+use crate::tui::view_model::output::AskUserCompletionView;
 use crate::tui::view_model::{
-    BlockNode, LiveStatusViewModel, OutputBlockKind, OutputViewModel, SemanticStyle, TextBlockView,
+    AskUserBatchBlockView, AskUserPhaseView, BlockNode, LiveStatusViewModel, OutputBlockKind,
+    OutputViewModel, SemanticStyle, TextBlockView,
 };
 use crate::tui::view_state::OutputViewState;
-use ratatui::{buffer::Buffer, layout::Rect};
+use ratatui::{buffer::Buffer, layout::Rect, text::Span};
+use std::rc::Rc;
 
 fn conversation(messages: &[(bool, &str)], width: u16) -> OutputArea {
     let roots = messages
@@ -192,4 +196,80 @@ fn scrollbar_appears_only_on_manual_scroll_and_tracks_both_extremes() {
     output.set_plain_document_lines(5);
     output.render(rect, &mut buffer, &view, &status);
     assert!((2..8).all(|y| buffer[(20, y)].symbol() == " "));
+}
+
+fn active_ask_model() -> OutputViewModel {
+    let kind = OutputBlockKind::AskUserBatch(AskUserBatchBlockView {
+        key: "ask".into(),
+        slots: Vec::new(),
+        active_index: 0,
+        phase: AskUserPhaseView::Answering,
+        cursor: 0,
+        selected: Vec::new(),
+        chat_input_active: false,
+        chat_input_text: String::new(),
+        chat_input_cursor: 0,
+        confirm_cursor: 0,
+        completion: AskUserCompletionView::Active,
+    });
+    let block_version = kind.cache_version();
+    OutputViewModel::from_roots(
+        vec![BlockNode {
+            block_id: "ask".into(),
+            block_version,
+            kind,
+            children: Vec::new(),
+        }],
+        1,
+    )
+}
+
+#[test]
+fn ask_focus_line_index_uses_final_document_coordinates() {
+    let document = RenderedDocument::new(vec![RenderedBlock {
+        block_id: "ask".into(),
+        lines: Rc::new(vec![
+            RenderedLine::new(vec![Span::raw("question")]),
+            RenderedLine::new(vec![Span::raw("option")]).with_ask_focus(true),
+            RenderedLine::new(vec![Span::raw("hint")]),
+        ]),
+    }]);
+    let mut output = OutputArea::new();
+    output.replace_window(document, &active_ask_model());
+    assert_eq!(output.ask_focus_line(), Some(1));
+
+    output.clear();
+    assert_eq!(output.ask_focus_line(), None);
+}
+
+#[test]
+fn sticky_prompt_rows_matches_rendered_header_occupancy() {
+    let rect = Rect::new(0, 0, 36, 4);
+    let response = "one\n\ntwo\n\nthree\n\nfour\n\nfive";
+    let output = conversation(
+        &[
+            (true, "first"),
+            (false, response),
+            (true, "second"),
+            (false, response),
+        ],
+        rect.width,
+    );
+    let second = output.document().block_line_ends[1];
+    let total = output.document().total_lines();
+
+    assert_eq!(
+        output.sticky_prompt_rows((second - 4)..second, rect.width, false),
+        1
+    );
+    assert_eq!(
+        output.sticky_prompt_rows((total - 4)..total, rect.width, true),
+        1
+    );
+    assert_eq!(output.sticky_prompt_rows(0..4, rect.width, false), 0);
+    assert_eq!(
+        output.sticky_prompt_rows((total - 4)..(total - 3), rect.width, true),
+        0
+    );
+    assert_eq!(output.sticky_prompt_rows((total - 4)..total, 3, true), 0);
 }

@@ -16,6 +16,17 @@ pub struct AskUserSlot {
     pub answer: Option<String>,
 }
 
+/// 仅在作答期间保留。标题可重复或包含分隔符，无法从回执字符串反推出勾选位置。
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct AskUserSelection {
+    pub cursor: usize,
+    pub selected: Vec<bool>,
+    pub free_text: bool,
+    /// 确认后文字由槽位中的回答提供，仍保留 UTF-8 字节光标。
+    pub draft: Option<String>,
+    pub text_cursor: usize,
+}
+
 /// AskUser 批量交互的完成状态。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AskUserCompletion {

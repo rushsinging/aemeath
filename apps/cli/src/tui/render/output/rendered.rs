@@ -121,6 +121,8 @@ pub struct RenderedLine {
     pub source_continuation: bool,
     /// 超宽 Mermaid 的展示元数据；普通行保持 None。
     pub diagram_display: Option<DiagramDisplay>,
+    /// 问答活动行（当前选项或文本光标所在物理行）；其余行保持 false。
+    pub ask_focus: bool,
 }
 
 /// 图表行的完整显示宽度及动态提示，供视口按列水平滚动，不改变底层源码与复制文本。
@@ -170,6 +172,7 @@ impl RenderedLine {
             table_row: None,
             source_continuation: false,
             diagram_display: None,
+            ask_focus: false,
         }
     }
 
@@ -193,6 +196,7 @@ impl RenderedLine {
             table_row: None,
             source_continuation: false,
             diagram_display: None,
+            ask_focus: false,
         }
     }
 
@@ -211,6 +215,7 @@ impl RenderedLine {
             table_row: None,
             source_continuation: false,
             diagram_display: None,
+            ask_focus: false,
         }
     }
 
@@ -233,6 +238,7 @@ impl RenderedLine {
             table_row: None,
             source_continuation: false,
             diagram_display: None,
+            ask_focus: false,
         }
     }
 
@@ -275,6 +281,12 @@ impl RenderedLine {
     /// 标记 Mermaid 图行或提示行的完整宽度，供水平视口使用，不改变 plain。
     pub fn with_diagram_display(mut self, display: DiagramDisplay) -> Self {
         self.diagram_display = Some(display);
+        self
+    }
+
+    /// 标记该物理行为问答活动行，供视口跟随恢复可见。
+    pub fn with_ask_focus(mut self, ask_focus: bool) -> Self {
+        self.ask_focus = ask_focus;
         self
     }
 }
@@ -465,6 +477,19 @@ impl RenderedDocument {
             block_index,
             line_index,
         }
+    }
+
+    /// 最后一个问答活动行的文档物理行索引；从尾部反向查找，命中当前交互时无需扫描历史。
+    pub fn last_ask_focus_line(&self) -> Option<usize> {
+        let mut block_end = self.total_lines();
+        for block in self.blocks.iter().rev() {
+            let block_start = block_end.saturating_sub(block.lines.len());
+            if let Some(line_offset) = block.lines.iter().rposition(|line| line.ask_focus) {
+                return Some(block_start + line_offset);
+            }
+            block_end = block_start;
+        }
+        None
     }
 
     fn locate_line(&self, index: usize) -> Option<(usize, usize)> {

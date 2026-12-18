@@ -161,6 +161,24 @@ fn materialize_tool_item(
         tool_id: &tool_id,
         call: &call,
     };
+    // 题面和回执在同一步中按调用 ID 配对。只在调用位置展示一次完整问答。
+    if tool_name == "AskUserQuestion" {
+        use crate::tui::model::conversation::{ask_user_history, history_parse::HistoryToolResult};
+        let reply = result.map(|(content, is_error, text)| HistoryToolResult {
+            content,
+            is_error,
+            text,
+        });
+        if let Some(slots) =
+            ask_user_history::restored_ask_user_batch(provider_id, tool_input, reply)
+        {
+            if result_item {
+                return None;
+            }
+            let batch = ask_user_history::answered_item(item.id.clone(), slots);
+            return super::output::OutputViewAssembler::assemble_item(&batch, &lookup, None);
+        }
+    }
     let source_item = if result_item {
         crate::tui::model::output_timeline::OutputTimelineItem::ToolResult {
             reference: crate::tui::model::output_timeline::TimelineToolCallRef::new(

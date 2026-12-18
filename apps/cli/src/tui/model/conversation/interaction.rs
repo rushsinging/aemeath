@@ -75,6 +75,8 @@ pub(crate) struct UiUserQuestion {
     pub(crate) prompt: String,
     pub(crate) options: Vec<UiOptionItem>,
     pub(crate) allow_multi: bool,
+    pub(crate) allow_free_input: bool,
+    pub(crate) default: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

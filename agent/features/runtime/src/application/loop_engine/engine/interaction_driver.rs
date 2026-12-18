@@ -1,5 +1,20 @@
 use super::*;
 
+fn suspended_questions_to_sdk_user_questions(
+    questions: &[SuspendedQuestion],
+) -> Vec<sdk::UserQuestion> {
+    questions
+        .iter()
+        .map(|question| sdk::UserQuestion {
+            prompt: question.prompt.clone(),
+            options: question.options.clone(),
+            allow_multi: question.allow_multi,
+            allow_free_input: question.allow_free_input,
+            default: question.default.clone(),
+        })
+        .collect()
+}
+
 pub(super) fn model_step_text(step: &ModelStep) -> String {
     match step {
         ModelStep::Complete { text } | ModelStep::Tools { text, .. } => text.clone(),
@@ -87,15 +102,7 @@ pub(super) async fn handle_suspensions(
 
     // Start the first interaction
     {
-        let questions: Vec<sdk::UserQuestion> = first
-            .questions
-            .iter()
-            .map(|q| sdk::UserQuestion {
-                prompt: q.prompt.clone(),
-                options: q.options.clone(),
-                allow_multi: q.allow_multi,
-            })
-            .collect();
+        let questions = suspended_questions_to_sdk_user_questions(&first.questions);
         let body = sdk::InteractionRequestBody::UserQuestions(questions);
         let run_id = run.id().clone();
 
@@ -508,15 +515,7 @@ pub(super) async fn handle_interaction_outcome(
                 );
 
                 if let Some(ref suspended) = next.suspended_call {
-                    let questions: Vec<sdk::UserQuestion> = suspended
-                        .questions
-                        .iter()
-                        .map(|q| sdk::UserQuestion {
-                            prompt: q.prompt.clone(),
-                            options: q.options.clone(),
-                            allow_multi: q.allow_multi,
-                        })
-                        .collect();
+                    let questions = suspended_questions_to_sdk_user_questions(&suspended.questions);
                     let body = sdk::InteractionRequestBody::UserQuestions(questions);
                     let run_id = run.id().clone();
 

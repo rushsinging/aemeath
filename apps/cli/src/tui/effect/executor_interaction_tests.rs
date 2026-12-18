@@ -171,6 +171,8 @@ fn install_ask_user_interaction(
                         description: Some("继续当前运行".to_string()),
                     }],
                     allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
                 },
             ]),
         },

@@ -165,25 +165,6 @@ pub(crate) struct HistoryToolResult<'a> {
     pub is_error: bool,
 }
 
-pub(crate) fn restored_ask_answer(result: HistoryToolResult<'_>) -> Option<String> {
-    if result.is_error {
-        return None;
-    }
-    result
-        .content
-        .get("answer")
-        .and_then(serde_json::Value::as_str)
-        .filter(|answer| !answer.trim().is_empty())
-        .or(result.text.filter(|text| !text.trim().is_empty()))
-        .or_else(|| {
-            result
-                .content
-                .as_str()
-                .filter(|content| !content.trim().is_empty())
-        })
-        .map(ToOwned::to_owned)
-}
-
 #[derive(Debug, Eq, PartialEq)]
 enum HistoryUserBlock<'a> {
     Text(&'a str),
@@ -246,16 +227,20 @@ fn parse_history_user_blocks(
 }
 
 pub(crate) fn collect_following_tool_results(
-    subsequent_msg: Option<&TuiChatMessage>,
+    subsequent: &[TuiChatMessage],
 ) -> std::collections::HashMap<&str, HistoryToolResult<'_>> {
-    let Some(user_msg) = subsequent_msg else {
-        return std::collections::HashMap::new();
-    };
-    let Ok(parsed_blocks) = parse_history_user_blocks(user_msg.content.as_slice()) else {
-        return std::collections::HashMap::new();
-    };
-    parsed_blocks
-        .into_iter()
+    // 同一轮并行工具的回执可能分条写入，不跨越下一条对话消息。
+    subsequent
+        .iter()
+        .take_while(|msg| {
+            msg.role == "user"
+                && msg
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, TuiContentBlock::ToolResult { .. }))
+        })
+        .filter_map(|msg| parse_history_user_blocks(&msg.content).ok())
+        .flatten()
         .filter_map(|block| match block {
             HistoryUserBlock::Text(_) => None,
             // #fix-tui-image-input-output：image 块不带 tool_use_id，跳过

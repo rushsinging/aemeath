@@ -117,3 +117,22 @@ fn caption(text: &str, width: u16) -> String {
     }
     normalize_display_control_chars(&caption)
 }
+
+impl super::OutputArea {
+    /// 指定物理行范围视口顶行被吸顶提问标题占用的行数（0 或 1）。
+    pub(crate) fn sticky_prompt_rows(
+        &self,
+        rows: Range<usize>,
+        area_width: u16,
+        follow_tail: bool,
+    ) -> usize {
+        let content_area = super::render::content_area_for_scrollbar(ratatui::layout::Rect::new(
+            0, 0, area_width, 1,
+        ));
+        usize::from(
+            self.prompts
+                .header(rows, content_area.width, follow_tail)
+                .is_some(),
+        )
+    }
+}

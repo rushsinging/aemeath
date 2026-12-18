@@ -287,7 +287,7 @@ fn test_parse_unknown_role_returns_error() {
 
 #[test]
 fn test_collect_following_tool_results_none_returns_empty() {
-    let map = collect_following_tool_results(None);
+    let map = collect_following_tool_results(&[]);
     assert!(map.is_empty());
 }
 
@@ -301,7 +301,15 @@ fn test_collect_following_tool_results_extracts_by_id() {
             tool_result_block("t2", serde_json::json!(["err"])),
         ],
     );
-    let map = collect_following_tool_results(Some(&next));
+    let messages = [
+        next,
+        msg("user", vec![text_block("下一个问题")]),
+        msg(
+            "user",
+            vec![tool_result_block("later", serde_json::json!("other"))],
+        ),
+    ];
+    let map = collect_following_tool_results(&messages);
     assert_eq!(map.len(), 2);
     assert!(map.contains_key("t1"));
     assert!(map.contains_key("t2"));

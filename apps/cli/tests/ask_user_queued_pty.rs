@@ -25,14 +25,23 @@ const FINAL_TEXT: &str = "ask-user-queued-ok";
 #[test]
 #[ignore = "L5 slow test: run via scripts/check-slow-test-matrix.sh"]
 fn ask_user_with_queued_message_does_not_hit_active_step_error() {
-    let mock_port = spawn_mock_llm();
+    run_questionnaire(false);
+}
+
+#[test]
+#[ignore = "L5 slow test: run via scripts/check-slow-test-matrix.sh"]
+fn ask_user_back_restores_drafts_without_repeating_the_notification() {
+    run_questionnaire(true);
+}
+
+fn run_questionnaire(multi_question: bool) {
+    let mock_port = spawn_mock_llm(multi_question);
     let binary = locate_aemeath_binary().expect(
         "PTY test requires a built binary; run `cargo build -p cli --bin aemeath` or set AEMEATH_PTY_BIN",
     );
-    let home_path =
-        std::env::temp_dir().join(format!("aemeath-l5-ask-queued-home-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home_path);
-    std::fs::create_dir_all(&home_path).expect("create fixed home");
+    let session_name = format!("aemeath-ask-user-queued-{}-{mock_port}", std::process::id());
+    let home_path = std::env::temp_dir().join(&session_name);
+    std::fs::create_dir(&home_path).expect("create isolated home");
     let home = home_path.clone();
     let agents_dir = home.join(".agents");
     std::fs::create_dir_all(&agents_dir).expect("create isolated agents dir");
@@ -64,7 +73,7 @@ fn ask_user_with_queued_message_does_not_hit_active_step_error() {
     }
     args.push(binary.to_string_lossy().into_owned());
 
-    let terminal = Session::new(format!("aemeath-ask-user-queued-{}", std::process::id()));
+    let terminal = Session::new(session_name);
     terminal
         .run(RunOptions {
             backend: tui_test::Backend::default(),
@@ -88,6 +97,18 @@ fn ask_user_with_queued_message_does_not_hit_active_step_error() {
         })
         .expect("启动 aemeath");
 
+    let recording = home.join("ask.cast");
+    terminal
+        .execute(Operation::StartRecording {
+            path: recording.to_string_lossy().into_owned(),
+            format: None,
+            fps: None,
+            speed: None,
+            idle_time_limit: None,
+            zoom: None,
+            background: None,
+        })
+        .expect("开始记录 PTY 输出");
     submit(&terminal, "start ask-user queued scenario");
     wait_screen_text(&terminal, "Bash", Duration::from_secs(20));
 
@@ -95,8 +116,55 @@ fn ask_user_with_queued_message_does_not_hit_active_step_error() {
     wait_screen_text(&terminal, QUEUED_MARKER, Duration::from_secs(10));
 
     wait_screen_text(&terminal, ASK_PROMPT, Duration::from_secs(30));
+    wait_screen_text(&terminal, "approve", Duration::from_secs(5));
+    wait_screen_text(&terminal, "默认值", Duration::from_secs(5));
+    assert_screen_lacks(&terminal, "Type something");
+    assert_screen_lacks(&terminal, "**L5");
+    assert_screen_lacks(&terminal, "https://example.org/approve");
     assert_screen_lacks(&terminal, "已存在活动 Step");
     assert_screen_lacks(&terminal, "ActiveStepAlreadyExists");
+    if multi_question {
+        let wait = |text| wait_screen_text(&terminal, text, Duration::from_secs(5));
+        let back = || {
+            terminal
+                .execute(Operation::Key {
+                    keys: vec!["escape".into()],
+                    action: tui_test::KeyAction::Press,
+                })
+                .expect("按 Esc 退回一步");
+        };
+        press_enter(&terminal);
+        wait("Type something:");
+        submit(&terminal, "draft");
+        wait("返回最后一题");
+        back();
+        wait("Type something: draft");
+        terminal
+            .execute(Operation::Write {
+                data: "-edited".into(),
+            })
+            .expect("修改回答");
+        wait("draft-edited");
+        back();
+        wait("(1/2)");
+        press_enter(&terminal);
+        wait("Type something: draft-edited");
+        press_enter(&terminal);
+        wait("返回最后一题");
+        wait("→ draft-edited");
+    }
+    terminal
+        .execute(Operation::StopRecording)
+        .expect("结束记录 PTY 输出");
+    let mut output = String::new();
+    for line in std::fs::read_to_string(&recording).unwrap().lines().skip(1) {
+        let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+        if frame[1] == "o" {
+            output.push_str(frame[2].as_str().unwrap());
+        }
+    }
+    assert_eq!(output.matches("\x1b]777;notify;").count(), 1);
+    assert!(output.contains("\x1b]777;notify;aemeath;等待你的回答\x07"));
 
     press_enter(&terminal);
     std::thread::sleep(Duration::from_millis(200));
@@ -160,7 +228,7 @@ fn assert_screen_lacks(terminal: &Session, forbidden: &str) {
     }
 }
 
-fn spawn_mock_llm() -> u16 {
+fn spawn_mock_llm(multi_question: bool) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock llm");
     let port = listener.local_addr().expect("mock port").port();
     let request_counter = Arc::new(AtomicUsize::new(0));
@@ -173,7 +241,7 @@ fn spawn_mock_llm() -> u16 {
                 match read_http_request(&mut stream) {
                     Some(_body) => {
                         let seq = counter.fetch_add(1, Ordering::SeqCst);
-                        let response = scripted_sse_response(seq);
+                        let response = scripted_sse_response(seq, multi_question);
                         if stream.write_all(response.as_bytes()).is_err() {
                             return;
                         }
@@ -234,20 +302,30 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn scripted_sse_response(seq: usize) -> String {
+fn scripted_sse_response(seq: usize, multi_question: bool) -> String {
     match seq {
         0 => sse_tool_call_response(
             "call_bash_1",
             "Bash",
             r#"{"command":"sleep 2","goal":"queue window"}"#,
         ),
-        1 => sse_tool_call_response(
-            "call_ask_1",
-            "AskUserQuestion",
-            &format!(
-                r#"{{"question":"{ASK_PROMPT}","options":[{{"title":"yes","description":"approve"}},{{"title":"no","description":"decline"}}]}}"#
-            ),
-        ),
+        1 => {
+            let first = serde_json::json!({
+                "question": format!("**{ASK_PROMPT}**"),
+                "allow_free_input": false,
+                "default": "yes",
+                "options": [
+                    {"title": "yes", "description": "[approve](https://example.org/approve)"},
+                    {"title": "no", "description": "decline"}
+                ]
+            });
+            let arguments = if multi_question {
+                serde_json::json!({"questions": [first, {"question": "Notes?"}]})
+            } else {
+                first
+            };
+            sse_tool_call_response("call_ask_1", "AskUserQuestion", &arguments.to_string())
+        }
         2 => sse_text_response(FINAL_TEXT),
         _ => sse_text_response("end"),
     }

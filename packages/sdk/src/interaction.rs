@@ -19,11 +19,21 @@ pub enum InteractionRequestBody {
     ToolApproval(ToolApprovalPrompt),
 }
 
+fn default_allow_free_input() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UserQuestion {
     pub prompt: String,
     pub options: Vec<OptionItem>,
     pub allow_multi: bool,
+    /// 是否允许用户自由输入文本（旧版 wire JSON 缺字段时默认允许）。
+    #[serde(default = "default_allow_free_input")]
+    pub allow_free_input: bool,
+    /// 用户跳过时的可选默认答案。
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

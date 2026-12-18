@@ -4,6 +4,7 @@ pub mod activity_observation;
 mod activity_observation_tests;
 pub mod agent_activity;
 pub mod ask_user;
+pub(crate) mod ask_user_history;
 pub mod block;
 pub mod change;
 pub mod chat;

@@ -198,6 +198,8 @@ pub struct SuspendedQuestion {
     pub prompt: String,
     pub options: Vec<sdk::OptionItem>,
     pub allow_multi: bool,
+    pub allow_free_input: bool,
+    pub default: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

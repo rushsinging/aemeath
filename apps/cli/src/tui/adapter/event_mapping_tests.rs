@@ -864,6 +864,8 @@ fn interaction_request_user_questions_keep_option_descriptions() {
                 sdk::OptionItem::new("b", "second choice"),
             ],
             allow_multi: false,
+            allow_free_input: false,
+            default: Some("a".to_string()),
         }]),
     };
 
@@ -886,6 +888,8 @@ fn interaction_request_user_questions_keep_option_descriptions() {
                         questions[0].options[1].description.as_deref(),
                         Some("second choice")
                     );
+                    assert!(!questions[0].allow_free_input);
+                    assert_eq!(questions[0].default.as_deref(), Some("a"));
                 }
                 other => panic!("expected UserQuestions body, got {other:?}"),
             }
@@ -905,11 +909,15 @@ fn interaction_request_keeps_multiple_questions_in_order() {
                 prompt: "first".to_string(),
                 options: vec![sdk::OptionItem::new("a", "first choice")],
                 allow_multi: false,
+                allow_free_input: false,
+                default: Some("first-default".to_string()),
             },
             sdk::UserQuestion {
                 prompt: "second".to_string(),
                 options: vec![sdk::OptionItem::new("b", "second choice")],
                 allow_multi: true,
+                allow_free_input: true,
+                default: None,
             },
         ]),
     };
@@ -930,6 +938,13 @@ fn interaction_request_keeps_multiple_questions_in_order() {
                         questions[1].allow_multi,
                         "per-question allow_multi 必须保真"
                     );
+                    assert!(
+                        !questions[0].allow_free_input,
+                        "per-question allow_free_input 必须保真"
+                    );
+                    assert_eq!(questions[0].default.as_deref(), Some("first-default"));
+                    assert!(questions[1].allow_free_input);
+                    assert_eq!(questions[1].default, None);
                     assert_eq!(
                         questions[1].options[0].description.as_deref(),
                         Some("second choice")
@@ -1139,5 +1154,38 @@ fn reflection_error_category_variants_map_to_tui_mirror() {
         (Sdk::Interrupted, Tui::Interrupted),
     ] {
         assert_eq!(map(source), expected, "source={source:?}");
+    }
+}
+
+#[test]
+fn interaction_request_legacy_question_json_defaults_input_constraints() {
+    let legacy_question: sdk::UserQuestion = serde_json::from_value(serde_json::json!({
+        "prompt": "continue?",
+        "options": [{"title": "yes", "description": "continue"}],
+        "allow_multi": false
+    }))
+    .expect("legacy question should deserialize");
+    let request = sdk::InteractionRequest {
+        id: sdk::InteractionRequestId::new("request-legacy"),
+        run_id: sdk::RunId::new("run-1"),
+        tool_call_id: Some("call-1".to_string()),
+        body: sdk::InteractionRequestBody::UserQuestions(vec![legacy_question]),
+    };
+
+    let mapped = sdk_event_to_tui_event(sdk::ChatEvent::InteractionRequested { request });
+
+    match mapped {
+        SdkEventMapping::Runtime(TuiRuntimeEvent::InteractionRequested(request)) => {
+            match request.body {
+                crate::tui::adapter::tui_runtime_event::TuiInteractionBody::UserQuestions(
+                    questions,
+                ) => {
+                    assert!(questions[0].allow_free_input);
+                    assert_eq!(questions[0].default, None);
+                }
+                other => panic!("expected UserQuestions body, got {other:?}"),
+            }
+        }
+        _other => panic!("expected InteractionRequested event, got a different mapping"),
     }
 }

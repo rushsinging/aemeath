@@ -43,6 +43,20 @@ pub struct AskUserSnapshot {
 }
 
 impl ConversationModel {
+    /// 已结束的请求仍在当前会话的时间线里，迟到的重复事件不能重新打开它。
+    pub(crate) fn ask_user_request_completed(&self, request_id: &UiInteractionRequestId) -> bool {
+        self.timeline.items().iter().rev().any(|item| {
+            matches!(
+                item,
+                OutputTimelineItem::AskUserBatch {
+                    request_id: Some(id),
+                    completion: AskUserCompletion::Answered | AskUserCompletion::Cancelled,
+                    ..
+                } if id == request_id
+            )
+        })
+    }
+
     /// 获取当前 AskUserBatch 块的 slot 数（无块时返回 None）。
     pub fn ask_user_slot_count(&self) -> Option<usize> {
         self.timeline.items().iter().find_map(|item| {
@@ -165,6 +179,7 @@ impl ConversationModel {
         self.timeline.push(OutputTimelineItem::AskUserBatch {
             id: id.clone(),
             request_id: Some(request_id),
+            selections: vec![None; n],
             slots,
             active_index: 0,
             phase: AskUserPhase::Answering,
@@ -195,39 +210,77 @@ impl ConversationModel {
             chat_input_cursor,
             confirm_cursor,
             completion,
+            selections,
             ..
         }) = self.ask_user_timeline_item_mut()
         {
-            // 设置当前问题答案
-            if let Some(slot) = slots.get_mut(*active_index) {
-                slot.answer = Some(answer);
-            }
-            // 前进逻辑
-            if *active_index < slots.len() - 1 {
-                *active_index += 1;
-                let new_total = slots
-                    .get(*active_index)
-                    .map(|s| s.options.len())
-                    .unwrap_or(0);
-                *cursor = 0;
-                *selected = vec![false; new_total];
-                *chat_input_active = slot_starts_in_chat_input(slots.get(*active_index));
-                chat_input_text.clear();
-                *chat_input_cursor = 0;
-            } else if slots.len() == 1 {
-                // 单问题：直接确认，跳过确认页
+            // 单题直接提交。收到回执前保留编辑状态，拒绝后可在原位置继续作答。
+            if let [only] = slots.as_mut_slice() {
+                only.answer = Some(answer);
                 *completion = AskUserCompletion::ReplyPending;
-            } else {
-                *phase = AskUserPhase::Confirming;
-                *confirm_cursor = slots.len(); // 默认停在「全部确认提交」
+                return self.ask_user_updated();
             }
+            let Some(slot) = slots.get_mut(*active_index) else {
+                return Vec::new();
+            };
+            selections[*active_index] = Some(super::block::AskUserSelection {
+                cursor: *cursor,
+                selected: std::mem::take(selected),
+                free_text: *chat_input_active,
+                draft: None,
+                text_cursor: if *chat_input_text == answer {
+                    *chat_input_cursor
+                } else {
+                    answer.len()
+                },
+            });
+            slot.answer = Some(answer);
+            *chat_input_active = false;
+            chat_input_text.clear();
+            *chat_input_cursor = 0;
+            // 改答可直接返回确认页，Esc 留下的草稿仍需逐题确认。
+            if let Some(next) = slots.iter().position(|slot| slot.answer.is_none()) {
+                return self.restore_ask_user_slot(next);
+            }
+            *phase = AskUserPhase::Confirming;
+            *confirm_cursor = slots.len(); // 默认停在「全部确认提交」
             return self.ask_user_updated();
         }
         Vec::new()
     }
 
-    /// 确认页导航到某项（重新作答）。
+    /// 从确认页改答，或把正在编辑的题目留作草稿后退一步。
     pub(super) fn navigate_ask_user_to(&mut self, index: usize) -> Vec<ConversationChange> {
+        if let Some(OutputTimelineItem::AskUserBatch {
+            slots,
+            active_index,
+            phase: AskUserPhase::Answering,
+            cursor,
+            selected,
+            chat_input_active,
+            chat_input_text,
+            chat_input_cursor,
+            selections,
+            ..
+        }) = self.ask_user_timeline_item_mut()
+        {
+            if active_index.checked_sub(1) != Some(index) {
+                return Vec::new();
+            }
+            // 即使从确认页改答过，退回时也不能让旧答案跳过本次编辑。
+            slots[*active_index].answer = None;
+            selections[*active_index] = Some(super::block::AskUserSelection {
+                cursor: *cursor,
+                selected: std::mem::take(selected),
+                free_text: *chat_input_active,
+                draft: Some(std::mem::take(chat_input_text)),
+                text_cursor: *chat_input_cursor,
+            });
+        }
+        self.restore_ask_user_slot(index)
+    }
+
+    fn restore_ask_user_slot(&mut self, index: usize) -> Vec<ConversationChange> {
         if let Some(OutputTimelineItem::AskUserBatch {
             slots,
             active_index,
@@ -237,20 +290,32 @@ impl ConversationModel {
             chat_input_active,
             chat_input_text,
             chat_input_cursor,
+            selections,
             ..
         }) = self.ask_user_timeline_item_mut()
         {
-            if index >= slots.len() {
+            let Some(slot) = slots.get_mut(index) else {
                 return Vec::new();
-            }
+            };
             *active_index = index;
             *phase = AskUserPhase::Answering;
-            let total = slots.get(index).map(|s| s.options.len()).unwrap_or(0);
-            *cursor = 0;
-            *selected = vec![false; total];
-            *chat_input_active = slot_starts_in_chat_input(slots.get(index));
-            chat_input_text.clear();
-            *chat_input_cursor = 0;
+            let answer = slot.answer.take();
+            if let Some(saved) = selections[index].take() {
+                *cursor = saved.cursor;
+                *selected = saved.selected;
+                *chat_input_active = saved.free_text;
+                *chat_input_text = saved
+                    .draft
+                    .or_else(|| answer.filter(|_| saved.free_text))
+                    .unwrap_or_default();
+                *chat_input_cursor = saved.text_cursor.min(chat_input_text.len());
+            } else {
+                *cursor = 0;
+                *selected = vec![false; slot.options.len()];
+                *chat_input_active = slot.options.is_empty();
+                chat_input_text.clear();
+                *chat_input_cursor = 0;
+            }
             return self.ask_user_updated();
         }
         Vec::new()
@@ -305,17 +370,20 @@ impl ConversationModel {
     /// 设置当前激活问题是否处于 Type something 子态。
     pub(super) fn set_ask_user_chat_input(&mut self, active: bool) -> Vec<ConversationChange> {
         if let Some(OutputTimelineItem::AskUserBatch {
+            slots,
+            active_index,
             chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
             ..
         }) = self.ask_user_timeline_item_mut()
         {
-            *chat_input_active = active;
-            if !active {
-                chat_input_text.clear();
-                *chat_input_cursor = 0;
+            let Some(slot) = slots.get(*active_index) else {
+                return Vec::new();
+            };
+            if slot.options.is_empty() || slot.options.len() == slot.llm_option_count {
+                return Vec::new();
             }
+            // 返回选项仅切换焦点，保留自由输入和字节光标。
+            *chat_input_active = active;
             return self.ask_user_updated();
         }
         Vec::new()
@@ -513,6 +581,7 @@ impl ConversationModel {
     pub fn ask_user_chat_text(&self) -> Option<String> {
         self.timeline.items().iter().find_map(|item| {
             if let OutputTimelineItem::AskUserBatch {
+                completion: AskUserCompletion::Active,
                 chat_input_active: true,
                 chat_input_text,
                 ..
@@ -559,8 +628,35 @@ impl ConversationModel {
                     id,
                     request_id: Some(batch_request_id),
                     completion: current,
+                    slots,
+                    selections,
+                    selected,
+                    chat_input_active,
+                    chat_input_text,
+                    chat_input_cursor,
                     ..
                 } if batch_request_id == request_id => {
+                    if matches!(
+                        completion,
+                        AskUserCompletion::Answered | AskUserCompletion::Cancelled
+                    ) {
+                        selections.clear();
+                        selected.clear();
+                        *chat_input_active = false;
+                        chat_input_text.clear();
+                        *chat_input_cursor = 0;
+                        if completion == AskUserCompletion::Cancelled {
+                            for slot in slots {
+                                slot.answer = None;
+                            }
+                        }
+                    } else if *current == AskUserCompletion::ReplyPending
+                        && completion.is_interactive()
+                    {
+                        if let [only] = slots.as_mut_slice() {
+                            only.answer = None;
+                        }
+                    }
                     *current = completion;
                     Some(id.clone())
                 }
@@ -616,21 +712,8 @@ impl ConversationModel {
             return Vec::new();
         }
         let id = ask_user_block_id(&slots);
-        let n = slots.len();
-        self.timeline.push(OutputTimelineItem::AskUserBatch {
-            id: id.clone(),
-            request_id: None,
-            slots,
-            active_index: 0,
-            phase: AskUserPhase::Answering,
-            cursor: 0,
-            selected: Vec::new(),
-            chat_input_active: false,
-            chat_input_text: String::new(),
-            chat_input_cursor: 0,
-            confirm_cursor: n,
-            completion: AskUserCompletion::Answered,
-        });
+        self.timeline
+            .push(super::ask_user_history::answered_item(id.clone(), slots));
         vec![
             ConversationChange::AskUserShown { id },
             ConversationChange::OutputDirty,

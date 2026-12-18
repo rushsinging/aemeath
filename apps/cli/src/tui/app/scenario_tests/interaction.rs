@@ -278,6 +278,10 @@ fn resume_restores_all_answered_ask_batches() {
         })
         .count();
     assert_eq!(restored_count, 2);
+    assert!(!harness.effects().iter().any(|effect| matches!(
+        effect,
+        crate::tui::effect::effect::Effect::SendTerminalNotification { .. }
+    )));
     harness.app.view_state.output.auto_scroll = false;
     harness.app.mark_output_dirty();
     harness.render();
@@ -325,6 +329,8 @@ async fn ask_user_accepted_reply_marks_the_ask_tool_gutter_completed_end_to_end(
                     description: Some("日料的描述".to_string()),
                 }],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -425,13 +431,28 @@ fn ask_user_confirm_emits_reply_interaction_effect() {
                     },
                 ],
                 allow_multi: false,
+                allow_free_input: false,
+                default: Some("饺子".into()),
             }]),
         },
     ));
     harness.render();
 
-    // AskUserBatch block should be in the timeline
-    assert!(harness.app.model.conversation.ask_user_snapshot().is_some());
+    let snapshot = harness.app.model.conversation.ask_user_snapshot().unwrap();
+    assert_eq!(snapshot.options_count, 3);
+    assert_eq!(snapshot.llm_option_count, 3);
+    harness.key(input::press(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(
+        harness
+            .app
+            .model
+            .conversation
+            .ask_user_snapshot()
+            .unwrap()
+            .cursor,
+        2
+    );
+    harness.key(input::press(KeyCode::Down, KeyModifiers::NONE));
 
     // Script the expected ReplyInteraction effect
     harness.expect_effect(ExpectedEffect::ReplyInteraction {
@@ -479,6 +500,8 @@ fn ask_user_free_text_confirmation_emits_reply_interaction_effect() {
                     },
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -575,6 +598,8 @@ fn ask_user_current_interaction_does_not_reply_with_resumed_history_answer() {
                     },
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -600,7 +625,7 @@ fn ask_user_current_interaction_does_not_reply_with_resumed_history_answer() {
     harness.assert_idle();
 }
 
-struct AcceptingInteractionClient;
+pub(super) struct AcceptingInteractionClient;
 
 #[async_trait]
 impl sdk::AgentClient for AcceptingInteractionClient {
@@ -664,6 +689,8 @@ async fn ask_user_accepted_cancel_marks_the_ask_tool_gutter_cancelled_end_to_end
                     description: Some("继续的描述".to_string()),
                 }],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -718,6 +745,8 @@ fn ask_user_cancel_emits_cancel_interaction_effect() {
                     },
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -773,6 +802,8 @@ fn ask_user_esc_during_chat_input_exits_chat_mode_not_cancel() {
                     },
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -821,6 +852,8 @@ fn ask_user_multi_question_batch_answers_both_questions_in_order() {
                         },
                     ],
                     allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
                 },
                 TuiUserQuestion {
                     prompt: "第二题".to_string(),
@@ -835,6 +868,8 @@ fn ask_user_multi_question_batch_answers_both_questions_in_order() {
                         },
                     ],
                     allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
                 },
             ]),
         },
@@ -935,6 +970,8 @@ fn ask_user_second_question_free_input_accepts_typing_after_first_free_text_answ
                         description: Some("A的描述".to_string()),
                     }],
                     allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
                 },
                 TuiUserQuestion {
                     prompt: "第二题".to_string(),
@@ -943,6 +980,8 @@ fn ask_user_second_question_free_input_accepts_typing_after_first_free_text_answ
                         description: Some("B的描述".to_string()),
                     }],
                     allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
                 },
             ]),
         },
@@ -1008,7 +1047,119 @@ fn ask_user_second_question_free_input_accepts_typing_after_first_free_text_answ
 /// 无 LLM 选项的问题直接落在 Type something 子态：↑ 与空文本 Enter
 /// 都必须能退出子态回到选项列表，不得把交互卡死。覆盖 issue #1673。
 #[test]
-fn ask_user_chat_input_substate_exits_on_up_arrow_and_empty_enter() {
+fn ask_user_page_navigation_then_multiselect_edit_keeps_only_explicit_answers() {
+    let mut harness = TuiScenarioHarness::new(57, 20);
+    harness.app.chat.start_processing();
+    harness.runtime_event(TuiRuntimeEvent::InteractionRequested(
+        TuiInteractionRequest {
+            request_id: UiInteractionRequestId::from("ask-long"),
+            run_id: crate::tui::model::conversation::interaction::UiRunId::from("run-1"),
+            tool_call_id: None,
+            body: TuiInteractionBody::UserQuestions(vec![
+                TuiUserQuestion {
+                    prompt: format!("## page-start\n\n{}", "**details**\n\n".repeat(20)),
+                    options: ["alpha", "beta", "gamma"]
+                        .into_iter()
+                        .map(|title| TuiOptionItem {
+                            title: title.into(),
+                            description: Some("**option**".into()),
+                        })
+                        .collect(),
+                    allow_multi: true,
+                    allow_free_input: false,
+                    default: Some("beta".into()),
+                },
+                TuiUserQuestion {
+                    prompt: "note".into(),
+                    options: vec![],
+                    allow_multi: false,
+                    allow_free_input: true,
+                    default: None,
+                },
+            ]),
+        },
+    ));
+    harness.render();
+    assert!(
+        harness.screen().contains("❯ [ ] 1. alpha"),
+        "{}",
+        harness.screen()
+    );
+    for _ in 0..6 {
+        harness.key(input::press(KeyCode::PageUp, KeyModifiers::NONE));
+        harness.render();
+    }
+    harness.render();
+    assert!(
+        harness.screen().contains("page-start"),
+        "{}",
+        harness.screen()
+    );
+    harness.key(input::press(KeyCode::PageDown, KeyModifiers::NONE));
+    harness.render();
+    assert!(!harness.screen().contains("page-start"));
+    harness.key(input::press(KeyCode::Down, KeyModifiers::NONE));
+    harness.render();
+    assert!(
+        harness.screen().contains("❯ [ ] 2. beta"),
+        "{}",
+        harness.screen()
+    );
+    for key in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Down] {
+        harness.key(input::press(key, KeyModifiers::NONE));
+    }
+    harness.render();
+    assert_eq!(
+        harness.screen().matches("[✓]").count(),
+        1,
+        "{}",
+        harness.screen()
+    );
+    assert!(harness.screen().contains("❯ [ ] 3. gamma"));
+    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
+    let message = format!("{}tail-ok", "long-note ".repeat(90));
+    harness.paste(message.clone());
+    harness.render();
+    assert!(harness.screen().contains("tail-ok"), "{}", harness.screen());
+    harness.key(input::press(KeyCode::Home, KeyModifiers::NONE));
+    harness.render();
+    assert!(harness.screen().contains("Type something:"));
+    for key in [KeyCode::Enter, KeyCode::Up, KeyCode::Enter] {
+        harness.key(input::press(key, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        harness.app.model.conversation.ask_user_chat_text(),
+        Some(message.clone())
+    );
+    for key in [KeyCode::Enter, KeyCode::Up, KeyCode::Up, KeyCode::Enter] {
+        harness.key(input::press(key, KeyModifiers::NONE));
+    }
+    let snap = harness.app.model.conversation.ask_user_snapshot().unwrap();
+    assert_eq!(snap.selected, vec![false, true, false]);
+    assert_eq!(snap.cursor, 2);
+    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
+    harness.expect_effect(ExpectedEffect::ReplyInteraction {
+        request_id: Some("ask-long".into()),
+        reply: Some(
+            crate::tui::model::conversation::interaction::UiInteractionReply::UserAnswers(vec![
+                "beta".into(),
+                message,
+            ]),
+        ),
+        replies: vec![],
+    });
+    harness.render();
+    harness.key(input::press(KeyCode::PageUp, KeyModifiers::NONE));
+    harness.render();
+    assert!(!harness.app.view_state.output.auto_scroll);
+    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
+    harness.render();
+    assert!(harness.app.view_state.output.auto_scroll);
+    harness.assert_idle();
+}
+
+#[test]
+fn ask_user_open_question_keeps_focus_on_up_arrow_and_empty_enter() {
     let mut harness = TuiScenarioHarness::new(100, 30);
     harness.app.chat.start_processing();
 
@@ -1022,64 +1173,48 @@ fn ask_user_chat_input_substate_exits_on_up_arrow_and_empty_enter() {
                 prompt: "无选项问题".to_string(),
                 options: vec![],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
     harness.render();
 
-    // 无 LLM 选项 → cursor 0 即 Type something，Enter 进入子态
-    let snapshot = harness
-        .app
-        .model
-        .conversation
-        .ask_user_snapshot()
-        .expect("batch active");
-    assert_eq!(snapshot.cursor, 0);
-    assert!(!snapshot.chat_input_active);
+    // 开放题没有可返回的选项列表，不能丢失输入焦点。
+    harness.paste("   ");
     harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
-    let snapshot = harness
-        .app
-        .model
-        .conversation
-        .ask_user_snapshot()
-        .expect("batch active in substate");
-    assert!(
-        snapshot.chat_input_active,
-        "Enter 应进入 Type something 子态"
+    assert_eq!(
+        harness
+            .app
+            .model
+            .conversation
+            .ask_user_chat_text()
+            .as_deref(),
+        Some("   ")
     );
-
-    // ↑ 必须无条件退出子态（即使选项 cursor 为 0）
-    harness.key(input::press(KeyCode::Up, KeyModifiers::NONE));
-    let snapshot = harness
-        .app
-        .model
-        .conversation
-        .ask_user_snapshot()
-        .expect("batch active after Up");
-    assert!(
-        !snapshot.chat_input_active,
-        "↑ 必须退出 Type something 子态"
-    );
-
-    // 重新进入子态，空文本 Enter 必须退出子态
-    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
-    let snapshot = harness
-        .app
-        .model
-        .conversation
-        .ask_user_snapshot()
-        .expect("batch active re-entering substate");
-    assert!(snapshot.chat_input_active);
-    harness.key(input::press(KeyCode::Enter, KeyModifiers::NONE));
-    let snapshot = harness
-        .app
-        .model
-        .conversation
-        .ask_user_snapshot()
-        .expect("batch active after empty Enter");
-    assert!(
-        !snapshot.chat_input_active,
-        "空文本 Enter 必须退出子态，不得无响应卡死"
+    for _ in 0..3 {
+        harness.key(input::press(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    for code in [KeyCode::Enter, KeyCode::Up, KeyCode::Char('答')] {
+        assert!(
+            harness
+                .app
+                .model
+                .conversation
+                .ask_user_snapshot()
+                .unwrap()
+                .chat_input_active
+        );
+        harness.key(input::press(code, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        harness
+            .app
+            .model
+            .conversation
+            .ask_user_chat_text()
+            .as_deref(),
+        Some("答")
     );
     harness.assert_idle();
 }
@@ -1106,6 +1241,8 @@ async fn ask_user_second_interaction_request_after_first_accepted_is_selectable(
                     description: Some("甲的描述".to_string()),
                 }],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -1142,6 +1279,8 @@ async fn ask_user_second_interaction_request_after_first_accepted_is_selectable(
                     description: Some("乙的描述".to_string()),
                 }],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
@@ -1158,6 +1297,19 @@ async fn ask_user_second_interaction_request_after_first_accepted_is_selectable(
         crate::tui::model::conversation::block::AskUserCompletion::Active
     );
     assert_eq!(snapshot.active_index, 0);
+
+    assert_eq!(
+        harness
+            .effects()
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                crate::tui::effect::effect::Effect::SendTerminalNotification { .. }
+            ))
+            .count(),
+        2,
+        "两批问卷分别提醒一次"
+    );
 
     // 第二个问题必须可选择并提交
     harness.expect_effect(ExpectedEffect::ReplyInteraction {
@@ -1231,6 +1383,8 @@ fn ask_user_keeps_queued_submission_visible_without_runtime_error_notice() {
                     },
                 ],
                 allow_multi: false,
+                allow_free_input: true,
+                default: None,
             }]),
         },
     ));
