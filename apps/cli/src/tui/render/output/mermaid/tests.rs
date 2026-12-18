@@ -38,28 +38,78 @@ fn mermaid_renders_unicode_diagrams_within_display_width() {
     }
 }
 
-#[test]
-fn mermaid_renders_cyclic_flowchart_with_cross_links() {
-    let mut source = String::from("flowchart TB");
-    for index in 0..8 {
-        let next = (index + 1) % 8;
+fn cross_linked_cycle(pages: usize, jump: usize, direction: &str, width: u16) -> MermaidJob {
+    let mut source = format!("flowchart {direction}");
+    for index in 0..pages {
+        let next = (index + 1) % pages;
         source.push_str(&format!("\nP{index}[Page {index}] --> P{next}"));
     }
-    for index in 0..8 {
-        let target = (index + 3) % 8;
+    for index in 0..pages {
+        let target = (index + jump) % pages;
         source.push_str(&format!("\nP{index} -->|route {index}| P{target}"));
     }
-
-    // 只验证布局工作量上限，给调试构建留出计时余量。
-    let job = MermaidJob {
+    MermaidJob {
         source: source.into(),
-        width: 227,
-    };
-    let diagram = job
-        .render_with_timeout(std::time::Duration::from_secs(10))
-        .expect("cross-linked cycle should fit the layout budget")
-        .diagram;
-    assert!(diagram.contains("Page 0") && diagram.contains("Page 7"));
+        width,
+    }
+}
+
+fn render_cycle(job: MermaidJob) -> MermaidOutput {
+    // 调试构建放宽计时以隔离工作量上限，release 使用生产截止时间。
+    if cfg!(debug_assertions) {
+        job.render_with_timeout(Duration::from_secs(30))
+    } else {
+        job.render()
+    }
+    .expect("cross-linked cycle should fit the layout budget")
+}
+
+#[test]
+fn mermaid_keeps_scrollable_alternate_after_layout_limit() {
+    // 原始方向耗尽 2,000 万工作单元，LR 可生成超宽图。
+    let output = render_cycle(cross_linked_cycle(9, 4, "TB", 80));
+    assert_eq!(output.adapted_direction, Some("LR"));
+    assert!(output.width > 80);
+    assert!(output.diagram.contains("Page 8"));
+}
+
+#[test]
+fn mermaid_changes_direction_after_routing_search_exhaustion() {
+    // LR 的交叉边无法完成布线，TB 可完整显示。
+    let output = render_cycle(cross_linked_cycle(13, 11, "LR", 80));
+    assert_eq!(output.adapted_direction, Some("TB"));
+    assert!(output.width <= 80);
+    assert!(output.diagram.contains("Page 12"));
+}
+
+#[test]
+fn mermaid_preserves_wide_original_when_alternate_cannot_route() {
+    let output = render_cycle(cross_linked_cycle(13, 11, "TB", 50));
+    assert_eq!(output.adapted_direction, None);
+    assert!(output.width > 50);
+    assert!(output.diagram.contains("Page 12"));
+}
+
+#[test]
+fn mermaid_direction_fallback_shares_three_second_deadline() {
+    assert_eq!(MERMAID_LAYOUT_TIMEOUT, Duration::from_secs(3));
+    let started = Instant::now() - Duration::from_secs(3);
+    assert_eq!(
+        remaining_timeout(started, MERMAID_LAYOUT_TIMEOUT),
+        Err(MermaidFailure::TimedOut)
+    );
+}
+
+#[test]
+fn mermaid_renders_cyclic_flowchart_with_cross_links() {
+    // 十个节点的交叉环超过一千万工作单元，应直接按原方向渲染。
+    for pages in [8, 10] {
+        let output = render_cycle(cross_linked_cycle(pages, 3, "TB", 227));
+        assert_eq!(output.adapted_direction, None);
+        for index in 0..pages {
+            assert!(output.diagram.contains(&format!("Page {index}")));
+        }
+    }
 }
 
 #[test]
@@ -86,6 +136,18 @@ fn mermaid_keeps_wide_diagram_when_both_directions_overflow() {
     assert_eq!(output.adapted_direction, None);
     assert!(output.width > 30);
     assert!(output.diagram.contains("Alpha"));
+}
+
+#[test]
+fn mermaid_keeps_compact_spacing_when_scrolling_the_original() {
+    let job = MermaidJob {
+        source: "flowchart TB\nA[Input] --> B[Output]\nC[Start] --> D[Done]".into(),
+        width: 15,
+    };
+    let output = job.render().expect("both directions exceed the viewport");
+    assert_eq!(output.adapted_direction, None);
+    // 标准间距占 24 列，原方向的紧凑布局只需 22 列。
+    assert_eq!(output.width, 22);
 }
 
 #[test]
