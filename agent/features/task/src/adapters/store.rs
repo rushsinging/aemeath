@@ -1,5 +1,7 @@
 use std::sync::{Mutex, MutexGuard};
+mod tracking;
 
+use crate::domain::tracking::{PreparedTracking, Proposal, Reject, Source};
 use crate::domain::{
     BatchCreateSpecData, BatchData, BatchIdData, PreparedTaskRestoreData, TaskBatchSnapshotData,
     TaskCommandResultData, TaskCreateSpecData, TaskData, TaskIdData, TaskLifecycleSnapshotData,
@@ -204,6 +206,24 @@ impl TaskStore {
 impl TaskAccess for TaskStore {
     fn revision(&self) -> TaskRevisionData {
         self.lock().revision()
+    }
+
+    fn prepare_tracking(
+        &self,
+        proposal: &Proposal,
+        catalog: &[Source],
+        now: u64,
+    ) -> Result<PreparedTracking<'_>, Reject> {
+        self.prepare_proposal(proposal, catalog, now, false)
+    }
+
+    fn prepare_correction(
+        &self,
+        proposal: &Proposal,
+        catalog: &[Source],
+        now: u64,
+    ) -> Result<PreparedTracking<'_>, Reject> {
+        self.prepare_proposal(proposal, catalog, now, true)
     }
 
     fn clear(&self) -> Result<TaskCommandResultData<()>, share::error::DomainError> {

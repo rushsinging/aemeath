@@ -1,4 +1,6 @@
+use super::tracking::Tracking;
 use std::collections::{HashMap, HashSet};
+mod proposal;
 
 use super::{
     BatchCreateSpecData, BatchData, BatchIdData, BatchStatusData, TaskCommandError,
@@ -14,6 +16,7 @@ pub struct TaskStoreState {
     next_batch_id: BatchIdData,
     current_batch: Option<BatchIdData>,
     revision: TaskRevisionData,
+    pub(super) tracking: Tracking,
 }
 
 impl TaskStoreState {
@@ -32,6 +35,7 @@ impl TaskStoreState {
             next_batch_id,
             current_batch,
             revision,
+            tracking: Tracking::default(),
         }
     }
 
@@ -49,6 +53,7 @@ impl TaskStoreState {
             next_batch_id: BatchIdData::new(1),
             current_batch: None,
             revision: TaskRevisionData::new(0),
+            tracking: Tracking::default(),
         }
     }
     pub(crate) fn tasks(&self) -> &HashMap<TaskIdData, TaskData> {
@@ -81,35 +86,20 @@ impl TaskStoreState {
         self.revision
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_next_task_id(mut self, id: TaskIdData) -> Self {
-        self.next_task_id = id;
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn with_next_batch_id(mut self, id: BatchIdData) -> Self {
-        self.next_batch_id = id;
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn with_revision(mut self, revision: TaskRevisionData) -> Self {
-        self.revision = revision;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_batch(mut self, batch: BatchData) -> Self {
-        if batch.status() == BatchStatusData::Active {
-            self.current_batch = Some(batch.id());
-        }
-        self.batches.insert(batch.id(), batch);
-        self
-    }
-
     /// Reserves the next revision without mutating any state; callers MUST
     /// perform this before touching maps/counters so a `RevisionExhausted`
     /// error leaves the whole command a true no-op.
     fn reserve_revision(&self) -> Result<TaskRevisionData, share::error::DomainError> {
+        if self.tracking.enabled() {
+            return Err(share::error::DomainError::invalid(
+                "task",
+                "多目标任务必须通过提案修改",
+            ));
+        }
+        self.next_revision()
+    }
+
+    fn next_revision(&self) -> Result<TaskRevisionData, share::error::DomainError> {
         self.revision
             .get()
             .checked_add(1)
@@ -144,7 +134,11 @@ impl TaskStoreState {
             return Ok(TaskCommandResultData::uncommitted((), Vec::new()));
         }
 
-        let revision = self.reserve_revision()?;
+        let revision = self.next_revision()?;
+        self.tracking = Tracking {
+            last_goal: self.tracking.last_goal,
+            ..Tracking::default()
+        };
         let events = vec![TaskEventData::TaskStoreCleared {
             task_count: self.tasks.len(),
             batch_count: self.batches.len(),

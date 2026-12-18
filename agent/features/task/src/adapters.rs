@@ -7,6 +7,8 @@ mod wiring;
 mod contract;
 #[cfg(test)]
 mod snapshot_store_tests;
+#[cfg(test)]
+mod tracking_tests;
 
 pub use store::TaskStore;
 pub use wiring::{wire_task, TaskWiring};

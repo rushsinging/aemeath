@@ -1,17 +1,31 @@
 # Task 领域模型
 
 > 层级：02-modules / task（模块战术设计）
-> 状态：Target（目标设计）｜Milestone：v0.1.0｜对应 Issue：#791（S2）/ #890 / [#972](https://github.com/rushsinging/aemeath/issues/972)
+> v0.2.0 目标设计。分析输入与投递时序见[自动任务追踪](03-automatic-tracking.md)。
 
-## 1. TaskStoreState 聚合与 Task 实体
+## 1. TaskStoreState、Goal 与 Task
 
-`TaskStoreState` 是 Task Management BC 的聚合根与单一一致性边界，封装全部 Task、Batch、双向依赖边、current_batch 与 ID 计数器。`Task` 是其中一个可追踪工作单元实体，拥有自身字段与局部迁移方法，但跨 Task / Batch 不变量只能由 `TaskStoreState` 的 store-backed command 在一次 mutation 内守护。
+`TaskStoreState` 是 Session 内的聚合根，维护批次、目标、任务、依赖、标识分配和提交修订。一个活动 Batch 可以跨轮容纳多个目标。同一个目标下可有多个并行任务。焦点是理解“继续”的线索，不能因切换焦点而取消其他目标。
+
+| 对象 | 权威字段与行为 |
+|---|---|
+| Goal | `GoalId`、所属 Batch、目标原文引用、当前描述、验收条件、目标修订、状态。修订要求不换 ID，独立目标分配新 ID。仅用户请求或明确纠正能改变目标范围。 |
+| Task | `TaskId`、唯一 `GoalId`、工作内容、状态和依据。Task 与 Goal 必须同批，任务重归属时校验依赖与历史证据。 |
+| 证据 | 可核对的来源类别、会话内事件 ID、适用对象及目标修订、最小结果摘要。旧引用失效时保留历史状态与来源缺失说明，不能作为新完成依据。 |
+| 纠正记录 | 用户直接修改的字段、版本与来源。自动提案不能覆盖受保护字段。用户再次明确更改或解除保护后才可自动调整。 |
+
+Goal 可处于进行中、暂停、已完成或已取消。暂停冻结该目标的自动推进，其他目标继续追踪。恢复时只核对仍相关的事实。仅当当前要求有充分依据、必需任务均完成或用户直接确认目标完成时才记为完成。取消不计作完成。目标要求变化或新反例推翻已有结论时只重开受影响部分。用户锁定的完成状态遇到反例，面板提示冲突，等待纠正。
+
+新增对象在同一提案内使用局部引用，校验通过后统一分配 ID。改名不换 ID，不能仅凭标题合并。合并要求相同目标、同一工作和可核对来源，去重依赖、拒绝成环，并保留旧 ID 到保留项的映射。存在用户纠正冲突时拒绝合并。取消后保留记录，统计分母剔除已取消、已合并和已删除项，分子只计已完成项。无有效任务时显示状态，不显示百分比。
 
 ### 1.1 字段
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `id` | `TaskId` | Task-owned newtype；wire 为十进制数字字符串，完整约束见 §6 |
+| `goal_id` | `GoalId` | 唯一所属目标，必须与任务同批次 |
+| `evidence` | 证据引用集合 | 关联当前要求与历史判断，支持追溯和重开 |
+| `corrections` | 用户纠正记录 | 明确受保护字段与版本，自动分析不可清除 |
 | `subject` | `String` | 任务标题（简短一行） |
 | `description` | `String` | 任务描述（多行） |
 | `status` | `TaskStatus` | 状态机当前状态 |
@@ -27,7 +41,7 @@
 | `tags` | `Vec<String>` | 分类标签 |
 | `batch` | `BatchId` | 所属 Batch ID |
 
-> **边界决策（#885/#891）**：Task 不拥有 `owner` / assignee 字段。任务分配和当前执行者属于 Agent Runtime 的执行绑定语义，应由 Runtime-owned `TaskAssignment { task_id, agent_id }`（或等价模型）关联 Task Published Language 与 Runtime `AgentId`。Task BC **NEVER** 引用 Agent 身份，也不把该绑定写入 Task Snapshot。#891 已删除 Shared/Tools legacy `owner` DTO；Tool result 由 Task-owned `TaskView` 发布。
+> 执行者与派发关系由 Runtime 管理。Task 只保存结果来源引用，快照不保存 Agent 身份或执行权限。
 
 ### 1.2 不变量
 
@@ -50,7 +64,7 @@ Task 聚合只通过方法修改状态，外部不可直接写字段：
 
 | 方法 | 语义 | 不变量 |
 |---|---|---|
-| `transition_to(new_status)` | Pending / InProgress / Completed 之间的状态迁移；`new_status=Deleted` **MUST** 拒绝 | INV-2：Deleted 只能经 store-backed delete 用例进入 |
+| `transition_to(new_status)` | 按 §2 校验状态、依据和用户保护，拒绝直接进入 Deleted | INV-2，删除只能经内部删除用例进入 |
 | `set_priority(p)` | 更新优先级 | — |
 | `add_tag(t)` / `remove_tag(t)` | 标签管理 | — |
 | `mark_deleted()` | 在图边已清理后标记 Deleted | INV-2 / INV-5；只由 `TaskAccess::delete` 的 store-backed 用例调用 |
@@ -61,28 +75,25 @@ Task 聚合只通过方法修改状态，外部不可直接写字段：
 
 ### 2.1 状态定义
 
-```text
-TaskStatus = Pending | InProgress | Completed | Deleted
-```
+`Pending` 待处理，`InProgress` 进行中，`Blocked` 有明确阻塞，`Paused` 主动暂停，`Completed` 满足当前验收条件，`Cancelled` 撤销，`Deleted` 仅供内部软删除。未满足的依赖由依赖边计算，`Blocked` 还可说明外部条件，例如缺少测试环境。
 
 ### 2.2 迁移矩阵
 
-| From → To | Pending | InProgress | Completed | Deleted |
-|---|---|---|---|---|
-| **Pending** | — | ✅ | ✅ | 仅 `TaskAccess::delete` |
-| **InProgress** | ✅ | — | ✅ | 仅 `TaskAccess::delete` |
-| **Completed** | ❌ | ❌ | — | 仅 `TaskAccess::delete` |
-| **Deleted** | ❌ | ❌ | ❌ | — |
+| 来源 | 可到达 | 必需依据 |
+|---|---|---|
+| Pending | InProgress、Blocked、Paused、Cancelled、Completed | 首次实际执行、明确阻塞或用户指令。直接完成需完整交付证据 |
+| InProgress | Pending、Blocked、Paused、Cancelled、Completed | 回退原因、阻塞事实、用户指令或交付证据 |
+| Blocked | Pending、InProgress、Paused、Cancelled | 阻塞解除后才可继续，暂停与撤销独立处理 |
+| Paused | Pending、InProgress、Blocked、Cancelled | 明确恢复或撤销，再核对依赖和当前阻塞 |
+| Completed | Pending、InProgress | 限有归属的新反例、要求变更或用户纠正，记录重开原因 |
+| Cancelled | Pending | 限用户明确恢复 |
+| Deleted | 无 | 不可逆 |
 
 ### 2.3 语义说明
 
-- **Pending → InProgress**：Agent 开始执行该任务。首次迁移时设置 `started_at`；后续 `InProgress → Pending → InProgress` 保留首次开始时间，不覆盖。`TaskAccess::transition` **MUST** 在持有同一 store 写锁的一次 mutation 内，以当前权威依赖图检查 blocked；若任一 live 前置 Task 未完成则返回 `TaskCommandError::TaskBlocked { id, blocked_by }`，不修改 Task、不更新时间戳且不产生事件。
-- **InProgress → Completed**：任务完成，设置 `completed_at`；`started_at` 保留首次开始时间。
-- **InProgress → Pending**：任务退回待办（如发现前置条件不满足），保留 `started_at`，不设置 `completed_at`。
-- **任意活状态 → Deleted**：**NEVER** 通过 `transition_to`；只能调用 `TaskAccess::delete`，在同一 state mutation 内先清理全部依赖边再标记；不修改执行时间。
-- **Pending → Completed**：直接完成（如任务被判定无需执行），同一迁移时间同时写入 `started_at` 与 `completed_at`，因此执行耗时为 0。
-- **→ Deleted**：软删除，从状态机和依赖图中摘除。**Deleted 不可逆**。
-- **Deleted 是软删除标记，不是状态机正轨状态**：Deleted 的 Task 不参与 `is_blocked` 或 lifecycle 检测；tombstone 只在当前进程的 live state 中保留，snapshot 会过滤它，**NEVER** 把它描述为 durable audit 记录。若未来需要审计，必须另由 Audit BC 接收并持久化版本化 `TaskDeleted` fact。
+- 进入进行中须在同一写入临界区检查依赖，失败返回 `TaskBlocked`，不改状态和时间戳。约束仅用于记录进度，不阻止工具执行。首次开始时写 `started_at`，再次进入保留原值。
+- 完成须匹配当前目标修订和交付条件。测试进程退出成功只能直接证明该项验证通过。目标涉及其他平台时，缺少对应回执仍留待验证。直接完成在缺少开始时间时使用完成时间。重开清除当前 `completed_at`，保留原证据和首次开始时间。
+- 取消保留可查记录。取消前置项时显式调整依赖或保留阻塞，禁止自动认定条件满足。`Deleted` 只能经内部删除命令进入，同次修改解除全部依赖，内存标记不进入快照。
 
 ### 2.4 领域事件
 
@@ -90,7 +101,9 @@ TaskStatus = Pending | InProgress | Completed | Deleted
 
 | 事件 | 触发 |
 |---|---|
-| `TaskCreated` | 新建 Task |
+| `GoalCreated` / `GoalRevised` / `GoalStatusChanged` | 创建目标、改变验收条件或切换状态 |
+| `TaskCreated` | 在指定目标下创建工作项 |
+| `TaskCorrected` / `TaskReassigned` / `TaskMerged` | 用户更正、任务重归属或有依据的合并 |
 | `TaskStatusChanged { from, to }` | 状态迁移 |
 | `TaskDependencyAdded { task_id, blocked_by_id }` | 添加依赖 |
 | `TaskDependencyRemoved { task_id, blocked_by_id }` | 移除依赖 |
@@ -132,7 +145,7 @@ fn would_create_cycle(task_id, blocked_by_id) -> bool:
 
 ### 3.3 is_blocked 判定
 
-一个 Task 被阻塞当且仅当 `TaskStoreState` 中该 `TaskId` 当前实体的 `blocked_by` 引用了至少一个未完成（非 Completed 且非 Deleted）的 live Task；查询 **MUST** 只接受 `TaskId` 并在同一权威 state snapshot 内完成，**NEVER** 接受调用方持有的可能陈旧 `Task` read model：
+依赖阻塞只检查 `blocked_by` 中是否有未完成的有效前置项。`Blocked` 状态还可由明确的外部阻塞事实产生。依赖查询只接受 `TaskId`，并在同一权威状态内检查，不能复用调用方缓存的实体。
 
 ```
 fn is_blocked(task_id) -> bool:
@@ -160,7 +173,7 @@ fn is_blocked(task_id) -> bool:
 
 Batch 是 Task-owned 有标识实体，存放在唯一 `TaskStoreState` 权威状态槽中：它有稳定 `BatchId`、状态与持久化生命周期，但 **不是独立聚合根**，`TaskStoreState` 也只是跨 Task / Batch 一致性用例的单一状态持有者。围绕 Batch 的归档 / 中断 / stale 检测函数才是纯领域服务。二者共同承担：
 
-1. 将同一轮对话产生的 Task 归入同一 Batch（`batch: BatchId`）。
+1. 在同一 Batch 中按 Goal 组织跨轮任务。话题切换、单个目标完成、暂停和 Run 终止都不能直接归档整个批次。批次归档前核对所有目标的终态或用户明确的归档意图。
 2. 管理 Batch 的生命周期状态（Active / Paused / Archived）。
 3. 提供 lifecycle 检测函数（纯函数，无 I/O）。
 
@@ -197,9 +210,7 @@ BatchStatus = Active | Paused | Archived
 | `last_active_turn` | `u64` | 最后活跃 turn |
 | `silence_turns` | `u64` | 静默 turn 计数 |
 
-Batch **没有** `description` 字段。新建只接收 typed `BatchCreateSpec { summary }`；Tool 层若同时有 subject / summary，**MUST** 在 ACL 中归一化成一个非空 summary，**NEVER** 把未存储的 description 参数发布到 Task OHS。
-
-Batch 历史查询通过 Task-owned `TaskBatchSnapshot` 发布。该只读投影以稳定 `BatchId` 标识 active / paused / archived Batch，携带 summary、生命周期元数据、batch-local live Task 统计与稳定排序任务。`TaskList` 默认查询 `current_batch`，也可按显式 Batch ID 查询历史；历史发现使用同一投影集合。消费方 **NEVER** 用全局 Store 统计代替 Batch 统计，也 **NEVER** 通过删除 archived Task 修正显示。
+Batch 新建时只接收非空摘要。面板按 `BatchId` 查询 `TaskBatchSnapshot`，展示稳定排序的目标、任务和批次内统计。默认显示活动批次，历史查询可指定已暂停或归档的批次。不得用全局计数替代批次结果，也不得为隐藏旧项删除历史。
 
 ### 4.5 Lifecycle 检测函数
 
@@ -217,7 +228,11 @@ Batch 历史查询通过 Task-owned `TaskBatchSnapshot` 发布。该只读投影
 
 ### 5.1 版本与结构
 
-Task-owned wire envelope 当前版本为 V2。V1 是无 Task schema version 的 legacy 对象；reader 兼容 V1，新 writer **MUST** 只输出 V2：
+增强追踪采用 V3 快照。V3 在下方 V2 字段上增加目标集合、下一目标 ID、任务所属目标、证据引用、用户纠正保护及合并映射。每个 Goal 都指向现存批次。目标 ID 沿用会话内非零十进制字符串，计数器大于所有存量 ID。Session 同次提交跟踪代次、输入消费位置、待送变化和已确认范围，调度元数据不影响 Task 修订。
+
+读取 V1 / V2 时先按旧约束解码，再按批次 ID 升序为每个有存量任务的批次分配兼容目标。以原批次摘要或明确的历史分组名显示，保留任务 ID、状态、依赖和排序。旧完成项标明历史来源，不推测用户目标或补造证据。兼容加载不产生事件或提醒，首次真实变更才写 V3。关闭时透传历史快照。未知版本或悬空引用拒绝恢复。
+
+以下为 V2 兼容格式。V1 是没有版本字段的旧对象。
 
 ```text
 { "schema_version": 2, "revision": "…", "tasks": […],
@@ -247,19 +262,17 @@ V2 的 Task/Batch/counter/revision ID 均使用非零（revision 可为零）十
 
 ### 5.3 跨 BC 快照组装
 
-Session 落盘时，Context Management 经 `TaskPersist::collect_snapshot()` 获取 `TaskSnapshot`，将其嵌入 Session 持久化 DTO。恢复时先取得 exclusive session-switch lease，再依序准备 Project → Config → Memory → Task：Project 验证 identity，Config 构造目标 snapshot，Memory 以 candidate config eager-open，最后 `TaskPersist::prepare_restore(snapshot)` 取得不修改 live state 的 token。四个 participant 全部 prepare 成功后，才在**同一 lease**内进入无失败 commit；任一 prepare 失败时四者 live state 全旧。Runtime / Tool 只获得同一 backing 的 `TaskAccess` view。
+Session 落盘时，Context Management 经 `TaskPersist::collect_snapshot()` 获取 `TaskSnapshot`，将其嵌入 Session 持久化 DTO。恢复时先取得 exclusive session-switch lease，再依序准备 Project → Config → Memory → Task：Project 验证 identity，Config 构造目标 snapshot，Memory 以 candidate config eager-open，最后 `TaskPersist::prepare_restore(snapshot)` 取得不修改 live state 的 token。四个 participant 全部 prepare 成功后，才在**同一 lease**内进入无失败 commit；任一 prepare 失败时四者 live state 全旧。Runtime 只获得同一实例的 `TaskAccess`，模型工具不持有任务端口。
 
 这是 Context Map §8 定义的 ACL 位置之一：跨 BC 快照组装经端口，不共享内部结构。
 
 ## 6. 标识策略
 
-### 6.1 v0.1.0 决定
+### 6.1 会话内标识
 
-`TaskId(u64)` 与 `BatchId(u64)` 是 Task-owned 强类型；新 wire 使用十进制数字字符串（`"1"`、`"2"`、…），**NEVER** 以裸 `String` / `u64` 穿过 typed Task OHS。ID 在单 Session 内单调递增，由 `TaskStoreState.next_task_id` / `next_batch_id` 维护并随 snapshot 一起替换，**NEVER** 因 Batch pause / archive / create、Task delete 或失败命令而重置或重用已分配 ID。#886 只建立 live `TaskStoreState` 内的分配语义；snapshot 中 next ID 的 codec、校验与全量替换由 #888/#890 承接。
+`GoalId`、`TaskId` 与 `BatchId` 分别由聚合在当前 Session 内单调分配。新格式使用非零十进制字符串。批次暂停、归档、合并与任务删除均不得导致 ID 复用，失败命令不消耗计数器。跨 Session 的视图与命令必须同时验证 Session 绑定。
 
-wire 格式解析与 typed state 校验是两个阶段：Task-owned codec 先把 raw JSON 的 V2 全字符串格式或 V1 历史格式转换为 `TaskSnapshot`，拒绝 invalid V2 / mixed V2 representation；纯 validator 接收强类型快照，校验 ID 唯一且实体 ID 非零、引用、环、状态/时间戳组合，以及两个 next ID 严格大于各自已存最大值。`TaskRevision(0)` 合法并随候选 state 一起安装；revision 不参与实体 ID 的非零约束。
-
-UUIDv7 不属于 v0.1.0 Target。未来若改变标识格式，**MUST** 以独立 RFC 定义 wire version、旧 Session 升级、排序语义与 mixed-format 禁止规则；在此之前 **NEVER** 同时生成两种格式。
+Task codec 按 §5 区分历史格式与 V3。校验器检查三个计数器分别大于所有已分配的对应 ID，包括合并保留的别名，拒绝溢出。`TaskRevision(0)` 是合法的空状态修订。
 
 ## 7. 相关文档
 

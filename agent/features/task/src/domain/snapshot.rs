@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use super::tracking::{Phase, Tracking};
 use thiserror::Error;
 
 use super::{
@@ -11,6 +12,7 @@ use super::{
 /// not implement serde; conversion is confined to the wire DTOs in this file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskSnapshotData {
+    tracking: Tracking,
     revision: TaskRevisionData,
     tasks: Vec<TaskData>,
     next_task_id: TaskIdData,
@@ -122,6 +124,7 @@ impl TaskSnapshotData {
         let mut batches: Vec<_> = state.batches().values().cloned().collect();
         batches.sort_unstable_by_key(BatchData::id);
         Self {
+            tracking: state.tracking.clone(),
             revision: state.revision(),
             tasks,
             next_task_id: state.next_task_id_for_snapshot(),
@@ -133,6 +136,7 @@ impl TaskSnapshotData {
 
     pub fn empty() -> Self {
         Self {
+            tracking: Tracking::default(),
             revision: TaskRevisionData::new(0),
             tasks: Vec::new(),
             next_task_id: TaskIdData::new(1),
@@ -153,6 +157,7 @@ impl TaskSnapshotData {
         tasks.sort_unstable_by_key(TaskData::id);
         batches.sort_unstable_by_key(BatchData::id);
         Self {
+            tracking: Tracking::default(),
             revision,
             tasks,
             next_task_id,
@@ -160,6 +165,10 @@ impl TaskSnapshotData {
             current_batch,
             batches,
         }
+    }
+
+    pub fn tracking(&self) -> &Tracking {
+        &self.tracking
     }
 
     pub fn revision(&self) -> TaskRevisionData {
@@ -237,7 +246,7 @@ impl TaskSnapshotData {
                 }
                 .into());
             }
-            if !valid_task_timestamps(task) {
+            if !valid_task_timestamps(task, self.tracking.task(id).is_some()) {
                 return Err(
                     TaskSnapshotValidationError::InvalidTaskTimestamps { task_id: id }.into(),
                 );
@@ -336,20 +345,20 @@ impl TaskSnapshotData {
             .into_iter()
             .map(|batch| (batch.id(), batch))
             .collect();
-        Ok(PreparedTaskRestoreData {
-            candidate: TaskStoreState::from_snapshot(
-                tasks,
-                batches,
-                self.next_task_id,
-                self.next_batch_id,
-                self.current_batch,
-                self.revision,
-            ),
-        })
+        let mut candidate = TaskStoreState::from_snapshot(
+            tasks,
+            batches,
+            self.next_task_id,
+            self.next_batch_id,
+            self.current_batch,
+            self.revision,
+        );
+        candidate.tracking = self.tracking;
+        Ok(PreparedTaskRestoreData { candidate })
     }
 }
 
-fn valid_task_timestamps(task: &TaskData) -> bool {
+fn valid_task_timestamps(task: &TaskData, tracked: bool) -> bool {
     let created = task.created_at();
     let updated = task.updated_at();
     if updated < created
@@ -363,11 +372,12 @@ fn valid_task_timestamps(task: &TaskData) -> bool {
     {
         return false;
     }
-    match task.status() {
-        TaskStatusData::Pending => task.started_at().is_none() && task.completed_at().is_none(),
-        TaskStatusData::InProgress => task.started_at().is_some() && task.completed_at().is_none(),
-        TaskStatusData::Completed => task.started_at().is_some() && task.completed_at().is_some(),
-        TaskStatusData::Deleted => false,
+    match task.phase() {
+        Phase::Pending => (tracked || task.started_at().is_none()) && task.completed_at().is_none(),
+        Phase::Blocked | Phase::Paused | Phase::Cancelled => task.completed_at().is_none(),
+        Phase::InProgress => task.started_at().is_some() && task.completed_at().is_none(),
+        Phase::Completed => task.started_at().is_some() && task.completed_at().is_some(),
+        Phase::Deleted => false,
     }
 }
 

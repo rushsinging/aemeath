@@ -67,7 +67,7 @@
 | Tool & Skill & Command | C/S | Tool-owned `ToolCatalogPort` + `ToolExecutionPort` OHS；Skill / Command 各自发布窄 façade | Tool 目录与函数调用分离；Tools 同时发布仅含元数据的 `SkillCatalogPort` 与调用时按 identity 加载单个正文的 `SkillLoadPort`。唯一稳定 `Skill` Tool 只经 ToolExecution 执行；Context 仅消费 Skill metadata directory，Runtime 只编排 `SkillRequest` 与 ToolExecution、不读取 Skill 文件。Skill slash route 与客户端补全由同一个版本化全量快照原子派生；普通 Command 只按 SnapshotQuery / ApplicationControl 确定性路由并保持稳定。#1294 后 Composition 一次构造 filesystem backing 并分发窄端口；MCP Ready 生命周期、动态同步与 revision 由 #1327 承接 |
 | Policy | C/S | Policy-owned `PolicyPort` OHS | v0.1.0 只装配 `AllowAllPolicy`（安全审批、Deny / RequireApproval 为 **Future**，接口预留但不在 v0.1.0 验收范围）；控制流仍归 Runtime |
 | Memory | C/S | Memory-owned `MemoryPort` OHS | 检索注入 + 反思写入（Reflection 产出 Memory Suggestion） |
-| Task Management | C/S | Task-owned `TaskAccess` / `TaskPersist` OHS | Runtime / Tool 只持 Access；Context Management 只持 Persist；同一 backing 守护状态机与依赖图不变量 |
+| Task Management | C/S | Task-owned `TaskAccess` / `TaskPersist` OHS | Runtime 通过 Access 提交经校验的分析提案或用户纠正，Context Management 通过 Persist 协调 Session 快照。主模型和子模型均无 Task 工具。详见[自动追踪](../02-modules/task/03-automatic-tracking.md)。 |
 | Hook | C/S | Hook-owned `HookPort` OHS | 主运行从冻结的配置构造 Dispatcher，执行用户订阅并发送 `SubRunStart` / `SubRunStop`。子运行禁用 Hook，工具权限由 Policy 独立约束 |
 | Application Version Control | C/S | Runtime-owned outbound `ApplicationVersionPort` | 该 seam 隔离 Runtime 的 Application Control policy 与版本模块的 source/cache/installer detail；CLI/TUI 不直接持有更新模块内部端口 |
 | Audit | **Pub/Sub**（Runtime 是 Supplier） | Runtime-owned outbound `UsageSink`（MVP） | Runtime 非阻塞提交 Usage metadata；Audit adapter 独立持久化和查询，不影响 Runtime。**v0.1.0 范围：仅 Usage metadata 持久化与查询**；Cost / Pricing 聚合属 **Future** |

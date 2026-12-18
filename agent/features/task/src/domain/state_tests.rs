@@ -4,6 +4,28 @@ use crate::{
     TaskPriorityData, TaskRevisionData,
 };
 
+impl TaskStoreState {
+    pub(crate) fn with_next_task_id(mut self, id: TaskIdData) -> Self {
+        self.next_task_id = id;
+        self
+    }
+    pub(crate) fn with_next_batch_id(mut self, id: BatchIdData) -> Self {
+        self.next_batch_id = id;
+        self
+    }
+    pub(crate) fn with_revision(mut self, revision: TaskRevisionData) -> Self {
+        self.revision = revision;
+        self
+    }
+    pub(crate) fn with_batch(mut self, batch: BatchData) -> Self {
+        if batch.status() == BatchStatusData::Active {
+            self.current_batch = Some(batch.id());
+        }
+        self.batches.insert(batch.id(), batch);
+        self
+    }
+}
+
 fn batch_spec(name: &str) -> BatchCreateSpecData {
     BatchCreateSpecData::try_new(name.into()).unwrap()
 }

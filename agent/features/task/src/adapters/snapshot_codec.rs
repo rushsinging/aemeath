@@ -19,6 +19,8 @@ pub enum TaskSnapshotCodecError {
     UnsupportedVersion { version: u64 },
     #[error("invalid ID representation at {field}: {value}")]
     InvalidIdRepresentation { field: String, value: String },
+    #[error("V2 cannot represent multi-goal tracking state")]
+    TrackingRequiresV3,
     #[error("legacy next batch ID cannot be derived")]
     NextBatchIdExhausted,
 }
@@ -48,6 +50,10 @@ impl TaskSnapshotData {
 
     /// Always emits the current canonical V2 representation.
     pub fn encode(&self) -> Result<Vec<u8>, TaskSnapshotCodecError> {
+        // V2 has no goal, evidence, or correction fields. Never silently strip them.
+        if self.tracking().enabled() {
+            return Err(TaskSnapshotCodecError::TrackingRequiresV3);
+        }
         let mut tasks: Vec<_> = self.tasks().iter().map(TaskWireV2::from).collect();
         tasks.sort_unstable_by_key(|task| parse_wire_u64(&task.id).unwrap_or(u64::MAX));
         for task in &mut tasks {
