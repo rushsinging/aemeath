@@ -26,6 +26,7 @@ pub(crate) enum MermaidFailure {
     Unsupported,
     TooLarge,
     LayoutLimit,
+    RoutingExhausted,
     TimedOut,
     WidthOverflow,
     Unavailable,
@@ -39,6 +40,7 @@ impl MermaidFailure {
             Self::Unsupported => "当前图种暂不支持字符图（已保留源码）",
             Self::TooLarge => "Mermaid 图过大（已保留源码）",
             Self::LayoutLimit => "Mermaid 布局计算量达到上限（已保留源码）",
+            Self::RoutingExhausted => "Mermaid 未找到可用的连线路径（已保留源码）",
             Self::TimedOut => "Mermaid 布局超时（已保留源码）",
             Self::WidthOverflow | Self::Unavailable => "Mermaid 无法生成可靠图形（已保留源码）",
         }
@@ -65,6 +67,12 @@ pub(crate) struct MermaidJob {
     width: u16,
 }
 
+enum LayoutAttempt {
+    FitViewport,
+    ScrollOriginal,
+    ScrollAlternate,
+}
+
 impl MermaidJob {
     pub(crate) fn render(self) -> Result<MermaidOutput, MermaidFailure> {
         self.render_with_timeout(MERMAID_LAYOUT_TIMEOUT)
@@ -73,25 +81,35 @@ impl MermaidJob {
     fn render_with_timeout(self, timeout: Duration) -> Result<MermaidOutput, MermaidFailure> {
         let started = Instant::now();
         let width = usize::from(self.width);
-        match render_candidate(&self.source, width, OverflowPolicy::Error, timeout) {
+        let render = |source: &str, attempt| {
+            render_candidate(source, width, attempt, remaining_timeout(started, timeout)?)
+        };
+        match render(&self.source, LayoutAttempt::FitViewport) {
             Ok(diagram) => return Ok(make_output(diagram, None)),
             Err(MermaidFailure::WidthOverflow) => {}
+            Err(error @ (MermaidFailure::LayoutLimit | MermaidFailure::RoutingExhausted)) => {
+                let (alternative, direction) =
+                    alternate_flowchart_source(&self.source).ok_or(error)?;
+                let diagram = render(&alternative, LayoutAttempt::ScrollAlternate)?;
+                return Ok(make_output(diagram, Some(direction)));
+            }
             Err(error) => return Err(error),
         }
 
         if let Some((alternative, direction)) = alternate_flowchart_source(&self.source) {
-            let remaining = remaining_timeout(started, timeout)?;
-            match render_candidate(&alternative, width, OverflowPolicy::Error, remaining) {
+            match render(&alternative, LayoutAttempt::FitViewport) {
                 Ok(diagram) => return Ok(make_output(diagram, Some(direction))),
-                Err(MermaidFailure::WidthOverflow) => {}
+                Err(
+                    MermaidFailure::WidthOverflow
+                    | MermaidFailure::LayoutLimit
+                    | MermaidFailure::RoutingExhausted,
+                ) => {}
                 Err(error) => return Err(error),
             }
         }
 
-        // Both directions overflow (or this family has no alternate direction):
-        // retain the full diagram so the viewport can scroll it horizontally.
-        let remaining = remaining_timeout(started, timeout)?;
-        let diagram = render_candidate(&self.source, width, OverflowPolicy::Allow, remaining)?;
+        // 原方向已能成图，备用方向放不下或无法完成布局时仍可滚动原图。
+        let diagram = render(&self.source, LayoutAttempt::ScrollOriginal)?;
         Ok(make_output(diagram, None))
     }
 }
@@ -119,12 +137,9 @@ fn make_output(diagram: String, adapted_direction: Option<&'static str>) -> Merm
 fn render_candidate(
     source: &str,
     width: usize,
-    overflow: OverflowPolicy,
+    attempt: LayoutAttempt,
     timeout: Duration,
 ) -> Result<String, MermaidFailure> {
-    if timeout.is_zero() {
-        return Err(MermaidFailure::TimedOut);
-    }
     let mut resources = AsciiResourcePolicy::default();
     for (limit, value) in [
         (AsciiResourceLimitId::MaxGridCells, MERMAID_GRID_CELLS),
@@ -140,11 +155,17 @@ fn render_candidate(
             .map_err(|_| MermaidFailure::Unavailable)?;
     }
     let mut options = AsciiRenderOptions::unicode();
-    // 仅这些图种接受 Auto。其余图种使用各自的默认布局。
-    if matches!(
-        source.split_whitespace().next(),
-        Some("flowchart" | "graph" | "sequenceDiagram" | "swimlane")
-    ) {
+    let overflow = match attempt {
+        LayoutAttempt::FitViewport => OverflowPolicy::Error,
+        LayoutAttempt::ScrollOriginal | LayoutAttempt::ScrollAlternate => OverflowPolicy::Allow,
+    };
+    // 原方向无法成图时，避免为压缩备用方向再次耗尽预算。滚动原图仍保留紧凑间距。
+    if !matches!(attempt, LayoutAttempt::ScrollAlternate)
+        && matches!(
+            source.split_whitespace().next(),
+            Some("flowchart" | "graph" | "sequenceDiagram" | "swimlane")
+        )
+    {
         options = options.with_layout_profile(AsciiLayoutProfile::Auto);
     }
     let request = RenderRequest::ascii(
@@ -183,6 +204,9 @@ fn classify_error(error: RenderError) -> MermaidFailure {
         RenderError::Ascii(
             AsciiError::WidthOverflow { .. } | AsciiError::PrimaryViewportOverflow { .. },
         ) => MermaidFailure::WidthOverflow,
+        RenderError::Ascii(AsciiError::RoutingSearchExhausted { .. }) => {
+            MermaidFailure::RoutingExhausted
+        }
         RenderError::Ascii(AsciiError::UnsupportedDiagram { .. }) => MermaidFailure::Unsupported,
         RenderError::Ascii(AsciiError::UnsupportedFeature { .. }) => MermaidFailure::Unsupported,
         RenderError::Ascii(AsciiError::ResourceLimitExceeded(error)) => match error.limit {
