@@ -8,49 +8,23 @@ use crate::application::loop_engine::chat::input_gate::{
     run_loop_gate, GateDecision, GateKind, PendingInputBuffer,
 };
 use sdk::ChatInputEvent;
-use task::TaskAccess;
 
-/// #391 S1-3：idle gate 收到 Reset → 清空 messages + 发 SessionReset，保持 idle。
+/// 输入门只请求清空。任务状态由会话提交负责，持久化前不得发 SessionReset。
 #[tokio::test]
-async fn test_idle_gate_reset_clears_messages_and_emits_session_reset() {
+async fn test_idle_gate_reset_requests_clear_without_publishing_success() {
     let buffer = PendingInputBuffer::default();
     let input = TestInputEventPort::new(vec![ChatInputEvent::Reset]);
     let sink = TestSink::default();
 
-    let task_access = task::TaskStore::new();
-    task_access
-        .create_batch(
-            task::BatchCreateSpecData::try_new("request".into()).unwrap(),
-            1,
-        )
-        .unwrap();
-    task_access
-        .create_task(
-            task::TaskCreateSpecData::try_new(
-                "authoritative".into(),
-                String::new(),
-                None,
-                task::TaskPriorityData::Normal,
-            )
-            .unwrap(),
-            2,
-        )
-        .unwrap();
     let outcome = run_loop_gate(
         GateKind::BeforeLlm,
         &buffer,
         &input,
         &sink,
-        &task_access,
         true, // idle
     )
     .await;
 
-    assert!(
-        task_access.list().is_empty(),
-        "Reset must clear authoritative TaskAccess"
-    );
-    assert!(task_access.list_batch_snapshots().is_empty());
     assert_eq!(outcome.decision, GateDecision::Proceed);
     assert!(outcome.reset_requested, "idle Reset 应请求清空会话");
     assert!(
@@ -79,7 +53,6 @@ async fn test_busy_gate_reset_defers_to_buffer() {
         &buffer,
         &input,
         &sink,
-        &task::TaskStore::new(),
         false, // busy
     )
     .await;
@@ -115,31 +88,11 @@ async fn test_idle_gate_reset_requeues_following_events_in_same_batch() {
     ]);
     let sink = TestSink::default();
 
-    let task_access = task::TaskStore::new();
-    task_access
-        .create_batch(
-            task::BatchCreateSpecData::try_new("request".into()).unwrap(),
-            1,
-        )
-        .unwrap();
-    task_access
-        .create_task(
-            task::TaskCreateSpecData::try_new(
-                "authoritative".into(),
-                String::new(),
-                None,
-                task::TaskPriorityData::Normal,
-            )
-            .unwrap(),
-            2,
-        )
-        .unwrap();
     let outcome = run_loop_gate(
         GateKind::BeforeLlm,
         &buffer,
         &input,
         &sink,
-        &task_access,
         true, // idle
     )
     .await;
@@ -171,31 +124,11 @@ async fn test_withdraw_all_non_empty_emits_withdrawn_with_texts() {
     ]);
     let sink = TestSink::default();
 
-    let task_access = task::TaskStore::new();
-    task_access
-        .create_batch(
-            task::BatchCreateSpecData::try_new("request".into()).unwrap(),
-            1,
-        )
-        .unwrap();
-    task_access
-        .create_task(
-            task::TaskCreateSpecData::try_new(
-                "authoritative".into(),
-                String::new(),
-                None,
-                task::TaskPriorityData::Normal,
-            )
-            .unwrap(),
-            2,
-        )
-        .unwrap();
     let outcome = run_loop_gate(
         GateKind::BeforeLlm,
         &buffer,
         &input,
         &sink,
-        &task_access,
         true, // idle
     )
     .await;
@@ -227,15 +160,7 @@ async fn test_withdraw_all_empty_buffer_is_noop() {
     let input = TestInputEventPort::new(vec![ChatInputEvent::WithdrawAll]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, true).await;
 
     let has_withdrawn = sink
         .events
@@ -263,7 +188,6 @@ async fn test_busy_gate_withdraw_all_executes_immediately() {
         &buffer,
         &input,
         &sink,
-        &task::TaskStore::new(),
         false, // busy
     )
     .await;

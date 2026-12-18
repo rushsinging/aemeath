@@ -8,6 +8,8 @@ use crate::ports::ProviderFactory;
 
 use super::accessors::{AgentClientImpl, RuntimeHandle};
 
+mod background;
+
 /// 由 Composition 装配、供 Runtime bootstrap 转发的 Tool/Skill/Run 资源。
 pub struct RuntimeToolAssemblyDependenciesData {
     tool_catalog: Arc<dyn tools::ToolCatalogPort>,
@@ -446,6 +448,15 @@ pub async fn wire_agent_client_from_args(
 
     let memory_config = snapshot.memory().clone();
 
+    let task_analysis = task_analysis.unwrap_or_else(|| {
+        crate::application::session::task_analysis::TaskAnalysis::new(
+            config_query.subscribe_committed(),
+            snapshot.scoring().clone(),
+            None,
+        )
+    });
+    let task_analysis = coordinator.bind_task_checkpoint(task_analysis);
+
     // 20b. 构建统一 SessionRuntime（session 级状态，§2.2）
     let shell = crate::application::client::accessors::SessionRuntime::new(
         Arc::new(std::sync::RwLock::new(
@@ -458,13 +469,7 @@ pub async fn wire_agent_client_from_args(
         workspace.clone(),
         coordinator.clone(),
         config_query.clone(),
-        Arc::new(task_analysis.unwrap_or_else(|| {
-            crate::application::session::task_analysis::TaskAnalysis::new(
-                config_query.subscribe_committed(),
-                snapshot.scoring().clone(),
-                None,
-            )
-        })),
+        Arc::new(task_analysis),
         config_writer.clone(),
         session_management.clone(),
         provider_factory.clone(),
@@ -497,58 +502,14 @@ pub async fn wire_agent_client_from_args(
         runtime_context_factory,
     );
 
-    let tracking = coordinator.tracking.get_or_init(|| {
-        crate::application::session::task_tracking::Binding::new(
-            shell.task_analysis.clone(),
-            shell.runtime_context_factory.services().task.clone(),
-            &session_id,
-        )
-    });
-    shell
-        .background_processes
-        .supervisor()
-        .bind_tracking(Arc::downgrade(tracking));
-
-    // #252 PR3：session 就绪后绑定后台进程端口（查询 tool 的数据源）、
-    // 绑定账本持久化并恢复快照（非终态任务标 Invalidated(ProcessExit)）。
-    if let Some(slot) = background_slot {
-        slot.write()
-            .unwrap_or_else(|error| error.into_inner())
-            .replace(shell.background_processes.clone());
-    }
-    if let Some(blob) = background_ledger_blob {
-        if let Err(error) = shell
-            .background_processes
-            .bind_persistence(blob.clone(), session_id.clone())
-            .await
-        {
-            log::warn!(
-                target: crate::LOG_TARGET,
-                "background process ledger bind failed: {error}"
-            );
-        } else {
-            match shell
-                .background_processes
-                .restore_from_snapshot(&blob, &session_id)
-                .await
-            {
-                Ok(restored) if restored > 0 => {
-                    log::info!(
-                        target: crate::LOG_TARGET,
-                        "background process ledger restored: session={} tasks={restored}",
-                        session_id
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    log::warn!(
-                        target: crate::LOG_TARGET,
-                        "background process ledger restore failed: {error}"
-                    );
-                }
-            }
-        }
-    }
+    background::bind_session(
+        &shell,
+        &coordinator,
+        session_id,
+        background_slot,
+        background_ledger_blob,
+    )
+    .await;
 
     // 21. 构建 handle — #1385 TaskData 7: shell is the single source.
     let handle = RuntimeHandle { shell };

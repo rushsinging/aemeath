@@ -44,7 +44,10 @@ fn freeze_preserves_skill_request_metadata_from_typed_loop_input() {
     let (frozen, _) = fixture_bind_pending(Vec::new(), &[input]);
 
     assert_eq!(frozen.len(), 1);
-    assert_eq!(frozen[0].source(), share::message::MessageSource::SkillRequest);
+    assert_eq!(
+        frozen[0].source(),
+        share::message::MessageSource::SkillRequest
+    );
     assert!(frozen[0].text_content().contains("<skill-request>"));
     assert!(!frozen[0].text_content().contains(&request.raw_input));
     assert_eq!(
@@ -352,10 +355,10 @@ impl ScriptedLlmProvider for ToolThenTextProvider {
                     arguments: serde_json::json!({"marker": "noop-marker-result"}),
                 }),
                 ProviderResponseChunk::Usage(TokenUsageData {
-                                        input_tokens: Some(10),
-                                        output_tokens: Some(20),
-                                        ..TokenUsageData::default()
-                                    }),
+                    input_tokens: Some(10),
+                    output_tokens: Some(20),
+                    ..TokenUsageData::default()
+                }),
                 ProviderResponseChunk::Stop(ResponseStopReason::ToolUse),
             ])))
         } else {
@@ -485,9 +488,11 @@ async fn per_turn_drain_seal_initial_user_message_not_replayed_on_tool_results_c
         .expect("input channel is open");
 
     let shell = test_shell_with_hooks(test_hook_port());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-per-turn-drain-seal");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -552,16 +557,14 @@ async fn per_turn_drain_seal_initial_user_message_not_replayed_on_tool_results_c
     let first_count = recorded[0]
         .iter()
         .filter(|m| {
-                matches!(m.role, Role::User)
-                    && without_input_timestamp(&m.text_content()) == user_text
-            })
+            matches!(m.role, Role::User) && without_input_timestamp(&m.text_content()) == user_text
+        })
         .count();
     let second_count = recorded[1]
         .iter()
         .filter(|m| {
-                matches!(m.role, Role::User)
-                    && without_input_timestamp(&m.text_content()) == user_text
-            })
+            matches!(m.role, Role::User) && without_input_timestamp(&m.text_content()) == user_text
+        })
         .count();
     assert_eq!(
         first_count, 1,
@@ -621,9 +624,11 @@ async fn per_turn_drain_seal_input_id_preserved_when_run_returns_tool_results_wi
         .unwrap();
 
     let shell = test_shell_with_hooks(test_hook_port());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-per-turn-drain-seal-2");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -717,9 +722,11 @@ async fn per_turn_drain_seal_context_accept_exactly_once_single_llm_invocation()
         .expect("input channel is open");
 
     let shell = test_shell_with_hooks(test_hook_port());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-per-turn-drain-seal-single");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -753,9 +760,8 @@ async fn per_turn_drain_seal_context_accept_exactly_once_single_llm_invocation()
     let user_count = payload
         .iter()
         .filter(|m| {
-                matches!(m.role, Role::User)
-                    && without_input_timestamp(&m.text_content()) == user_text
-            })
+            matches!(m.role, Role::User) && without_input_timestamp(&m.text_content()) == user_text
+        })
         .count();
     assert_eq!(
         user_count, 1,
@@ -796,9 +802,11 @@ async fn idle_compact_command_reaches_context_and_emits_result() {
 
     let provider = Arc::new(ScriptedInvocationProvider::new(Vec::new()));
     let shell = test_shell();
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-idle-compact-command");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -912,9 +920,11 @@ async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
         .unwrap();
 
     let shell = test_shell_with_task_store(test_hook_port(), task_store.clone());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-task-reminder-injection");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -981,7 +991,6 @@ async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
         "第二次请求含已落盘 reminder（前缀稳定）且不新增注入"
     );
 
-
     // TUI 同步快照不含注入内容。
     let synced = sink.synced_messages();
     assert!(
@@ -1028,10 +1037,13 @@ async fn clear_resets_authoritative_task_state() {
     input_tx.send(sdk::ChatInputEvent::Reset).unwrap();
 
     let shell = test_shell_with_task_store(test_hook_port(), task_store.clone());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-clear-resets-tasks");
+    assert!(task_store.revision().get() > 0);
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
     let run = tokio::spawn(run_session_command_driver(ctx));
@@ -1045,6 +1057,12 @@ async fn clear_resets_authoritative_task_state() {
     assert!(
         task_store.list().is_empty(),
         "/clear must clear the authoritative task aggregate"
+    );
+    assert!(task_store.list_batch_snapshots().is_empty());
+    assert_eq!(
+        task_store.revision().get(),
+        0,
+        "清空通过 TaskPersist 空快照候选提交，而非事后追加一次内存 clear"
     );
 }
 

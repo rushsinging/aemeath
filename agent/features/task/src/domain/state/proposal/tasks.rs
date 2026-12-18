@@ -53,7 +53,7 @@ impl Draft {
 
     pub(super) fn touch(&mut self, id: TaskIdData, field: Field, source: &Source) -> Check {
         let task = self.tracking.tasks.get_mut(&id).ok_or(Reject::Reference)?;
-        protect(
+        let protected = protect(
             &mut task.corrections,
             field,
             self.correction,
@@ -63,6 +63,14 @@ impl Draft {
         task.revision = self.stamp;
         if task.evidence.last() != Some(source) {
             task.evidence.push(source.clone());
+        }
+        if protected {
+            self.effects.push(ReceiptEffect {
+                operation: self.operation,
+                action: ReceiptAction::Protect,
+                target: ReceiptTarget::Task(id),
+                field,
+            });
         }
         Ok(())
     }
@@ -148,8 +156,18 @@ impl Draft {
                 self.correction
                     || matches!(&source.kind,
                 SourceKind::Verified { goal: owner, task, requirement, criteria }
-                    if *owner == goal.id && *task == id && *requirement == goal.requirement
-                        && required.iter().all(|c| criteria.contains(c)) && fresh)
+                    if *owner == goal.id
+                        && *task == id
+                        && *requirement == goal.requirement
+                        && validate_verified_criteria(
+                            goal,
+                            *requirement,
+                            criteria,
+                            &format!("task {}", id.get()),
+                        )
+                        .is_ok()
+                        && required.iter().all(|c| criteria.contains(c))
+                        && fresh)
             }
             (Completed, Pending | InProgress) => {
                 self.correction
@@ -193,13 +211,14 @@ impl Draft {
     pub(super) fn record_phase(&mut self, id: TaskIdData, to: Phase, source: &Source) -> Check {
         self.touch(id, Field::Status, source)?;
         let task = self.state.tasks.get_mut(&id).ok_or(Reject::Reference)?;
+        let from = task.phase();
         let owner = self.tracking.tasks[&id].goal;
         let goal = self
             .tracking
             .goals
             .get_mut(&owner)
             .ok_or(Reject::Ownership)?;
-        if task.phase() == Completed {
+        if from == Completed {
             // Even an active goal can have completed siblings with older receipts.
             goal.eligible_proofs.clear();
         } else if to == Completed && matches!(source.kind, SourceKind::Verified { .. }) {
@@ -208,8 +227,23 @@ impl Draft {
         if self.now < task.updated_at() {
             return Err(Reject::Content);
         }
+        if from != to {
+            let action = match (from, to) {
+                (_, Completed) => Some(ReceiptAction::Complete),
+                (Completed, _) => Some(ReceiptAction::Invalidate),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.effects.push(ReceiptEffect {
+                    operation: self.operation,
+                    action,
+                    target: ReceiptTarget::Task(id),
+                    field: Field::Status,
+                });
+            }
+        }
         self.events
-            .push(TrackingEvent::TaskStatusChanged(id, task.phase(), to));
+            .push(TrackingEvent::TaskStatusChanged(id, from, to));
         task.record_phase(to, self.now);
         Ok(())
     }

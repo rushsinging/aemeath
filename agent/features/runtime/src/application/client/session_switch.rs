@@ -10,6 +10,7 @@ mod coordinator;
 mod error;
 mod gate;
 mod resume;
+mod task_checkpoint;
 
 pub use bound::BoundMainRun;
 pub use coordinator::{

@@ -137,6 +137,7 @@ impl TaskStoreState {
         let revision = self.next_revision()?;
         self.tracking = Tracking {
             last_goal: self.tracking.last_goal,
+            explicit: self.tracking.explicit,
             ..Tracking::default()
         };
         let events = vec![TaskEventData::TaskStoreCleared {

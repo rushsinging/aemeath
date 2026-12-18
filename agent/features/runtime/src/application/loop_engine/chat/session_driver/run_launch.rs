@@ -72,11 +72,6 @@ where
             let provider_factory = shell.provider_factory.clone();
             let config_query_for_switch = shell.config_query.clone();
             let task_access = shell.runtime_context_factory.services().task.clone();
-            let tracking = wiring.tracking.get_or_init(|| {
-                crate::application::session::task_tracking::Binding::new(
-                    shell.task_analysis.clone(), task_access.clone(), &wiring.committed_session().id,
-                )
-            }).clone();
 
             let binding = shell.model_state.binding();
             // #2032：会话级 reasoning 控制（resume metadata 恢复优先，
@@ -467,7 +462,6 @@ where
                                   GateKind::BeforeLlm,
                                   &pending_input,
                                   &sink,
-                                  tracking.as_ref(),
                                   true,
                               )
                               .await;
@@ -487,7 +481,6 @@ where
                                                                   &input_events,
                                                                   &sink,
                                                                   &mut pending_input,
-                                                                  tracking.as_ref(),
                                                                   background_wakeup.as_mut(),
                                                                   &immediate_query,
                                                               )

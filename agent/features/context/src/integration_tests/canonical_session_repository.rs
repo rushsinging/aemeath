@@ -88,6 +88,8 @@ impl CanonicalSessionWriter for RecordingWriter {
     }
 }
 
+mod task_checkpoint;
+
 struct EmptyTask;
 
 impl TaskPersist for EmptyTask {
@@ -333,6 +335,8 @@ fn repository(
             run_slices: vec![].into(),
             committed_steps: Default::default(),
             skill_load_records: Vec::new(),
+            task_progress: Default::default(),
+            task_only_revisions: None,
         },
     )
 }
@@ -370,6 +374,8 @@ fn ten_step_session(
         run_slices: ten_step_slices().into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     }
 }
 
@@ -667,6 +673,8 @@ fn session_with_tool_result(session_id: &SessionId, revision: u64) -> CanonicalS
         }]
         .into(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     }
 }
 
@@ -969,6 +977,8 @@ async fn lifecycle_workload_counts_100_500_and_1000_committed_steps() {
             run_slices,
             committed_steps: Default::default(),
             skill_load_records: Vec::new(),
+            task_progress: Default::default(),
+            task_only_revisions: None,
         };
         let (repository, _) = repository_with_session(writer, session);
         let mut appended = append();
@@ -1392,6 +1402,8 @@ async fn snapshot_reads_structured_view_not_legacy_chats() {
         .into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     };
     let (repository, _) = repository_with_session(writer, session);
 
@@ -1460,6 +1472,8 @@ async fn finalized_append_reuses_unchanged_run_slice_backing() {
         .into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     };
     let existing_slice = Arc::clone(&session.run_slices.slices()[0]);
     let (repository, holder) = repository_with_session(writer, session);
@@ -2523,6 +2537,8 @@ fn sized_step_session(session_id: &SessionId, steps: Vec<Vec<Message>>) -> Canon
         run_slices,
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     }
 }
 

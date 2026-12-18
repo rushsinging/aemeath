@@ -118,7 +118,7 @@ impl Draft {
             self.change_goal(id, Active, source)?;
         }
         let goal = self.tracking.goals.get_mut(&id).ok_or(Reject::Reference)?;
-        protect(
+        let protected = protect(
             &mut goal.corrections,
             Field::Requirements,
             self.correction,
@@ -132,6 +132,14 @@ impl Draft {
         goal.eligible_proofs.clear();
         goal.evidence.push(source.clone());
         self.events.push(TrackingEvent::GoalRevised(id));
+        if protected {
+            self.effects.push(ReceiptEffect {
+                operation: self.operation,
+                action: ReceiptAction::Protect,
+                target: ReceiptTarget::Goal(id),
+                field: Field::Requirements,
+            });
+        }
         // Explicit, unchanged subsets retain their original evidence. If the
         // subset disappeared, require full coverage until it is specified again.
         let members: Vec<_> = self.members(id).collect();
@@ -202,6 +210,13 @@ impl Draft {
                         || entry.goal != id
                         || entry.merged_into.is_some()
                         || *requirement != goal.requirement
+                        || validate_verified_criteria(
+                            goal,
+                            *requirement,
+                            criteria,
+                            &format!("goal {}", id.0),
+                        )
+                        .is_err()
                         || !goal.criteria.iter().all(|c| criteria.contains(c))
                         || self.state.tasks[task].phase() != Phase::Completed
                         || goal.evidence.iter().any(|s| s.event == source.event)
@@ -223,7 +238,8 @@ impl Draft {
 
     pub(super) fn change_goal(&mut self, id: GoalId, to: GoalStatus, source: &Source) -> Check {
         let goal = self.tracking.goals.get_mut(&id).ok_or(Reject::Reference)?;
-        protect(
+        let from = goal.status;
+        let protected = protect(
             &mut goal.corrections,
             Field::Status,
             self.correction,
@@ -238,6 +254,29 @@ impl Draft {
         goal.status = to;
         goal.revision = self.stamp;
         goal.evidence.push(source.clone());
+        if protected {
+            self.effects.push(ReceiptEffect {
+                operation: self.operation,
+                action: ReceiptAction::Protect,
+                target: ReceiptTarget::Goal(id),
+                field: Field::Status,
+            });
+        }
+        if from != to {
+            let action = match (from, to) {
+                (_, GoalStatus::Completed) => Some(ReceiptAction::Complete),
+                (GoalStatus::Completed, _) => Some(ReceiptAction::Invalidate),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.effects.push(ReceiptEffect {
+                    operation: self.operation,
+                    action,
+                    target: ReceiptTarget::Goal(id),
+                    field: Field::Status,
+                });
+            }
+        }
         Ok(())
     }
 

@@ -44,6 +44,8 @@ fn session() -> CanonicalSession {
         .into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     }
 }
 

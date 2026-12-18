@@ -268,12 +268,18 @@ impl Lane {
             Err(other) => return Outcome::Rejected(other),
         };
         let snapshot = candidate.snapshot();
+        let consumed: Vec<_> = window
+            .entries
+            .iter()
+            .map(|entry| entry.fact.identity())
+            .collect();
         // Encoding and file writes can be slow. Only the final atomic install
         // belongs in the critical section, after rechecking every baseline.
         let Ok(install) = persist.stage(&TaskCommit {
             session: &self.session,
             binding: self.binding,
             through,
+            consumed: &consumed,
             snapshot: &snapshot,
             events: candidate.events(),
         }) else {
@@ -305,6 +311,7 @@ impl Lane {
                         session: &self.session,
                         binding: self.binding,
                         through,
+                        consumed: &consumed,
                         snapshot: &snapshot,
                         events: &events,
                     });

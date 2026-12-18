@@ -10,6 +10,15 @@ pub struct Fact {
     pub urgent: bool,
 }
 
+impl Fact {
+    pub(super) fn identity(&self) -> String {
+        match &self.execution {
+            Some(call) => format!("execution:{}:{call}", self.run),
+            None => self.source.event.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GoalView {
     pub id: GoalId,
@@ -121,6 +130,9 @@ pub struct TaskCommit<'a> {
     pub session: &'a str,
     pub binding: uuid::Uuid,
     pub through: u64,
+    /// Stable input identities for this window only. A retry must not mark
+    /// later, merely queued facts as consumed.
+    pub consumed: &'a [String],
     pub snapshot: &'a TaskSnapshotData,
     pub events: &'a [TrackingEvent],
 }
@@ -129,6 +141,11 @@ pub struct TaskCommit<'a> {
 pub type InstallCheckpoint<'a> = Box<dyn FnOnce() -> Result<(), Reject> + 'a>;
 
 pub trait TaskCheckpoint: Send + Sync {
+    /// Read-only resume. The original session messages are never re-enqueued.
+    fn position(&self, _session: &str) -> (u64, std::collections::HashSet<String>) {
+        Default::default()
+    }
+
     /// Stage privately outside commit locks. The returned operation runs under
     /// commit protection and must not re-enter the store, scheduler or config.
     /// Failure at either boundary leaves the previous checkpoint intact.

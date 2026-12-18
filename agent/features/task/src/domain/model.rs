@@ -63,6 +63,17 @@ pub enum TaskStatusData {
     Deleted,
 }
 
+impl From<Phase> for TaskStatusData {
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Pending | Phase::Paused | Phase::Blocked | Phase::Cancelled => Self::Pending,
+            Phase::InProgress => Self::InProgress,
+            Phase::Completed => Self::Completed,
+            Phase::Deleted => Self::Deleted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchStatusData {
@@ -325,6 +336,7 @@ pub(crate) struct TaskSnapshotFields {
     pub(crate) tags: Vec<String>,
     pub(crate) blocked_by: Vec<TaskIdData>,
     pub(crate) status: TaskStatusData,
+    pub(crate) phase: Option<Phase>,
     pub(crate) priority: TaskPriorityData,
     pub(crate) created_at: u64,
     pub(crate) updated_at: u64,
@@ -398,7 +410,7 @@ impl TaskData {
             tags: fields.tags,
             blocked_by: fields.blocked_by,
             blocks: Vec::new(),
-            phase: fields.status.into(),
+            phase: fields.phase.unwrap_or_else(|| fields.status.into()),
             priority: fields.priority,
             created_at: fields.created_at,
             updated_at: fields.updated_at,
@@ -418,6 +430,7 @@ impl TaskData {
     pub(crate) fn set_seq_for_restore(&mut self, seq: u64) {
         self.seq = seq;
     }
+
     pub fn subject(&self) -> &str {
         &self.subject
     }
@@ -531,14 +544,7 @@ impl TaskData {
     }
     /// Compatibility projection for the original four-state Task tools.
     pub fn status(&self) -> TaskStatusData {
-        match self.phase {
-            Phase::Pending | Phase::Paused | Phase::Blocked | Phase::Cancelled => {
-                TaskStatusData::Pending
-            }
-            Phase::InProgress => TaskStatusData::InProgress,
-            Phase::Completed => TaskStatusData::Completed,
-            Phase::Deleted => TaskStatusData::Deleted,
-        }
+        self.phase.into()
     }
     pub fn priority(&self) -> TaskPriorityData {
         self.priority

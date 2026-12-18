@@ -307,14 +307,8 @@ fn sanitize_candidate(text: &str, reminders: &mut ReminderFilter) -> Option<Stri
 }
 
 fn prefix_on_boundary(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.split_at(end).0
+    text.get(..text.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 /// 二进制/控制字符比例过高的文本不进入摘要。
@@ -472,15 +466,17 @@ fn redact_single_url(raw: &str) -> String {
     let tail_start = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
-    let (authority, tail) = after_scheme.split_at(tail_start);
+    let Some((authority, tail)) = after_scheme.split_at_checked(tail_start) else {
+        return marker.into();
+    };
     let authority_out = match authority.rsplit_once('@') {
         Some((_userinfo, host)) => format!("{marker}@{host}"),
         None => authority.to_string(),
     };
-    let (path, suffix) = match tail.find(['?', '#']) {
-        Some(index) => tail.split_at(index),
-        None => (tail, ""),
-    };
+    let (path, suffix) = tail
+        .find(['?', '#'])
+        .and_then(|index| tail.split_at_checked(index))
+        .unwrap_or((tail, ""));
     let path_out = path
         .split('/')
         .map(|segment| {
@@ -669,7 +665,9 @@ fn redact_assignments(text: &str) -> String {
         if prefix.start() < copied || !is_sensitive_key(&key[1]) {
             continue;
         }
-        let tail = text.split_at(prefix.end()).1;
+        let Some(tail) = text.get(prefix.end()..) else {
+            return redaction_marker().into();
+        };
         let length = if tail.starts_with(['{', '[']) {
             container_length(tail)
         } else if let Some(value) = patterns.assignment_value.find(tail) {
@@ -677,11 +675,14 @@ fn redact_assignments(text: &str) -> String {
         } else {
             continue;
         };
-        output.push_str(text.split_at(prefix.end()).0.split_at(copied).1);
+        let Some(public) = text.get(copied..prefix.end()) else {
+            return redaction_marker().into();
+        };
+        output.push_str(public);
         output.push_str(redaction_marker());
         copied = prefix.end() + length;
     }
-    output.push_str(text.split_at(copied).1);
+    output.push_str(text.get(copied..).unwrap_or_default());
     output
 }
 

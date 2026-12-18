@@ -287,7 +287,13 @@ fn equal_revision_restore_invalidates_candidate_and_clear_preserves_allocators()
     let other = TaskStore::new();
     apply(&other, 0, "other", create("换会话"), UserRequest).unwrap();
     let snapshot = other.collect_snapshot();
-    assert!(snapshot.encode().is_err());
+    let encoded = snapshot.encode().expect("V3 tracking snapshot must encode");
+    let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(wire["schema_version"], 3);
+    crate::TaskSnapshotData::decode(&encoded)
+        .expect("V3 tracking snapshot must decode")
+        .validate()
+        .expect("V3 tracking snapshot must validate");
     store.commit_restore(store.prepare_restore(&snapshot).unwrap());
     assert_eq!(pending.confirm(), Err(Reject::Stale));
     assert_eq!(store.collect_snapshot(), snapshot);

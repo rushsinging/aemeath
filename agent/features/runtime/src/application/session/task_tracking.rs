@@ -35,6 +35,13 @@ impl TaskAnalysis {
         self
     }
 
+    pub(crate) fn with_session_checkpoint(mut self, checkpoint: Arc<dyn TaskCheckpoint>) -> Self {
+        if self.analyzer.is_some() && self.checkpoint.is_none() {
+            self.checkpoint = Some(checkpoint);
+        }
+        self
+    }
+
     pub fn with_checkpoint(mut self, checkpoint: Arc<dyn TaskCheckpoint>) -> Self {
         self.checkpoint = Some(checkpoint);
         self
@@ -78,21 +85,6 @@ impl Binding {
             .cloned()
     }
 
-    /// Serialize the authoritative clear with publication. A failed clear keeps
-    /// the live lane and its unconsumed input. No old lane can publish after success.
-    pub(crate) fn clear(&self) -> Result<(), share::error::DomainError> {
-        let mut slot = self.current.lock();
-        if let Some(lane) = slot.clone() {
-            let _commit = lane.commit_gate.lock();
-            self.task.clear()?;
-            lane.invalidate();
-            *slot = self.new_lane(&lane.session);
-        } else {
-            self.task.clear()?;
-        }
-        Ok(())
-    }
-
     /// Stop the previous incarnation before replacing any TaskStore state.
     pub(crate) fn suspend(&self) {
         if let Some(old) = self.current.lock().take() {
@@ -114,13 +106,19 @@ impl Binding {
             analyzer: self.analysis.analyzer.clone()?,
             checkpoint: self.analysis.checkpoint.clone()?,
         };
+        let (through, seen) = ports.checkpoint.position(session);
         Some(Arc::new(Lane {
             session: session.to_owned(),
             binding: Uuid::now_v7(),
             ports,
             analysis: self.analysis.clone(),
             task: self.task.clone(),
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                next: through,
+                through,
+                seen,
+                ..State::default()
+            }),
             commit_gate: Mutex::new(()),
             wake: Notify::new(),
             closed: CancellationToken::new(),
@@ -346,10 +344,7 @@ impl Lane {
         let before = state.next;
         let mut urgent = false;
         for fact in facts {
-            let id = match &fact.execution {
-                Some(call) => format!("execution:{}:{call}", fact.run),
-                None => fact.source.event.clone(),
-            };
+            let id = fact.identity();
             if state.cancelled.contains(&fact.run) || state.seen.contains(&id) {
                 continue;
             }
@@ -357,7 +352,10 @@ impl Lane {
                 state.fail_closed();
                 break;
             }
-            let seq = state.next + 1;
+            let Some(seq) = state.next.checked_add(1) else {
+                state.fail_closed();
+                break;
+            };
             let user = fact.source.kind == SourceKind::UserRequest;
             urgent |= fact.urgent;
             if user {
@@ -446,6 +444,6 @@ impl State {
     fn fail_closed(&mut self) {
         self.incomplete = true;
         self.generation += 1;
-        log::warn!(target: crate::LOG_TARGET, "Task tracking input incomplete at position {}", self.next + 1);
+        log::warn!(target: crate::LOG_TARGET, "Task tracking input incomplete at position {}", self.next.saturating_add(1));
     }
 }

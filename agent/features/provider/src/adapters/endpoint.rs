@@ -28,8 +28,9 @@ pub(crate) fn trim_trailing_slashes(url: &str) -> &str {
 
 /// 在首个 `?` 或 `#` 处切分 URL：前半是 scheme/authority/path，后半是 query/fragment。
 fn split_query_fragment(url: &str) -> (&str, &str) {
-    let boundary = url.find(['?', '#']).unwrap_or(url.len());
-    url.split_at(boundary)
+    url.find(['?', '#'])
+        .and_then(|boundary| url.split_at_checked(boundary))
+        .unwrap_or((url, ""))
 }
 
 /// 去掉 URL path 末尾的 `/`，保留 query 与 fragment。

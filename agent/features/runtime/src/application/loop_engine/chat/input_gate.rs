@@ -123,7 +123,7 @@ pub struct GateOutcome {
     /// 本次 gate 接纳的 typed 用户输入。它是后续模型消息、持久化与
     /// UserMessagesAdopted 的唯一真相，禁止并行维护 event/message 双轨。
     pub accepted_inputs: Vec<crate::application::loop_engine::AcceptedUserInput>,
-    /// idle reset 已完成 TaskData 清理，请求 Context owner 清空 durable Session。
+    /// 空闲时请求 Context 清空会话和任务，成功后再发布重置事件。
     pub reset_requested: bool,
     /// idle 时收到的待执行命令（替代 compact_requested + model_switch_requested）。
     pub pending_command: Option<PendingCommand>,
@@ -293,7 +293,6 @@ pub async fn run_loop_gate<I, S>(
     buffer: &PendingInputBuffer,
     input_events: &I,
     sink: &S,
-    task_access: &dyn task::TaskAccess,
     is_idle: bool,
 ) -> GateOutcome
 where
@@ -301,7 +300,7 @@ where
     S: ChatEventSink,
 {
     drain_source(buffer, input_events).await;
-    apply_gate(kind, buffer, sink, task_access, is_idle).await
+    apply_gate(kind, buffer, sink, is_idle).await
 }
 
 #[cfg(test)]
@@ -312,28 +311,10 @@ where
     buffer.extend(input_events.drain_input_events().await);
 }
 
-pub(crate) trait TaskReset: Sync {
-    fn reset_tasks(&self) -> Result<(), share::error::DomainError>;
-}
-
-#[cfg(test)]
-impl<T: task::TaskAccess + ?Sized> TaskReset for T {
-    fn reset_tasks(&self) -> Result<(), share::error::DomainError> {
-        self.clear().map(|_| ())
-    }
-}
-
-impl TaskReset for crate::application::session::task_tracking::Binding {
-    fn reset_tasks(&self) -> Result<(), share::error::DomainError> {
-        self.clear()
-    }
-}
-
 pub(crate) async fn apply_gate<S>(
     kind: GateKind,
     buffer: &PendingInputBuffer,
     sink: &S,
-    task_access: &(impl TaskReset + ?Sized),
     is_idle: bool,
 ) -> GateOutcome
 where
@@ -425,20 +406,7 @@ where
             }
             ChatInputEvent::Reset => {
                 if is_idle {
-                    // TaskAccess is authoritative since #889. Complete the only
-                    // fallible reset mutation before clearing conversation state,
-                    // so revision exhaustion cannot leave a partial reset.
-                    if let Err(error) = task_access.reset_tasks() {
-                        // Clear is atomic; failure (only revision exhaustion for
-                        // the in-memory backing) leaves authoritative state
-                        // untouched. Do not emit SessionReset or clear the
-                        // compatibility store while Tasks still exist.
-                        log::error!(target: crate::LOG_TARGET, "failed to clear authoritative tasks: {error}");
-                        requeued_events = requeue_remaining(buffer, &mut iter);
-                        decision = GateDecision::Proceed;
-                        break;
-                    }
-                    // idle：权威 TaskData 清理成功后请求 Context owner 清空会话。
+                    // 此处只请求重置。会话写入成功后才清空任务并使旧追踪失效。
                     reset_requested = true;
                     // `reset_requested` 在调用方优先于 `Resumed`，本批已接纳输入
                     // 不会进入 Context；必须原序回队，否则会被静默丢弃（#1816）。

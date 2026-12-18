@@ -140,12 +140,88 @@ impl MainContextFactory {
 }
 
 impl MainContextFactory {
+    /// Commit against the exact generation held by the active session. Loading
+    /// a newer disk generation here would mix its revision with older tasks.
+    pub async fn commit_active_metadata(
+        &self,
+        before: &CanonicalSession,
+        project: &share::session_types::ProjectIdentityData,
+        metadata: crate::domain::session::SessionMetadata,
+    ) -> Result<CanonicalSession, crate::SessionManagementError> {
+        use crate::SessionManagementError;
+        if !crate::domain::session::session_matches_project(before, project) {
+            return Err(SessionManagementError::ProjectMismatch(before.id.clone()));
+        }
+        let mut after = before.clone();
+        after.metadata = metadata;
+        after.updated_at = share::time::now_iso();
+        after.revision = before
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SessionManagementError::Storage("session revision exhausted".into()))?;
+        let plan = CanonicalSessionRepository::build_commit_plan(before, &after)
+            .map_err(SessionManagementError::Storage)?;
+        self.writer
+            .commit(&before.id, before.revision, plan)
+            .await
+            .map_err(SessionManagementError::Storage)?;
+        Ok(after)
+    }
+
+    /// Prepare the same generation CAS used by append and compact. Dropping the
+    /// unpolled future discards the candidate. The caller holds the session
+    /// mutation gate from selecting `before` through publishing the result.
+    pub fn stage_task_checkpoint(
+        &self,
+        before: &CanonicalSession,
+        snapshot: Option<&task::TaskSnapshotData>,
+        progress: crate::domain::session::TaskProgress,
+    ) -> Result<
+        impl std::future::Future<Output = Result<CanonicalSession, String>> + Send + 'static,
+        String,
+    > {
+        let mut candidate = before.clone();
+        candidate.revision = before
+            .revision
+            .checked_add(1)
+            .ok_or("session revision exhausted")?;
+        candidate.updated_at = share::time::now_iso();
+        if let Some(snapshot) = snapshot {
+            candidate.capture_tasks(snapshot.clone());
+        }
+        candidate.task_progress = progress;
+        let baseline = before
+            .task_only_revisions
+            .as_ref()
+            .filter(|range| *range.end() == before.revision)
+            .map_or(before.revision, |range| *range.start());
+        candidate.task_only_revisions = Some(baseline..=candidate.revision);
+        let plan = CanonicalSessionRepository::build_commit_plan(before, &candidate)?;
+        let writer = self.writer.clone();
+        let expected = before.revision;
+        Ok(async move {
+            writer.commit(&candidate.id, expected, plan).await?;
+            Ok(candidate)
+        })
+    }
+
     /// 构建 per-session 活状态的 ContextPorts 聚合。
     pub fn build(
         &self,
         session: Arc<RwLock<Arc<CanonicalSession>>>,
         memory: Arc<RwLock<Arc<dyn memory::api::MemoryPort>>>,
         mutation_gate: Arc<tokio::sync::Mutex<()>>,
+    ) -> ContextPorts {
+        self.build_with_task_reset(session, memory, mutation_gate, |_| {})
+    }
+
+    /// 任务快照和会话已清空后，在释放写锁之前同步重置追踪绑定。
+    pub fn build_with_task_reset(
+        &self,
+        session: Arc<RwLock<Arc<CanonicalSession>>>,
+        memory: Arc<RwLock<Arc<dyn memory::api::MemoryPort>>>,
+        mutation_gate: Arc<tokio::sync::Mutex<()>>,
+        reset: impl Fn(&str) + Send + Sync + 'static,
     ) -> ContextPorts {
         let task_persist = self
             .task_persist
@@ -171,13 +247,14 @@ impl MainContextFactory {
                 }
                 _ => Arc::new(crate::adapters::BaselinePromptSource::new(assembly)),
             };
-        let repository = CanonicalSessionRepository::new(
+        let mut repository = CanonicalSessionRepository::new(
             session,
             task_persist,
             workspace_persist,
             Arc::clone(&self.writer),
             mutation_gate,
         );
+        repository.reset_tracking = Box::new(reset);
         ContextPorts::from_service(Arc::new(
             crate::application::ContextApplicationService::new(
                 Arc::new(repository),
@@ -325,6 +402,7 @@ pub(crate) struct CanonicalSessionRepository {
     workspace_persist: Arc<dyn project::WorkspaceWriter>,
     writer: Arc<dyn CanonicalSessionWriter>,
     mutation_gate: Arc<tokio::sync::Mutex<()>>,
+    reset_tracking: Box<dyn Fn(&str) + Send + Sync>,
     /// 可选注入的 LLM 摘要生成器（#1486）。Some 时 compact 走 LLM 语义压缩，
     /// 失败自动 fallback 本地；None 时直接走本地文本压缩。
     auto_compact_state: Arc<std::sync::Mutex<crate::domain::compact::AutoCompactState>>,
@@ -344,6 +422,7 @@ impl CanonicalSessionRepository {
             workspace_persist,
             writer,
             mutation_gate,
+            reset_tracking: Box::new(|_| {}),
             auto_compact_state: Arc::new(std::sync::Mutex::new(
                 crate::domain::compact::AutoCompactState::default(),
             )),
@@ -1037,7 +1116,12 @@ impl SessionRepository for CanonicalSessionRepository {
                         .find(|step| step.step_id == append.step_id.as_str())
                 })
                 .is_some_and(|step| step.outcome.is_none());
-            if !receipt_only_advances {
+            // 内部续步没有先行的输入或回执。检查点只更新任务，允许在最新
+            // 代上追加该步，但不能跨过用户输入、清空、压缩或其他收口。
+            let task_only_advances = current.task_only_revisions.as_ref().is_some_and(|range| {
+                *range.end() == current.revision && range.contains(&append.expected_revision.get())
+            });
+            if !receipt_only_advances && !task_only_advances {
                 return Err(ContextAppendError::RevisionConflict {
                     expected: append.expected_revision,
                     actual,
@@ -1130,15 +1214,22 @@ impl SessionRepository for CanonicalSessionRepository {
         if current.id != session_id.as_str() {
             return Err(ContextPortError::SessionNotFound(session_id.clone()));
         }
+        // 先准备空快照，等会话写入成功后再安装，避免写入失败丢失现有任务。
+        let cleared_tasks = task::TaskSnapshotData::empty();
+        let task_clear = self
+            .task_persist
+            .prepare_restore(&cleared_tasks)
+            .map_err(|error| ContextPortError::SessionRepository(error.to_string()))?;
         let mut candidate = (*current).clone();
         candidate.chats.clear();
         candidate.compact = None;
         candidate.run_slices = candidate.run_slices.cleared();
         candidate.committed_steps = candidate.committed_steps.cleared();
         candidate.skill_load_records.clear();
+        candidate.task_progress = Default::default();
         candidate.revision += 1;
         candidate.updated_at = share::time::now_iso();
-        candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
+        candidate.tasks = SessionSnapshotState::Captured(cleared_tasks);
         candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
         // `/clear` 是逻辑断点：磁盘 step 成员无限保留，state 记录 clear
         // 边界，由 writer 按 persisted manifest 计算并返回对齐后的快照。
@@ -1165,6 +1256,10 @@ impl SessionRepository for CanonicalSessionRepository {
         };
         self.publish_generation(&current, cleared)
             .map_err(ContextPortError::SessionRepository)?;
+        // 即使清空前后任务都为空，旧提案也必须失效。检查点先取得同一把
+        // 写锁，释放锁前替换绑定，避免旧提案通过相同的空快照基线。
+        self.task_persist.commit_restore(task_clear);
+        (self.reset_tracking)(&current.id);
         Ok(())
     }
 }

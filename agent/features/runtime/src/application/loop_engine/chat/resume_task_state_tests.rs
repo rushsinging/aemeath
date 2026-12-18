@@ -90,7 +90,7 @@ fn resumed_shell(
         crate::SessionSwitchCoordinatorBuilder {
             workspace_read: workspace.read(),
             workspace_persist: workspace.persist(),
-            task_restore: std::sync::Arc::new(task::TaskRestoreAccessAdapter::new(task_store)),
+            task_restore: Arc::new(task::TaskRestoreAccessAdapter::new(task_store.clone())),
             config_reader: config.clone(),
             config_participant: config,
             memory_opener: Box::new(TestMemoryOpener),
@@ -99,14 +99,7 @@ fn resumed_shell(
             initial_memory: shell.session_switch.committed_memory(),
             context_factory: Arc::new(
                 context::MainContextFactory::new(Arc::new(context::NoOpCanonicalSessionWriter))
-                    .with_persistence(
-                        std::sync::Arc::new(task::TaskStore::new()),
-                        workspace.persist(),
-                    )
-                    .with_persistence(
-                        std::sync::Arc::new(task::TaskStore::new()),
-                        workspace.persist(),
-                    ),
+                    .with_persistence(task_store, workspace.persist()),
             ),
         },
     ));

@@ -25,6 +25,12 @@ impl SessionSwitchCoordinator {
         session_id: &str,
     ) -> Result<context::session::SessionRestore, SessionManagementError> {
         let started = Instant::now();
+        // 同一会话也可以被重新接入。先等运行释放，再与任务检查点互斥，
+        // 从读取目标代到返回恢复视图之间禁止安装其他代。
+        let _exclusive = self.gate.acquire_owned_exclusive().await.map_err(|_| {
+            SessionManagementError::Resume(MainSessionError::GateClosed.to_string())
+        })?;
+        let _mutation = self.mutation_gate.lock().await;
         let project = self.project_identity();
         log::debug!(
             target: LOG_TARGET,
@@ -78,17 +84,7 @@ impl SessionSwitchCoordinator {
     /// **禁止跨项目 resume**：持久化的 workspace 身份必须先匹配当前活跃
     /// 工作区身份。Git worktree 按 common-dir 匹配，非 git 项目按 canonical
     /// root 匹配。
-    pub(super) async fn resume_prepared(
-        &self,
-        session: CanonicalSession,
-    ) -> Result<(), MainSessionError> {
-        let _exclusive = self
-            .gate
-            .acquire_owned_exclusive()
-            .await
-            .map_err(|_| MainSessionError::GateClosed)?;
-        let _mutation = self.mutation_gate.lock().await;
-
+    async fn resume_prepared(&self, session: CanonicalSession) -> Result<(), MainSessionError> {
         // ── 1. Project prepare ──
         // workspace 快照经提取方法取得；缺失（Missing/CapturedEmpty）无安全
         // 默认值，直接拒绝。worktree 根失效由 domain 侧降级到 initial_cwd
@@ -141,8 +137,11 @@ impl SessionSwitchCoordinator {
             .prepare_session_restore(session.task_snapshot())
             .map_err(MainSessionError::TaskRestore)?;
 
-        // ════════ 全部 prepare 成功 — commit 阶段（同步、无 await）════════
-
+        // 配置发布需要异步等锁。先完成最后一个可取消点，再同步更换全部
+        // 运行时绑定，防止取消时只安装了新会话却遗留旧追踪器。
+        self.config_participant
+            .commit_project(prepared_config)
+            .await;
         if let Some(tracking) = self.tracking.get() {
             tracking.suspend();
         }
@@ -155,11 +154,6 @@ impl SessionSwitchCoordinator {
         *self.committed_session.write().unwrap() = Arc::clone(&session_arc);
         *self.committed_memory.write().unwrap() = Arc::clone(&new_memory);
 
-        // config commit 最后：commit_project 更新 ConfigReader 内部 watch，
-        // 后续 bind_run 看到新 config。
-        self.config_participant
-            .commit_project(prepared_config)
-            .await;
         if let Some(tracking) = self.tracking.get() {
             tracking.rebind(&session_arc.id);
         }

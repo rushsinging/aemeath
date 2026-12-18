@@ -23,6 +23,8 @@ struct Draft {
     goals: BTreeMap<u32, GoalId>,
     tasks: BTreeMap<u32, TaskIdData>,
     events: Vec<TrackingEvent>,
+    effects: Vec<ReceiptEffect>,
+    operation: usize,
 }
 
 impl TaskStoreState {
@@ -56,17 +58,13 @@ impl TaskStoreState {
                 Ok(source.clone())
             })
             .collect::<Check<Vec<_>>>()?;
-        let receipt = Receipt {
-            proposal: proposal.clone(),
-            correction,
-            sources: selected,
-        };
         if let Some(previous) = self.tracking.applied.get(&proposal.key) {
-            return if previous == &receipt {
-                Ok(None)
-            } else {
-                Err(Reject::Key)
-            };
+            let same = previous.proposal.base == proposal.base
+                && previous.proposal.key == proposal.key
+                && previous.proposal.changes == proposal.changes
+                && previous.correction == correction
+                && previous.sources == selected;
+            return if same { Ok(None) } else { Err(Reject::Key) };
         }
         if self.revision != proposal.base {
             return Err(Reject::Stale);
@@ -77,7 +75,24 @@ impl TaskStoreState {
         let mut state = self.clone();
         // Existing single-command helpers work on a private scratch revision.
         // Only the final commit below consumes an aggregate revision.
-        let tracking = std::mem::take(&mut state.tracking);
+        let mut tracking = std::mem::take(&mut state.tracking);
+        let mut legacy_tasks: Vec<_> = state
+            .tasks
+            .values()
+            .filter(|task| task.status() != TaskStatusData::Deleted)
+            .cloned()
+            .collect();
+        legacy_tasks.sort_unstable_by_key(TaskData::id);
+        let mut legacy_batches: Vec<_> = state.batches.values().cloned().collect();
+        legacy_batches.sort_unstable_by_key(BatchData::id);
+        tracking = crate::domain::snapshot::compatibility_tracking(
+            &tracking,
+            &legacy_tasks,
+            &legacy_batches,
+            self.revision,
+        );
+        tracking.legacy = false;
+        tracking.explicit = true;
         state.revision = TaskRevisionData::new(0);
         let mut draft = Draft {
             state,
@@ -88,6 +103,8 @@ impl TaskStoreState {
             tasks: BTreeMap::new(),
             goals: BTreeMap::new(),
             events: Vec::new(),
+            effects: Vec::new(),
+            operation: 0,
         };
         // Validate each revision in order, but invalidate completions only for
         // the final requirements submitted for that goal in this transaction.
@@ -97,7 +114,8 @@ impl TaskStoreState {
                 last_revision.insert(goal, index);
             }
         }
-        for (index, (op, source)) in proposal.changes.iter().zip(&receipt.sources).enumerate() {
+        for (index, (op, source)) in proposal.changes.iter().zip(&selected).enumerate() {
+            draft.operation = index;
             if let Change::ReviseGoal {
                 goal,
                 description,
@@ -116,8 +134,20 @@ impl TaskStoreState {
             return Ok(None);
         }
         draft.state.revision = self.next_revision().map_err(|_| Reject::Exhausted)?;
+        let receipt = Receipt {
+            proposal: proposal.clone(),
+            correction,
+            sources: selected,
+            effects: std::mem::take(&mut draft.effects),
+            goal_locals: std::mem::take(&mut draft.goals),
+            task_locals: std::mem::take(&mut draft.tasks),
+        };
         draft.tracking.applied.insert(proposal.key.clone(), receipt);
+        draft.tracking.legacy = false;
+        draft.tracking.explicit = true;
         draft.state.tracking = draft.tracking;
+        let snapshot = super::super::TaskSnapshotData::from_state(&draft.state);
+        snapshot.validate().map_err(|_| Reject::Content)?;
         Ok(Some(Candidate {
             state: draft.state,
             events: draft.events,
@@ -238,12 +268,21 @@ impl Draft {
                 if !self.correction {
                     return Err(Reject::Protected);
                 }
+                if !goal_field_allowed(*field) {
+                    return Err(Reject::Content);
+                }
                 let id = self.goal(*reference)?;
                 let goal = self.tracking.goals.get_mut(&id).ok_or(Reject::Reference)?;
                 if goal.corrections.remove(field).is_some() {
                     goal.revision = self.stamp;
                     goal.evidence.push(source.clone());
                     self.events.push(TrackingEvent::GoalUnlocked(id, *field));
+                    self.effects.push(ReceiptEffect {
+                        operation: self.operation,
+                        action: ReceiptAction::Unlock,
+                        target: ReceiptTarget::Goal(id),
+                        field: *field,
+                    });
                 }
                 Ok(())
             }
@@ -251,12 +290,21 @@ impl Draft {
                 if !self.correction {
                     return Err(Reject::Protected);
                 }
+                if !task_field_allowed(*field) {
+                    return Err(Reject::Content);
+                }
                 let id = self.task(*reference)?;
                 let entry = self.tracking.tasks.get_mut(&id).ok_or(Reject::Reference)?;
                 if entry.corrections.remove(field).is_some() {
                     entry.revision = self.stamp;
                     entry.evidence.push(source.clone());
                     self.events.push(TrackingEvent::TaskUnlocked(id, *field));
+                    self.effects.push(ReceiptEffect {
+                        operation: self.operation,
+                        action: ReceiptAction::Unlock,
+                        target: ReceiptTarget::Task(id),
+                        field: *field,
+                    });
                 }
                 Ok(())
             }
@@ -280,7 +328,7 @@ fn protect(
     correction: bool,
     revision: TaskRevisionData,
     source: &Source,
-) -> Check {
+) -> Check<bool> {
     if correction {
         locks.insert(
             field,
@@ -289,8 +337,10 @@ fn protect(
                 event: source.event.clone(),
             },
         );
+        Ok(true)
     } else if locks.contains_key(&field) {
-        return Err(Reject::Protected);
+        Err(Reject::Protected)
+    } else {
+        Ok(false)
     }
-    Ok(())
 }

@@ -58,7 +58,7 @@ pub struct SessionSwitchCoordinatorBuilder {
 /// 协议内部使用（prepare / commit），NEVER 向外转发。
 pub struct SessionSwitchCoordinator {
     pub(crate) tracking:
-        std::sync::OnceLock<Arc<crate::application::session::task_tracking::Binding>>,
+        Arc<std::sync::OnceLock<Arc<crate::application::session::task_tracking::Binding>>>,
     pub(super) gate: SessionSwitchGate,
     pub(super) workspace_read: Arc<dyn WorkspaceReader>,
     pub(super) workspace_persist: Arc<dyn WorkspaceWriter>,
@@ -71,6 +71,7 @@ pub struct SessionSwitchCoordinator {
     pub(super) committed_memory: Arc<StdRwLock<Arc<dyn MemoryPort>>>,
     pub(super) pending_session_restart_revision:
         Arc<StdRwLock<Option<share::config::domain::snapshot::ConfigRevision>>>,
+    pub(super) context_factory: Arc<MainContextFactory>,
     pub(super) context: context::ContextPorts,
     pub(super) mutation_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -81,14 +82,23 @@ impl SessionSwitchCoordinator {
         let committed_session = Arc::new(StdRwLock::new(Arc::new(builder.initial_session)));
         let committed_memory = Arc::new(StdRwLock::new(builder.initial_memory));
         let mutation_gate = Arc::new(tokio::sync::Mutex::new(()));
-        let context = builder.context_factory.build(
+        let tracking = Arc::new(std::sync::OnceLock::<
+            Arc<crate::application::session::task_tracking::Binding>,
+        >::new());
+        let reset = Arc::clone(&tracking);
+        let context = builder.context_factory.build_with_task_reset(
             Arc::clone(&committed_session),
             Arc::clone(&committed_memory),
             Arc::clone(&mutation_gate),
+            move |session| {
+                if let Some(binding) = reset.get() {
+                    binding.rebind(session);
+                }
+            },
         );
         let pending_session_restart_revision = Arc::new(StdRwLock::new(None));
         Self {
-            tracking: std::sync::OnceLock::new(),
+            tracking,
             gate: SessionSwitchGate::new(),
             workspace_read: builder.workspace_read,
             workspace_persist: builder.workspace_persist,
@@ -100,6 +110,7 @@ impl SessionSwitchCoordinator {
             committed_session,
             committed_memory,
             pending_session_restart_revision,
+            context_factory: builder.context_factory,
             context,
             mutation_gate,
         }
@@ -116,7 +127,7 @@ impl SessionSwitchCoordinator {
         let mutation_gate = Arc::new(tokio::sync::Mutex::new(()));
         let pending_session_restart_revision = Arc::new(StdRwLock::new(None));
         Self {
-            tracking: std::sync::OnceLock::new(),
+            tracking: Arc::default(),
             gate: SessionSwitchGate::new(),
             workspace_read: builder.workspace_read,
             workspace_persist: builder.workspace_persist,
@@ -128,6 +139,7 @@ impl SessionSwitchCoordinator {
             committed_session,
             committed_memory,
             pending_session_restart_revision,
+            context_factory: builder.context_factory,
             context,
             mutation_gate,
         }
@@ -241,44 +253,24 @@ impl SessionSwitchCoordinator {
 
     // ── metadata 协议（mutation_gate 串行化）──
 
-    /// 原子更新活跃会话 metadata（覆盖式：调用方读现值-改字段-回传整份），
-    /// 先落盘再回读合并 revision/updated_at，保留内存里其它 committed 内容。
+    /// 只发布从当前内存代成功提交的元数据，避免继承其他写者的任务修订。
     pub async fn update_active_session_metadata(
         &self,
         update: context::session::SessionMetadata,
     ) -> Result<(), SessionManagementError> {
         let _mutation = self.mutation_gate.lock().await;
         let before = self.committed_session();
-        let session_id = before.id.clone();
-        let project = self.project_identity();
-
         if update == before.metadata {
             return Ok(());
         }
-
-        self.session_management
-            .update_metadata_for_project(&session_id, &project, update)
+        let committed = self
+            .context_factory
+            .commit_active_metadata(&before, &self.project_identity(), update)
             .await?;
-
-        let disk = self
-            .session_management
-            .load_for_project(&session_id, &project)
-            .await?;
-        if disk.id != before.id {
-            return Err(SessionManagementError::Storage(format!(
-                "active session id 在 metadata 更新后不一致: before={}, disk={}",
-                before.id, disk.id
-            )));
-        }
-
-        let mut merged = (*before).clone();
-        merged.revision = disk.revision;
-        merged.updated_at = disk.updated_at;
-        merged.metadata = disk.metadata;
         *self
             .committed_session
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(merged);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(committed);
         Ok(())
     }
 }

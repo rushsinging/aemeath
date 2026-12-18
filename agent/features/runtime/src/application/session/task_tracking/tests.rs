@@ -70,6 +70,7 @@ struct Checkpoint {
     staged_dropped: Mutex<Option<oneshot::Sender<()>>>,
     saved: Mutex<Vec<(String, u64, u64)>>,
     notified: Mutex<Vec<(String, u64, u64)>>,
+    positions: Mutex<std::collections::HashMap<String, (u64, HashSet<String>)>>,
 }
 
 fn record(commit: &TaskCommit<'_>) -> (String, u64, u64) {
@@ -81,6 +82,14 @@ fn record(commit: &TaskCommit<'_>) -> (String, u64, u64) {
 }
 
 impl TaskCheckpoint for Checkpoint {
+    fn position(&self, session: &str) -> (u64, HashSet<String>) {
+        self.positions
+            .lock()
+            .get(session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn stage(&self, commit: &TaskCommit<'_>) -> Result<InstallCheckpoint<'_>, Reject> {
         if let Some((entered, release)) = self.block.lock().take() {
             entered.send(()).unwrap();
@@ -89,12 +98,17 @@ impl TaskCheckpoint for Checkpoint {
                 .map_err(|_| Reject::Persistence)?;
         }
         let record = record(commit);
+        let consumed = commit.consumed.to_vec();
         let dropped = self.staged_dropped.lock().take();
         Ok(Box::new(move || {
             let _signal_on_drop = dropped;
             if self.fail.load(Ordering::Relaxed) {
                 return Err(Reject::Persistence);
             }
+            let mut positions = self.positions.lock();
+            let position = positions.entry(record.0.clone()).or_default();
+            position.0 = record.1;
+            position.1.extend(consumed);
             self.saved.lock().push(record);
             Ok(())
         }))
@@ -104,6 +118,8 @@ impl TaskCheckpoint for Checkpoint {
         self.notified.lock().push(record(commit));
     }
 }
+
+mod recovery;
 
 struct Harness {
     tx: watch::Sender<ConfigSnapshot>,
@@ -423,11 +439,10 @@ async fn failed_save_and_invalid_evidence_do_not_acknowledge_or_publish() {
 
 #[tokio::test(start_paused = true)]
 async fn successful_task_reset_replaces_the_lane_before_any_late_commit() {
-    use crate::application::loop_engine::chat::input_gate::TaskReset;
     let mut h = setup();
     h.lane.collect(|| vec![fact("old", true)]);
     let first = h.calls.recv().await.unwrap();
-    h.binding.reset_tasks().unwrap();
+    h.binding.rebind("one");
     let next = h.binding.current("one").unwrap();
     assert_ne!(next.binding, h.lane.binding);
     let _ = first.respond.send(propose("old"));

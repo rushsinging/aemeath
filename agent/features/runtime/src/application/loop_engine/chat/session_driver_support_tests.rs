@@ -154,18 +154,25 @@ impl memory::api::MemoryOpener for TestMemoryOpener {
 }
 
 pub(crate) fn test_wiring() -> Arc<crate::SessionSwitchCoordinator> {
-    let workspace = project::wire_production_workspace(std::env::current_dir().unwrap(), None)
-        .expect("workspace 初始化成功");
-    test_wiring_with_context_factory(Arc::new(
-        context::MainContextFactory::new(Arc::new(
-            context::NoOpCanonicalSessionWriter,
-        ))
-        .with_persistence(std::sync::Arc::new(task::TaskStore::new()), workspace.persist()),
+    test_wiring_with_tasks(Arc::new(task::TaskStore::new()))
+}
+
+fn test_wiring_with_tasks(task_store: Arc<task::TaskStore>) -> Arc<crate::SessionSwitchCoordinator> {
+    Arc::new(crate::SessionSwitchCoordinator::assemble(
+        test_session_builder(uuid::Uuid::now_v7().to_string(), task_store),
     ))
 }
 
-/// 记录型装饰器测试用：暴露组装 builder（factory 产物可被替换）。
+/// 记录型装饰器测试可替换 builder 中的上下文工厂。
 pub(crate) fn test_wiring_builder() -> crate::SessionSwitchCoordinatorBuilder {
+    test_session_builder("test-session".to_owned(), Arc::new(task::TaskStore::new()))
+}
+
+/// 与生产装配一致，任务访问、恢复及会话写入共享同一个 TaskStore。
+fn test_session_builder(
+    session_id: String,
+    task_store: Arc<task::TaskStore>,
+) -> crate::SessionSwitchCoordinatorBuilder {
     let workspace = project::wire_production_workspace(std::env::current_dir().unwrap(), None)
         .expect("workspace 初始化成功");
     let persist = workspace.persist();
@@ -173,14 +180,12 @@ pub(crate) fn test_wiring_builder() -> crate::SessionSwitchCoordinatorBuilder {
         Some(&workspace.read().initial_cwd()),
         std::path::PathBuf::from("/nonexistent/test-isolated-config.json"),
     ));
-    let mut initial_session = context::session::CanonicalSession::empty("test-session");
+    let mut initial_session = context::session::CanonicalSession::empty(session_id);
     initial_session.capture_workspace(persist.snapshot());
     crate::SessionSwitchCoordinatorBuilder {
         workspace_read: workspace.read(),
         workspace_persist: persist,
-        task_restore: std::sync::Arc::new(task::TaskRestoreAccessAdapter::new(
-            std::sync::Arc::new(task::TaskStore::new()),
-        )),
+        task_restore: Arc::new(task::TaskRestoreAccessAdapter::new(task_store.clone())),
         config_reader: config.clone(),
         config_participant: config,
         memory_opener: Box::new(TestMemoryOpener),
@@ -189,44 +194,9 @@ pub(crate) fn test_wiring_builder() -> crate::SessionSwitchCoordinatorBuilder {
         initial_memory: Arc::new(memory::api::NoOpMemory),
         context_factory: Arc::new(
             context::MainContextFactory::new(Arc::new(context::NoOpCanonicalSessionWriter))
-                .with_persistence(
-                    std::sync::Arc::new(task::TaskStore::new()),
-                    workspace.persist(),
-                ),
+                .with_persistence(task_store, workspace.persist()),
         ),
     }
-}
-
-/// 允许测试注入自定义 `MainContextFactory`（如装饰 production context、
-/// 记录 session 落盘类端口调用的 fake 工厂）。
-fn test_wiring_with_context_factory(
-    context_factory: Arc<context::MainContextFactory>,
-) -> Arc<crate::SessionSwitchCoordinator> {
-    let workspace = project::wire_production_workspace(std::env::current_dir().unwrap(), None)
-        .expect("workspace 初始化成功");
-    let persist = workspace.persist();
-    let config = Arc::new(config::ConfigAppService::with_global_path(Some(
-        &workspace.read().initial_cwd(),
-    ), std::path::PathBuf::from("/nonexistent/test-isolated-config.json")));
-    Arc::new(crate::SessionSwitchCoordinator::assemble(
-        crate::SessionSwitchCoordinatorBuilder {
-            workspace_read: workspace.read(),
-            workspace_persist: persist.clone(),
-            task_restore: std::sync::Arc::new(task::TaskRestoreAccessAdapter::new(std::sync::Arc::new(task::TaskStore::new()))),
-            config_reader: config.clone(),
-            config_participant: config,
-            memory_opener: Box::new(TestMemoryOpener),
-            session_management: Arc::new(testkit::context::UnavailableSessionManagement),
-            initial_session: {
-                let mut session =
-                    context::session::CanonicalSession::empty(uuid::Uuid::now_v7().to_string());
-                session.capture_workspace(persist.snapshot());
-                session
-            },
-            initial_memory: Arc::new(memory::api::NoOpMemory),
-            context_factory,
-        },
-    ))
 }
 
 use crate::application::model::fakes::{
@@ -323,7 +293,8 @@ fn test_shell_with_catalog(
     hooks: Arc<dyn hook::HookDispatcher>,
     factory: ::tools::composition::TestCatalogExecution,
 ) -> crate::application::client::SessionRuntime {
-    let wiring = test_wiring();
+    let task_store = Arc::new(task::TaskStore::new());
+    let wiring = test_wiring_with_tasks(task_store.clone());
     let binding = crate::application::model::fakes::test_binding(vec!["dummy"]);
     let cwd = std::env::current_dir().unwrap();
     let workspace = project::wire_production_workspace(cwd.clone(), None)
@@ -421,7 +392,7 @@ fn test_shell_with_catalog(
                 factory.execution(),
                 policy::allow_all(),
                 test_reflection_history_store(),
-                Arc::new(task::TaskStore::new()),
+                task_store,
                 hooks,
                 Arc::new(crate::ports::UnavailableUsageSink),
                 None,
@@ -437,7 +408,7 @@ fn test_shell_with_task_store(
     hooks: Arc<dyn hook::HookDispatcher>,
     task_store: Arc<task::TaskStore>,
 ) -> crate::application::client::SessionRuntime {
-    let wiring = test_wiring();
+    let wiring = test_wiring_with_tasks(task_store.clone());
     let binding = crate::application::model::fakes::test_binding(vec!["dummy"]);
     let cwd = std::env::current_dir().unwrap();
     let workspace = project::wire_production_workspace(cwd.clone(), None)
