@@ -151,13 +151,16 @@ fn render_code_block(
                         )
                     }
                     // 图中空格和连线共同决定坐标，不再逐行解析 Markdown 或自动折行。
-                    output.extend(diagram.diagram.lines().map(|line| {
-                        RenderedLine::new(vec![Span::styled(line.to_owned(), base_style)])
-                            .with_diagram_display(
-                                crate::tui::render::output::rendered::DiagramDisplay::Graph {
-                                    width: diagram.width,
-                                },
-                            )
+                    output.extend(diagram.lines.iter().map(|line| {
+                        let mut spans = line.spans.clone();
+                        for span in &mut spans {
+                            span.style = base_style.patch(span.style);
+                        }
+                        RenderedLine::new(spans).with_diagram_display(
+                            crate::tui::render::output::rendered::DiagramDisplay::Graph {
+                                width: diagram.width,
+                            },
+                        )
                     }));
                     return output;
                 }

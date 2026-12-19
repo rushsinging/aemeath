@@ -36,7 +36,7 @@ const NODE_DONE: &str = "Done";
 /// 同一条助手消息：先给有效流程图，再给无法解析的 Mermaid 围栏。
 fn assistant_markdown() -> String {
     format!(
-        "```mermaid\n{DIAGRAM_DIRECTIVE}\nA[{NODE_START}] --> B[{NODE_DONE}]\n```\n\n\
+        "```mermaid\n{DIAGRAM_DIRECTIVE}\nA[{NODE_START}] --> B[{NODE_DONE}]\nclassDef existing fill:#116633,color:#ffffff\nclass A existing\nstyle B fill:#2255aa,color:#ffeecc\nlinkStyle 0 stroke:#ff9900\n```\n\n\
          ```mermaid\n{INVALID_SOURCE}\n```\n"
     )
 }
@@ -81,6 +81,35 @@ fn mermaid_renders_diagram_and_ctrl_o_toggles_source() {
         "图形模式下必须隐藏有效图源码；当前屏幕：\n{screen}"
     );
 
+    let assert_colors = || {
+        use tui_test::{CellColor::Rgb, Operation, OperationResult};
+        let OperationResult::Cells(cells) = terminal
+            .execute(Operation::Cells {
+                x: 0,
+                y: 0,
+                w: 110,
+                h: 40,
+            })
+            .unwrap()
+        else {
+            panic!("无法读取终端颜色")
+        };
+        for (label, bg, fg) in [
+            ("S", Rgb(17, 102, 51), Rgb(255, 255, 255)),
+            ("D", Rgb(34, 85, 170), Rgb(255, 238, 204)),
+        ] {
+            assert!(
+                cells
+                    .iter()
+                    .any(|c| c.char == label && c.bg == bg && c.fg == fg),
+                "节点 {label} 颜色不匹配"
+            );
+        }
+        assert!(cells
+            .iter()
+            .any(|c| c.char == "─" && c.fg == Rgb(255, 153, 0)));
+    };
+    assert_colors();
     // Ctrl+O：切到源码视图，有效图源码（含箭头定义）可见。
     send_key(&terminal, CTRL_O);
     let source_screen = wait_screen_text(&terminal, DIAGRAM_DIRECTIVE, Duration::from_secs(20));
@@ -98,6 +127,7 @@ fn mermaid_renders_diagram_and_ctrl_o_toggles_source() {
     send_key(&terminal, CTRL_O);
     wait_screen_text_absent(&terminal, DIAGRAM_DIRECTIVE, Duration::from_secs(20));
     let restored = wait_screen_text(&terminal, NODE_START, Duration::from_secs(20));
+    assert_colors();
     assert!(
         restored.contains(NODE_DONE),
         "恢复图形模式后应重新显示有效图节点；当前屏幕：\n{restored}"

@@ -1,6 +1,16 @@
 use super::*;
 use unicode_width::UnicodeWidthStr;
 
+impl MermaidOutput {
+    fn plain(&self) -> String {
+        self.lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
 fn render(source: &str, width: u16) -> Option<String> {
     let mut layouts = MermaidLayouts::default();
     assert!(!matches!(
@@ -11,7 +21,44 @@ fn render(source: &str, width: u16) -> Option<String> {
         .next_job()?
         .render()
         .ok()
-        .map(|output| output.diagram)
+        .map(|output| output.plain())
+}
+
+#[test]
+fn mermaid_dependency_graph_keeps_fill_on_labels_and_off_links() {
+    use ratatui::style::Color::Rgb;
+    let source = "flowchart LR
+        A[template-task] --> B[template-contracts]
+        C[headless-preview] --> F[concurrency]
+        D[asset-processor] --> F
+        E[asset-blob-store] --> F
+        classDef existing fill:#116633
+        classDef added fill:#2255aa
+        class A,C,D,E existing
+        class B,F added";
+    let mut layouts = MermaidLayouts::default();
+    layouts.lookup("deps", &[source], 96);
+    let output = layouts.next_job().unwrap().render().unwrap();
+    let spans = || output.lines.iter().flat_map(|line| &line.spans);
+    for label in [
+        "template-task",
+        "headless-preview",
+        "asset-processor",
+        "asset-blob-store",
+        "template-contracts",
+        "concurrency",
+    ] {
+        let bg = match label {
+            "template-contracts" | "concurrency" => Rgb(34, 85, 170),
+            _ => Rgb(17, 102, 51),
+        };
+        assert!(
+            spans().any(|span| span.content.contains(label) && span.style.bg == Some(bg)),
+            "{label}: {:?}",
+            output.lines
+        );
+    }
+    assert!(spans().any(|span| span.content.contains('►') && span.style.bg.is_none()));
 }
 
 #[test]
@@ -70,7 +117,7 @@ fn mermaid_keeps_scrollable_alternate_after_layout_limit() {
     let output = render_cycle(cross_linked_cycle(9, 4, "TB", 80));
     assert_eq!(output.adapted_direction, Some("LR"));
     assert!(output.width > 80);
-    assert!(output.diagram.contains("Page 8"));
+    assert!(output.plain().contains("Page 8"));
 }
 
 #[test]
@@ -79,7 +126,7 @@ fn mermaid_changes_direction_after_routing_search_exhaustion() {
     let output = render_cycle(cross_linked_cycle(13, 11, "LR", 80));
     assert_eq!(output.adapted_direction, Some("TB"));
     assert!(output.width <= 80);
-    assert!(output.diagram.contains("Page 12"));
+    assert!(output.plain().contains("Page 12"));
 }
 
 #[test]
@@ -87,7 +134,7 @@ fn mermaid_preserves_wide_original_when_alternate_cannot_route() {
     let output = render_cycle(cross_linked_cycle(13, 11, "TB", 50));
     assert_eq!(output.adapted_direction, None);
     assert!(output.width > 50);
-    assert!(output.diagram.contains("Page 12"));
+    assert!(output.plain().contains("Page 12"));
 }
 
 #[test]
@@ -107,7 +154,7 @@ fn mermaid_renders_cyclic_flowchart_with_cross_links() {
         let output = render_cycle(cross_linked_cycle(pages, 3, "TB", 227));
         assert_eq!(output.adapted_direction, None);
         for index in 0..pages {
-            assert!(output.diagram.contains(&format!("Page {index}")));
+            assert!(output.plain().contains(&format!("Page {index}")));
         }
     }
 }
@@ -122,7 +169,7 @@ fn mermaid_adapts_flowchart_direction_when_original_overflows() {
     let output = job.render().expect("TB direction should fit");
     assert_eq!(output.adapted_direction, Some("TB"));
     assert!(output.width <= 50);
-    assert!(output.diagram.contains("Alpha"));
+    assert!(output.plain().contains("Alpha"));
 }
 
 #[test]
@@ -135,7 +182,7 @@ fn mermaid_keeps_wide_diagram_when_both_directions_overflow() {
     let output = job.render().expect("wide diagram should stay scrollable");
     assert_eq!(output.adapted_direction, None);
     assert!(output.width > 30);
-    assert!(output.diagram.contains("Alpha"));
+    assert!(output.plain().contains("Alpha"));
 }
 
 #[test]

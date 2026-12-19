@@ -159,6 +159,40 @@ fn fence_internal_blank_lines_survive_compact_and_style_does_not_leak() {
 }
 
 #[test]
+fn mermaid_preserves_element_colors_with_duplicate_labels() {
+    use crate::tui::render::output::mermaid::MermaidLayouts;
+    use ratatui::style::Color::Rgb;
+    let layouts = std::cell::RefCell::new(MermaidLayouts::default());
+    let mut ctx = RenderCtx::for_width(80);
+    ctx.diagrams = Some(&layouts);
+    let source = "```mermaid\nflowchart LR\nA[包]:::old --> B[包]\nclassDef old fill:#116633,stroke:#22cc44,color:#ffffff\nstyle B fill:#2255aa,color:#ffeecc\nlinkStyle 0 stroke:#ff9900\n```";
+    let draw = || render_fenced_markdown(source, Style::default(), "colors", &ctx);
+    draw();
+    let diagram = layouts.borrow().next_job().unwrap().render().unwrap();
+    layouts.borrow_mut().finish(Ok(diagram));
+    let lines = draw();
+    let spans = || lines.iter().flat_map(|line| &line.spans);
+    for (bg, fg) in [
+        (Rgb(17, 102, 51), Rgb(255, 255, 255)),
+        (Rgb(34, 85, 170), Rgb(255, 238, 204)),
+    ] {
+        assert!(
+            spans().any(|s| s.content.contains('包')
+                && s.style.bg == Some(bg)
+                && s.style.fg == Some(fg)),
+            "{:?}",
+            spans().collect::<Vec<_>>()
+        );
+    }
+    for color in [Rgb(34, 204, 68), Rgb(255, 153, 0)] {
+        assert!(
+            spans().any(|s| s.content.contains('─') && s.style.fg == Some(color)),
+            "{color:?}"
+        );
+    }
+}
+
+#[test]
 fn mermaid_only_schedules_a_matching_closer_and_reuses_layout_across_stream_suffixes() {
     use crate::tui::render::output::mermaid::MermaidLayouts;
     let layouts = std::cell::RefCell::new(MermaidLayouts::default());
@@ -205,7 +239,7 @@ fn mermaid_excess_diagrams_in_one_message_settle_without_an_eviction_loop() {
         layouts
             .borrow_mut()
             .finish(Ok(crate::tui::render::output::mermaid::MermaidOutput {
-                diagram: "┌─┐".into(),
+                lines: vec!["┌─┐".into()],
                 width: 3,
                 adapted_direction: None,
             }));
