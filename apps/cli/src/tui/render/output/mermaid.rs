@@ -4,14 +4,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use merman::ascii::{
-    AsciiError, AsciiLayoutProfile, AsciiOutputOutcome, AsciiRenderOptions, AsciiResourceLimitId,
-    AsciiResourcePolicy, AsciiViewportPolicy, OverflowPolicy,
+    AsciiError, AsciiLayoutProfile, AsciiOutputOutcome, AsciiResourceLimitId, AsciiResourcePolicy,
+    AsciiViewportPolicy, OverflowPolicy,
 };
 use merman::{
     AsciiRequest, OperationControl, ParseOptions, RenderError, RenderOutput, RenderRequest,
     Renderer,
 };
-use unicode_width::UnicodeWidthStr;
+use ratatui::text::Line;
+
+mod colors;
 
 use super::bounded_lru::BoundedLruMap;
 use super::constants::{
@@ -49,7 +51,7 @@ impl MermaidFailure {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MermaidOutput {
-    pub diagram: String,
+    pub lines: Vec<Line<'static>>,
     pub width: usize,
     pub adapted_direction: Option<&'static str>,
 }
@@ -121,14 +123,13 @@ fn remaining_timeout(started: Instant, timeout: Duration) -> Result<Duration, Me
         .ok_or(MermaidFailure::TimedOut)
 }
 
-fn make_output(diagram: String, adapted_direction: Option<&'static str>) -> MermaidOutput {
-    let width = diagram
-        .lines()
-        .map(UnicodeWidthStr::width)
-        .max()
-        .unwrap_or(0);
+fn make_output(
+    lines: Vec<Line<'static>>,
+    adapted_direction: Option<&'static str>,
+) -> MermaidOutput {
+    let width = lines.iter().map(Line::width).max().unwrap_or(0);
     MermaidOutput {
-        diagram,
+        lines,
         width,
         adapted_direction,
     }
@@ -139,7 +140,7 @@ fn render_candidate(
     width: usize,
     attempt: LayoutAttempt,
     timeout: Duration,
-) -> Result<String, MermaidFailure> {
+) -> Result<Vec<Line<'static>>, MermaidFailure> {
     let mut resources = AsciiResourcePolicy::default();
     for (limit, value) in [
         (AsciiResourceLimitId::MaxGridCells, MERMAID_GRID_CELLS),
@@ -154,7 +155,7 @@ fn render_candidate(
             .apply_limit(limit, value)
             .map_err(|_| MermaidFailure::Unavailable)?;
     }
-    let mut options = AsciiRenderOptions::unicode();
+    let mut options = colors::options();
     let overflow = match attempt {
         LayoutAttempt::FitViewport => OverflowPolicy::Error,
         LayoutAttempt::ScrollOriginal | LayoutAttempt::ScrollAlternate => OverflowPolicy::Allow,
@@ -189,14 +190,17 @@ fn render_candidate(
         report.outcome,
         AsciiOutputOutcome::Primary | AsciiOutputOutcome::WideAllowed
     ) || text.trim().is_empty()
-        || text.lines().any(|line| line.contains(char::is_control))
     {
         return Err(MermaidFailure::Unavailable);
     }
-    if overflow == OverflowPolicy::Error && text.lines().any(|line| line.width() > width) {
+    let lines = text
+        .lines()
+        .map(colors::decode)
+        .collect::<Result<Vec<_>, _>>()?;
+    if overflow == OverflowPolicy::Error && lines.iter().any(|line| line.width() > width) {
         return Err(MermaidFailure::WidthOverflow);
     }
-    Ok(text)
+    Ok(lines)
 }
 
 fn classify_error(error: RenderError) -> MermaidFailure {
