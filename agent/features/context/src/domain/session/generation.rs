@@ -12,7 +12,7 @@ use super::constants::CURRENT_SESSION_SCHEMA_VERSION;
 use super::{
     envelope::task_snapshot_state, ActiveCompactMarker, CanonicalSession, ChatSegment,
     CommittedRunStep, CommittedStepLedger, PersistedWorkspaceContext, RunStepCursor,
-    SessionHistory, SessionMetadata, SessionSnapshotState, SkillLoadRecord,
+    SessionHistory, SessionMetadata, SessionSnapshotState, SkillLoadRecord, TaskProgress,
 };
 use task::TaskSnapshotData;
 
@@ -519,7 +519,7 @@ pub struct SessionMetadataMember {
 }
 
 impl SessionMetadataMember {
-    fn from_session(session: &CanonicalSession) -> Self {
+    pub(crate) fn from_session(session: &CanonicalSession) -> Self {
         Self {
             id: session.id.clone(),
             created_at: session.created_at.clone(),
@@ -555,6 +555,9 @@ pub struct SessionStateMember {
     committed_steps: CommittedStepLedger,
     #[serde(default)]
     skill_load_records: Vec<SkillLoadRecord>,
+    /// 任务追踪消费与通知确认状态；旧代 state 无此字段时为空。
+    #[serde(default, skip_serializing_if = "TaskProgress::is_empty")]
+    task_progress: TaskProgress,
 }
 
 impl SessionStateMember {
@@ -568,6 +571,7 @@ impl SessionStateMember {
             cleared_after: session.cleared_after.clone(),
             committed_steps: session.committed_steps.clone(),
             skill_load_records: session.skill_load_records.clone(),
+            task_progress: session.task_progress.clone(),
         }
     }
 
@@ -616,6 +620,8 @@ impl SessionStateMember {
             run_slices,
             committed_steps: self.committed_steps,
             skill_load_records: self.skill_load_records,
+            task_progress: self.task_progress,
+            task_only_revisions: None,
         }
     }
 }
@@ -674,6 +680,8 @@ impl SessionCommitPlan {
             run_slices: Default::default(),
             committed_steps: Default::default(),
             skill_load_records: Vec::new(),
+            task_progress: TaskProgress::default(),
+            task_only_revisions: None,
         };
         let mut changes = Self::between(&empty, session)?;
         for (name, bytes) in [
@@ -845,10 +853,22 @@ impl SessionCommitPlan {
             .reused_members
             .iter()
             .filter_map(|name| {
-                after_steps_by_name.get(name).map(|step| {
-                    SessionGenerationCodec::encode_step(step)
-                        .map(|bytes| SessionMemberBytes::new(name.clone(), bytes))
-                })
+                // Revision zero may be either a persisted legacy generation or a
+                // first write. Only the writer has the actual member evidence.
+                let bytes = match name.as_str() {
+                    SESSION_STATE_MEMBER_NAME if before.revision == 0 => {
+                        SessionGenerationCodec::encode_state(&SessionStateMember::from_session(
+                            after,
+                        ))
+                    }
+                    SESSION_METADATA_MEMBER_NAME if before.revision == 0 => {
+                        SessionGenerationCodec::encode_metadata(
+                            &SessionMetadataMember::from_session(after),
+                        )
+                    }
+                    _ => SessionGenerationCodec::encode_step(after_steps_by_name.get(name)?),
+                };
+                Some(bytes.map(|bytes| SessionMemberBytes::new(name.clone(), bytes)))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let persisted_step_names = persisted_manifest
@@ -1401,13 +1421,22 @@ impl SessionGenerationCodec {
     }
 
     pub fn encode_state(state: &SessionStateMember) -> Result<Vec<u8>, SessionGenerationWireError> {
+        state
+            .task_progress
+            .validate_snapshot(&state.tasks)
+            .map_err(SessionGenerationWireError::Encode)?;
         serde_json::to_vec_pretty(state)
             .map_err(|error| SessionGenerationWireError::Encode(error.to_string()))
     }
 
     pub fn decode_state(bytes: &[u8]) -> Result<SessionStateMember, SessionGenerationWireError> {
-        serde_json::from_slice(bytes)
-            .map_err(|error| SessionGenerationWireError::InvalidJson(error.to_string()))
+        let state: SessionStateMember = serde_json::from_slice(bytes)
+            .map_err(|error| SessionGenerationWireError::InvalidJson(error.to_string()))?;
+        state
+            .task_progress
+            .validate_snapshot(&state.tasks)
+            .map_err(SessionGenerationWireError::InvalidManifest)?;
+        Ok(state)
     }
 
     pub fn encode_step(member: &SessionStepMember) -> Result<Vec<u8>, SessionGenerationWireError> {

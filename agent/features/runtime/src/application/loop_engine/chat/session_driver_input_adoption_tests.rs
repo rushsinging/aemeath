@@ -44,7 +44,10 @@ fn freeze_preserves_skill_request_metadata_from_typed_loop_input() {
     let (frozen, _) = fixture_bind_pending(Vec::new(), &[input]);
 
     assert_eq!(frozen.len(), 1);
-    assert_eq!(frozen[0].source(), share::message::MessageSource::SkillRequest);
+    assert_eq!(
+        frozen[0].source(),
+        share::message::MessageSource::SkillRequest
+    );
     assert!(frozen[0].text_content().contains("<skill-request>"));
     assert!(!frozen[0].text_content().contains(&request.raw_input));
     assert_eq!(
@@ -352,10 +355,10 @@ impl ScriptedLlmProvider for ToolThenTextProvider {
                     arguments: serde_json::json!({"marker": "noop-marker-result"}),
                 }),
                 ProviderResponseChunk::Usage(TokenUsageData {
-                                        input_tokens: Some(10),
-                                        output_tokens: Some(20),
-                                        ..TokenUsageData::default()
-                                    }),
+                    input_tokens: Some(10),
+                    output_tokens: Some(20),
+                    ..TokenUsageData::default()
+                }),
                 ProviderResponseChunk::Stop(ResponseStopReason::ToolUse),
             ])))
         } else {
@@ -485,9 +488,11 @@ async fn per_turn_drain_seal_initial_user_message_not_replayed_on_tool_results_c
         .expect("input channel is open");
 
     let shell = test_shell_with_hooks(test_hook_port());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-per-turn-drain-seal");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -552,16 +557,14 @@ async fn per_turn_drain_seal_initial_user_message_not_replayed_on_tool_results_c
     let first_count = recorded[0]
         .iter()
         .filter(|m| {
-                matches!(m.role, Role::User)
-                    && without_input_timestamp(&m.text_content()) == user_text
-            })
+            matches!(m.role, Role::User) && without_input_timestamp(&m.text_content()) == user_text
+        })
         .count();
     let second_count = recorded[1]
         .iter()
         .filter(|m| {
-                matches!(m.role, Role::User)
-                    && without_input_timestamp(&m.text_content()) == user_text
-            })
+            matches!(m.role, Role::User) && without_input_timestamp(&m.text_content()) == user_text
+        })
         .count();
     assert_eq!(
         first_count, 1,
@@ -621,9 +624,11 @@ async fn per_turn_drain_seal_input_id_preserved_when_run_returns_tool_results_wi
         .unwrap();
 
     let shell = test_shell_with_hooks(test_hook_port());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-per-turn-drain-seal-2");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -717,9 +722,11 @@ async fn per_turn_drain_seal_context_accept_exactly_once_single_llm_invocation()
         .expect("input channel is open");
 
     let shell = test_shell_with_hooks(test_hook_port());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-per-turn-drain-seal-single");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -753,9 +760,8 @@ async fn per_turn_drain_seal_context_accept_exactly_once_single_llm_invocation()
     let user_count = payload
         .iter()
         .filter(|m| {
-                matches!(m.role, Role::User)
-                    && without_input_timestamp(&m.text_content()) == user_text
-            })
+            matches!(m.role, Role::User) && without_input_timestamp(&m.text_content()) == user_text
+        })
         .count();
     assert_eq!(
         user_count, 1,
@@ -796,9 +802,11 @@ async fn idle_compact_command_reaches_context_and_emits_result() {
 
     let provider = Arc::new(ScriptedInvocationProvider::new(Vec::new()));
     let shell = test_shell();
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-idle-compact-command");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
@@ -848,14 +856,15 @@ async fn idle_compact_command_reaches_context_and_emits_result() {
     );
 }
 
-// ─── #1492 task reminder injection ─────────────────────────────────────
+// ─── #2281 T6 task progress snapshot retirement ───────────────────────
 
-/// #1492：run 首步注入 TaskData 进度 reminder（invocation-only，只给 LLM）：
-///  - 首请求 messages 含 `<system-reminder>`（计数 + 任务列表）
-///  - 同 run 第二次请求（tool 往返后）不再注入
-///  - TUI 同步快照（TurnStarted / SessionMessageStateChanged）不含注入内容
+/// #2281 T6：传统 TaskData 全表进度 reminder 的 Runtime 生产推送已退役（启动 /
+/// 周期 / 工具写入边界均不再推送）：
+///  - 首请求与 tool 往返后的第二次请求均不含旧全表快照标记
+///  - TUI 同步快照（TurnStarted / SessionMessageStateChanged）同样不含旧快照
+/// （新的已提交任务变化提醒由 Context 直接从 session 状态读取生成。）
 #[tokio::test]
-async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
+async fn task_progress_snapshot_is_not_injected_by_runtime() {
     let after_first = Arc::new(tokio::sync::Notify::new());
     let after_second = Arc::new(tokio::sync::Notify::new());
 
@@ -912,10 +921,12 @@ async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
         .unwrap();
 
     let shell = test_shell_with_task_store(test_hook_port(), task_store.clone());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
-    shell.set_test_session_id("test-task-reminder-injection");
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
+    shell.set_test_session_id("test-task-progress-snapshot-not-injected");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
     let driver_sink = sink.clone();
@@ -948,48 +959,30 @@ async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
         "expected exactly two model invocations (tool call + final text)"
     );
 
-    let reminder_text = "Current task progress:";
-    // 首请求注入；同 run 第二次请求不重复。
-    assert!(
-        recorded[0]
-            .iter()
-            .any(|m| m.text_content().contains(reminder_text)),
-        "first invocation must carry the task reminder, got: {:?}",
-        recorded[0]
-            .iter()
-            .map(Message::text_content)
-            .collect::<Vec<_>>()
-    );
-    let first_reminder = recorded[0]
-        .iter()
-        .find(|m| m.text_content().contains(reminder_text))
-        .unwrap();
-    // 任务处于 in_progress，completed 计数为 0。
-    assert!(first_reminder.text_content().contains("━━ Tasks: 0/1 ━━"));
-    assert!(first_reminder
-        .text_content()
-        .contains("■ #1 修复 compact 收敛"));
-    // #1848 落盘语义：首个 step 的 reminder 已随 append_and_persist 提交
-    // canonical，第二次请求**包含**它（历史前缀稳定，cache 命中），
-    // 但不再**新增注入**（出现次数仍为 1）。
-    let second_request_reminder_count = recorded[1]
-        .iter()
-        .filter(|m| m.text_content().contains(reminder_text))
-        .count();
-    assert_eq!(
-        second_request_reminder_count, 1,
-        "第二次请求含已落盘 reminder（前缀稳定）且不新增注入"
-    );
+    // Runtime 不再在启动、周期或工具写入边界推送传统全表任务快照；
+    // 任务变化提醒改由 Context 从已提交 session 状态生成。
+    let legacy_snapshot_markers = ["Current task progress:", "当前任务进度：", "━━ Tasks:"];
+    for (index, request) in recorded.iter().enumerate() {
+        for message in request {
+            for marker in legacy_snapshot_markers {
+                assert!(
+                    !message.text_content().contains(marker),
+                    "request {index} must not carry legacy task snapshot marker {marker:?}, got: {:?}",
+                    message.text_content()
+                );
+            }
+        }
+    }
 
-
-    // TUI 同步快照不含注入内容。
+    // TUI 同步快照也不含传统任务全表注入。
     let synced = sink.synced_messages();
     assert!(
-        synced
-            .iter()
-            .flatten()
-            .all(|m| !m.text_content().contains(reminder_text)),
-        "TUI JSON (synced messages) must not contain the injected reminder"
+        synced.iter().flatten().all(|m| {
+            legacy_snapshot_markers
+                .iter()
+                .all(|marker| !m.text_content().contains(marker))
+        }),
+        "TUI JSON (synced messages) must not contain legacy task snapshots"
     );
 }
 
@@ -1028,10 +1021,13 @@ async fn clear_resets_authoritative_task_state() {
     input_tx.send(sdk::ChatInputEvent::Reset).unwrap();
 
     let shell = test_shell_with_task_store(test_hook_port(), task_store.clone());
-    shell.model_state.update_binding(
-        crate::application::model::fakes::binding_from_llm_provider(provider.clone()),
-    );
+    shell
+        .model_state
+        .update_binding(crate::application::model::fakes::binding_from_llm_provider(
+            provider.clone(),
+        ));
     shell.set_test_session_id("test-clear-resets-tasks");
+    assert!(task_store.revision().get() > 0);
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
     let run = tokio::spawn(run_session_command_driver(ctx));
@@ -1045,6 +1041,12 @@ async fn clear_resets_authoritative_task_state() {
     assert!(
         task_store.list().is_empty(),
         "/clear must clear the authoritative task aggregate"
+    );
+    assert!(task_store.list_batch_snapshots().is_empty());
+    assert_eq!(
+        task_store.revision().get(),
+        0,
+        "清空通过 TaskPersist 空快照候选提交，而非事后追加一次内存 clear"
     );
 }
 

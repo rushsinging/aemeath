@@ -42,6 +42,40 @@ async fn spawn_real_daemon(
     (format!("http://{address}/systemone"), shutdown_tx)
 }
 
+#[tokio::test]
+async fn direct_scoring_never_forwards_task_data_to_a_redirect_target() {
+    use crate::adapters::bailian_client::{BailianSystemOneClient, VolcengineSystemOneClient};
+    let timeout = Duration::from_secs(2);
+    check_redirect(|url| BailianSystemOneClient::new(url, "dummy".into(), "test".into(), timeout))
+        .await;
+    check_redirect(|url| {
+        VolcengineSystemOneClient::new(url, "dummy".into(), "test".into(), timeout)
+    })
+    .await;
+    check_redirect(|url| LocalSystemOneClient::new(url, "test".into(), timeout)).await;
+}
+
+async fn check_redirect<P: ScoringPort>(build: impl FnOnce(String) -> P) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/systemone", endpoint.local_addr().unwrap());
+    let redirect = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",target.local_addr().unwrap());
+    let serve = tokio::spawn(async move {
+        let (mut stream, _) = endpoint.accept().await.unwrap();
+        let mut buffer = [0; 4096];
+        assert!(stream.read(&mut buffer).await.unwrap() > 0);
+        stream.write_all(redirect.as_bytes()).await.unwrap();
+    });
+    let client = build(url);
+    let (state, questions) = sample_input();
+    tokio::select! {
+        result = client.answer(&state,&questions) => assert_eq!(result.unwrap_err().kind(),UnavailableKind::Client),
+        _ = target.accept() => panic!("不应向重定向目标转发内容"),
+    }
+    serve.await.unwrap();
+}
+
 fn sample_input() -> (ScoringState, Vec<ScoringQuestion>) {
     let state = ScoringState::new("用户问：如何预防感冒？").expect("state");
     let question = ScoringQuestion::choice(

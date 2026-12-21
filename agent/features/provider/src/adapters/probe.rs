@@ -1,4 +1,4 @@
-//! Connect 向导探测内核：单 token Off 探测调用的执行语义。
+//! Connect 向导使用协议允许的最低输出预算并关闭推理。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,6 +7,21 @@ use share::message::Message;
 use share::reasoning::ReasoningLevel;
 
 use super::client::{LlmClient, ProviderClientSpecData};
+use crate::adapters::constants::RESPONSES_MIN_MAX_OUTPUT_TOKENS;
+use crate::domain::driver_acl::{ApiStyle, DriverSpec, ProtocolFamily};
+
+/// 探测预算按协议取最低合法值：Responses 必须满足 `max_output_tokens >= 16`，
+/// 其余协议保持单 token（T4 对调用方低预算的拒发规则不受影响）。
+fn probe_max_tokens(options: &ProviderClientSpecData) -> u32 {
+    match DriverSpec::parse(&options.driver, options.api_style.as_deref()) {
+        Ok(spec) => match spec.family() {
+            ProtocolFamily::OpenAi(ApiStyle::Responses) => RESPONSES_MIN_MAX_OUTPUT_TOKENS,
+            _ => 1,
+        },
+        // 无效配置交给 wire_probe_client 折叠为固定 Configuration 错误。
+        Err(_) => 1,
+    }
+}
 
 /// 构造探测专用客户端（独立 transport，不走 pool）。
 ///
@@ -28,24 +43,34 @@ pub async fn wire_test_provider_client(
     options: ProviderClientSpecData,
     timeout: Duration,
 ) -> Result<Duration, crate::ProviderError> {
+    let max_tokens = probe_max_tokens(&options);
     let client = wire_probe_client(options)?;
-    run_connectivity_probe(&client, timeout).await
+    run_connectivity_probe_with_budget(&client, timeout, max_tokens).await
 }
 
-/// 执行一次连通性探测：单 token、Off 推理、"Reply with OK." 单条消息，
+/// 执行一次连通性探测：最小合法预算、Off 推理、"Reply with OK." 单条消息，
 /// 经非流式 [`LlmClient::invoke`] 聚合判定 `response.ok`；`timeout` 到期
 /// 即取消并返回 Timeout。
 ///
 /// 返回测量延迟；失败透传 `response.error`（无错误载荷时构造 Protocol）。
-/// 探测调用语义（max_tokens=1 / Off / 单消息）属于 provider 知识，
+/// 探测调用语义（协议最小预算 / Off / 单消息）属于 provider 知识，
 /// 组合根 NEVER 自行拼装。
+#[cfg(test)]
 pub async fn run_connectivity_probe(
     client: &LlmClient,
     timeout: Duration,
 ) -> Result<Duration, crate::ProviderError> {
+    run_connectivity_probe_with_budget(client, timeout, 1).await
+}
+
+async fn run_connectivity_probe_with_budget(
+    client: &LlmClient,
+    timeout: Duration,
+    max_tokens: u32,
+) -> Result<Duration, crate::ProviderError> {
     let started = std::time::Instant::now();
     let timeout_secs = timeout.as_secs().max(1);
-    // 探测调用按最小能力面构造 ModelInfo：单 token / Off / 不用工具。
+    // 探测调用按最小能力面构造 ModelInfo：协议最小预算 / Off / 不用工具。
     let model = crate::ModelInfo {
         provider: client.provider_name().to_string(),
         model: client.model_name().to_string(),
@@ -60,7 +85,7 @@ pub async fn run_connectivity_probe(
     let mut request = crate::ProviderRequestData::new(
         client.model_name().to_string(),
         [Message::user("Reply with OK.")],
-        1,
+        max_tokens,
         ReasoningLevel::Off,
     );
     let cancellation = tokio_util::sync::CancellationToken::new();

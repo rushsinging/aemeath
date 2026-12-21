@@ -94,7 +94,7 @@ impl TypedTool for TaskBlockByTool {
             chrono::Utc::now().timestamp_millis() as u64,
         ) {
             Ok(result) => result,
-            Err(error) => return TypedToolResult::error(error.to_string()),
+            Err(error) => return TypedToolResult::error(self.access.command_error_text(&error)),
         };
         let task_change = CommittedTaskChange::from_command_result(&command_result);
         let updated = command_result.value;

@@ -128,7 +128,6 @@ pub(crate) async fn idle_until_resume_or_shutdown<I, S>(
     input_events: &I,
     sink: &S,
     pending: &mut PendingInputBuffer,
-    task_access: &dyn task::TaskAccess,
     mut wakeup: Option<&mut crate::application::session::wakeup::WakeupWaiter>,
     immediate_query: &ImmediateQueryDispatcher,
 ) -> IdleResult
@@ -148,7 +147,7 @@ where
         {
             IdleResult::Resumed { .. } => {
                 let segment_id = sdk::ChatId::new_v7().to_string();
-                let gate = apply_gate(GateKind::BeforeLlm, pending, sink, task_access, true).await;
+                let gate = apply_gate(GateKind::BeforeLlm, pending, sink, true).await;
                 if let Some(command) = gate.pending_command {
                     return IdleResult::CommandRequested(command);
                 }

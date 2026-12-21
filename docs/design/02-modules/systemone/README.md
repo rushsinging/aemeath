@@ -16,11 +16,15 @@ SystemOne 拥有 System One 决策评分的唯一端口语言：三题型（Noul
 | [03-event-stream.md](03-event-stream.md) | 可复盘评分事件流：按日 append-only 全量现场；对照 Memory 事件流；无报告面 |
 | [04-scoring-daemon.md](04-scoring-daemon.md) | 本机 scoring daemon（#1935）：UDS、惰性拉起、退役进程内 embedded、协议与交付拆分 |
 
+## 任务追踪中的职责
+
+[自动任务追踪](../task/03-automatic-tracking.md)可单独启用候选评分场景。Runtime 提供有来源的候选目标、归属和状态，SystemOne 通过 `ScoringPort` 返回分布。无可靠候选时保留不确定结果。只启用此场景也应能装配评分端口。关闭 Task 不影响其他评分场景。独立轻量 LLM 可在完全没有 SystemOne 的环境下承担提取和判断。
+
 ## 相关文档
 
 - 实测与选型依据：`../../../../eval/system-one/REPORT.md`
 - Memory 事件流对照：[../memory/06-event-stream.md](../memory/06-event-stream.md)
-- 工程守则：[../03-engineering/README.md](../03-engineering/README.md)
+- 工程守则：[../../03-engineering/README.md](../../03-engineering/README.md)
 - Issue：[#1935](https://github.com/rushsinging/aemeath/issues/1935)
 
 ## 修改历史

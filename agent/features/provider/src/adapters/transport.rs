@@ -35,14 +35,19 @@ pub(crate) struct TransportKey {
 pub(crate) struct ProviderTransport {
     id: u64,
     http: reqwest::Client,
+    isolated: bool,
 }
 
 impl ProviderTransport {
-    pub(crate) fn new(id: u64, base_url: Option<&str>) -> Self {
-        Self {
-            id,
-            http: build_http_client_for_endpoint(base_url),
-        }
+    pub(crate) fn new(id: u64, base_url: Option<&str>, isolated: bool) -> Self {
+        let http = if isolated {
+            isolated_http_builder(base_url)
+                .build()
+                .expect("failed to create isolated HTTP client")
+        } else {
+            build_http_client_for_endpoint(base_url)
+        };
+        Self { id, http, isolated }
     }
 
     /// 诊断 id：同一 pool 内单调递增，用于识别连接复用真相。
@@ -53,6 +58,16 @@ impl ProviderTransport {
     /// 共享的 HTTP client（内部为 Arc，clone 廉价）。
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    /// 是否为隔离 transport（独立 Task 分析器专用）。
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    /// 是否允许记录包含请求/响应内容的诊断日志；隔离 transport 一律关闭。
+    pub(crate) fn diagnostics_enabled(&self) -> bool {
+        !self.isolated
     }
 }
 
@@ -92,6 +107,17 @@ pub(crate) fn http_builder_for_endpoint(base_url: Option<&str>) -> reqwest::Clie
     } else {
         builder
     }
+}
+
+/// 独立 Task 分析器专用 HTTP client builder：
+/// - 永不自动跟随重定向（30x 作为普通非成功响应交回 driver）；
+/// - 彻底禁用系统/环境代理；
+/// - 禁用 reqwest 内置协议重试，保证一次调用只向指定 endpoint 发一次请求。
+pub(crate) fn isolated_http_builder(base_url: Option<&str>) -> reqwest::ClientBuilder {
+    http_builder_for_endpoint(base_url)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .retry(reqwest::retry::never())
 }
 
 /// 按当前所有 driver 一致的构造参数建立 HTTP client。

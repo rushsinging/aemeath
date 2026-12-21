@@ -8,6 +8,14 @@ use crate::application::session::ingress::InteractionCommand;
 
 #[async_trait]
 impl AgentClient for AgentClientImpl {
+    async fn task_analysis_status(&self) -> Result<sdk::task::TaskAnalysisView, SdkError> {
+        let analysis = self.inner.shell.task_analysis.clone();
+        let session = self.session_id();
+        tokio::task::spawn_blocking(move || analysis.status(&session))
+            .await
+            .map_err(|_| SdkError::Internal("Task 分析状态查询失败".into()))
+    }
+
     async fn config_view(&self) -> Result<sdk::ConfigView, SdkError> {
         let snapshot = self
             .inner

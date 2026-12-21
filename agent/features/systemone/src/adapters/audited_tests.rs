@@ -72,6 +72,45 @@ fn read_daily_events(scoring_dir: &Path, day: &str) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
+async fn task_audit_keeps_counts_and_failure_kind_without_content() {
+    let day = today();
+    let root = tempfile::TempDir::new().unwrap();
+    let state = sample_state();
+    let questions = sample_questions();
+    for outcome in [
+        Ok(vec![
+            ScoringAnswer::noul(0.8, CalibrationLevel::Raw).unwrap()
+        ]),
+        Err(ScoringUnavailable::new(
+            UnavailableKind::Connect,
+            "private-endpoint",
+        )),
+    ] {
+        let port = AuditedScoringAdapter::new(
+            Arc::new(StubScoringPort {
+                outcome: outcome.clone(),
+            }),
+            "test-revision",
+            JsonlSegmentScoringEventStore::new(root.path().to_owned(), 0),
+            clock_at(&day),
+            "task",
+        );
+        assert_eq!(port.answer(&state, &questions).await, outcome);
+    }
+    let events = read_daily_events(root.path(), &day);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["outcome"], "ok");
+    assert_eq!(events[1]["unavailable_kind"], "Connect");
+    for event in events {
+        assert_eq!(event["question_count"], 1);
+        assert_eq!(event["state_text"], "");
+        assert!(event["questions"].as_array().unwrap().is_empty());
+        assert!(event["answers"].as_array().unwrap().is_empty());
+        assert!(!event.to_string().contains("private-endpoint"));
+    }
+}
+
+#[tokio::test]
 async fn success_answer_appends_full_scoring_event_to_daily_segment() {
     let day = today();
     let temp = tempfile::TempDir::new().expect("临时目录");

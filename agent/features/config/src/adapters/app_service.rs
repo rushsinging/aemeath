@@ -148,8 +148,18 @@ impl ConfigAppService {
         )
         .await;
         *self.source_fingerprints.write().unwrap() = Some(sources);
-        self.tx.send_replace(snapshot);
+        self.publish(snapshot);
         Ok(())
+    }
+
+    // Keep the shutdown boundary in the same watch update as the new policy.
+    fn publish(&self, snapshot: ConfigSnapshot) -> ConfigSnapshot {
+        let mut committed = snapshot;
+        self.tx.send_modify(|current| {
+            committed = committed.following_task_policy(current);
+            *current = committed.clone();
+        });
+        committed
     }
 }
 
@@ -357,7 +367,7 @@ impl ConfigReader for ConfigAppService {
         let revision = self.committed_snapshot().revision().next();
         let snapshot = ConfigSnapshot::new_with_revision(revision, config.clone());
         self.active.write().unwrap().config = config;
-        self.tx.send_replace(snapshot.clone());
+        let snapshot = self.publish(snapshot);
         Ok(ConfigRefreshOutcomeData::Reloaded { snapshot, scopes })
     }
 }
@@ -435,7 +445,7 @@ impl ProjectConfigParticipant for ConfigAppService {
         active.location = Some(prepared.location);
         active.config = prepared.config;
         drop(active);
-        self.tx.send_replace(snapshot);
+        self.publish(snapshot);
     }
 
     async fn prepare_update(
@@ -506,7 +516,7 @@ impl ProjectConfigParticipant for ConfigAppService {
         let revision = self.committed_snapshot().revision().next();
         let snapshot = ready.snapshot.with_revision(revision);
         self.active.write().unwrap().config = ready.config;
-        self.tx.send_replace(snapshot.clone());
+        let snapshot = self.publish(snapshot);
         ConfigChangeData {
             cause: ConfigChangeCauseData::ClientUpdate,
             fields: ready.fields,

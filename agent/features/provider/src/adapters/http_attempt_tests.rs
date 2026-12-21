@@ -272,6 +272,110 @@ async fn attempt_400_plain_invalid_request_stays_client_error() {
     assert_eq!(error.kind, crate::ProviderErrorKind::InvalidRequest);
 }
 
+#[tokio::test]
+async fn attempt_502_explicit_output_exhaustion_maps_to_fixed_safe_message() {
+    let positive = [
+        r#"{"error":{"message":"all 1536 output tokens consumed by reasoning, content empty"}}"#,
+        r#"{"error":{"message":"finish_reason=length"}}"#,
+        "bad gateway: output length limit reached",
+        "502 bad gateway: reasoning exhausted the output budget",
+        r#"{"error":{"message":"推理已耗尽输出 token 预算"}}"#,
+        r#"{"error":{"message":"输出长度超限"}}"#,
+    ];
+    for body in positive {
+        let response = format!(
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let server = TestServer::start(&response).await;
+        let url = server.url();
+        let failure = HttpAttemptExecutor::execute(
+            crate::adapters::transport::build_http_client_for_endpoint(Some(&url)).get(&url),
+            &test_context(&url),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let error = failure.into_provider_error();
+        assert_eq!(
+            error.kind,
+            crate::ProviderErrorKind::UpstreamUnavailable,
+            "body={body}"
+        );
+        assert_eq!(error.provider_code.as_deref(), Some("502"), "body={body}");
+        assert_eq!(
+            error.safe_message,
+            crate::ProviderError::OUTPUT_EXHAUSTED,
+            "body={body}"
+        );
+        assert!(!error.safe_message.contains("1536"));
+        assert!(!error.safe_message.contains("reasoning"));
+    }
+
+    for body in [
+        "",
+        "502 Bad Gateway",
+        "<html>502 Bad Gateway</html>",
+        "secret-token-in-body",
+        "reasoning is not supported with max_tokens",
+        "reasoning budget parameter is unsupported",
+        "invalid output token limit",
+        "reasoning disabled, no content returned",
+        r#"{"finish_reason":"stop","length":0}"#,
+    ] {
+        let response = format!(
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let server = TestServer::start(&response).await;
+        let url = server.url();
+        let failure = HttpAttemptExecutor::execute(
+            crate::adapters::transport::build_http_client_for_endpoint(Some(&url)).get(&url),
+            &test_context(&url),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        let error = failure.into_provider_error();
+        assert_eq!(
+            error.kind,
+            crate::ProviderErrorKind::UpstreamUnavailable,
+            "body={body:?}"
+        );
+        assert_eq!(error.provider_code.as_deref(), Some("502"), "body={body:?}");
+        assert_eq!(
+            error.safe_message, "provider upstream unavailable",
+            "body={body:?}"
+        );
+        assert!(!error.safe_message.contains("secret-token-in-body"));
+    }
+}
+
+#[tokio::test]
+async fn output_exhaustion_text_with_non_502_status_is_not_reclassified() {
+    let body = "output length limit reached";
+    let response = format!(
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let server = TestServer::start(&response).await;
+    let url = server.url();
+    let failure = HttpAttemptExecutor::execute(
+        crate::adapters::transport::build_http_client_for_endpoint(Some(&url)).get(&url),
+        &test_context(&url),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    let error = failure.into_provider_error();
+    assert_eq!(error.kind, crate::ProviderErrorKind::UpstreamUnavailable);
+    assert_eq!(error.provider_code.as_deref(), Some("503"));
+    assert_eq!(error.safe_message, "provider upstream unavailable");
+}
+
 #[test]
 fn bounded_error_body_tracks_truncation_and_utf8_boundaries() {
     let body = BoundedErrorBody::from_bytes("你好世界".as_bytes(), 7);

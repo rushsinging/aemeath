@@ -62,9 +62,10 @@ pub use events::{
     ChatEventSink, ChatEventSinkHandle, EventFuture, RuntimeActivityEvent,
     RuntimeResumedSessionStep, RuntimeRunContext, RuntimeStreamEvent, RuntimeToolCallStatus,
 };
+pub(crate) use input_gate::apply_gate;
 pub use input_gate::{
-    apply_gate, GateKind, InputEventDrainPort, InputEventFuture, InputEventOptFuture,
-    PendingCommand, PendingInputBuffer,
+    GateKind, InputEventDrainPort, InputEventFuture, InputEventOptFuture, PendingCommand,
+    PendingInputBuffer,
 };
 pub use input_log::logged_input_messages;
 pub use loop_context::SessionCommandDriverInput;

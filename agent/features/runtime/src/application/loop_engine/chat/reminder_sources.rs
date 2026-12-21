@@ -1,7 +1,8 @@
 //! Runtime 侧 reminder source 实现（07-reminder-pipeline.md）：
-//! 数据获取在 Runtime（task access、Run 启动冻结事实），
+//! 数据获取在 Runtime（后台进程监督器、Run 启动冻结事实、记忆召回），
 //! 渲染委托 Context 的 `render_invocation_reminder_body`（文案单一真相），
 //! 快照载体为 `InvocationReminderData` 的 serde JSON（fingerprint 稳定）。
+//! 任务变化提醒由 Context 直接从已提交 session 状态读取生成，不在此构造。
 
 use std::sync::Arc;
 
@@ -10,44 +11,6 @@ use context::{
     CompactBehavior, InjectBehavior, ReminderDedup, ReminderKind, ReminderPlacement,
     ReminderPolicy, ReminderPriority,
 };
-
-/// 任务进度 source：从 `TaskAccess` 读当前 batch 快照。
-pub(crate) struct TaskProgressReminderSource {
-    task: Arc<dyn task::TaskAccess>,
-    max_lines: usize,
-}
-
-impl TaskProgressReminderSource {
-    pub(crate) fn new(task: Arc<dyn task::TaskAccess>, max_lines: usize) -> Self {
-        Self { task, max_lines }
-    }
-}
-
-impl TaskProgressReminderSource {
-    /// #2146 数据化：构建提醒事实（原 build 逻辑）。无任务时 None。
-    pub(crate) fn fact(&self) -> Option<context::ReminderFactData> {
-        super::task_snapshot::build_task_reminder_intent(self.task.as_ref(), self.max_lines).map(
-            |data| context::ReminderFactData {
-                kind: context::ReminderKind::task_progress(),
-                policy: context::ReminderPolicy {
-                    refresh: context::RefreshTrigger::OnStepInterval(
-                        crate::application::constants::TASK_PROGRESS_REFRESH_INTERVAL_STEPS,
-                    ),
-                    placement: context::ReminderPlacement::TailUserMessage,
-                    inject: context::InjectBehavior {
-                        dedup: context::ReminderDedup::SkipIfUnchanged,
-                        priority: context::ReminderPriority::task_state(),
-                    },
-                    compact: context::CompactBehavior::Rebuild,
-                },
-                enqueue: context::ReminderEnqueue::Snapshot,
-                lifetime: context::ReminderFactLifetime::Snapshot,
-                rollback_keys: Vec::new(),
-                data: serde_json::to_string(&data).expect("reminder 快照序列化不可失败"),
-            },
-        )
-    }
-}
 
 /// Run 启动冻结事实 source（guidance 变化 / 模型不匹配 / memory 更新）：
 /// Run 启动生成一次，build 恒返回同一数据。

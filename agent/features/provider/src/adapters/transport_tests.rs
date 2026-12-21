@@ -5,7 +5,7 @@
 //! 代理截获并偶发返回 502 之类伪响应，导致依赖本地 mock 的契约测试
 //! 偶发失败；因此 loopback endpoint 的 client 构造时彻底禁用代理。
 
-use super::{endpoint_uses_loopback, http_builder_for_endpoint};
+use super::{endpoint_uses_loopback, http_builder_for_endpoint, isolated_http_builder};
 
 #[test]
 fn endpoint_uses_loopback_matches_only_loopback_hosts() {
@@ -33,6 +33,21 @@ fn http_builder_sets_connect_timeout_for_all_endpoints() {
         let debug = format!("{:?}", http_builder_for_endpoint(endpoint));
         assert!(debug.contains("connect_timeout"), "{debug}");
     }
+}
+
+#[test]
+fn isolated_http_builder_disables_redirect_policy_while_default_stays_default() {
+    let endpoint = Some("https://api.example.com");
+    let isolated = format!("{:?}", isolated_http_builder(endpoint));
+    assert!(
+        isolated.contains("redirect_policy"),
+        "isolated builder must override the default redirect policy: {isolated}"
+    );
+    let default = format!("{:?}", http_builder_for_endpoint(endpoint));
+    assert!(
+        !default.contains("redirect_policy"),
+        "default builder must keep reqwest's default redirect policy: {default}"
+    );
 }
 
 // `http_builder_for_endpoint` 对 loopback endpoint 调用 `no_proxy()` 的

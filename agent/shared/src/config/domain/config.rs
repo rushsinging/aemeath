@@ -120,6 +120,10 @@ pub struct Config {
     #[serde(default)]
     pub scoring: crate::config::scoring::ScoringConfig,
 
+    /// 自动任务追踪与面板显示配置相互独立。
+    #[serde(default)]
+    pub task: super::task::TaskConfig,
+
     /// Hook configuration
     #[serde(default)]
     pub hooks: HooksConfig,
@@ -170,6 +174,7 @@ impl Default for Config {
             cleanup: CleanupConfig::default(),
             storage: StorageConfig::default(),
             scoring: crate::config::scoring::ScoringConfig::default(),
+            task: super::task::TaskConfig::default(),
             hooks: HooksConfig::default(),
             memory: MemoryConfig::default(),
             harness: HarnessConfig::default(),

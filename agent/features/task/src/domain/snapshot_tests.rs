@@ -255,11 +255,21 @@ fn snapshot_v2_encoding_is_deterministic_and_sorts_all_repeated_values() {
 
 #[test]
 fn snapshot_future_version_is_rejected_without_falling_back_to_v1() {
+    let bytes = br#"{"schema_version":4,"revision":"0","tasks":[],"next_task_id":"1","next_batch_id":"1","current_batch":null,"batches":[]}"#;
+
+    assert!(matches!(
+        TaskSnapshotData::decode(bytes),
+        Err(TaskSnapshotCodecError::UnsupportedFutureVersion { version: 4 })
+    ));
+}
+
+#[test]
+fn snapshot_v3_without_tracking_fails_closed() {
     let bytes = br#"{"schema_version":3,"revision":"0","tasks":[],"next_task_id":"1","next_batch_id":"1","current_batch":null,"batches":[]}"#;
 
     assert!(matches!(
         TaskSnapshotData::decode(bytes),
-        Err(TaskSnapshotCodecError::UnsupportedFutureVersion { version: 3 })
+        Err(TaskSnapshotCodecError::InvalidJson(_))
     ));
 }
 

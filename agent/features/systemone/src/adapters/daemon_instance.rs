@@ -3,13 +3,37 @@
 //! 探活语义与原 UDS `UnixStream::connect` 等价：TCP connect 成功即 daemon
 //! 在监听。端口 bind 互斥天然保证单实例，不再有 lock 文件。
 
+use crate::constants::PROBE_RETRY_INTERVAL;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+fn readiness_timeout(connect_timeout: Duration) -> String {
+    format!(
+        "等待 scoring daemon HTTP 就绪超时（{}s）；可手动执行 `aemeath systemone serve`，模型缺失时先 `aemeath systemone download`",
+        connect_timeout.as_secs().max(1)
+    )
+}
 
 /// 确保 local daemon HTTP 端点可用：先探活，不通则惰性拉起
 /// `systemone serve`（同一进程二进制），等待端口就绪。
+///
+/// 总耗时受 `connect_timeout` 约束：每次探活只使用剩余预算，连接本身
+/// 也带显式超时，避免不可达端点把阻塞线程无限挂起。
 pub fn ensure_scoring_http_ready(endpoint: &str, connect_timeout: Duration) -> Result<(), String> {
-    if scoring_http_connectable(endpoint) {
+    let started = std::time::Instant::now();
+    let remaining = || {
+        connect_timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+    };
+    let Some(budget) = remaining() else {
+        return Err(readiness_timeout(connect_timeout));
+    };
+    if scoring_http_connectable_within(endpoint, budget) {
         return Ok(());
+    }
+    if remaining().is_none() {
+        return Err(readiness_timeout(connect_timeout));
     }
     let executable = std::env::current_exe().map_err(|error| {
         format!("定位当前可执行文件失败，无法惰性拉起 systemone serve：{error}")
@@ -26,25 +50,48 @@ pub fn ensure_scoring_http_ready(endpoint: &str, connect_timeout: Duration) -> R
         .spawn()
         .map_err(|error| format!("惰性拉起 `systemone serve` 失败：{error}"))?;
 
-    let started = std::time::Instant::now();
-    while started.elapsed() < connect_timeout {
-        if scoring_http_connectable(endpoint) {
+    while let Some(budget) = remaining() {
+        if scoring_http_connectable_within(endpoint, budget) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let Some(budget) = remaining() else {
+            break;
+        };
+        std::thread::sleep(budget.min(PROBE_RETRY_INTERVAL));
     }
-    Err(format!(
-        "等待 scoring daemon HTTP 就绪超时（{}s）；可手动执行 `aemeath systemone serve`，模型缺失时先 `aemeath systemone download`",
-        connect_timeout.as_secs().max(1)
-    ))
+    Err(readiness_timeout(connect_timeout))
 }
 
-/// 从 endpoint URL 提取 `host:port` 并 TCP 探活。
-fn scoring_http_connectable(endpoint: &str) -> bool {
+/// 从 endpoint URL 提取 `host:port` 并用剩余预算进行一次有界 TCP 探活。
+fn scoring_http_connectable_within(endpoint: &str, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
     let Some(authority) = endpoint_authority(endpoint) else {
         return false;
     };
-    std::net::TcpStream::connect(authority).is_ok()
+    let Ok(addresses) = authority.to_socket_addrs() else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    for address in addresses {
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        if TcpStream::connect_timeout(&address, remaining).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 测试用固定超时探活入口。
+#[cfg(test)]
+fn scoring_http_connectable(endpoint: &str) -> bool {
+    scoring_http_connectable_within(endpoint, Duration::from_secs(1))
 }
 
 /// 解析 `http[s]://host:port/path` 的 authority（host:port；缺省端口 80/443）。

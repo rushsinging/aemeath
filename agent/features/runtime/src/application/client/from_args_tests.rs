@@ -327,7 +327,14 @@ async fn make_test_shell(
         )),
         workspace,
         wiring.clone(),
-        config_query,
+        config_query.clone(),
+        Arc::new(
+            crate::application::session::task_analysis::TaskAnalysis::new(
+                config_query.subscribe_committed(),
+                snapshot.scoring().clone(),
+                None,
+            ),
+        ),
         config_writer,
         session_management,
         Arc::new(crate::ports::provider_port::fake::FakeProviderFactory),

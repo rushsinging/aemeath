@@ -100,9 +100,11 @@ TerminateRun: 任意非终态 → Terminating → Terminated
 
 | 术语 | 定义 |
 |---|---|
-| **Task** | 任务聚合根：状态机 pending→in_progress→completed，含依赖（blocked_by）。类型是 Task BC 的 Published Language。 |
-| **Batch** | 一批相关任务（任务列表）。 |
-| **Task Snapshot** | Task 的可持久化快照（内嵌 Session 落盘）。 |
+| **TaskStoreState** | Session 内任务管理的聚合根，统一校验目标、任务、批次、依赖和修订。 |
+| **Goal** | 用户希望达成的结果，有稳定标识、当前要求与来源。多个目标可并存，切换焦点不结束其他目标。 |
+| **Task** | 属于一个目标的可追踪工作项。进度描述已观察到的工作，不控制 Agent 执行。 |
+| **Batch** | 组织目标和任务的历史分组。一个活动批次可包含多个跨轮目标。 |
+| **Task Snapshot** | 内嵌 Session 的任务快照，保留目标、状态、证据引用和用户纠正，见[任务领域模型](../02-modules/task/01-domain-model.md)。 |
 
 ## 7. Project / Workspace（支撑域）
 

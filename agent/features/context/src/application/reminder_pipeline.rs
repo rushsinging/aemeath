@@ -23,6 +23,17 @@ pub struct ReminderWindowInjection {
     pub tail_user_message: Option<String>,
     /// Run 级恒定 reminder 的 system block 尾部追加块（cacheable、无 cache_break）。
     pub system_tail_blocks: Vec<SystemBlock>,
+    pub(crate) budget_used: usize,
+}
+
+/// 与一次正常主请求绑定。在同一步重建窗口时替换，失败重试时保留。
+#[derive(Clone)]
+struct TaskDelivery {
+    session_id: share::ids::SessionId,
+    request_id: share::ids::InteractionRequestId,
+    step_id: share::ids::RunStepId,
+    cursor: crate::ports::TaskNoticeCursor,
+    block: Option<ContentBlock>,
 }
 
 /// Run 级 reminder 管线：事实推送 + 时机入队 + 注入组装。
@@ -38,6 +49,7 @@ pub struct ReminderPipeline {
     /// append_finalized 时取走并插入提交消息头部（u 之后 a 之前），
     /// 使注入轮后的请求前缀逐 token 稳定（prompt cache 命中）。
     pending_persist: Vec<ContextMessage>,
+    task_delivery: Option<TaskDelivery>,
 }
 
 impl ReminderPipeline {
@@ -46,6 +58,7 @@ impl ReminderPipeline {
             queue: ReminderQueue::new(),
             allowed,
             pending_persist: Vec::new(),
+            task_delivery: None,
         }
     }
 
@@ -125,6 +138,7 @@ impl ReminderPipeline {
 
     /// auto-compact `Committed`：按 per-kind compact 处置分发（Skipped 不调用）。
     pub fn compact_committed(&mut self, store: &ReminderFactStore) {
+        self.clear_task_delivery();
         let mut outcomes: Vec<(ReminderKind, CompactBehavior)> = store
             .facts()
             .map(|fact| (fact.kind.clone(), fact.policy.compact))
@@ -207,6 +221,7 @@ impl ReminderPipeline {
         }
 
         ReminderWindowInjection {
+            budget_used,
             tail_user_message: (!tail_blocks.is_empty())
                 .then(|| compose_tail_user_message(&tail_blocks)),
             system_tail_blocks: system_blocks
@@ -219,6 +234,74 @@ impl ReminderPipeline {
                 })
                 .collect(),
         }
+    }
+
+    /// Task 的事实来自当前会话已提交的待送前缀。仅在本次窗口有足够预算时
+    /// 记录确认位置，探测窗口和普通队列的 confirm_injection 都不能推进它。
+    pub(super) fn stage_task_notice(
+        &mut self,
+        request: &crate::ContextRequestData,
+        notice: Option<crate::ports::TaskNoticeView>,
+        tail: &mut Option<String>,
+        budget: usize,
+    ) {
+        self.task_delivery = None;
+        let Some(view) = notice.filter(|_| self.allows(&ReminderKind::task_progress())) else {
+            return;
+        };
+        let block = if let Some(body) = view.body {
+            let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let seq = self.queue.reserve_seq();
+            let kind = ReminderKind::task_progress().as_str().replace('_', "-");
+            let envelope = ContentBlock::reminder_to_llm_envelope(&kind, 1, &at, seq, &body);
+            if estimate_tokens(&envelope) > budget {
+                return;
+            }
+            match tail {
+                Some(text) => {
+                    text.push('\n');
+                    text.push_str(&envelope);
+                }
+                None => *tail = Some(envelope),
+            }
+            Some(ContentBlock::reminder(kind, 1, at, seq, body))
+        } else {
+            None
+        };
+        self.task_delivery = Some(TaskDelivery {
+            session_id: request.session_id.clone(),
+            request_id: request.request_id.clone(),
+            step_id: request.step_id.clone(),
+            cursor: view.cursor,
+            block,
+        });
+    }
+
+    pub(super) fn clear_task_delivery(&mut self) {
+        self.task_delivery = None;
+    }
+
+    pub(super) fn reminders_for_append(
+        &self,
+        append: &crate::ContextAppendData,
+    ) -> (Vec<ContextMessage>, Option<crate::ports::TaskNoticeCursor>) {
+        let mut messages = self.pending_persist.clone();
+        let Some(delivery) = self.task_delivery.as_ref().filter(|delivery| {
+            append.finalize_cause == crate::FinalizeCause::Completed
+                && delivery.session_id == append.session_id
+                && delivery.step_id == append.step_id
+                && delivery.request_id == append.source_request_id
+        }) else {
+            return (messages, None);
+        };
+        if let Some(block) = &delivery.block {
+            if let Some(tail) = messages.last_mut() {
+                tail.content.push(block.clone());
+            } else {
+                messages.push(ContextMessage::reminder(vec![block.clone()]));
+            }
+        }
+        (messages, Some(delivery.cursor.clone()))
     }
 
     /// 取走待落盘的注入消息（append_finalized 提交前调用；一次后清空）。

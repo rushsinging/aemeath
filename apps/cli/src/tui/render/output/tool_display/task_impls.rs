@@ -33,7 +33,28 @@ fn format_task_view_line(task: &serde_json::Value) -> String {
     let id = json_str(task, "id");
     let status = json_str(task, "status");
     let subject = truncate_ellipsis(json_str(task, "subject"), 60);
-    format!("{id} · {status} · {subject}")
+    let line = format!("{id} · {status} · {subject}");
+    // Older typed payloads carry no progress scope; keep their rendering.
+    let Some(counted) = task
+        .get("counts_toward_progress")
+        .and_then(|value| value.as_bool())
+    else {
+        return line;
+    };
+    let scope = if counted {
+        "counted in progress"
+    } else {
+        "not counted in progress, historical record"
+    };
+    let goal = match (
+        task.get("goal_id").and_then(|value| value.as_u64()),
+        task.get("goal_status").and_then(|value| value.as_str()),
+    ) {
+        (Some(id), Some(status)) => format!("goal #{id} {status} ({scope})"),
+        (Some(id), None) => format!("goal #{id} ({scope})"),
+        (None, _) => format!("no goal ({scope})"),
+    };
+    format!("{line} · {goal}")
 }
 
 fn format_task_list_summary_line(summary: &serde_json::Value) -> Option<String> {
@@ -60,7 +81,38 @@ fn format_task_list_summary_line(summary: &serde_json::Value) -> Option<String> 
             )
         })
         .unwrap_or_else(|| "-".to_string());
-    Some(format!("{id} · {status} · {list_summary} · {stats_part}"))
+    let mut line = format!("{id} · {status} · {list_summary} · {stats_part}");
+    if let Some(stats) = stats {
+        if let (Some(progress), Some(records), Some(excluded)) = (
+            stats.get("progress_total").and_then(|v| v.as_u64()),
+            stats.get("record_total").and_then(|v| v.as_u64()),
+            stats.get("excluded_total").and_then(|v| v.as_u64()),
+        ) {
+            line.push_str(&format!(
+                " · progress:{progress} records:{records} excluded:{excluded}"
+            ));
+        }
+    }
+    if let Some(matched) = summary.get("matched_tasks").and_then(|v| v.as_u64()) {
+        line.push_str(&format!(" · shown:{matched}"));
+    }
+    if let Some(goals) = task_list.get("goals").and_then(|v| v.as_array()) {
+        let goals_text = goals
+            .iter()
+            .filter_map(|goal| {
+                let id = goal.get("id")?.as_u64()?;
+                let status = goal.get("status")?.as_str()?;
+                let progress = goal.get("progress_total")?.as_u64()?;
+                let records = goal.get("record_total")?.as_u64()?;
+                Some(format!("#{id} {status} ({progress}/{records} counted)"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !goals_text.is_empty() {
+            line.push_str(&format!(" · goals: {goals_text}"));
+        }
+    }
+    Some(line)
 }
 
 // ── TaskCreate ───────────────────────────────────────────────────
@@ -270,6 +322,7 @@ impl ToolDisplay for TaskListGetDisplay {
             let wrapper = serde_json::json!({
                 "task_list": task_list,
                 "stats": content.get("stats").cloned().unwrap_or(serde_json::Value::Null),
+                "matched_tasks": content.get("matched_tasks").cloned().unwrap_or(serde_json::Value::Null),
             });
             format_task_list_summary_line(&wrapper)
         }) {
@@ -477,3 +530,7 @@ inventory::submit!(ToolDisplayEntry {
     name: "TaskStop",
     display: || Box::new(TaskStopDisplay)
 });
+
+#[cfg(test)]
+#[path = "task_impls_tests.rs"]
+mod tests;

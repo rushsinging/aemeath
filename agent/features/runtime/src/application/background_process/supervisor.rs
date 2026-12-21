@@ -1,13 +1,14 @@
 //! 后台进程监督器：任务登记、状态推进、输出采集与失效收口。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 use std::time::SystemTime;
 
 use context::ToolCallIdentityData;
 use share::ids::BackgroundProcessId;
 
 use crate::application::background_process::log_file::TaskLogFile;
+use crate::application::session::task_tracking::{Binding, Lane};
 use crate::domain::background_process::{
     BackgroundInvalidationReason, BackgroundProcessAdvance, BackgroundProcessRecord,
     BackgroundProcessState, BackgroundProcessTerminalKind, BackgroundProcessTransitionError,
@@ -24,6 +25,9 @@ struct SupervisedBackgroundProcess {
     notified: bool,
     /// 子任务 cancellation token（stop 请求的取消信号源）。
     child_cancellation: tokio_util::sync::CancellationToken,
+    /// 登记时冻结的 task tracking lane（Weak，不延长 lane 生命周期；
+    /// 后续 clear / resume 换绑不得重查当前 lane）。
+    tracking_lane: Option<Weak<Lane>>,
 }
 
 /// 任务日志读取结果（`Supervisor::read_task_log` 返回值）。
@@ -62,6 +66,8 @@ pub(crate) enum BackgroundProcessSupervisorError {
 /// 由执行流改造层挂接，本类型只维护任务事实与查询视图。
 pub(crate) struct BackgroundProcessSupervisor {
     tasks: Mutex<HashMap<BackgroundProcessId, SupervisedBackgroundProcess>>,
+    /// session 当前 task tracking 绑定（Weak，不拥有绑定生命周期）。
+    tracking: Mutex<Option<Weak<Binding>>>,
 }
 
 impl Default for BackgroundProcessSupervisor {
@@ -74,7 +80,24 @@ impl BackgroundProcessSupervisor {
     pub(crate) fn new() -> Self {
         Self {
             tasks: Mutex::new(HashMap::new()),
+            tracking: Mutex::new(None),
         }
+    }
+
+    /// 绑定当前会话的 task tracking（Weak：supervisor 不拥有 Binding）。
+    pub(crate) fn bind_tracking(&self, binding: Weak<Binding>) {
+        *self.tracking.lock().expect("任务追踪绑定锁中毒") = Some(binding);
+    }
+
+    /// 登记时冻结 lane：只在此刻解析当前绑定并取当前 lane，结果降级为
+    /// Weak 随任务保存；之后 clear / resume 换绑不可重查当前 lane。
+    ///
+    /// 锁纪律：不在持 `tracking` / `tasks` 锁期间升级绑定或查询 lane。
+    fn freeze_tracking_lane(&self, session_id: &str) -> Option<Weak<Lane>> {
+        let binding = self.tracking.lock().expect("任务追踪绑定锁中毒").clone()?;
+        let binding = binding.upgrade()?;
+        let lane = binding.current(session_id)?;
+        Some(std::sync::Arc::downgrade(&lane))
     }
 
     /// 派发即登记便捷封装（仅测试：生产路径一律用携带取消源的
@@ -105,11 +128,13 @@ impl BackgroundProcessSupervisor {
         child_cancellation: tokio_util::sync::CancellationToken,
         started_at: SystemTime,
     ) -> BackgroundProcessId {
+        let tracking_lane = self.freeze_tracking_lane(identity.session_id.as_str());
         let task = SupervisedBackgroundProcess {
             record: BackgroundProcessRecord::dispatch(identity, invocation_goal, started_at),
             terminal_output: None,
             notified: false,
             child_cancellation,
+            tracking_lane,
         };
         let task_id = task.record.task_id.clone();
         self.tasks
@@ -139,6 +164,7 @@ impl BackgroundProcessSupervisor {
         child_cancellation: tokio_util::sync::CancellationToken,
         started_at: SystemTime,
     ) -> BackgroundProcessId {
+        let tracking_lane = self.freeze_tracking_lane(identity.session_id.as_str());
         let task = SupervisedBackgroundProcess {
             record: BackgroundProcessRecord::dispatch_direct(
                 task_id,
@@ -150,6 +176,7 @@ impl BackgroundProcessSupervisor {
             terminal_output: None,
             notified: false,
             child_cancellation,
+            tracking_lane,
         };
         let task_id = task.record.task_id.clone();
         self.tasks
@@ -170,6 +197,7 @@ impl BackgroundProcessSupervisor {
         child_cancellation: tokio_util::sync::CancellationToken,
         started_at: SystemTime,
     ) -> BackgroundProcessId {
+        let tracking_lane = self.freeze_tracking_lane(identity.session_id.as_str());
         let task = SupervisedBackgroundProcess {
             record: BackgroundProcessRecord::dispatch_indirect_log(
                 task_id,
@@ -181,6 +209,7 @@ impl BackgroundProcessSupervisor {
             terminal_output: None,
             notified: false,
             child_cancellation,
+            tracking_lane,
         };
         let task_id = task.record.task_id.clone();
         self.tasks
@@ -314,26 +343,58 @@ impl BackgroundProcessSupervisor {
     }
 
     /// 终态推进：返回是否发生变化（重复终态幂等返回 false）。
+    ///
+    /// 仅当任务已实际转后台（`Backgrounded`）且首次进入终态时，向登记时
+    /// 冻结的 tracking lane 上送一条封闭终态事实；前台完成由 StepReceipt
+    /// 终态采集覆盖，重复终态不再发送（同一次终态只产生一条事实）。
     pub(crate) fn finish(
         &self,
         task_id: &BackgroundProcessId,
         kind: BackgroundProcessTerminalKind,
         terminal_output: Option<String>,
     ) -> Result<bool, BackgroundProcessSupervisorError> {
-        let mut tasks = self.tasks.lock().expect("后台进程表锁中毒");
-        let task = tasks.get_mut(task_id).ok_or_else(|| {
-            BackgroundProcessSupervisorError::TaskNotFound(task_id.as_str().to_string())
-        })?;
-        if terminal_output.is_some() {
-            task.terminal_output = terminal_output;
-        }
-        let BackgroundProcessAdvance { record, changed } = task
-            .record
-            .clone()
-            .advance(BackgroundProcessState::Terminal(kind))?;
-        task.record = record;
-        if changed {
-            task.record.mark_finished(SystemTime::now());
+        let (changed, tracking_terminal) = {
+            let mut tasks = self.tasks.lock().expect("后台进程表锁中毒");
+            let task = tasks.get_mut(task_id).ok_or_else(|| {
+                BackgroundProcessSupervisorError::TaskNotFound(task_id.as_str().to_string())
+            })?;
+            if terminal_output.is_some() {
+                task.terminal_output = terminal_output;
+            }
+            let was_backgrounded = matches!(
+                task.record.state,
+                BackgroundProcessState::Backgrounded { .. }
+            );
+            let BackgroundProcessAdvance { record, changed } = task
+                .record
+                .clone()
+                .advance(BackgroundProcessState::Terminal(kind.clone()))?;
+            task.record = record;
+            if changed {
+                task.record.mark_finished(SystemTime::now());
+            }
+            let terminal = if changed && was_backgrounded {
+                terminal_tracking_outcome(&kind).and_then(|outcome| {
+                    task.tracking_lane
+                        .clone()
+                        .map(|lane| (lane, tracking_terminal_payload(task, outcome)))
+                })
+            } else {
+                None
+            };
+            (changed, terminal)
+        };
+        // 锁外上送：升级 Weak 与 lane 入账均不得在持任务表锁期间执行。
+        if let Some((lane, payload)) = tracking_terminal {
+            if let Some(lane) = lane.upgrade() {
+                lane.terminal(
+                    payload.run_id,
+                    payload.call_id,
+                    payload.execution,
+                    payload.agent,
+                    payload.outcome,
+                );
+            }
         }
         Ok(changed)
     }
@@ -430,6 +491,49 @@ impl BackgroundProcessSupervisor {
     }
 }
 
+/// 首次实际后台终态发往冻结 lane 的封闭载荷（无原始结果文本）。
+struct TrackingTerminal {
+    run_id: String,
+    call_id: String,
+    execution: String,
+    agent: bool,
+    outcome: &'static str,
+}
+
+fn tracking_terminal_payload(
+    task: &SupervisedBackgroundProcess,
+    outcome: &'static str,
+) -> TrackingTerminal {
+    TrackingTerminal {
+        run_id: task.record.identity.run_id.as_str().to_string(),
+        call_id: tracking_call_id(&task.record.identity),
+        execution: task.record.task_id.as_str().to_string(),
+        agent: task.record.identity.agent,
+        outcome,
+    }
+}
+
+/// 与 `StepReceipt.call_id` 同一口径：provider call id 优先，runtime call id 兜底
+/// （与 context `effective_call_id` 规则一致，跨 crate 不可见故本地复刻）。
+fn tracking_call_id(identity: &ToolCallIdentityData) -> String {
+    identity
+        .provider_call_id
+        .clone()
+        .unwrap_or_else(|| identity.runtime_call_id.clone())
+}
+
+/// 后台终态 → task tracking 封闭 outcome 串（与终态投影同一组字面量）；
+/// `Invalidated` 属生命周期失效而非完成事实，不上送。
+fn terminal_tracking_outcome(kind: &BackgroundProcessTerminalKind) -> Option<&'static str> {
+    match kind {
+        BackgroundProcessTerminalKind::Success => Some("success"),
+        BackgroundProcessTerminalKind::Failure => Some("failure"),
+        BackgroundProcessTerminalKind::TimedOut => Some("timed out"),
+        BackgroundProcessTerminalKind::Stopped => Some("cancelled"),
+        BackgroundProcessTerminalKind::Invalidated { .. } => None,
+    }
+}
+
 /// 任务终态 → reminder 通知状态映射；`Invalidated` 返回 None（不通知）。
 fn terminal_completion_status(
     kind: &BackgroundProcessTerminalKind,
@@ -483,6 +587,8 @@ impl BackgroundProcessSupervisor {
                     // 恢复记录不再进通知通道（resume 场景经失效投影展示）。
                     notified: true,
                     child_cancellation: tokio_util::sync::CancellationToken::new(),
+                    // 恢复记录不冻结 lane：既不回放旧终态，也不重查新绑定。
+                    tracking_lane: None,
                 },
             );
             restored += 1;

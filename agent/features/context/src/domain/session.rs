@@ -19,6 +19,7 @@ mod management;
 mod message_integrity;
 mod project_layout;
 mod restore;
+mod task_progress;
 mod types;
 
 pub(crate) use chat_chain::ChatSegment;
@@ -44,4 +45,6 @@ pub use management::{session_matches_project, SessionManagementError, SessionRes
 pub(crate) use project_layout::project_dir_segment;
 pub use project_layout::session_project_dir;
 pub use restore::{SessionRestore, SessionRestoreStepData};
+pub(crate) use task_progress::TaskNoticeCursor;
+pub use task_progress::TaskProgress;
 pub use types::{extract_project_name, new_session_id, SessionMetadata, SessionOrigin};

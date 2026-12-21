@@ -305,7 +305,7 @@ pub(crate) async fn from_args_with_gateways(
     // System One 评分端口：全场景开关关闭时零成本（不读模型、不解析 manifest、
     // 不启动 worker）；开启时经 embedded 链装配并取 typed startup outcome——
     // 本 runtime 只消费该 outcome（日志），启动提醒透传由后续任务接手。
-    let scoring_assembly = crate::systemone::assemble_scoring_ports(snapshot.scoring()).await;
+    let scoring_assembly = crate::systemone::assemble_scoring_ports(&snapshot).await;
     match &scoring_assembly.outcome {
         crate::systemone::ScoringStartupOutcome::Disabled => {}
         outcome => log::info!(
@@ -533,6 +533,15 @@ pub(crate) async fn from_args_with_gateways(
             wiring,
             gateways.provider,
             session_management,
+        )
+        .with_task_analysis(
+            runtime::composition::TaskAnalysis::new(
+                config.reader().subscribe_committed(),
+                snapshot.scoring().clone(),
+                scoring_ports.for_task,
+            )
+            .with_scoring_factory(crate::systemone::reload_task_scoring)
+            .with_analyzer(Arc::new(crate::task_analyzer::Analyzer::new())),
         ),
         runtime::RuntimeToolAssemblyDependenciesData::new(
             tool_assembly.catalog,

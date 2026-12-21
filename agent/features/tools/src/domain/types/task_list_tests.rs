@@ -42,13 +42,19 @@ fn task_list_result_serializes_each_task_with_the_stable_task_view_wire() {
             created_at: 10,
             last_active_turn: 0,
             silence_turns: 0,
+            goals: Vec::new(),
         }),
         stats: TaskListStats {
             total: 1,
             pending: 1,
             in_progress: 0,
             completed: 0,
+            progress_total: 1,
+            record_total: 1,
+            excluded_total: 0,
+            ..TaskListStats::default()
         },
+        matched_tasks: 1,
         tasks: vec![task_view(
             "核验列表",
             "保持既有 wire",
@@ -66,16 +72,22 @@ fn task_list_result_serializes_each_task_with_the_stable_task_view_wire() {
                 "status": "active",
                 "created_at": 10,
                 "last_active_turn": 0,
-                "silence_turns": 0
+                "silence_turns": 0,
+                "goals": []
             },
             "stats": {
                 "total": 1,
                 "pending": 1,
                 "in_progress": 0,
-                "completed": 0
+                "completed": 0,
+                "progress_total": 1,
+                "record_total": 1,
+                "excluded_total": 0
             },
+            "matched_tasks": 1,
             "tasks": [{
                 "id": 1,
+                "task_id": "1",
                 "subject": "核验列表",
                 "description": "保持既有 wire",
                 "status": "pending",
@@ -84,7 +96,10 @@ fn task_list_result_serializes_each_task_with_the_stable_task_view_wire() {
                 "created_at": 11,
                 "updated_at": 11,
                 "session_id": null,
-                "batch": 1
+                "batch": 1,
+                "goal_id": null,
+                "goal_status": null,
+                "counts_toward_progress": true
             }]
         })
     );
@@ -101,15 +116,70 @@ fn task_list_result_schema_uses_the_task_owned_view_without_legacy_owner() {
         vec![
             "batch",
             "blocked_by",
+            "counts_toward_progress",
             "created_at",
             "description",
+            "goal_id",
+            "goal_status",
             "id",
             "priority",
             "session_id",
             "status",
             "subject",
+            "task_id",
             "updated_at",
         ]
     );
     assert!(!task_properties.contains_key("owner"));
+}
+
+#[test]
+fn task_list_result_schema_publishes_progress_scope_and_goal_summaries() {
+    let schema = TaskListResult::data_schema();
+    let stats = schema["properties"]["stats"]["properties"]
+        .as_object()
+        .expect("stats properties");
+    for field in ["progress_total", "record_total", "excluded_total"] {
+        assert_eq!(stats[field]["type"], "integer", "{field}");
+    }
+    assert!(schema["properties"]["matched_tasks"]["type"] == "integer");
+    let goals = schema["properties"]["task_list"]["properties"]["goals"]["items"]["properties"]
+        .as_object()
+        .expect("goal summary properties");
+    for field in [
+        "id",
+        "status",
+        "progress_total",
+        "record_total",
+        "excluded_total",
+    ] {
+        assert!(goals.contains_key(field), "{field}");
+    }
+}
+
+#[test]
+fn task_list_result_accepts_legacy_payload_without_scope_fields() {
+    let legacy = serde_json::json!({
+        "task_list": {
+            "id": "1",
+            "summary": "旧档列表",
+            "status": "archived",
+            "created_at": 1,
+            "last_active_turn": 0,
+            "silence_turns": 0
+        },
+        "stats": {
+            "total": 1,
+            "pending": 1,
+            "in_progress": 0,
+            "completed": 0
+        },
+        "tasks": []
+    });
+    let result: TaskListResult = serde_json::from_value(legacy).expect("legacy wire");
+    assert_eq!(result.matched_tasks, 0);
+    assert!(result.task_list.expect("metadata").goals.is_empty());
+    assert_eq!(result.stats.progress_total, 0);
+    assert_eq!(result.stats.record_total, 0);
+    assert_eq!(result.stats.excluded_total, 0);
 }

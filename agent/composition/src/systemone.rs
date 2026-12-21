@@ -18,7 +18,7 @@
 use std::fmt::Display;
 use std::sync::Arc;
 
-/// System One 评分端口的场景分配：四槽与四个场景开关一一对应（开关关闭或
+/// System One 评分端口的场景分配。每个场景有独立槽位（开关关闭或
 /// 装配失败为 `None`，消费点回退原路径）。槽位 NEVER 复用跨场景语义——
 /// 消费端按自身场景取槽，杜绝「A 开关点亮 B 场景槽位」的隐性耦合。
 #[derive(Clone, Default)]
@@ -31,6 +31,8 @@ pub struct ScoringPortAssignment {
     pub for_skill_match: Option<Arc<dyn systemone::ScoringPort>>,
     /// policy triage 场景槽位（权限/风险预筛，单向加严，消费端随 #1836 接入）。
     pub for_policy_triage: Option<Arc<dyn systemone::ScoringPort>>,
+    /// 仅供 Task 为已有候选评分，服务未就绪时不派发。
+    pub for_task: Option<Arc<dyn systemone::ScoringPort>>,
 }
 
 /// 启动期评分装配结果：variant 即 typed 分类，`detail` 为中文可读原因。
@@ -304,9 +306,29 @@ fn scoring_dir() -> std::path::PathBuf {
 }
 
 /// 生产装配入口：场景全关零成本；开启时装配 daemon 客户端（惰性拉起 serve）。
-pub async fn assemble_scoring_ports(scoring: &share::config::ScoringConfig) -> ScoringAssembly {
-    assemble_daemon_scoring_ports_with(scoring, &ProductionReleaseManifest, &ProcessDaemonLauncher)
-        .await
+pub async fn assemble_scoring_ports(
+    snapshot: &share::config::domain::snapshot::ConfigSnapshot,
+) -> ScoringAssembly {
+    assemble_daemon_scoring_ports_with_task(
+        snapshot.scoring(),
+        runtime::composition::task_scoring_enabled(snapshot),
+        &ProductionReleaseManifest,
+        &ProcessDaemonLauncher,
+    )
+}
+
+/// 重装只创建 Task 需要的端口，其他场景沿用启动时的实例。
+pub(crate) fn reload_task_scoring(
+    scoring: &share::config::ScoringConfig,
+) -> Option<Arc<dyn systemone::ScoringPort>> {
+    assemble_daemon_scoring_ports_with_task(
+        scoring,
+        true,
+        &ProductionReleaseManifest,
+        &ProcessDaemonLauncher,
+    )
+    .assignment
+    .for_task
 }
 
 /// 惰性拉起 scoring daemon 的注入点（测试可 stub，避免真实 spawn）。
@@ -345,8 +367,18 @@ impl ScoringDaemonLauncher for ProcessDaemonLauncher {
 
 /// 生产 / 契约：评分端口装配矩阵（可注入 launcher 与 manifest 源）。
 /// 按 `scoring.backend` 分流：local（UDS daemon）/ bailian（百炼 HTTPS）。
-pub(crate) async fn assemble_daemon_scoring_ports_with(
+#[cfg(test)]
+async fn assemble_daemon_scoring_ports_with(
     scoring: &share::config::ScoringConfig,
+    source: &dyn ReleaseManifestSource,
+    launcher: &dyn ScoringDaemonLauncher,
+) -> ScoringAssembly {
+    assemble_daemon_scoring_ports_with_task(scoring, false, source, launcher)
+}
+
+fn assemble_daemon_scoring_ports_with_task(
+    scoring: &share::config::ScoringConfig,
+    task: bool,
     source: &dyn ReleaseManifestSource,
     launcher: &dyn ScoringDaemonLauncher,
 ) -> ScoringAssembly {
@@ -356,7 +388,8 @@ pub(crate) async fn assemble_daemon_scoring_ports_with(
         && (scoring.memory_rerank
             || scoring.memory_recall
             || scoring.skill_match
-            || scoring.policy_triage);
+            || scoring.policy_triage
+            || task);
     if !any_scenario_enabled {
         return ScoringAssembly {
             assignment: ScoringPortAssignment::default(),
@@ -366,15 +399,19 @@ pub(crate) async fn assemble_daemon_scoring_ports_with(
     }
     match scoring.backend {
         share::config::scoring::ScoringBackend::Bailian => {
-            assemble_bailian_ports(scoring, context_slot, context_source)
+            assemble_bailian_ports(scoring, task, context_slot, context_source)
         }
         share::config::scoring::ScoringBackend::Volcengine => {
-            assemble_volcengine_ports(scoring, context_slot, context_source)
+            assemble_volcengine_ports(scoring, task, context_slot, context_source)
         }
-        share::config::scoring::ScoringBackend::Local => {
-            assemble_local_daemon_ports(scoring, source, launcher, context_slot, context_source)
-                .await
-        }
+        share::config::scoring::ScoringBackend::Local => assemble_local_daemon_ports(
+            scoring,
+            task,
+            source,
+            launcher,
+            context_slot,
+            context_source,
+        ),
     }
 }
 
@@ -383,6 +420,7 @@ pub(crate) async fn assemble_daemon_scoring_ports_with(
 /// **NEVER** 读发行 manifest、**NEVER** 拉起 systemone daemon。
 fn assemble_bailian_ports(
     scoring: &share::config::ScoringConfig,
+    task: bool,
     context_slot: Arc<systemone::ScoringCallContextSlot>,
     context_source: Arc<dyn Fn() -> systemone::ScoringCallContext + Send + Sync>,
 ) -> ScoringAssembly {
@@ -418,8 +456,9 @@ fn assemble_bailian_ports(
     let outcome = ScoringStartupOutcome::BailianReady {
         model: scoring.bailian.model.clone(),
     };
-    assemble_cloud_ports(
+    assign_scoring_ports(
         scoring,
+        task,
         raw_port,
         &engine_revision,
         outcome,
@@ -433,6 +472,7 @@ fn assemble_bailian_ports(
 /// **NEVER** 读发行 manifest、**NEVER** 拉起 systemone daemon。
 fn assemble_volcengine_ports(
     scoring: &share::config::ScoringConfig,
+    task: bool,
     context_slot: Arc<systemone::ScoringCallContextSlot>,
     context_source: Arc<dyn Fn() -> systemone::ScoringCallContext + Send + Sync>,
 ) -> ScoringAssembly {
@@ -468,8 +508,9 @@ fn assemble_volcengine_ports(
     let outcome = ScoringStartupOutcome::VolcengineReady {
         model: scoring.volcengine.model.clone(),
     };
-    assemble_cloud_ports(
+    assign_scoring_ports(
         scoring,
+        task,
         raw_port,
         &engine_revision,
         outcome,
@@ -478,57 +519,33 @@ fn assemble_volcengine_ports(
     )
 }
 
-/// 云端驱动共享装配：按场景开关包装校准/审计外壳。
-fn assemble_cloud_ports(
+/// 所有驱动共用按场景授权的校准与审计包装。
+fn assign_scoring_ports(
     scoring: &share::config::ScoringConfig,
+    task: bool,
     raw_port: Arc<dyn systemone::ScoringPort>,
     engine_revision: &str,
     outcome: ScoringStartupOutcome,
     context_slot: Arc<systemone::ScoringCallContextSlot>,
     context_source: Arc<dyn Fn() -> systemone::ScoringCallContext + Send + Sync>,
 ) -> ScoringAssembly {
+    let wrap = |scenario| {
+        systemone::wrap_calibrated_audited(
+            Arc::clone(&raw_port),
+            engine_revision,
+            &scoring_dir(),
+            scenario,
+            scoring.event_retention_days,
+            Some(Arc::clone(&context_source)),
+        )
+    };
     ScoringAssembly {
         assignment: ScoringPortAssignment {
-            for_memory_rerank: scoring.memory_rerank.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    engine_revision,
-                    &scoring_dir(),
-                    "memory_rerank",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-            for_memory_recall: scoring.memory_recall.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    engine_revision,
-                    &scoring_dir(),
-                    "memory_recall",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-            for_skill_match: scoring.skill_match.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    engine_revision,
-                    &scoring_dir(),
-                    "skill_match",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-            for_policy_triage: scoring.policy_triage.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    engine_revision,
-                    &scoring_dir(),
-                    "policy_triage",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
+            for_memory_rerank: scoring.memory_rerank.then(|| wrap("memory_rerank")),
+            for_memory_recall: scoring.memory_recall.then(|| wrap("memory_recall")),
+            for_skill_match: scoring.skill_match.then(|| wrap("skill_match")),
+            for_policy_triage: scoring.policy_triage.then(|| wrap("policy_triage")),
+            for_task: task.then(|| wrap("task")),
         },
         outcome,
         context_slot,
@@ -536,8 +553,9 @@ fn assemble_cloud_ports(
 }
 
 /// local 分支：读发行 manifest → 惰性拉起 daemon → UDS 客户端按场景包装。
-async fn assemble_local_daemon_ports(
+fn assemble_local_daemon_ports(
     scoring: &share::config::ScoringConfig,
+    task: bool,
     source: &dyn ReleaseManifestSource,
     launcher: &dyn ScoringDaemonLauncher,
     context_slot: Arc<systemone::ScoringCallContextSlot>,
@@ -566,52 +584,15 @@ async fn assemble_local_daemon_ports(
         infer_timeout,
     ));
 
-    ScoringAssembly {
-        assignment: ScoringPortAssignment {
-            for_memory_rerank: scoring.memory_rerank.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    &manifest.engine_revision,
-                    &scoring_dir(),
-                    "memory_rerank",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-            for_memory_recall: scoring.memory_recall.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    &manifest.engine_revision,
-                    &scoring_dir(),
-                    "memory_recall",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-            for_skill_match: scoring.skill_match.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    &manifest.engine_revision,
-                    &scoring_dir(),
-                    "skill_match",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-            for_policy_triage: scoring.policy_triage.then(|| {
-                systemone::wrap_calibrated_audited(
-                    Arc::clone(&raw_port),
-                    &manifest.engine_revision,
-                    &scoring_dir(),
-                    "policy_triage",
-                    scoring.event_retention_days,
-                    Some(Arc::clone(&context_source)),
-                )
-            }),
-        },
-        outcome: daemon_outcome,
+    assign_scoring_ports(
+        scoring,
+        task && matches!(daemon_outcome, ScoringStartupOutcome::Ready),
+        raw_port,
+        &manifest.engine_revision,
+        daemon_outcome,
         context_slot,
-    }
+        context_source,
+    )
 }
 
 #[cfg(test)]

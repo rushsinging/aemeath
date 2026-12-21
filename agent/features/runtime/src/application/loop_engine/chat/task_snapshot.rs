@@ -1,5 +1,6 @@
-//! TaskData state ACL：从 `TaskAccess` 构造结构化 SDK 状态，并为 LLM reminder
-//! 保留独立的文本渲染出口。
+//! TaskData state ACL：从 `TaskAccess` 构造结构化 SDK 状态，以及 compact 使用的
+//! typed 任务快照。LLM 任务变化提醒已改由 Context 从已提交 session 状态读取生成，
+//! 不再在此渲染全表 reminder。
 //!
 //! 放在 business 层而非 core/client 层（COLA 分层：business 不可依赖 core，
 //! core 可依赖 business；详见 `docs/design/02-architecture-guards.md`）。
@@ -13,44 +14,80 @@ use sdk::{
 use share::config::TaskListConfig;
 use task::{BatchStatusData, TaskAccess, TaskData, TaskIdData, TaskPriorityData, TaskStatusData};
 
-/// 从 `TaskAccess` 构造带 Session/revision 的完整结构化 TaskData state。
+/// 从 `TaskAccess` 的一次一致快照构造带 Session/revision 的完整结构化 TaskData state。
 pub(crate) fn build_task_state_view(
     access: &dyn TaskAccess,
     session_id: impl Into<String>,
 ) -> TaskStateView {
+    build_task_state_view_from_snapshot(&access.tracking_snapshot(), session_id)
+}
+
+/// 从已冻结的聚合快照单次构造 SDK 状态视图，不让 revision、当前批次与
+/// 批次任务来自不同版本。
+pub(crate) fn build_task_state_view_from_snapshot(
+    snapshot: &task::TaskSnapshotData,
+    session_id: impl Into<String>,
+) -> TaskStateView {
+    build_task_event_view(snapshot, session_id, None)
+}
+
+/// Only the completion event may show its just-archived batch. Normal reads
+/// and restores continue to report no active list after automatic archival.
+pub(crate) fn build_task_event_view(
+    snapshot: &task::TaskSnapshotData,
+    session_id: impl Into<String>,
+    completed: Option<TaskIdData>,
+) -> TaskStateView {
     let session_id = session_id.into();
-    let revision = access.revision().get();
-    let Some(current_batch_id) = access.current_batch() else {
+    let revision = snapshot.revision().get();
+    let displayed_batch = snapshot.current_batch().or_else(|| {
+        let id = completed?;
+        let item = snapshot
+            .tasks()
+            .iter()
+            .find(|item| item.id() == id && item.phase() == task::tracking::Phase::Completed)?;
+        snapshot
+            .batches()
+            .iter()
+            .find(|batch| batch.id() == item.batch() && batch.status() == BatchStatusData::Archived)
+            .map(|batch| batch.id())
+    });
+    let Some(current_batch_id) = displayed_batch else {
         return TaskStateView::empty(session_id, revision);
     };
-    let Some(batch_snapshot) = access.batch_snapshot(current_batch_id) else {
+    let Some(batch) = snapshot
+        .batches()
+        .iter()
+        .find(|batch| batch.id() == current_batch_id)
+    else {
         return TaskStateView::empty(session_id, revision);
     };
-    let tasks = batch_snapshot.tasks();
-    let total = tasks.len();
-    let completed = tasks
+    let mut tasks: Vec<&TaskData> = snapshot.progress_items(current_batch_id).collect();
+    tasks.sort_unstable_by_key(|task| task.id());
+    let total = tasks
         .iter()
-        .filter(|task| task.status() == TaskStatusData::Completed)
-        .count();
-    let in_progress = tasks
-        .iter()
-        .filter(|task| task.status() == TaskStatusData::InProgress)
+        .filter(|task| task.phase() != task::tracking::Phase::Cancelled)
         .count();
     let mut completed_tasks: Vec<&TaskData> = tasks
         .iter()
+        .copied()
         .filter(|task| task.status() == TaskStatusData::Completed)
         .collect();
     let mut in_progress_tasks: Vec<&TaskData> = tasks
         .iter()
+        .copied()
         .filter(|task| task.status() == TaskStatusData::InProgress)
         .collect();
     let mut pending_tasks: Vec<&TaskData> = tasks
         .iter()
+        .copied()
         .filter(|task| task.status() == TaskStatusData::Pending)
         .collect();
     completed_tasks.sort_by_key(|task| task.updated_at());
     in_progress_tasks.sort_by_key(|task| task.updated_at());
     pending_tasks.sort_by_key(|task| task.id());
+    let completed = completed_tasks.len();
+    let in_progress = in_progress_tasks.len();
     let max_items = TaskListConfig::default().max_lines;
     let visible_tasks = if tasks.len() <= max_items {
         ordered_tasks(completed_tasks, in_progress_tasks, pending_tasks)
@@ -58,19 +95,23 @@ pub(crate) fn build_task_state_view(
         select_task_window(completed_tasks, in_progress_tasks, pending_tasks, max_items)
     };
     let hidden_count = tasks.len().saturating_sub(visible_tasks.len());
-    let sequence_by_id: HashMap<TaskIdData, u64> =
-        tasks.iter().map(|task| (task.id(), task.seq())).collect();
+    let sequence_by_id = batch_sequences(snapshot, current_batch_id);
     let items = visible_tasks
         .into_iter()
         .map(|task| TaskItemView {
             id: task.id().get(),
             sequence: task.seq(),
             subject: task.subject().to_owned(),
-            status: match task.status() {
-                TaskStatusData::Pending => TaskItemStatusView::Pending,
-                TaskStatusData::InProgress => TaskItemStatusView::InProgress,
-                TaskStatusData::Completed => TaskItemStatusView::Completed,
-                TaskStatusData::Deleted => unreachable!("batch snapshot excludes deleted tasks"),
+            status: match task.phase() {
+                task::tracking::Phase::Pending => TaskItemStatusView::Pending,
+                task::tracking::Phase::InProgress => TaskItemStatusView::InProgress,
+                task::tracking::Phase::Completed => TaskItemStatusView::Completed,
+                task::tracking::Phase::Blocked => TaskItemStatusView::Blocked,
+                task::tracking::Phase::Paused => TaskItemStatusView::Paused,
+                task::tracking::Phase::Cancelled => TaskItemStatusView::Cancelled,
+                task::tracking::Phase::Deleted => {
+                    unreachable!("batch snapshot excludes deleted tasks")
+                }
             },
             priority: match task.priority() {
                 TaskPriorityData::Low => TaskPriorityView::Low,
@@ -85,7 +126,6 @@ pub(crate) fn build_task_state_view(
                 .collect(),
         })
         .collect();
-    let batch = batch_snapshot.batch();
     TaskStateView {
         session_id,
         revision,
@@ -106,101 +146,30 @@ pub(crate) fn build_task_state_view(
     }
 }
 
-/// 当前 batch 的 live（非 Deleted）TaskData 列表；无 batch 或无任务时返回 `None`。
-fn current_batch_tasks(access: &dyn TaskAccess) -> Option<Vec<TaskData>> {
-    let current_batch = access.current_batch()?;
-    let active: Vec<TaskData> = access
-        .list()
-        .into_iter()
-        .filter(|task| task.batch() == current_batch)
-        .collect();
-    if active.is_empty() {
-        None
-    } else {
-        Some(active)
-    }
-}
-
-/// 将当前 TaskData 状态冻结为 Context-owned invocation reminder intent。
-pub(crate) fn build_task_reminder_intent(
-    access: &dyn TaskAccess,
-    max_items: usize,
-) -> Option<context::InvocationReminderData> {
-    let tasks = current_batch_tasks(access)?;
-    if max_items == 0 {
-        return None;
-    }
-    let total = tasks.len();
-    let completed = tasks
+// An unfinished prerequisite under a terminal goal can still block a task
+// in another goal. Resolve references before filtering the progress view.
+fn batch_sequences(
+    snapshot: &task::TaskSnapshotData,
+    batch: task::BatchIdData,
+) -> HashMap<TaskIdData, u64> {
+    snapshot
+        .tasks()
         .iter()
-        .filter(|task| task.status() == TaskStatusData::Completed)
-        .count();
-    let mut completed_tasks: Vec<&TaskData> = tasks
-        .iter()
-        .filter(|task| task.status() == TaskStatusData::Completed)
-        .collect();
-    let mut in_progress_tasks: Vec<&TaskData> = tasks
-        .iter()
-        .filter(|task| task.status() == TaskStatusData::InProgress)
-        .collect();
-    let mut pending_tasks: Vec<&TaskData> = tasks
-        .iter()
-        .filter(|task| task.status() == TaskStatusData::Pending)
-        .collect();
-    completed_tasks.sort_by_key(|task| task.updated_at());
-    in_progress_tasks.sort_by_key(|task| task.updated_at());
-    pending_tasks.sort_by_key(|task| task.id());
-    let visible = if total <= max_items {
-        ordered_tasks(completed_tasks, in_progress_tasks, pending_tasks)
-    } else {
-        select_task_window(completed_tasks, in_progress_tasks, pending_tasks, max_items)
-    };
-    let sequence_by_id: HashMap<TaskIdData, u64> =
-        tasks.iter().map(|task| (task.id(), task.seq())).collect();
-    let items = visible
-        .into_iter()
-        .map(|task| context::TaskProgressReminderItemData {
-            sequence: task.seq(),
-            subject: task.subject().to_owned(),
-            status: match task.status() {
-                TaskStatusData::Completed => context::TaskProgressStatus::Completed,
-                TaskStatusData::InProgress => context::TaskProgressStatus::InProgress,
-                TaskStatusData::Pending => context::TaskProgressStatus::Pending,
-                TaskStatusData::Deleted => unreachable!("current batch excludes deleted tasks"),
-            },
-            blocked_by_sequences: task
-                .blocked_by()
-                .iter()
-                .filter_map(|task_id| sequence_by_id.get(task_id).copied())
-                .collect(),
-        })
-        .collect();
-    let reminder =
-        context::InvocationReminderData::task_progress(context::TaskProgressReminderData {
-            total,
-            completed,
-            items,
-            hidden_count: total.saturating_sub(max_items),
-        });
-    log::debug!(
-        target: crate::LOG_TARGET,
-        "invocation_reminder_created kind={} total={} completed={} visible={} hidden={}",
-        reminder.kind(),
-        total,
-        completed,
-        max_items.min(total),
-        total.saturating_sub(max_items),
-    );
-    Some(reminder)
+        .filter(|item| item.batch() == batch && item.is_blocking_prerequisite())
+        .map(|item| (item.id(), item.seq()))
+        .collect()
 }
 
 /// 将当前 TaskData aggregate 冻结为 Context-owned typed compact snapshot。
 pub(crate) fn build_compact_task_snapshot(
     access: &dyn TaskAccess,
 ) -> Option<task::CompactTaskSnapshotData> {
-    let batch_id = access.current_batch()?;
-    let batch_snapshot = access.batch_snapshot(batch_id)?;
-    let batch = batch_snapshot.batch();
+    let snapshot = access.tracking_snapshot();
+    let batch_id = snapshot.current_batch()?;
+    let batch = snapshot
+        .batches()
+        .iter()
+        .find(|batch| batch.id() == batch_id)?;
     let batch_summary = batch.summary()?.trim();
     if batch_summary.is_empty() {
         return None;
@@ -210,24 +179,21 @@ pub(crate) fn build_compact_task_snapshot(
         BatchStatusData::Paused => task::CompactTaskBatchStatusData::Paused,
         BatchStatusData::Archived => task::CompactTaskBatchStatusData::Archived,
     };
-    let sequence_by_id = batch_snapshot
-        .tasks()
-        .iter()
-        .map(|task| (task.id(), task.seq()))
-        .collect::<HashMap<_, _>>();
-    let items = batch_snapshot
-        .tasks()
-        .iter()
-        .filter(|task| task.status() != TaskStatusData::Deleted)
+    let sequence_by_id = batch_sequences(&snapshot, batch_id);
+    let items = snapshot
+        .progress_items(batch_id)
         .map(|task| {
             task::CompactTaskItemData::new(
                 task.seq(),
                 task.subject(),
-                match task.status() {
-                    TaskStatusData::Pending => task::CompactTaskStatusData::Pending,
-                    TaskStatusData::InProgress => task::CompactTaskStatusData::InProgress,
-                    TaskStatusData::Completed => task::CompactTaskStatusData::Completed,
-                    TaskStatusData::Deleted => unreachable!("deleted tasks were filtered"),
+                match task.phase() {
+                    task::tracking::Phase::Pending => task::CompactTaskStatusData::Pending,
+                    task::tracking::Phase::InProgress => task::CompactTaskStatusData::InProgress,
+                    task::tracking::Phase::Completed => task::CompactTaskStatusData::Completed,
+                    task::tracking::Phase::Blocked => task::CompactTaskStatusData::Blocked,
+                    task::tracking::Phase::Paused => task::CompactTaskStatusData::Paused,
+                    task::tracking::Phase::Cancelled => task::CompactTaskStatusData::Cancelled,
+                    task::tracking::Phase::Deleted => unreachable!("deleted tasks were filtered"),
                 },
                 task.blocked_by()
                     .iter()
@@ -240,60 +206,12 @@ pub(crate) fn build_compact_task_snapshot(
         return None;
     }
     Some(task::CompactTaskSnapshotData::new(
-        access.revision().get(),
+        snapshot.revision().get(),
         batch.id().get(),
         batch_summary,
         status,
         items,
     ))
-}
-
-#[cfg(test)]
-fn task_status_lines(tasks: &[TaskData], max_lines: usize) -> Vec<String> {
-    if tasks.is_empty() || max_lines == 0 {
-        return Vec::new();
-    }
-
-    let total = tasks.len();
-    let completed_count = tasks
-        .iter()
-        .filter(|t| t.status() == TaskStatusData::Completed)
-        .count();
-    let mut lines = vec![format!("━━ Tasks: {}/{} ━━", completed_count, total)];
-
-    let mut completed: Vec<&TaskData> = Vec::new();
-    let mut in_progress: Vec<&TaskData> = Vec::new();
-    let mut pending: Vec<&TaskData> = Vec::new();
-    for task in tasks {
-        match task.status() {
-            TaskStatusData::Completed => completed.push(task),
-            TaskStatusData::InProgress => in_progress.push(task),
-            TaskStatusData::Pending => pending.push(task),
-            TaskStatusData::Deleted => {}
-        }
-    }
-    completed.sort_by_key(|t| t.updated_at());
-    in_progress.sort_by_key(|t| t.updated_at());
-    pending.sort_by_key(|t| t.id());
-
-    let display_map = tasks
-        .iter()
-        .map(|task| (task.id(), task.seq()))
-        .collect::<HashMap<_, _>>();
-    let visible = if total <= max_lines {
-        ordered_tasks(completed, in_progress, pending)
-    } else {
-        select_task_window(completed, in_progress, pending, max_lines)
-    };
-    let shown_count = visible.len();
-    let hidden_count = total.saturating_sub(shown_count);
-    for task in visible {
-        lines.push(format_task_status_line(task, &display_map));
-    }
-    if hidden_count > 0 {
-        lines.push(format!("… +{} more", hidden_count));
-    }
-    lines
 }
 
 fn ordered_tasks<'a>(
@@ -334,32 +252,6 @@ fn select_task_window<'a>(
     let remaining = max_lines.saturating_sub(visible.len());
     visible.extend(pending.into_iter().take(remaining));
     visible
-}
-
-#[cfg(test)]
-fn format_task_status_line(task: &TaskData, display_map: &HashMap<TaskIdData, u64>) -> String {
-    let icon = match task.status() {
-        TaskStatusData::Completed => "✓",
-        TaskStatusData::InProgress => "■",
-        TaskStatusData::Pending => "□",
-        TaskStatusData::Deleted => "?",
-    };
-    let blocked_by = format_blocked_by(task.blocked_by(), display_map);
-    format!("{} #{} {}{}", icon, task.seq(), task.subject(), blocked_by)
-}
-
-#[cfg(test)]
-fn format_blocked_by(blocked_by: &[TaskIdData], display_map: &HashMap<TaskIdData, u64>) -> String {
-    let deps = blocked_by
-        .iter()
-        .filter_map(|id| display_map.get(id))
-        .map(|display_id| format!("#{display_id}"))
-        .collect::<Vec<_>>();
-    if deps.is_empty() {
-        String::new()
-    } else {
-        format!(" (blocked by {})", deps.join(", "))
-    }
 }
 
 #[cfg(test)]

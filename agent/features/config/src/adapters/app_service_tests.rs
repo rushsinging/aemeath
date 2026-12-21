@@ -279,6 +279,49 @@ async fn cli_permission_override_remains_highest_after_dynamic_update() {
 }
 
 #[tokio::test]
+async fn task_policy_is_merged_from_files_and_published_on_reload() {
+    use share::config::task::TaskMode;
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.json");
+    std::fs::write(&global, r#"{"task":{"mode":"llm","model":"analysis/tiny","allow_cloud":true,"max_input_tokens":64}}"#).unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join(".agents")).unwrap();
+    let local = project.join(".agents/aemeath.json");
+    std::fs::write(
+        &local,
+        r#"{"task":{"allow_cloud":false,"max_output_tokens":8}}"#,
+    )
+    .unwrap();
+    let service = ConfigAppService::with_global_path(Some(&project), global)
+        .with_env_source(std::sync::Arc::new(FakeEnv(Default::default())));
+    service.load().await.unwrap();
+    let rx = service.subscribe_committed();
+    let initial = rx.borrow().clone();
+    assert_eq!(initial.task().mode, TaskMode::Llm);
+    assert_eq!(initial.task().model.as_deref(), Some("analysis/tiny"));
+    assert!(!initial.task().allow_cloud);
+    assert_eq!(
+        (
+            initial.task().max_input_tokens,
+            initial.task().max_output_tokens
+        ),
+        (64, 8)
+    );
+    std::fs::write(&local, r#"{"task":{"mode":"off"}}"#).unwrap();
+    service.refresh_if_sources_changed().await.unwrap();
+    assert_eq!(rx.borrow().task().mode, TaskMode::Off);
+    assert!(rx.borrow().revision() > initial.revision());
+    let disabled = rx.borrow().task_epoch();
+    assert_ne!(disabled, initial.task_epoch());
+    for mode in ["llm", "auto"] {
+        std::fs::write(&local, format!(r#"{{"task":{{"mode":"{mode}"}}}}"#)).unwrap();
+        service.refresh_if_sources_changed().await.unwrap();
+        assert_ne!(rx.borrow().task().mode, TaskMode::Off);
+        assert_eq!(rx.borrow().task_epoch(), disabled);
+    }
+}
+
+#[tokio::test]
 async fn compact_settings_load_from_files_and_merge_per_field() {
     let dir = tempfile::tempdir().unwrap();
     let global = dir.path().join("global.json");

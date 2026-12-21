@@ -22,6 +22,9 @@ impl OpenAICompatibleProvider {
         if cancel.is_cancelled() {
             return Err(crate::ProviderError::cancelled());
         }
+        if self.config.use_responses_api {
+            Self::validate_responses_output_budget(resolved)?;
+        }
         let (request_body, url, api, decoder) = if self.config.use_responses_api {
             (
                 self.build_responses_request_body(resolved, system, messages, tool_schemas, true),
@@ -53,7 +56,9 @@ impl OpenAICompatibleProvider {
         let request_bytes = serde_json::to_string(&request_body)
             .map(|value| value.len())
             .unwrap_or(0);
-        log_request_body(api, &url, &request_body, request_bytes);
+        if self.diagnostics_enabled {
+            log_request_body(api, &url, &request_body, request_bytes);
+        }
         let context = HttpAttemptContext {
             driver: "openai_compatible",
             api,
@@ -80,16 +85,21 @@ impl OpenAICompatibleProvider {
         )
         .await
         .map_err(|failure| {
-            failure.log(AttemptDisposition::FinalFailure);
+            if self.diagnostics_enabled {
+                failure.log(AttemptDisposition::FinalFailure);
+            }
             provider_error_from_attempt(failure)
         })?
         .response;
-        Ok(crate::adapters::stream::invocation_stream_from_decoder(
-            response,
-            resolved.effective_reasoning,
-            cancel.child_token(),
-            decoder,
-        ))
+        Ok(
+            crate::adapters::stream::invocation_stream_from_decoder_with_diagnostics(
+                response,
+                resolved.effective_reasoning,
+                cancel.child_token(),
+                decoder,
+                self.diagnostics_enabled,
+            ),
+        )
     }
 
     pub(crate) fn base_request_body(
@@ -164,6 +174,19 @@ impl OpenAICompatibleProvider {
             });
         self.driver
             .apply_reasoning_fields(request_body, Some(&scoped_config), reasoning_enabled);
+        // OpenAI Chat Completions accepts the standard top-level
+        // `reasoning_effort: "none"` to disable reasoning. For the isolated
+        // Task transport, Off must be stated explicitly: omitting the field
+        // lets reasoning-capable models consume the whole output budget before
+        // answering. Ordinary chat, other drivers and non-Off scopes keep
+        // their existing wire shape.
+        if self.config.isolated_transport
+            && !self.config.use_responses_api
+            && matches!(self.config.driver, crate::ProviderDriverKind::OpenAI)
+            && matches!(resolved.effective_reasoning, ReasoningLevel::Off)
+        {
+            request_body["reasoning_effort"] = serde_json::Value::String("none".to_owned());
+        }
     }
 }
 

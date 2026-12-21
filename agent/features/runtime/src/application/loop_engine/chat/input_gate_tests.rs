@@ -58,15 +58,7 @@ async fn skill_request_adoption_preserves_typed_display_payload() {
     })]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.accepted_inputs.len(), 1);
     assert_eq!(outcome.accepted_inputs[0].input_id(), &input_id);
@@ -174,7 +166,6 @@ async fn compact_input_becomes_idle_command_and_is_buffered_while_busy() {
         GateKind::BeforeLlm,
         &idle_buffer,
         &TestSink::default(),
-        &task::TaskStore::new(),
         true,
     )
     .await;
@@ -191,7 +182,6 @@ async fn compact_input_becomes_idle_command_and_is_buffered_while_busy() {
         GateKind::BeforeLlm,
         &busy_buffer,
         &TestSink::default(),
-        &task::TaskStore::new(),
         false,
     )
     .await;
@@ -212,7 +202,6 @@ async fn set_thinking_idle_becomes_pending_command_and_is_buffered_while_busy() 
         GateKind::BeforeLlm,
         &idle_buffer,
         &TestSink::default(),
-        &task::TaskStore::new(),
         true,
     )
     .await;
@@ -233,7 +222,6 @@ async fn set_thinking_idle_becomes_pending_command_and_is_buffered_while_busy() 
         GateKind::BeforeLlm,
         &busy_buffer,
         &TestSink::default(),
-        &task::TaskStore::new(),
         false,
     )
     .await;
@@ -248,14 +236,7 @@ async fn reflect_now_idle_becomes_pending_command_and_busy_drops_with_notice() {
     let idle_buffer = PendingInputBuffer::default();
     idle_buffer.push(ChatInputEvent::ReflectNow);
     let idle_sink = TestSink::default();
-    let idle_outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &idle_buffer,
-        &idle_sink,
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let idle_outcome = apply_gate(GateKind::BeforeLlm, &idle_buffer, &idle_sink, true).await;
 
     assert!(matches!(
         idle_outcome.pending_command,
@@ -271,14 +252,7 @@ async fn reflect_now_idle_becomes_pending_command_and_busy_drops_with_notice() {
     let busy_buffer = PendingInputBuffer::default();
     busy_buffer.push(ChatInputEvent::ReflectNow);
     let busy_sink = TestSink::default();
-    let busy_outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &busy_buffer,
-        &busy_sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let busy_outcome = apply_gate(GateKind::BeforeLlm, &busy_buffer, &busy_sink, false).await;
 
     assert!(busy_outcome.pending_command.is_none());
     assert!(busy_buffer.is_empty(), "busy 不排队：事件被丢弃");
@@ -378,15 +352,7 @@ async fn test_run_loop_gate_before_finish_continues_on_user_message() {
     let input = TestInputEventPort::new(vec![ChatInputEvent::user_message("继续", Vec::new())]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeFinish,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeFinish, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.decision, GateDecision::ContinueNextTurn);
     assert_eq!(outcome.appended_user_messages, 1);
@@ -421,15 +387,7 @@ async fn test_user_message_with_images_assembles_image_block() {
     )]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.appended_user_messages, 1);
     assert_eq!(outcome.accepted_inputs.len(), 1);
@@ -483,15 +441,7 @@ async fn test_user_message_with_multiple_images_interleaves_by_placeholder() {
     let input = TestInputEventPort::new(vec![ChatInputEvent::user_message(text.clone(), imgs)]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.accepted_inputs.len(), 1);
     let last = outcome.accepted_inputs[0].model_message();
@@ -521,15 +471,7 @@ async fn query_reflection_history_is_buffered_while_gate_is_busy() {
     let input = TestInputEventPort::new(vec![ChatInputEvent::QueryReflectionHistory { limit: 7 }]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     assert!(outcome.pending_command.is_none());
     assert!(outcome.accepted_inputs.is_empty());
@@ -553,7 +495,6 @@ async fn test_run_loop_gate_after_blocking_appends_without_continue_decision() {
         &buffer,
         &input,
         &sink,
-        &task::TaskStore::new(),
         false,
     )
     .await;
@@ -579,15 +520,7 @@ async fn test_run_loop_gate_preserves_side_effect_command_order() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.decision, GateDecision::ContinueNextTurn);
     assert_eq!(outcome.commands.len(), 1);
@@ -615,15 +548,7 @@ async fn test_run_loop_gate_clear_drops_following_events_and_prior_appends() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeFinish,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeFinish, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.decision, GateDecision::AbortCurrentLoop);
     assert_eq!(outcome.dropped_events, 1);
@@ -641,15 +566,7 @@ async fn test_apply_gate_emits_user_messages_added_batch_no_dedup() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     // #1818 改写：原断言逐条比对两条 accepted message，固化「同批逐条接纳」。
     // 「不去重」的保护目标改由「合并后的文本仍是两份 same」覆盖——重复内容
@@ -681,15 +598,7 @@ async fn test_run_loop_gate_preserves_duplicate_typed_events() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     // #1818 改写：同批两条相同文本的消息折叠为一条，但两份内容都保留在
     // 合并文本里——「不去重」的保护目标不变。
@@ -734,15 +643,7 @@ async fn test_apply_gate_accepted_inputs_preserve_input_id_and_images() {
     )]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     assert_eq!(outcome.appended_user_messages, 1);
     // Gate 不再 emit 语义事件（Adopted deferred to accept_step_input；快照除外，#1816）
@@ -781,15 +682,7 @@ async fn test_apply_gate_no_premature_adopted_emission() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
 
     // #1818 改写：原断言 `appended_user_messages == 2` / `accepted_inputs.len() == 2`
     // 固化了「同批逐条接纳」的旧结构。替代证据是本测试断言两条消息折叠为一条
@@ -821,15 +714,7 @@ async fn model_message_stamps_user_input_timestamp_for_plain_input() {
     }]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, false).await;
     assert_eq!(outcome.accepted_inputs.len(), 1);
 
     let before = chrono::Local::now().fixed_offset();
@@ -882,14 +767,7 @@ async fn control_command_requeues_following_commands_instead_of_dropping_them() 
         selection: "anthropic/claude".to_string(),
     });
 
-    let outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &TestSink::default(),
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = apply_gate(GateKind::BeforeLlm, &buffer, &TestSink::default(), true).await;
 
     assert!(matches!(
         outcome.pending_command,
@@ -913,14 +791,7 @@ async fn user_messages_around_control_command_are_split_not_dropped() {
     buffer.push(ChatInputEvent::Compact);
     buffer.push(ChatInputEvent::user_message("after", Vec::new()));
 
-    let outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &TestSink::default(),
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = apply_gate(GateKind::BeforeLlm, &buffer, &TestSink::default(), true).await;
 
     assert!(matches!(
         outcome.pending_command,
@@ -949,14 +820,7 @@ async fn user_messages_around_reset_are_requeued_instead_of_silently_dropped() {
     buffer.push(ChatInputEvent::Reset);
     buffer.push(ChatInputEvent::user_message("after", Vec::new()));
 
-    let outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &TestSink::default(),
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = apply_gate(GateKind::BeforeLlm, &buffer, &TestSink::default(), true).await;
 
     assert!(outcome.reset_requested, "idle Reset 应请求清空会话");
     assert!(
@@ -984,14 +848,7 @@ async fn busy_gate_publishes_command_queue_snapshot() {
     buffer.push(ChatInputEvent::SwitchModel {
         selection: "anthropic/claude".to_string(),
     });
-    let outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &sink,
-        &task::TaskStore::new(),
-        false,
-    )
-    .await;
+    let outcome = apply_gate(GateKind::BeforeLlm, &buffer, &sink, false).await;
 
     assert!(outcome.pending_command.is_none(), "busy 不执行命令");
     let events = sink.events.lock().unwrap();
@@ -1023,14 +880,7 @@ async fn idle_gate_publishes_empty_snapshot_after_consuming_command() {
     let sink = TestSink::default();
     buffer.push(ChatInputEvent::Compact);
 
-    apply_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &sink,
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    apply_gate(GateKind::BeforeLlm, &buffer, &sink, true).await;
 
     let events = sink.events.lock().unwrap();
     let snapshot = events
@@ -1055,14 +905,7 @@ async fn withdraw_all_retracts_queued_control_commands_too() {
     });
     let sink = TestSink::default();
 
-    let outcome = apply_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &sink,
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = apply_gate(GateKind::BeforeLlm, &buffer, &sink, true).await;
 
     assert!(outcome.pending_command.is_none(), "撤回后不得执行命令");
     assert!(
@@ -1116,15 +959,7 @@ async fn apply_gate_merges_consecutive_user_messages_in_one_batch() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, true).await;
 
     assert_eq!(outcome.accepted_inputs.len(), 1, "同批连续消息折叠为一条");
     assert_eq!(
@@ -1150,15 +985,7 @@ async fn apply_gate_keeps_skill_request_as_merge_boundary() {
     ]);
     let sink = TestSink::default();
 
-    let outcome = run_loop_gate(
-        GateKind::BeforeLlm,
-        &buffer,
-        &input,
-        &sink,
-        &task::TaskStore::new(),
-        true,
-    )
-    .await;
+    let outcome = run_loop_gate(GateKind::BeforeLlm, &buffer, &input, &sink, true).await;
 
     assert_eq!(
         outcome.accepted_inputs.len(),

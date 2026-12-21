@@ -364,7 +364,7 @@ fn main() {
             syn::Item::Enum(item_enum)
                 if matches!(
                     item_enum.ident.to_string().as_str(),
-                    "TaskStatusData" | "TaskPriorityData"
+                    "Phase" | "TaskPriorityData"
                 ) =>
             {
                 let variants = item_enum

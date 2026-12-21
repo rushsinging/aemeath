@@ -17,6 +17,16 @@ use crate::application::loop_engine::chat::{
 };
 use crate::domain::agent_run::RunSpec;
 
+/// 仅正常主请求允许 task_progress 提醒白名单：wakeup、手动 compaction 与
+/// 手动 reflection 等非正常主请求不得注入任务变化提醒。
+pub(crate) fn main_request_allows_task_progress(
+    manual_compaction_run: bool,
+    manual_reflection_run: bool,
+    background_wakeup_run: bool,
+) -> bool {
+    !manual_compaction_run && !manual_reflection_run && !background_wakeup_run
+}
+
 /// Drives one Main session across idle commands and sequential Runs.
 /// The session itself only idles, accepts one real user input, creates one fresh `Run`,
 /// drives it to a terminal state through the shared engine, then idles again.
@@ -462,7 +472,6 @@ where
                                   GateKind::BeforeLlm,
                                   &pending_input,
                                   &sink,
-                                  task_access.as_ref(),
                                   true,
                               )
                               .await;
@@ -482,7 +491,6 @@ where
                                                                   &input_events,
                                                                   &sink,
                                                                   &mut pending_input,
-                                                                  task_access.as_ref(),
                                                                   background_wakeup.as_mut(),
                                                                   &immediate_query,
                                                               )
@@ -807,36 +815,36 @@ where
                     input: runtime_context.input(),
                 };
                 // Reminder 统一管线（07-reminder-pipeline.md）：数据获取在
-                // Runtime、注入决策在 Context（placement / dedup / 预算 /
-                // compact 处置）。sources 按启动期事实条件注册。
-                // Reminder 统一管线（07-reminder-pipeline.md）：数据获取在
                 // Runtime、注入决策在 Context。#2146 数据化接口：Runtime 经
                 // `push_reminder_fact` 推送事实（kind + 策略 + 载荷），
                 // Context 按策略时机入队、按 kind 内置模板渲染。
-                let task_progress_source =
-                    crate::application::loop_engine::chat::reminder_sources::TaskProgressReminderSource::new(
-                        runtime_context.task(),
-                        share::config::TaskListConfig::default().max_lines,
-                    );
                 let background_process_source =
                     crate::application::loop_engine::chat::reminder_sources::BackgroundProcessReminderSource::new(
                         shell.background_process_supervisor(),
                     );
-                let mut allowed_kinds: Vec<context::ReminderKind> = vec![
-                    context::ReminderKind::task_progress(),
+                let mut allowed_kinds: Vec<context::ReminderKind> = Vec::new();
+                // task_progress 白名单仅对正常主请求开放：任务变化提醒由 Context
+                // 从已提交 session 状态读取生成，Runtime 不再推送全表快照；
+                // wakeup / manual compact / manual reflection 等非正常主请求
+                // 不注入任务变化提醒。
+                if main_request_allows_task_progress(
+                    manual_compaction_run,
+                    manual_reflection_run,
+                    background_wakeup_run,
+                ) {
+                    match shell.session_switch.sync_task_shutdown().await {
+                        Ok(()) => allowed_kinds.push(context::ReminderKind::task_progress()),
+                        Err(error) => log::warn!(target: crate::LOG_TARGET,
+                            "Deferring task notices after failed revocation: {error}"),
+                    }
+                }
+                allowed_kinds.extend([
                     context::ReminderKind::background_process(),
                     // StuckGuard 重复行为提醒：AllowAll 下 fuse 不拦截，
                     // 提醒是模型获知「自己在重复」的唯一通道。
                     context::ReminderKind::stuck_guard(),
-                ];
+                ]);
                 let mut startup_facts: Vec<context::ReminderFactData> = Vec::new();
-                // 无任务 = 无内容：显式失效上一 Run 的进度快照（否则 Rebuild
-                // 重注入陈旧进度，无法区分「旧进度」与「当前无任务」）。
-                let task_progress_fact = task_progress_source.fact();
-                let task_progress_present = task_progress_fact.is_some();
-                if let Some(fact) = task_progress_fact {
-                    startup_facts.push(fact);
-                }
                 if let Some(fact) = background_process_source.fact() {
                     startup_facts.push(fact);
                 }
@@ -921,11 +929,6 @@ where
                     run_id.clone(),
                     allowed_kinds,
                 );
-                if !task_progress_present {
-                    reminder_context_port
-                        .reminders
-                        .remove_reminder_fact(&context::ReminderKind::task_progress());
-                }
                 for fact in startup_facts {
                     reminder_context_port
                         .reminders
@@ -1091,7 +1094,7 @@ where
                         crate::application::loop_engine::run_ports::StepScopeRegistration::Active(
                             active_run.as_ref(),
                         ),
-                    );
+                    ).with_tracking(runtime_context.tracking.as_deref());
                 let mut stuck =
                     crate::application::loop_engine::run_ports::StuckReminderObserver::new(
                         std::sync::Arc::clone(&runtime_context.context().reminders),
@@ -1157,6 +1160,13 @@ where
                     &mut loop_context,
                 )
                 .await;
+                if let Some(tracking) = &runtime_context.tracking {
+                    if cancel.is_cancelled() {
+                        tracking.cancel(run_id.to_string());
+                    } else {
+                        tracking.flush();
+                    }
+                }
                 heartbeat_cancel.cancel();
                 let _ = heartbeat_task.await;
 

@@ -139,7 +139,7 @@ struct AppendReceipt {
     fingerprint: ContentFingerprint,
 }
 ```
-`ContextRequest` 只承载一次 window build 的不可变输入。Task 进度通过 `TaskUpdate(status)` 的普通 tool result 进入 canonical history；Runtime/Context **NEVER** 额外查询 Task、构造 reminder 或装饰 Provider user message。PromptPipeline **NEVER** 读取 Task，Context Management 也不获得 Task mutation / restore authority。日期、工作区变化与 commit guidance 不进入 `ContextRequest` 或 LLM 上下文。
+`ContextRequest` 只承载一次 window build 的不可变输入。Task 已提交的变化通过 [Reminder 管线](07-reminder-pipeline.md)进入下一次正常主请求。压缩只重建未确认变化。PromptPipeline 不读取 Task，Context 的窗口组装器不持有 Task 修改或恢复权限。日期、工作区变化与 commit guidance 不进入 `ContextRequest` 或 LLM 上下文。
 Runtime **NEVER** 把 Session 历史塞回 request：Context implementation 从自身稳定 backing 读取已提交历史，再在本次 candidate 尾部拼接 `pending_messages`。每个 finalized RunStep 恰好调用一次 `append_and_persist`；finalized projection 由 Runtime 唯一 `StepFinalizer` 在 `Completed | UserCancelledStep | RunTerminated` 三种原因下生成。实现以 `(run_id, step_id)` 幂等，重复相同 append 返回成功，内容冲突的重复键返回 typed error。
 普通完成路径必须在 model response 与全部 Tool suspension/approval 收敛为 final result 后提交。控制路径可提交 finalizer 明确冻结的 partial assistant 与 deterministic Tool/Agent receipts，并为 deadline 内未确认停止的工作保存 `CancellationUnconfirmed`；这类内容已是协议完整的 finalized partial，而不是 Run checkpoint。`ContextAppend` **NEVER** 携带 RunStatus、RunStepStatus、活跃 future、Sub 完整消息链或 cancellation scope。
 `ContextRequest → PromptRequest` 的映射是 Context-owned 纯函数，字段不得旁路重取：
@@ -160,7 +160,7 @@ cacheable_prefix:
   7 memory_context        8 active_summary
 cache breakpoint
 ordinary messages:
-  TaskUpdate(status) tool result → 按事件携带 Task 原子进度摘要
+  TaskProgress → 仅在存在未确认任务变化时随尾部提醒注入
 user message 时间前缀：
   带 `metadata.created_at` 的 user 输入在 final assembly 渲染为
   `[YYYY-MM-DD HH:MM ±ZZZZ]: ` 前缀；仅 window 视图，canonical 与
@@ -416,7 +416,7 @@ async fn compact(&self, req: &CompactRequest) -> Result<CompactResult, CompactEr
 - Summary **MUST** 输出 `Continue | Waiting for User | Completed` 三态 continuation。`Continue` 表示下一轮模型在一次简短动态状态重验证后直接执行 `Next action`；`Waiting for User` 只用于确实缺少批准、选择、输入或新权限；`Completed` 只用于用户请求已交付且没有剩余工作。
 - `Committed Facts` **MUST** 只承载由 tool result、commit、测试或持久化状态支持的稳定事实。assistant 文本和 ToolUse 本身 **NEVER** 直接成为 committed fact。PR、CI、worktree、remote branch、测试与部署的动态当前态 **MUST** 使用 typed dynamic identity 进入 `Required Revalidation`；同 `entity + key + dimension` 只保留 source order 最新观察。旧 objective/cursor 在存在更高 authority 的 main-user objective/cursor 后 **MUST** 淘汰，不能作为普通 risk 累积。预算处理 **MUST** 分成无损语义规范化、LLM typed Refresh 和确定性应急降级：先做 supersession、owner 规范化与精确去重；Refresh 负责合并改写非保护内容；仍超预算时，应急降级按候选行的恢复价值与 token 收益选择，优先淘汰 archived milestones 和体积最大的低保护历史内容，最后才淘汰 active risks/working set。保护分区与唯一 Next action永不裁剪；保护内容本身超预算时 **MUST** 返回明确领域错误。
 - 连续 compact 时，上一轮 active checkpoint **MUST** 作为 authoritative previous checkpoint 显式进入下一轮 compact 输入；Context **MUST** 按语义分区预算收敛，**NEVER** 对整份 previous checkpoint 做 authoritative head/tail 截断。Compact 成功结果 **MUST** 同时满足 canonical 与预算内不变量；Context window 注入层只验证该不变量，**NEVER** 再通过裸字符串 head/tail 截断修改 checkpoint。Runtime **MAY** 替换 summary block，但 **NEVER** 在生成新 checkpoint 前丢弃旧 checkpoint。
-- `Current Task State` 是九分区之外的非权威 typed companion：Runtime **MUST** 从 `TaskAccess` 冻结单一 `CompactTaskSnapshot` 并随 compact request 传入；Context **MUST** 在 Rust-owned Reduce 中仅用 active batch 与唯一 in-progress task 协调陈旧 working set 和唯一 Next action，main-user objective 保持更高 authority，再由同一 snapshot 确定性渲染 companion。所有读取完整 canonical summary 的生产路径 **MUST** 通过单一领域 decoder 一次性拆分并严格解析九分区权威 checkpoint，同时将 companion 保持为非权威文本；**NEVER** 将带 companion 的完整 summary 直接交给 checkpoint parser。连续 compact **MUST** 丢弃旧 companion；Task snapshot **NEVER** 作为授权来源、解析自 Markdown、送入 LLM，或在 Runtime 建立第二 owner。权威主体中的未知分区仍 **MUST** fail closed，不能因 companion 解码而放宽。
+- `Current Task State` 是旧摘要中九分区外的非权威附录。读取时由统一 decoder 分离附录并严格解析九分区，未知权威分区仍拒绝。附录仅供旧档展示，不作为下一步、任务状态、授权或模型输入。新压缩不生成全量任务附录，不从 Markdown 恢复任务。多个目标的状态由 Session 的任务快照保存，模型只通过[变化提醒](../task/03-automatic-tracking.md)获取增量。关闭追踪时压缩不读取任务。
 - 单次 LLM compact 请求 **MUST** 只有一份带真实 history 的 compact prompt；**NEVER** 在尾部追加一条没有 history 的重复指令。Compact 诊断日志只记录 stage、chunk/attempt、消息/token/fact/delta 计数、completion reason、failure kind 与成功/局部降级计数；per-chunk 和中间重试用 debug，最终 chunk降级用 warn，总体生命周期用 info，**NEVER** 记录 prompt、响应正文或敏感值。
 - 本地 fallback **MUST** 把 assistant 文本和 ToolUse 标为未验证报告 / 已观察调用，**NEVER** 直接据此声称工作完成；只有最新 unresolved user request 可输出 `Continue`，assistant 的等待、普通报告或完成报告都保守输出 `Waiting for User`。`Completed` 只允许语义摘要在确认交付事实后输出。
 - Recent tail 的切分位置与 summary 覆盖范围是两个独立概念：调整 summary 输入 **NEVER** 隐式改变 tail 的预算、Run/Step 边界或 `split_point`。

@@ -2,10 +2,14 @@ use super::constants::CURRENT_SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod v3;
+mod v3_rules;
+
 use crate::domain::{
     BatchData, BatchIdData, BatchStatusData, TaskData, TaskIdData, TaskPriorityData,
     TaskRevisionData, TaskSnapshotData, TaskSnapshotFields, TaskStatusData,
 };
+use v3::decode_v3;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TaskSnapshotCodecError {
@@ -19,6 +23,12 @@ pub enum TaskSnapshotCodecError {
     UnsupportedVersion { version: u64 },
     #[error("invalid ID representation at {field}: {value}")]
     InvalidIdRepresentation { field: String, value: String },
+    #[error("invalid tracking snapshot: {message}")]
+    InvalidTracking { message: String },
+    #[error("invalid task phase: {message}")]
+    InvalidTaskPhase { message: String },
+    #[error("invalid task sequence: {message}")]
+    InvalidTaskSeq { message: String },
     #[error("legacy next batch ID cannot be derived")]
     NextBatchIdExhausted,
 }
@@ -39,15 +49,26 @@ impl TaskSnapshotData {
                     version if version > CURRENT_SCHEMA_VERSION => {
                         Err(TaskSnapshotCodecError::UnsupportedFutureVersion { version })
                     }
-                    CURRENT_SCHEMA_VERSION => decode_v2(value),
+                    CURRENT_SCHEMA_VERSION => decode_v3(value),
+                    2 => decode_v2(value),
                     version => Err(TaskSnapshotCodecError::UnsupportedVersion { version }),
                 }
             }
         }
     }
 
-    /// Always emits the current canonical V2 representation.
+    /// Emits canonical V3 when the snapshot carries authoritative multi-goal
+    /// tracking state, and keeps the canonical V2 representation for legacy or
+    /// classic snapshots so pass-through re-encoding stays byte compatible.
     pub fn encode(&self) -> Result<Vec<u8>, TaskSnapshotCodecError> {
+        if self.tracking().requires_v3() {
+            self.encode_v3()
+        } else {
+            self.encode_v2()
+        }
+    }
+
+    fn encode_v2(&self) -> Result<Vec<u8>, TaskSnapshotCodecError> {
         let mut tasks: Vec<_> = self.tasks().iter().map(TaskWireV2::from).collect();
         tasks.sort_unstable_by_key(|task| parse_wire_u64(&task.id).unwrap_or(u64::MAX));
         for task in &mut tasks {
@@ -58,7 +79,7 @@ impl TaskSnapshotData {
         let mut batches: Vec<_> = self.batches().iter().map(BatchWireV2::from).collect();
         batches.sort_unstable_by_key(|batch| parse_wire_u64(&batch.id).unwrap_or(u64::MAX));
         let wire = SnapshotWireV2 {
-            schema_version: CURRENT_SCHEMA_VERSION,
+            schema_version: 2,
             revision: self.revision().get().to_string(),
             tasks,
             next_task_id: self.next_task_id().get().to_string(),
@@ -159,22 +180,14 @@ fn decode_v2(value: serde_json::Value) -> Result<TaskSnapshotData, TaskSnapshotC
         .as_deref()
         .map(|id| parse_id(id, "current_batch", false).map(BatchIdData::new))
         .transpose()?;
-    let tasks = wire
+    let mut tasks = wire
         .tasks
         .into_iter()
         .enumerate()
         .map(|(index, task)| task_from_v2(task, index))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut legacy_seq_by_batch = std::collections::HashMap::<BatchIdData, u64>::new();
-    let mut tasks = tasks;
     tasks.sort_unstable_by_key(TaskData::id);
-    for task in &mut tasks {
-        if task.seq() == 0 {
-            let seq = legacy_seq_by_batch.entry(task.batch()).or_insert(1);
-            task.set_seq_for_restore(*seq);
-            *seq = seq.checked_add(1).unwrap_or(u64::MAX);
-        }
-    }
+    v3_rules::assign_missing_legacy_sequences(&mut tasks)?;
     let batches = wire
         .batches
         .into_iter()
@@ -221,6 +234,7 @@ fn task_from_v2(mut wire: TaskWireV2, index: usize) -> Result<TaskData, TaskSnap
         tags: wire.tags,
         blocked_by,
         status: wire.status,
+        phase: None,
         priority: wire.priority,
         created_at: wire.created_at,
         updated_at: wire.updated_at,
@@ -391,6 +405,7 @@ fn decode_v1(value: serde_json::Value) -> Result<TaskSnapshotData, TaskSnapshotC
                 tags: task.tags,
                 blocked_by,
                 status: task.status,
+                phase: None,
                 priority: task.priority,
                 created_at: task.created_at,
                 updated_at: task.updated_at,
@@ -463,3 +478,6 @@ fn invalid_id(field: &str, value: &str) -> TaskSnapshotCodecError {
         value: value.to_owned(),
     }
 }
+
+#[cfg(test)]
+mod compat_tests;

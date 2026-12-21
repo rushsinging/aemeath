@@ -54,8 +54,8 @@ enum ToolCapability {
     NetworkAccess,
     UserInteraction,
     AgentDispatch,
-    TaskRead,
-    TaskMutation,
+    TaskRead,  // 查询任务、查看和等待后台进程
+    TaskWrite, // 维护任务、请求停止后台进程
     WorkspaceControl,
 }
 ```

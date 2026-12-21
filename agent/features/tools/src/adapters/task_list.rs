@@ -1,11 +1,11 @@
 use crate::domain::types::task_list::{
-    TaskListInput, TaskListMetadata, TaskListResult, TaskListStats,
+    TaskListGoalSummary, TaskListInput, TaskListMetadata, TaskListResult, TaskListStats,
 };
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
-use task::{BatchIdData, TaskAccess, TaskStatusData, TaskViewData};
+use task::{BatchIdData, TaskAccess, TaskViewData};
 
 pub struct TaskListTool {
     pub access: Arc<dyn TaskAccess>,
@@ -15,23 +15,28 @@ pub struct TaskListTool {
 #[path = "task_list_tests.rs"]
 mod tests;
 
-fn status_name(status: TaskStatusData) -> &'static str {
-    match status {
-        TaskStatusData::Pending => "pending",
-        TaskStatusData::InProgress => "in_progress",
-        TaskStatusData::Completed => "completed",
-        TaskStatusData::Deleted => "deleted",
+pub(super) fn status_name(status: task::BatchStatusData) -> String {
+    format!("{status:?}").to_ascii_lowercase()
+}
+
+/// Explains goal ownership, goal state and progress scope for one task row.
+pub(super) fn membership_note(view: &TaskViewData) -> String {
+    let scope = if view.counts_toward_progress() {
+        "counted in progress".to_owned()
+    } else {
+        "not counted in progress, historical record".to_owned()
+    };
+    match (view.goal_id(), view.goal_status()) {
+        (Some(id), Some(status)) => format!("goal #{id} {status} ({scope})"),
+        (Some(id), None) => format!("goal #{id} (unknown status; {scope})"),
+        (None, _) => format!("no goal ({scope})"),
     }
 }
 
-fn format_task_line(
-    task: &task::TaskData,
-    seq_by_id: &std::collections::HashMap<task::TaskIdData, String>,
-) -> String {
-    let blocked_by = task
-        .blocked_by()
+fn format_task_line(task: &task::TaskData, view: &TaskViewData) -> String {
+    let blocked_by = view
+        .blocking_sequences()
         .iter()
-        .filter_map(|id| seq_by_id.get(id))
         .map(|id| format!("#{id}"))
         .collect::<Vec<_>>();
     let blocked = if blocked_by.is_empty() {
@@ -40,12 +45,66 @@ fn format_task_line(
         format!(" (blocked by {})", blocked_by.join(", "))
     };
     format!(
-        "{}. {} — {}{}",
+        "{}. {} — {}{} [{}]",
         task.seq(),
-        status_name(task.status()),
+        task.phase().as_str(),
         task.subject(),
-        blocked
+        blocked,
+        membership_note(view)
     )
+}
+
+/// Builds list metadata from the same domain read model used by task rows.
+pub(super) fn task_list_metadata(snapshot: &task::TaskBatchSnapshotData) -> TaskListMetadata {
+    let batch = snapshot.batch();
+    let views = snapshot.task_views();
+    let goals = snapshot
+        .goals()
+        .into_iter()
+        .map(|(goal_id, status)| {
+            let id = goal_id.0;
+            let record_total = views
+                .iter()
+                .filter(|view| view.goal_id() == Some(id))
+                .count();
+            let progress_total = views
+                .iter()
+                .filter(|view| view.goal_id() == Some(id) && view.counts_toward_progress())
+                .count();
+            TaskListGoalSummary {
+                id,
+                status: status.as_str().to_owned(),
+                progress_total,
+                record_total,
+                excluded_total: record_total.saturating_sub(progress_total),
+            }
+        })
+        .collect();
+    TaskListMetadata {
+        id: batch.id().to_string(),
+        summary: batch.summary().unwrap_or_default().to_owned(),
+        status: status_name(batch.status()),
+        created_at: batch.created_at(),
+        last_active_turn: batch.last_active_turn(),
+        silence_turns: batch.silence_turns(),
+        goals,
+    }
+}
+
+pub(super) fn goals_summary_text(goals: &[TaskListGoalSummary]) -> String {
+    if goals.is_empty() {
+        return "none".to_owned();
+    }
+    goals
+        .iter()
+        .map(|goal| {
+            format!(
+                "#{} {} ({} of {} count toward progress)",
+                goal.id, goal.status, goal.progress_total, goal.record_total
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[async_trait]
@@ -84,12 +143,17 @@ impl TypedTool for TaskListTool {
             Ok(args) => args,
             Err(error) => return TypedToolResult::error(format!("invalid input: {error}")),
         };
-        let status = args.status.as_deref().and_then(|value| match value {
-            "pending" => Some(TaskStatusData::Pending),
-            "in_progress" => Some(TaskStatusData::InProgress),
-            "completed" => Some(TaskStatusData::Completed),
-            "deleted" => Some(TaskStatusData::Deleted),
-            _ => None,
+        let status = args.status.as_deref().filter(|value| {
+            matches!(
+                *value,
+                "pending"
+                    | "in_progress"
+                    | "completed"
+                    | "deleted"
+                    | "paused"
+                    | "blocked"
+                    | "cancelled"
+            )
         });
         let target_batch = match args.task_list_id.as_deref() {
             Some(value) => match value.parse::<u64>() {
@@ -103,12 +167,8 @@ impl TypedTool for TaskListTool {
                         "No current task list",
                         TaskListResult {
                             task_list: None,
-                            stats: TaskListStats {
-                                total: 0,
-                                pending: 0,
-                                in_progress: 0,
-                                completed: 0,
-                            },
+                            stats: TaskListStats::default(),
+                            matched_tasks: 0,
                             tasks: Vec::new(),
                         },
                     )
@@ -120,58 +180,37 @@ impl TypedTool for TaskListTool {
             None => return TypedToolResult::error(format!("task list {target_batch} not found")),
         };
         let all_tasks = snapshot.tasks();
-        let seq_by_id = all_tasks
+        let mut rows = all_tasks
             .iter()
-            .map(|task| (task.id(), task.seq().to_string()))
-            .collect::<std::collections::HashMap<_, _>>();
-        let mut tasks: Vec<_> = all_tasks.iter().collect();
+            .zip(snapshot.task_views())
+            .collect::<Vec<_>>();
         if let Some(status) = status {
-            tasks.retain(|task| task.status() == status);
+            rows.retain(|(task, _)| task.phase().as_str() == status);
         }
-        let stats = snapshot.stats();
+        let stats = TaskListStats::from(&snapshot);
+        let matched_tasks = rows.len();
+        let filter_suffix = status
+            .map(|status| format!(" (status={status})"))
+            .unwrap_or_default();
         let batch = snapshot.batch();
         let mut message = format!(
-            "Task list #{}: {}\n{} tasks ({} pending, {} in_progress, {} completed)",
+            "Task list #{}: {}\nProgress: {} tasks ({stats})\nRecords: {} total, {matched_tasks} shown{filter_suffix}",
             batch.id(),
             batch.summary().unwrap_or_default(),
-            stats.total,
-            stats.pending,
-            stats.in_progress,
-            stats.completed
+            stats.progress_total,
+            stats.record_total,
         );
-        for task in &tasks {
+        for (task, view) in &rows {
             message.push('\n');
-            message.push_str(&format_task_line(task, &seq_by_id));
+            message.push_str(&format_task_line(task, view));
         }
         TypedToolResult::success(
             message,
             TaskListResult {
-                task_list: Some(TaskListMetadata {
-                    id: batch.id().to_string(),
-                    summary: batch.summary().unwrap_or_default().to_owned(),
-                    status: format!("{:?}", batch.status()).to_ascii_lowercase(),
-                    created_at: batch.created_at(),
-                    last_active_turn: batch.last_active_turn(),
-                    silence_turns: batch.silence_turns(),
-                }),
-                stats: TaskListStats {
-                    total: stats.total,
-                    pending: stats.pending,
-                    in_progress: stats.in_progress,
-                    completed: stats.completed,
-                },
-                tasks: tasks
-                    .iter()
-                    .map(|task| {
-                        TaskViewData::from_task(
-                            task,
-                            task.blocked_by()
-                                .iter()
-                                .filter_map(|id| seq_by_id.get(id).cloned())
-                                .collect(),
-                        )
-                    })
-                    .collect(),
+                task_list: Some(task_list_metadata(&snapshot)),
+                stats,
+                matched_tasks,
+                tasks: rows.iter().map(|(_, view)| (*view).clone()).collect(),
             },
         )
     }

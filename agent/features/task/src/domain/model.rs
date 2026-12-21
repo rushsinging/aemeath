@@ -62,6 +62,45 @@ pub enum TaskStatusData {
     Deleted,
 }
 
+/// Read views preserve the full phase. Classic commands still accept only
+/// the narrower TaskStatusData state transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Pending,
+    InProgress,
+    Blocked,
+    Paused,
+    Completed,
+    Cancelled,
+    Deleted,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+impl From<Phase> for TaskStatusData {
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Pending | Phase::Paused | Phase::Blocked | Phase::Cancelled => Self::Pending,
+            Phase::InProgress => Self::InProgress,
+            Phase::Completed => Self::Completed,
+            Phase::Deleted => Self::Deleted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchStatusData {
@@ -306,7 +345,7 @@ pub struct TaskData {
     tags: Vec<String>,
     blocked_by: Vec<TaskIdData>,
     blocks: Vec<TaskIdData>,
-    status: TaskStatusData,
+    phase: Phase,
     priority: TaskPriorityData,
     created_at: u64,
     updated_at: u64,
@@ -324,6 +363,7 @@ pub(crate) struct TaskSnapshotFields {
     pub(crate) tags: Vec<String>,
     pub(crate) blocked_by: Vec<TaskIdData>,
     pub(crate) status: TaskStatusData,
+    pub(crate) phase: Option<Phase>,
     pub(crate) priority: TaskPriorityData,
     pub(crate) created_at: u64,
     pub(crate) updated_at: u64,
@@ -350,7 +390,7 @@ impl TaskData {
             tags: Vec::new(),
             blocked_by: Vec::new(),
             blocks: Vec::new(),
-            status: TaskStatusData::Pending,
+            phase: Phase::Pending,
             priority: spec.priority,
             created_at: timestamp,
             updated_at: timestamp,
@@ -377,7 +417,7 @@ impl TaskData {
             tags: Vec::new(),
             blocked_by: Vec::new(),
             blocks: Vec::new(),
-            status,
+            phase: status.into(),
             priority: TaskPriorityData::Normal,
             created_at: timestamp,
             updated_at: timestamp,
@@ -397,7 +437,7 @@ impl TaskData {
             tags: fields.tags,
             blocked_by: fields.blocked_by,
             blocks: Vec::new(),
-            status: fields.status,
+            phase: fields.phase.unwrap_or_else(|| fields.status.into()),
             priority: fields.priority,
             created_at: fields.created_at,
             updated_at: fields.updated_at,
@@ -417,6 +457,7 @@ impl TaskData {
     pub(crate) fn set_seq_for_restore(&mut self, seq: u64) {
         self.seq = seq;
     }
+
     pub fn subject(&self) -> &str {
         &self.subject
     }
@@ -465,8 +506,14 @@ impl TaskData {
     pub fn tags(&self) -> &[String] {
         &self.tags
     }
+    /// All declared edges survive completion so reopening a prerequisite
+    /// can block its dependents again.
     pub fn blocked_by(&self) -> &[TaskIdData] {
         &self.blocked_by
+    }
+    /// Mirrors write admission even for items excluded from progress counts.
+    pub fn is_blocking_prerequisite(&self) -> bool {
+        !matches!(self.phase(), Phase::Completed | Phase::Deleted)
     }
     pub fn blocks(&self) -> &[TaskIdData] {
         &self.blocks
@@ -513,11 +560,24 @@ impl TaskData {
         }
     }
     pub(crate) fn mark_deleted(&mut self, updated_at: u64) {
-        self.status = TaskStatusData::Deleted;
+        self.phase = Phase::Deleted;
         self.updated_at = updated_at;
     }
+    pub(super) fn record_phase(&mut self, to: Phase, now: u64) {
+        self.phase = to;
+        self.updated_at = now;
+        if matches!(to, Phase::InProgress | Phase::Completed) {
+            self.started_at.get_or_insert(now);
+        }
+        self.completed_at = (to == Phase::Completed).then_some(now);
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    /// Compatibility projection for the original four-state Task tools.
     pub fn status(&self) -> TaskStatusData {
-        self.status
+        self.phase.into()
     }
     pub fn priority(&self) -> TaskPriorityData {
         self.priority
@@ -561,13 +621,13 @@ impl TaskData {
         to: TaskStatusData,
         updated_at: u64,
     ) -> Result<TaskCommandResultData<Self>, share::error::DomainError> {
-        let from = self.status;
+        let from = self.status();
         if from != TaskStatusData::Completed
             || !matches!(to, TaskStatusData::Pending | TaskStatusData::InProgress)
         {
             return Err(TaskCommandError::IllegalTransition { from, to }.into());
         }
-        self.status = to;
+        self.phase = to.into();
         self.updated_at = updated_at;
         self.completed_at = None;
         self.started_at = (to == TaskStatusData::InProgress).then_some(updated_at);
@@ -586,7 +646,7 @@ impl TaskData {
         to: TaskStatusData,
         updated_at: u64,
     ) -> Result<TaskCommandResultData<Self>, share::error::DomainError> {
-        let from = self.status;
+        let from = self.status();
         if to == TaskStatusData::Deleted {
             return Err(TaskCommandError::DeletedOnlyViaDelete.into());
         }
@@ -602,7 +662,7 @@ impl TaskData {
         ) {
             return Err(TaskCommandError::IllegalTransition { from, to }.into());
         }
-        self.status = to;
+        self.phase = to.into();
         self.updated_at = updated_at;
         if to == TaskStatusData::Pending {
             self.started_at = None;
@@ -629,31 +689,88 @@ impl TaskData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskViewData {
     id: TaskIdData,
+    /// List-local number accepted by the task tools. Older views only have id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     subject: String,
     description: String,
-    status: TaskStatusData,
+    status: Phase,
     blocked_by: Vec<String>,
     priority: TaskPriorityData,
     created_at: u64,
     updated_at: u64,
     session_id: Option<String>,
     batch: BatchIdData,
+    /// Goal that owns this record inside its list, when one is tracked.
+    #[serde(default)]
+    goal_id: Option<u64>,
+    /// Lifecycle state of [`Self::goal_id`] (`active`, `paused`, `completed` or
+    /// `cancelled`). `None` means the record has no goal membership.
+    #[serde(default)]
+    goal_status: Option<String>,
+    /// Whether this record is part of the list's progress totals. Historical
+    /// records of cancelled or completed goals keep their recorded phase but
+    /// are excluded from progress.
+    #[serde(default = "default_counts_toward_progress")]
+    counts_toward_progress: bool,
+}
+
+fn default_counts_toward_progress() -> bool {
+    true
 }
 
 impl TaskViewData {
     pub fn from_task(task: &TaskData, blocked_by: Vec<String>) -> Self {
         Self {
             id: task.id(),
+            task_id: Some(task.seq().to_string()),
             subject: task.subject.clone(),
             description: task.description.clone(),
-            status: task.status,
+            status: task.phase(),
             blocked_by,
             priority: task.priority,
             created_at: task.created_at,
             updated_at: task.updated_at,
             session_id: task.session_id.clone(),
             batch: task.batch,
+            goal_id: None,
+            goal_status: None,
+            counts_toward_progress: task.phase() != Phase::Cancelled,
         }
+    }
+
+    /// Builds the stable task view together with its goal membership and
+    /// progress scope from the domain read model.
+    pub fn from_task_with_membership(
+        task: &TaskData,
+        blocked_by: Vec<String>,
+        goal_id: Option<u64>,
+        goal_status: Option<&str>,
+        counts_toward_progress: bool,
+    ) -> Self {
+        Self {
+            goal_id,
+            goal_status: goal_status.map(str::to_owned),
+            counts_toward_progress,
+            ..Self::from_task(task, blocked_by)
+        }
+    }
+
+    /// List-local prerequisite numbers resolved by the batch query.
+    pub fn blocking_sequences(&self) -> &[String] {
+        &self.blocked_by
+    }
+
+    pub const fn goal_id(&self) -> Option<u64> {
+        self.goal_id
+    }
+
+    pub fn goal_status(&self) -> Option<&str> {
+        self.goal_status.as_deref()
+    }
+
+    pub const fn counts_toward_progress(&self) -> bool {
+        self.counts_toward_progress
     }
 }
 
@@ -815,6 +932,47 @@ impl BatchData {
 mod tests;
 
 // ─── DomainError 折叠层（跨界唯一错误）────────────────────────────────
+
+impl TaskCommandError {
+    /// 将错误中的内部 TaskIdData 渲染为列表内 seq 的模型可见文案。
+    ///
+    /// 只有错误涉及的全部任务都能解析到 seq 时才返回改写文案；任一任务
+    /// 无法解析时返回 `None`，由调用方回退到原始领域错误，避免展示错误
+    /// 编号或改变领域错误本身。
+    pub(crate) fn seq_message(&self, seq_of: impl Fn(TaskIdData) -> Option<u64>) -> Option<String> {
+        match self {
+            Self::TaskBlocked { id, blocked_by } if !blocked_by.is_empty() => {
+                let blocked_by = blocked_by
+                    .iter()
+                    .map(|blocked_by_id| seq_of(*blocked_by_id).map(|seq| format!("#{seq}")))
+                    .collect::<Option<Vec<_>>>()?
+                    .join("、");
+                Some(format!(
+                    "任务 #{} 被前置任务阻塞：{blocked_by}",
+                    seq_of(*id)?
+                ))
+            }
+            Self::DependencyCycle {
+                task_id,
+                blocked_by_id,
+            } => Some(format!(
+                "依赖边会形成环：#{} -> #{}",
+                seq_of(*task_id)?,
+                seq_of(*blocked_by_id)?
+            )),
+            Self::DuplicateDependency {
+                task_id,
+                blocked_by_id,
+            } => Some(format!(
+                "任务 #{} 的依赖列表包含重复任务：#{}",
+                seq_of(*task_id)?,
+                seq_of(*blocked_by_id)?
+            )),
+            Self::TaskNotFound { id } => Some(format!("任务不存在：#{}", seq_of(*id)?)),
+            _ => None,
+        }
+    }
+}
 
 impl From<TaskCommandError> for share::error::DomainError {
     fn from(inner: TaskCommandError) -> Self {

@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use super::tracking::{Field, TrackedTask, Tracking};
+use std::collections::{BTreeMap, HashMap, HashSet};
+mod classic_write;
+mod proposal;
 
 use super::{
     BatchCreateSpecData, BatchData, BatchIdData, BatchStatusData, TaskCommandError,
@@ -14,6 +17,7 @@ pub struct TaskStoreState {
     next_batch_id: BatchIdData,
     current_batch: Option<BatchIdData>,
     revision: TaskRevisionData,
+    pub(super) tracking: Tracking,
 }
 
 impl TaskStoreState {
@@ -32,6 +36,7 @@ impl TaskStoreState {
             next_batch_id,
             current_batch,
             revision,
+            tracking: Tracking::default(),
         }
     }
 
@@ -49,6 +54,7 @@ impl TaskStoreState {
             next_batch_id: BatchIdData::new(1),
             current_batch: None,
             revision: TaskRevisionData::new(0),
+            tracking: Tracking::default(),
         }
     }
     pub(crate) fn tasks(&self) -> &HashMap<TaskIdData, TaskData> {
@@ -81,35 +87,10 @@ impl TaskStoreState {
         self.revision
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_next_task_id(mut self, id: TaskIdData) -> Self {
-        self.next_task_id = id;
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn with_next_batch_id(mut self, id: BatchIdData) -> Self {
-        self.next_batch_id = id;
-        self
-    }
-    #[cfg(test)]
-    pub(crate) fn with_revision(mut self, revision: TaskRevisionData) -> Self {
-        self.revision = revision;
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_batch(mut self, batch: BatchData) -> Self {
-        if batch.status() == BatchStatusData::Active {
-            self.current_batch = Some(batch.id());
-        }
-        self.batches.insert(batch.id(), batch);
-        self
-    }
-
     /// Reserves the next revision without mutating any state; callers MUST
     /// perform this before touching maps/counters so a `RevisionExhausted`
     /// error leaves the whole command a true no-op.
-    fn reserve_revision(&self) -> Result<TaskRevisionData, share::error::DomainError> {
+    fn next_revision(&self) -> Result<TaskRevisionData, share::error::DomainError> {
         self.revision
             .get()
             .checked_add(1)
@@ -144,7 +125,12 @@ impl TaskStoreState {
             return Ok(TaskCommandResultData::uncommitted((), Vec::new()));
         }
 
-        let revision = self.reserve_revision()?;
+        let revision = self.next_revision()?;
+        self.tracking = Tracking {
+            last_goal: self.tracking.last_goal,
+            explicit: self.tracking.explicit,
+            ..Tracking::default()
+        };
         let events = vec![TaskEventData::TaskStoreCleared {
             task_count: self.tasks.len(),
             batch_count: self.batches.len(),
@@ -167,7 +153,14 @@ impl TaskStoreState {
             .checked_add(1)
             .map(BatchIdData::new)
             .ok_or_else(|| share::error::DomainError::from(TaskCommandError::BatchIdExhausted))?;
-        let revision = self.reserve_revision()?;
+        self.ensure_classic_batch_switch_allowed()?;
+        let revision = self.next_revision()?;
+        let batch = BatchData::create(id, spec, timestamp);
+        let compatibility_goal = if self.tracking.enabled() {
+            Some(self.classic_compatibility_goal(&batch, revision)?)
+        } else {
+            None
+        };
         if let Some(active) = self.current_batch {
             self.batches
                 .get_mut(&active)
@@ -175,10 +168,12 @@ impl TaskStoreState {
                 .transition_to(BatchStatusData::Archived)
                 .expect("current batch must be active");
         }
-        let batch = BatchData::create(id, spec, timestamp);
         self.batches.insert(id, batch.clone());
         self.current_batch = Some(id);
         self.next_batch_id = next_batch_id;
+        if let Some(goal) = compatibility_goal {
+            self.install_classic_compatibility_goal(goal);
+        }
         Ok(self.commit(
             TaskCommandResultData::uncommitted(batch, Vec::new()),
             revision,
@@ -199,7 +194,8 @@ impl TaskStoreState {
             .checked_add(1)
             .map(TaskIdData::new)
             .ok_or_else(|| share::error::DomainError::from(TaskCommandError::TaskIdExhausted))?;
-        let revision = self.reserve_revision()?;
+        let compatibility_goal = self.classic_create_task_goal(batch)?;
+        let revision = self.next_revision()?;
         let seq = self
             .tasks
             .values()
@@ -211,6 +207,19 @@ impl TaskStoreState {
             .ok_or_else(|| share::error::DomainError::from(TaskCommandError::TaskIdExhausted))?;
         let result = TaskData::create(id, batch, seq, spec, timestamp);
         self.tasks.insert(id, result.value.clone());
+        if let Some(goal) = compatibility_goal {
+            self.tracking.tasks.insert(
+                id,
+                TrackedTask {
+                    goal,
+                    criteria: Vec::new(),
+                    revision,
+                    evidence: Vec::new(),
+                    corrections: BTreeMap::new(),
+                    merged_into: None,
+                },
+            );
+        }
         self.next_task_id = next_task_id;
         Ok(self.commit(result, revision))
     }
@@ -232,7 +241,8 @@ impl TaskStoreState {
         if task.subject() == subject {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(id, Some(Field::Subject))?;
+        let revision = self.next_revision()?;
         let task = self.tasks.get_mut(&id).expect("validated task must exist");
         let result = task.set_subject(subject, updated_at)?;
         Ok(self.commit(result, revision))
@@ -252,7 +262,8 @@ impl TaskStoreState {
         if task.description() == description {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(id, Some(Field::Description))?;
+        let revision = self.next_revision()?;
         let task = self.tasks.get_mut(&id).expect("validated task must exist");
         let result = task.set_description(description, updated_at);
         Ok(self.commit(result, revision))
@@ -273,7 +284,8 @@ impl TaskStoreState {
         if from == priority {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(id, None)?;
+        let revision = self.next_revision()?;
         let task = self.tasks.get_mut(&id).expect("validated task must exist");
         task.set_priority(priority, updated_at);
         let snapshot = task.clone();
@@ -305,7 +317,8 @@ impl TaskStoreState {
         if task.tags().contains(&tag) {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(id, None)?;
+        let revision = self.next_revision()?;
         let task = self.tasks.get_mut(&id).expect("validated task must exist");
         task.add_tag(tag.clone(), updated_at);
         let snapshot = task.clone();
@@ -333,7 +346,8 @@ impl TaskStoreState {
         if !task.tags().iter().any(|existing| existing == tag) {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(id, None)?;
+        let revision = self.next_revision()?;
         let task = self.tasks.get_mut(&id).expect("validated task must exist");
         task.remove_tag(tag, updated_at);
         let snapshot = task.clone();
@@ -382,7 +396,12 @@ impl TaskStoreState {
             }
             .into());
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(task_id, Some(Field::Dependencies))?;
+        self.authorize_classic_task_write(blocked_by_id, Some(Field::Dependencies))?;
+        let mut prospective = task.blocked_by().to_vec();
+        prospective.push(blocked_by_id);
+        self.ensure_classic_dependencies_admissible(task, &prospective)?;
+        let revision = self.next_revision()?;
         self.tasks
             .get_mut(&task_id)
             .expect("validated task must exist")
@@ -449,17 +468,9 @@ impl TaskStoreState {
         if current == blocked_by_ids {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
+        self.authorize_classic_task_write(task_id, Some(Field::Dependencies))?;
+        self.ensure_classic_dependencies_admissible(task, &blocked_by_ids)?;
 
-        let mut dry_run = self.clone();
-        dry_run.revision = TaskRevisionData::new(0);
-        for blocked_by_id in &current {
-            dry_run.remove_dependency(task_id, *blocked_by_id, updated_at)?;
-        }
-        for blocked_by_id in &blocked_by_ids {
-            dry_run.add_dependency(task_id, *blocked_by_id, updated_at)?;
-        }
-
-        let revision = self.reserve_revision()?;
         let removed = current
             .iter()
             .copied()
@@ -470,6 +481,18 @@ impl TaskStoreState {
             .copied()
             .filter(|id| !current.contains(id))
             .collect::<Vec<_>>();
+        // Only changed edges mutate their reverse endpoint. An unchanged
+        // prerequisite may belong to a goal the user has since paused.
+        let mut dry_run = self.clone();
+        dry_run.revision = TaskRevisionData::new(0);
+        for blocked_by_id in &removed {
+            dry_run.remove_dependency(task_id, *blocked_by_id, updated_at)?;
+        }
+        for blocked_by_id in &added {
+            dry_run.add_dependency(task_id, *blocked_by_id, updated_at)?;
+        }
+
+        let revision = self.next_revision()?;
         for blocked_by_id in &removed {
             self.tasks
                 .get_mut(&task_id)
@@ -532,7 +555,16 @@ impl TaskStoreState {
         if !task.blocked_by().contains(&blocked_by_id) {
             return Ok(TaskCommandResultData::uncommitted(task.clone(), Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_task_write(task_id, Some(Field::Dependencies))?;
+        self.authorize_classic_task_write(blocked_by_id, Some(Field::Dependencies))?;
+        let prospective: Vec<_> = task
+            .blocked_by()
+            .iter()
+            .copied()
+            .filter(|dependency_id| *dependency_id != blocked_by_id)
+            .collect();
+        self.ensure_classic_dependencies_admissible(task, &prospective)?;
+        let revision = self.next_revision()?;
         self.tasks
             .get_mut(&task_id)
             .expect("validated task must exist")
@@ -589,7 +621,7 @@ impl TaskStoreState {
             .ok_or(TaskCommandError::BatchNotFound { id })?;
         let mut dry_run = batch.clone();
         dry_run.transition_to(BatchStatusData::Paused)?;
-        let revision = self.reserve_revision()?;
+        let revision = self.next_revision()?;
         let batch = self
             .batches
             .get_mut(&id)
@@ -631,7 +663,7 @@ impl TaskStoreState {
         }
         let mut dry_run = batch.clone();
         dry_run.transition_to(BatchStatusData::Active)?;
-        let revision = self.reserve_revision()?;
+        let revision = self.next_revision()?;
         let batch = self
             .batches
             .get_mut(&id)
@@ -671,7 +703,8 @@ impl TaskStoreState {
         }
         let mut dry_run = batch.clone();
         dry_run.transition_to(BatchStatusData::Archived)?;
-        let revision = self.reserve_revision()?;
+        self.ensure_classic_batch_archivable(id)?;
+        let revision = self.next_revision()?;
         let batch = self
             .batches
             .get_mut(&id)
@@ -715,7 +748,7 @@ impl TaskStoreState {
         if !changed {
             return Ok(TaskCommandResultData::uncommitted(dry_run, Vec::new()));
         }
-        let revision = self.reserve_revision()?;
+        let revision = self.next_revision()?;
         let batch = self
             .batches
             .get_mut(&id)
@@ -748,12 +781,9 @@ impl TaskStoreState {
             .iter()
             .copied()
             .filter(|dependency_id| {
-                self.tasks.get(dependency_id).is_some_and(|dependency| {
-                    !matches!(
-                        dependency.status(),
-                        TaskStatusData::Completed | TaskStatusData::Deleted
-                    )
-                })
+                self.tasks
+                    .get(dependency_id)
+                    .is_some_and(TaskData::is_blocking_prerequisite)
             })
             .collect())
     }
@@ -816,15 +846,8 @@ impl TaskStoreState {
             auto_reopened = true;
         }
 
-        let unfinished = dry_run.tasks.values().any(|task| {
-            task.batch() == batch_id
-                && matches!(
-                    task.status(),
-                    TaskStatusData::Pending | TaskStatusData::InProgress
-                )
-        });
         let mut auto_closed = false;
-        if !unfinished
+        if dry_run.can_auto_archive(batch_id)
             && dry_run
                 .batches
                 .get(&batch_id)
@@ -841,7 +864,9 @@ impl TaskStoreState {
             auto_closed = true;
         }
 
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_transition(id, to)?;
+        self.ensure_classic_transition_dependencies(id, to)?;
+        let revision = self.next_revision()?;
         let progress = dry_run
             .progress_snapshot(batch_id, id, auto_closed, auto_reopened)
             .expect("validated task and batch must produce progress");
@@ -872,7 +897,9 @@ impl TaskStoreState {
             .ok_or(TaskCommandError::TaskNotFound { id })?;
         let mut dry_run = current.clone();
         dry_run.transition_to(to, updated_at)?;
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_transition(id, to)?;
+        self.ensure_classic_transition_dependencies(id, to)?;
+        let revision = self.next_revision()?;
         let result = self
             .tasks
             .get_mut(&id)
@@ -893,18 +920,12 @@ impl TaskStoreState {
             .get(&id)
             .ok_or(TaskCommandError::TaskNotFound { id })?
             .batch();
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_delete(id)?;
+        let revision = self.next_revision()?;
         let mut dry_run = self.clone();
         let task_result = dry_run.delete(id, updated_at)?;
-        let unfinished = dry_run.tasks.values().any(|task| {
-            task.batch() == batch_id
-                && matches!(
-                    task.status(),
-                    TaskStatusData::Pending | TaskStatusData::InProgress
-                )
-        });
         let mut auto_closed = false;
-        if !unfinished
+        if dry_run.can_auto_archive(batch_id)
             && dry_run
                 .batches
                 .get(&batch_id)
@@ -920,6 +941,8 @@ impl TaskStoreState {
             }
             auto_closed = true;
         }
+        dry_run.revision = revision;
+        Self::validate_classic_delete_candidate(&dry_run)?;
         let progress = dry_run
             .progress_snapshot(batch_id, id, auto_closed, false)
             .expect("validated task and batch must produce progress");
@@ -950,20 +973,28 @@ impl TaskStoreState {
             }
             (task.blocked_by().to_vec(), task.blocks().to_vec())
         };
-        let revision = self.reserve_revision()?;
+        self.authorize_classic_delete(id)?;
+        let revision = self.next_revision()?;
+        let mut candidate = self.clone();
+        candidate.revision = revision;
         for dependency_id in &blocked_by {
-            self.tasks
+            candidate
+                .tasks
                 .get_mut(dependency_id)
                 .expect("dependency graph endpoint must exist")
                 .remove_blocks(id, updated_at);
         }
         for dependent_id in &blocks {
-            self.tasks
+            candidate
+                .tasks
                 .get_mut(dependent_id)
                 .expect("dependency graph endpoint must exist")
                 .remove_blocked_by(id, updated_at);
         }
-        let task = self.tasks.get_mut(&id).expect("validated task must exist");
+        let task = candidate
+            .tasks
+            .get_mut(&id)
+            .expect("validated task must exist");
         for dependency_id in blocked_by {
             task.remove_blocked_by(dependency_id, updated_at);
         }
@@ -972,6 +1003,11 @@ impl TaskStoreState {
         }
         task.mark_deleted(updated_at);
         let snapshot = task.clone();
+        if candidate.tracking.enabled() {
+            candidate.tracking.tasks.remove(&id);
+        }
+        Self::validate_classic_delete_candidate(&candidate)?;
+        *self = candidate;
         Ok(self.commit(
             TaskCommandResultData::uncommitted(
                 snapshot,

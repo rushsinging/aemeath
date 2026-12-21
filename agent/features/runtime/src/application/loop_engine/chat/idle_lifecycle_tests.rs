@@ -98,7 +98,6 @@ async fn idle_returns_background_process_wakeup_when_signal_arrives() {
     let mut pending = PendingInputBuffer::default();
     let source = NeverInputSource::new();
     let sink = NullSink;
-    let task_store = task::TaskStore::new();
 
     // 先投递信号（unbounded：recv 前已排队，select 立即命中唤醒分支）。
     notifier.wakeup().unwrap();
@@ -106,7 +105,6 @@ async fn idle_returns_background_process_wakeup_when_signal_arrives() {
         &source,
         &sink,
         &mut pending,
-        &task_store,
         Some(&mut waiter),
         &crate::application::loop_engine::chat::immediate_query::test_support::no_io_dispatcher(),
     )
@@ -134,7 +132,6 @@ async fn idle_without_wakeup_waiter_keeps_existing_behavior() {
         &source,
         &NullSink,
         &mut pending,
-        &task::TaskStore::new(),
         None,
         &crate::application::loop_engine::chat::immediate_query::test_support::no_io_dispatcher(),
     )
@@ -203,7 +200,6 @@ async fn idle_dispatches_list_models_immediately_without_queueing() {
         &source,
         &sink,
         &mut pending,
-        &task::TaskStore::new(),
         None,
         &crate::application::loop_engine::chat::immediate_query::test_support::no_io_dispatcher(),
     )

@@ -31,6 +31,11 @@ use tokio_util::sync::CancellationToken;
 /// 旧 sink 迁移桥已物理清零（#907）；本 trait 是 decoder 与
 /// pull-based `ProviderResponseStream` 之间的唯一内部契约。
 pub(crate) trait InvocationSink: Send {
+    /// 隔离 transport 为 false：跳过包含请求/响应内容或诊断 payload 的日志。
+    fn diagnostics_enabled(&self) -> bool {
+        true
+    }
+
     /// 推入一个流式增量；Runtime 通过 `ProviderResponseStream` 收到同样的事件。
     fn on_delta(&mut self, delta: ProviderContentData);
 
@@ -41,16 +46,20 @@ pub(crate) trait InvocationSink: Send {
     /// 流式中途诊断消息（idle timeout、retry/retry-able 等）；记录到 provider
     /// 日志，不作为 Runtime 事件。
     fn on_diagnostic(&mut self, message: &str) {
-        log::warn!(target: crate::LOG_TARGET, "[provider stream] {}", message);
+        if self.diagnostics_enabled() {
+            log::warn!(target: crate::LOG_TARGET, "[provider stream] {}", message);
+        }
     }
 
     /// 流式 block 完成诊断；记录到 provider 调试日志。
     fn on_block_complete(&mut self, full_text: &str) {
-        log::debug!(
-            target: crate::LOG_TARGET,
-            "[provider stream] block complete ({}B)",
-            full_text.len()
-        );
+        if self.diagnostics_enabled() {
+            log::debug!(
+                target: crate::LOG_TARGET,
+                "[provider stream] block complete ({}B)",
+                full_text.len()
+            );
+        }
     }
 
     fn emit_text(&mut self, text: &str) {
@@ -154,14 +163,20 @@ fn json_payload(line: &str) -> Option<&str> {
 
 fn anthropic_raw_usage_from_line(line: &str) -> Option<TokenUsageData> {
     let value: serde_json::Value = serde_json::from_str(json_payload(line)?).ok()?;
-    let usage = match value.get("type").and_then(|kind| kind.as_str()) {
-        Some("message_start") => value.get("message")?.get("usage")?,
-        Some("message_delta") => value.get("usage")?,
+    let (usage, is_message_start) = match value.get("type").and_then(|kind| kind.as_str()) {
+        Some("message_start") => (value.get("message")?.get("usage")?, true),
+        Some("message_delta") => (value.get("usage")?, false),
         _ => return None,
     };
     Some(TokenUsageData {
         input_tokens: optional_u32(usage, "input_tokens"),
-        output_tokens: optional_u32(usage, "output_tokens"),
+        // Anthropic message_start 的 output_tokens 是起始占位（常为 1），
+        // 不是最终输出；只有 message_delta 的 usage.output_tokens 才是终值。
+        output_tokens: if is_message_start {
+            None
+        } else {
+            optional_u32(usage, "output_tokens")
+        },
         cache_read_tokens: optional_u32(usage, "cache_read_input_tokens"),
         cache_write_tokens: optional_u32(usage, "cache_creation_input_tokens"),
         reasoning_tokens: optional_u32(usage, "reasoning_tokens"),
@@ -178,10 +193,13 @@ fn openai_chat_raw_usage_from_line(line: &str) -> Option<TokenUsageData> {
 
 fn openai_responses_raw_usage_from_line(line: &str) -> Option<TokenUsageData> {
     let value: serde_json::Value = serde_json::from_str(json_payload(line)?).ok()?;
-    (value.get("type").and_then(|kind| kind.as_str()) == Some("response.completed"))
-        .then(|| value.get("response")?.get("usage"))
-        .flatten()
-        .map(crate::adapters::openai_compatible::parse_responses_raw_usage)
+    matches!(
+        value.get("type").and_then(|kind| kind.as_str()),
+        Some("response.completed" | "response.incomplete" | "response.failed")
+    )
+    .then(|| value.get("response")?.get("usage"))
+    .flatten()
+    .map(crate::adapters::openai_compatible::parse_responses_raw_usage)
 }
 
 fn ollama_raw_usage_from_line(line: &str) -> Option<TokenUsageData> {
@@ -207,12 +225,14 @@ pub(crate) fn parse_invocation_stream(
     response: Response,
     effective_reasoning: ReasoningLevel,
     cancel: CancellationToken,
+    diagnostics_enabled: bool,
 ) -> ProviderResponseStream {
-    invocation_stream_from_decoder(
+    invocation_stream_from_decoder_with_diagnostics(
         response,
         effective_reasoning,
         cancel,
         InvocationDecoder::Anthropic,
+        diagnostics_enabled,
     )
 }
 
@@ -236,11 +256,28 @@ fn bridge_context_observations(
 #[cfg(not(test))]
 fn observe_bridge_context(_stage: &'static str) {}
 
+#[cfg(test)]
 pub(crate) fn invocation_stream_from_decoder(
     response: Response,
     effective_reasoning: ReasoningLevel,
     cancel: CancellationToken,
     decoder: InvocationDecoder,
+) -> ProviderResponseStream {
+    invocation_stream_from_decoder_with_diagnostics(
+        response,
+        effective_reasoning,
+        cancel,
+        decoder,
+        true,
+    )
+}
+
+pub(crate) fn invocation_stream_from_decoder_with_diagnostics(
+    response: Response,
+    effective_reasoning: ReasoningLevel,
+    cancel: CancellationToken,
+    decoder: InvocationDecoder,
+    diagnostics_enabled: bool,
 ) -> ProviderResponseStream {
     let (sender, receiver) = std::sync::mpsc::sync_channel(INVOCATION_STREAM_CAPACITY);
     let runtime = tokio::runtime::Handle::current();
@@ -257,6 +294,7 @@ pub(crate) fn invocation_stream_from_decoder(
                 producer_cancel.clone(),
                 decoder,
                 usage.clone(),
+                diagnostics_enabled,
             );
             let result = match decoder {
                 InvocationDecoder::Anthropic => {
@@ -294,13 +332,15 @@ pub(crate) fn invocation_stream_from_decoder(
                     // 重发；但 **Thinking 完整块补发**——signature 仅存在于终态
                     // 块（delta 不携带），anthropic 多轮 thinking 回传依赖它，
                     // 聚合端以后到的完整 Thinking 帧覆盖先前累计。
-                    log::debug!(
-                        target: crate::LOG_TARGET,
-                        "[provider stream] completed: blocks={} stop={:?} effective_reasoning={:?}",
-                        response.assistant_message.content.len(),
-                        response.stop_reason,
-                        effective_reasoning,
-                    );
+                    if diagnostics_enabled {
+                        log::debug!(
+                            target: crate::LOG_TARGET,
+                            "[provider stream] completed: blocks={} stop={:?} effective_reasoning={:?}",
+                            response.assistant_message.content.len(),
+                            response.stop_reason,
+                            effective_reasoning,
+                        );
+                    }
                     for block in &response.assistant_message.content {
                         if let share::message::ContentBlock::Thinking {
                             thinking,
@@ -325,7 +365,19 @@ pub(crate) fn invocation_stream_from_decoder(
                     }
                     ProviderResponseChunk::Stop(response.stop_reason)
                 }
-                Err(error) => ProviderResponseChunk::Error(provider_error_from_legacy(error)),
+                Err(error) => {
+                    // 即使流异常终止，已经解析到的 usage 也必须随失败终态保留，
+                    // 供调用方计量与诊断；否则重试路径会丢失真实消耗。
+                    if let Some(usage) = usage
+                        .lock()
+                        .expect("usage lock poisoned")
+                        .clone()
+                        .into_reported()
+                    {
+                        let _ = sender.send(ProviderResponseChunk::Usage(usage));
+                    }
+                    ProviderResponseChunk::Error(provider_error_from_legacy(error))
+                }
             };
             let _ = sender.send(terminal);
         }));
@@ -357,6 +409,7 @@ struct InvocationEventHandler {
     cancel: CancellationToken,
     decoder: InvocationDecoder,
     usage: std::sync::Arc<std::sync::Mutex<TokenUsageData>>,
+    diagnostics_enabled: bool,
 }
 
 impl InvocationEventHandler {
@@ -365,12 +418,14 @@ impl InvocationEventHandler {
         cancel: CancellationToken,
         decoder: InvocationDecoder,
         usage: std::sync::Arc<std::sync::Mutex<TokenUsageData>>,
+        diagnostics_enabled: bool,
     ) -> Self {
         Self {
             sender,
             cancel,
             decoder,
             usage,
+            diagnostics_enabled,
         }
     }
 
@@ -387,6 +442,10 @@ impl InvocationEventHandler {
 }
 
 impl InvocationSink for InvocationEventHandler {
+    fn diagnostics_enabled(&self) -> bool {
+        self.diagnostics_enabled
+    }
+
     fn on_delta(&mut self, delta: ProviderContentData) {
         self.send_delta(delta);
     }
@@ -421,15 +480,11 @@ pub async fn parse_stream(
     let mut current_tool_id = String::new();
     let mut current_tool_name = String::new();
     let mut current_tool_json = String::new();
-    let mut usage = Usage {
-        input_tokens: 0,
-        output_tokens: 0,
-        cached_tokens: None,
-        cache_creation_tokens: None,
-        reasoning_tokens: None,
-        total_tokens: None,
-    };
+    let mut usage = Usage::default();
     let mut stop_reason = ResponseStopReason::EndTurn;
+    // 有效终态必须由 message_delta 的 stop_reason 确认；仅有文本/初始 usage
+    // 后 EOF，或没有 message_delta 就收到 message_stop 的流都不得当作成功提案。
+    let mut saw_stop_reason = false;
 
     let mut last_event_time: Option<std::time::Instant> = None;
     let mut tool_index: usize = 0;
@@ -492,7 +547,16 @@ pub async fn parse_stream(
 
         match event {
             StreamEvent::MessageStart { message: msg } => {
-                usage = msg.usage;
+                // message_start 的 output_tokens 只是起始占位，不能带入最终
+                // 输出；最终 output_tokens 只取 message_delta 的 usage。
+                usage = Usage {
+                    input_tokens: msg.usage.input_tokens,
+                    output_tokens: 0,
+                    cached_tokens: msg.usage.cached_tokens,
+                    cache_creation_tokens: msg.usage.cache_creation_tokens,
+                    reasoning_tokens: msg.usage.reasoning_tokens,
+                    total_tokens: None,
+                };
             }
             StreamEvent::ContentBlockStart { content_block, .. } => {
                 match content_block {
@@ -564,12 +628,14 @@ pub async fn parse_stream(
                                         &current_tool_json,
                                     )
                                 {
-                                    log::warn!(
-                                        target: crate::LOG_TARGET,
-                                        "Anthropic 流式 tool_call JSON 解析失败但启发式恢复成功（{} bytes → {} bytes）",
-                                        current_tool_json.len(),
-                                        serde_json::to_string(&recovered).map(|s| s.len()).unwrap_or(0),
-                                    );
+                                    if handler.diagnostics_enabled() {
+                                        log::warn!(
+                                            target: crate::LOG_TARGET,
+                                            "Anthropic 流式 tool_call JSON 解析失败但启发式恢复成功（{} bytes → {} bytes）",
+                                            current_tool_json.len(),
+                                            serde_json::to_string(&recovered).map(|s| s.len()).unwrap_or(0),
+                                        );
+                                    }
                                     recovered
                                 } else {
                                     let head_preview: String =
@@ -630,6 +696,7 @@ pub async fn parse_stream(
                 usage: delta_usage,
             } => {
                 if let Some(reason) = delta.stop_reason {
+                    saw_stop_reason = true;
                     stop_reason = match reason.as_str() {
                         "end_turn" => ResponseStopReason::EndTurn,
                         "tool_use" => ResponseStopReason::ToolUse,
@@ -646,8 +713,21 @@ pub async fn parse_stream(
                 handler.on_diagnostic(&error.message);
                 return Err(crate::LlmError::Api(error));
             }
-            StreamEvent::MessageStop | StreamEvent::Ping => {}
+            StreamEvent::MessageStop => {}
+            StreamEvent::Ping => {}
         }
+    }
+
+    if !saw_stop_reason {
+        let open_tool = if current_tool_name.is_empty() {
+            String::new()
+        } else {
+            format!(" while tool call '{current_tool_name}' was still open")
+        };
+        return Err(crate::LlmError::StreamInterrupted(format!(
+            "anthropic stream ended before a terminal message_stop/stop_reason{open_tool} \
+             — provider closed the stream early"
+        )));
     }
 
     usage.finalize_anthropic_total_tokens();
@@ -669,6 +749,10 @@ mod stream_usage_tests;
 #[cfg(test)]
 #[path = "stream_contract_tests.rs"]
 mod contract_tests;
+
+#[cfg(test)]
+#[path = "stream_terminal_tests.rs"]
+mod terminal_tests;
 
 /// 只有流内 API 错误和中断需要补充构造期映射所没有的重试提示。
 fn provider_error_from_legacy(error: crate::LlmError) -> ProviderError {

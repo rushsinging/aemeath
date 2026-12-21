@@ -656,6 +656,9 @@ pub(crate) fn sdk_event_to_tui_event(event: sdk::ChatEvent) -> SdkEventMapping {
                             sdk::TaskItemStatusView::Pending => TuiTaskItemStatus::Pending,
                             sdk::TaskItemStatusView::InProgress => TuiTaskItemStatus::InProgress,
                             sdk::TaskItemStatusView::Completed => TuiTaskItemStatus::Completed,
+                            sdk::TaskItemStatusView::Blocked => TuiTaskItemStatus::Blocked,
+                            sdk::TaskItemStatusView::Paused => TuiTaskItemStatus::Paused,
+                            sdk::TaskItemStatusView::Cancelled => TuiTaskItemStatus::Cancelled,
                         },
                         priority: match item.priority {
                             sdk::TaskPriorityView::Low => TuiTaskPriority::Low,

@@ -196,7 +196,7 @@ reminder 不携带完整输出（管线预算纪律）。
 | `BackgroundProcessLogs` | 查询任务日志（运行中与完成后皆可）：ring buffer 非消耗性读取；缺省尾部（默认 4096 字节）；携带游标只读新增（增量游标）；token budget 截断；多次读取幂等、不破坏后续回注 |
 | `BackgroundProcessStop` | 请求取消：signal cancel，真实终态由执行体收口后经通知/查询可见（含取消不确定语义） |
 
-挂 Main Catalog（caps 对齐 task 族：查询 `TaskRead`、停止 `TaskWrite`，sub-agent-restricted profile 下不可见——Sub Run 本就禁用后台化，无需查询）；常规 profile 权限链；占位 tool_result 文案中显式引导 `Logs` 用法。
+后台进程工具与任务工具共享能力位。查询与等待使用 `TaskRead`，停止使用 `TaskWrite`。主运行默认具备这两项能力，默认派生角色均不具备。关闭自动追踪或在面板取消工作项都不改变后台进程的执行状态与权限。占位回执引导按需查询日志。
 
 ## 6. 持久化与 resume
 

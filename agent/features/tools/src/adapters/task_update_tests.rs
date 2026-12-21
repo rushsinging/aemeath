@@ -362,3 +362,89 @@ async fn task_update_not_found_on_empty_explicit_list_gives_taskcreate_guidance(
     assert!(result.text.contains("0 tasks"), "{}", result.text);
     assert!(result.text.contains("TaskCreate"), "{}", result.text);
 }
+
+#[tokio::test]
+async fn task_update_blocked_error_uses_list_seq_across_batches() {
+    let store = Arc::new(task::TaskStore::new());
+    let access: Arc<dyn task::TaskAccess> = store.clone();
+    // 首列表占位一项：次列表内部任务 ID 为 2、3，而列表内 seq 仍为 1、2。
+    access
+        .create_batch(
+            task::BatchCreateSpecData::try_new("first".into()).unwrap(),
+            1,
+        )
+        .unwrap();
+    access
+        .create_task(
+            task::TaskCreateSpecData::try_new(
+                "首列表任务".into(),
+                String::new(),
+                None,
+                task::TaskPriorityData::Normal,
+            )
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    access
+        .create_batch(
+            task::BatchCreateSpecData::try_new("second".into()).unwrap(),
+            3,
+        )
+        .unwrap();
+    let mut tasks = Vec::new();
+    for (index, subject) in ["前置任务", "被阻塞任务"].into_iter().enumerate() {
+        tasks.push(
+            access
+                .create_task(
+                    task::TaskCreateSpecData::try_new(
+                        subject.into(),
+                        String::new(),
+                        None,
+                        task::TaskPriorityData::Normal,
+                    )
+                    .unwrap(),
+                    4 + index as u64,
+                )
+                .unwrap()
+                .value,
+        );
+    }
+    assert_eq!(tasks[0].id().get(), 2);
+    assert_eq!(tasks[1].id().get(), 3);
+    // 次列表 #2（内部 ID 3）依赖 #1（内部 ID 2）。
+    let block_tool = crate::adapters::task_block_by::TaskBlockByTool {
+        access: access.clone(),
+    };
+    let blocked = block_tool
+        .call(
+            serde_json::json!({"id": "2", "block_by_ids": ["1"]}),
+            &test_ctx(),
+        )
+        .await;
+    assert!(!blocked.is_error, "{}", blocked.text);
+
+    let revision_before = access.revision();
+    let tool = TaskUpdateTool {
+        access: access.clone(),
+    };
+    let result = tool
+        .call(
+            serde_json::json!({"task_id": "2", "key": "status", "value": "in_progress"}),
+            &test_ctx(),
+        )
+        .await;
+
+    assert!(result.is_error);
+    assert!(
+        result.text.contains("任务 #2 被前置任务阻塞：#1"),
+        "{}",
+        result.text
+    );
+    assert!(!result.text.contains("任务 3"), "{}", result.text);
+    assert_eq!(access.revision(), revision_before);
+    assert_eq!(
+        access.get(tasks[1].id()).unwrap().status(),
+        task::TaskStatusData::Pending
+    );
+}

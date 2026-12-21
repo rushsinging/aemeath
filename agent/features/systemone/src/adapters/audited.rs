@@ -1,8 +1,7 @@
 //! 审计装饰器：每次评分决策经日切事件流落盘到 `events/{yyyy-mm-dd}.jsonl`。
 //!
-//! 事件携带：schema 版本、事件 id、时间戳、引擎 revision、prompt sha256、
-//! state/questions/answers 全量现场、校准级别、延迟与结果分类（吸收 semif 的
-//! 溯源要求）。构造期一次性完成 legacy `audit.jsonl` 迁移与保留期 GC；
+//! Task 评分记录指纹、题数、延迟和结果分类，省略正文和问答快照。
+//! 其余场景保留评分现场。构造期一次性完成 legacy `audit.jsonl` 迁移与保留期 GC。
 //! 落盘失败 NEVER 影响评分返回（fail-open，仅记运行日志）。
 //!
 //! 设计依据：`docs/design/02-modules/systemone/03-event-stream.md` §4–§7。
@@ -104,20 +103,26 @@ impl ScoringPort for AuditedScoringAdapter {
             .map(|instant| u64::try_from(instant.timestamp_millis()).unwrap_or(0))
             .unwrap_or(0);
 
-        let (outcome_label, unavailable_kind, answer_snapshots) = match &outcome {
-            Ok(answers) => (
-                "ok",
-                None,
-                answers
+        let (outcome_label, unavailable_kind) = match &outcome {
+            Ok(_) => ("ok", None),
+            Err(error) => ("unavailable", Some(format!("{:?}", error.kind()))),
+        };
+        // Task 只保留诊断元数据。成功、失败两条路径均不复制输入、候选或答案。
+        let (state_text, question_snapshots, answer_snapshots) = if self.scenario == "task" {
+            Default::default()
+        } else {
+            (
+                state.as_str().to_owned(),
+                questions
                     .iter()
+                    .map(ScoringQuestionSnapshot::from_question)
+                    .collect(),
+                outcome
+                    .iter()
+                    .flatten()
                     .map(ScoringAnswerSnapshot::from_answer)
                     .collect(),
-            ),
-            Err(error) => (
-                "unavailable",
-                Some(format!("{:?}", error.kind())),
-                Vec::new(),
-            ),
+            )
         };
 
         // 关联字段：有 context_source 则快照写入；缺省全 None（serde null）。
@@ -127,7 +132,7 @@ impl ScoringPort for AuditedScoringAdapter {
             .map(|source| source())
             .unwrap_or_default();
 
-        // 全量现场：state/questions/answers 全文 + 可选关联字段。
+        // 日切事件在所有场景使用相同的结构。
         let event = ScoringEvent {
             schema_version: ScoringEvent::SCHEMA_VERSION,
             event_id: ScoringEvent::generate_event_id(),
@@ -140,11 +145,8 @@ impl ScoringPort for AuditedScoringAdapter {
             latency_ms: u64::try_from(latency_ms).unwrap_or(u64::MAX),
             outcome: outcome_label.to_owned(),
             unavailable_kind,
-            state_text: state.as_str().to_owned(),
-            questions: questions
-                .iter()
-                .map(ScoringQuestionSnapshot::from_question)
-                .collect(),
+            state_text,
+            questions: question_snapshots,
             answers: answer_snapshots,
             ranking: None,
             correlation_id: call_context.correlation_id,

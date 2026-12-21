@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::tracking::{validate_snapshot_tracking, GoalId, Phase, Tracking};
 use thiserror::Error;
 
 use super::{
@@ -11,6 +12,7 @@ use super::{
 /// not implement serde; conversion is confined to the wire DTOs in this file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskSnapshotData {
+    tracking: Tracking,
     revision: TaskRevisionData,
     tasks: Vec<TaskData>,
     next_task_id: TaskIdData,
@@ -73,6 +75,8 @@ pub(crate) enum TaskSnapshotValidationError {
     InvalidNextBatchId,
     #[error("invalid timestamps for task {task_id}")]
     InvalidTaskTimestamps { task_id: TaskIdData },
+    #[error("invalid tracking state: {reason}")]
+    InvalidTracking { reason: String },
 }
 
 /// A validated restore candidate produced by the TaskData BC persistence port.
@@ -121,7 +125,9 @@ impl TaskSnapshotData {
         tasks.sort_unstable_by_key(TaskData::id);
         let mut batches: Vec<_> = state.batches().values().cloned().collect();
         batches.sort_unstable_by_key(BatchData::id);
+        let tracking = compatibility_tracking(&state.tracking, &tasks, &batches, state.revision());
         Self {
+            tracking,
             revision: state.revision(),
             tasks,
             next_task_id: state.next_task_id_for_snapshot(),
@@ -133,6 +139,7 @@ impl TaskSnapshotData {
 
     pub fn empty() -> Self {
         Self {
+            tracking: Tracking::default(),
             revision: TaskRevisionData::new(0),
             tasks: Vec::new(),
             next_task_id: TaskIdData::new(1),
@@ -152,7 +159,9 @@ impl TaskSnapshotData {
     ) -> Self {
         tasks.sort_unstable_by_key(TaskData::id);
         batches.sort_unstable_by_key(BatchData::id);
+        let tracking = Tracking::from_legacy_batches(&tasks, &batches, revision);
         Self {
+            tracking,
             revision,
             tasks,
             next_task_id,
@@ -160,6 +169,32 @@ impl TaskSnapshotData {
             current_batch,
             batches,
         }
+    }
+
+    pub(crate) fn from_decoded_parts_v3(
+        revision: TaskRevisionData,
+        mut tasks: Vec<TaskData>,
+        next_task_id: TaskIdData,
+        next_batch_id: BatchIdData,
+        current_batch: Option<BatchIdData>,
+        mut batches: Vec<BatchData>,
+        tracking: Tracking,
+    ) -> Self {
+        tasks.sort_unstable_by_key(TaskData::id);
+        batches.sort_unstable_by_key(BatchData::id);
+        Self {
+            tracking,
+            revision,
+            tasks,
+            next_task_id,
+            next_batch_id,
+            current_batch,
+            batches,
+        }
+    }
+
+    pub fn tracking(&self) -> &Tracking {
+        &self.tracking
     }
 
     pub fn revision(&self) -> TaskRevisionData {
@@ -237,7 +272,7 @@ impl TaskSnapshotData {
                 }
                 .into());
             }
-            if !valid_task_timestamps(task) {
+            if !valid_task_timestamps(task, self.tracking.task(id).is_some()) {
                 return Err(
                     TaskSnapshotValidationError::InvalidTaskTimestamps { task_id: id }.into(),
                 );
@@ -311,6 +346,12 @@ impl TaskSnapshotData {
         {
             return Err(TaskSnapshotValidationError::InvalidNextBatchId.into());
         }
+        validate_snapshot_tracking(&self.tracking, &self.tasks, &self.batches, self.revision)
+            .map_err(|reason| {
+                share::error::DomainError::from(TaskSnapshotValidationError::InvalidTracking {
+                    reason,
+                })
+            })?;
 
         // All validation is complete. Build the candidate and its derived
         // reverse dependency index without altering persisted timestamps.
@@ -336,20 +377,86 @@ impl TaskSnapshotData {
             .into_iter()
             .map(|batch| (batch.id(), batch))
             .collect();
-        Ok(PreparedTaskRestoreData {
-            candidate: TaskStoreState::from_snapshot(
-                tasks,
-                batches,
-                self.next_task_id,
-                self.next_batch_id,
-                self.current_batch,
-                self.revision,
-            ),
-        })
+        let mut candidate = TaskStoreState::from_snapshot(
+            tasks,
+            batches,
+            self.next_task_id,
+            self.next_batch_id,
+            self.current_batch,
+            self.revision,
+        );
+        candidate.tracking = if self.tracking.legacy {
+            Tracking::default()
+        } else {
+            self.tracking
+        };
+        Ok(PreparedTaskRestoreData { candidate })
     }
 }
 
-fn valid_task_timestamps(task: &TaskData) -> bool {
+/// Resolves the tracking aggregate used for snapshot publication and tracking
+/// proposals. Authoritative tracking with goals is kept verbatim; legacy or
+/// cleared states synthesize the deterministic per-batch compatibility goals.
+/// When a cleared V3 state retained an explicit allocator, compatibility goals
+/// are numbered above the retained high-water mark so goal IDs are never reused.
+pub(crate) fn compatibility_tracking(
+    base: &Tracking,
+    tasks: &[TaskData],
+    batches: &[BatchData],
+    revision: TaskRevisionData,
+) -> Tracking {
+    if !base.legacy && !base.goals.is_empty() {
+        return base.clone();
+    }
+    let rebuilt = Tracking::from_legacy_batches(tasks, batches, revision);
+    if base.legacy || !base.explicit {
+        return rebuilt;
+    }
+    if rebuilt.goals.is_empty() {
+        return base.clone();
+    }
+    renumber_legacy_goals(rebuilt, base.last_goal)
+        .map(|mut tracking| {
+            tracking.explicit = true;
+            tracking.legacy = false;
+            tracking
+        })
+        .unwrap_or_else(|| base.clone())
+}
+
+fn renumber_legacy_goals(tracking: Tracking, last_goal: u64) -> Option<Tracking> {
+    if last_goal == 0 {
+        return Some(tracking);
+    }
+    let goals: Vec<_> = tracking.goals.into_iter().collect();
+    let final_last_goal = last_goal.checked_add(u64::try_from(goals.len()).ok()?)?;
+    let mut remap = HashMap::with_capacity(goals.len());
+    let mut new_goals = BTreeMap::new();
+    for (index, (old_id, mut goal)) in goals.into_iter().enumerate() {
+        let offset = u64::try_from(index).ok()?.checked_add(1)?;
+        let new_id = GoalId(last_goal.checked_add(offset)?);
+        goal.id = new_id;
+        new_goals.insert(new_id, goal);
+        remap.insert(old_id, new_id);
+    }
+    let mut tracked_tasks = tracking.tasks;
+    for tracked in tracked_tasks.values_mut() {
+        if let Some(new_goal) = remap.get(&tracked.goal) {
+            tracked.goal = *new_goal;
+        }
+    }
+    Some(Tracking {
+        goals: new_goals,
+        tasks: tracked_tasks,
+        focus: tracking.focus.and_then(|id| remap.get(&id).copied()),
+        last_goal: final_last_goal,
+        applied: tracking.applied,
+        legacy: tracking.legacy,
+        explicit: tracking.explicit,
+    })
+}
+
+fn valid_task_timestamps(task: &TaskData, tracked: bool) -> bool {
     let created = task.created_at();
     let updated = task.updated_at();
     if updated < created
@@ -363,11 +470,12 @@ fn valid_task_timestamps(task: &TaskData) -> bool {
     {
         return false;
     }
-    match task.status() {
-        TaskStatusData::Pending => task.started_at().is_none() && task.completed_at().is_none(),
-        TaskStatusData::InProgress => task.started_at().is_some() && task.completed_at().is_none(),
-        TaskStatusData::Completed => task.started_at().is_some() && task.completed_at().is_some(),
-        TaskStatusData::Deleted => false,
+    match task.phase() {
+        Phase::Pending => (tracked || task.started_at().is_none()) && task.completed_at().is_none(),
+        Phase::Blocked | Phase::Paused | Phase::Cancelled => task.completed_at().is_none(),
+        Phase::InProgress => task.started_at().is_some() && task.completed_at().is_none(),
+        Phase::Completed => task.started_at().is_some() && task.completed_at().is_some(),
+        Phase::Deleted => false,
     }
 }
 

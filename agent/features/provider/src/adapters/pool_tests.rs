@@ -152,3 +152,25 @@ fn distinct_transport_count_reflects_cached_keys_only() {
     ));
     assert_eq!(pool.distinct_transport_count(), 2);
 }
+
+#[test]
+fn isolated_pool_keeps_its_transports_separate_from_default_pool() {
+    let default_pool = TransportPool::new();
+    let isolated_pool = TransportPool::isolated();
+
+    let default_transport = default_pool.acquire(baseline_key());
+    let isolated_transport = isolated_pool.acquire(baseline_key());
+
+    assert!(default_transport.diagnostics_enabled());
+    assert!(!isolated_transport.diagnostics_enabled());
+    assert!(
+        !Arc::ptr_eq(&default_transport, &isolated_transport),
+        "isolated pool must never reuse a default-pool transport"
+    );
+    assert!(Arc::ptr_eq(
+        &isolated_transport,
+        &isolated_pool.acquire(baseline_key())
+    ));
+    assert_eq!(default_pool.distinct_transport_count(), 1);
+    assert_eq!(isolated_pool.distinct_transport_count(), 1);
+}

@@ -79,6 +79,19 @@ fn batch_snapshots_scope_stats_and_tasks_to_each_batch() {
     assert_eq!(first.stats().total, 2);
     assert_eq!(first.stats().pending, 1);
     assert_eq!(first.stats().completed, 1);
+    assert_eq!(first.progress_total(), 2);
+    assert_eq!(first.record_total(), 2);
+    assert_eq!(first.excluded_total(), 0);
+    assert!(first.goals().is_empty());
+    let first_pending_view = first.task_view(first_pending.id()).unwrap();
+    assert_eq!(first_pending_view.goal_id(), None);
+    assert_eq!(first_pending_view.goal_status(), None);
+    assert!(first_pending_view.counts_toward_progress());
+    assert_eq!(
+        first.task_views().len(),
+        2,
+        "views stay parallel to live records"
+    );
     assert_eq!(
         first.tasks().iter().map(TaskData::id).collect::<Vec<_>>(),
         vec![first_pending.id(), first_completed.id()]
@@ -88,6 +101,8 @@ fn batch_snapshots_scope_stats_and_tasks_to_each_batch() {
     assert_eq!(second_snapshot.stats().total, 1);
     assert_eq!(second_snapshot.stats().in_progress, 1);
     assert_eq!(second_snapshot.tasks()[0].id(), second.id());
+    assert_eq!(second_snapshot.progress_total(), 1);
+    assert_eq!(second_snapshot.record_total(), 1);
     assert_eq!(state.batch_snapshot(BatchIdData::new(99)), None);
     assert_eq!(
         state

@@ -11,6 +11,9 @@ pub enum CompactTaskStatusData {
     Pending,
     InProgress,
     Completed,
+    Blocked,
+    Paused,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,10 +184,14 @@ impl CompactTaskSnapshotData {
             .iter()
             .filter(|item| item.status == CompactTaskStatusData::Completed)
             .count();
+        let total = self
+            .items
+            .iter()
+            .filter(|item| item.status != CompactTaskStatusData::Cancelled)
+            .count();
         let mut lines = vec![format!(
-            "BatchData #{} — Tasks: {completed}/{}",
-            self.batch_id,
-            self.items.len()
+            "BatchData #{} — Tasks: {completed}/{total}",
+            self.batch_id
         )];
         let prioritized_items = self
             .items
@@ -195,6 +202,14 @@ impl CompactTaskSnapshotData {
                     .iter()
                     .filter(|item| item.status == CompactTaskStatusData::Pending),
             )
+            .chain(self.items.iter().filter(|item| {
+                matches!(
+                    item.status,
+                    CompactTaskStatusData::Blocked
+                        | CompactTaskStatusData::Paused
+                        | CompactTaskStatusData::Cancelled
+                )
+            }))
             .chain(
                 self.items
                     .iter()
@@ -205,6 +220,9 @@ impl CompactTaskSnapshotData {
                 CompactTaskStatusData::Pending => "□",
                 CompactTaskStatusData::InProgress => "■",
                 CompactTaskStatusData::Completed => "✓",
+                CompactTaskStatusData::Blocked => "⊘ blocked",
+                CompactTaskStatusData::Paused => "Ⅱ paused",
+                CompactTaskStatusData::Cancelled => "✗ cancelled",
             };
             let blocked_by = if item.blocked_by_sequences.is_empty() {
                 String::new()

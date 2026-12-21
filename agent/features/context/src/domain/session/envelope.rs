@@ -11,7 +11,7 @@ use crate::domain::{
     FinalizeCause, RunStepReceiptData, ToolCallReceiptData, ToolReceiptMutationData,
 };
 
-use super::{ChatSegment, PersistedWorkspaceContext, SessionMetadata};
+use super::{ChatSegment, PersistedWorkspaceContext, SessionMetadata, TaskProgress};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "value", rename_all = "snake_case")]
@@ -617,6 +617,13 @@ pub struct CanonicalSession {
     pub committed_steps: CommittedStepLedger,
     #[serde(default)]
     pub skill_load_records: Vec<SkillLoadRecord>,
+    /// 任务追踪消费与通知确认状态；旧档缺字段时为空。
+    #[serde(default, skip_serializing_if = "TaskProgress::is_empty")]
+    pub task_progress: TaskProgress,
+    /// 本次接入中仅由任务检查点连续推进的会话修订区间，含起始基线。
+    /// 末端必须等于当前修订，任何其他写入或重新接入都会使区间失效。
+    #[serde(skip)]
+    pub(crate) task_only_revisions: Option<std::ops::RangeInclusive<u64>>,
 }
 
 impl std::fmt::Debug for CanonicalSession {
@@ -886,6 +893,8 @@ impl CanonicalSession {
             run_slices: Default::default(),
             committed_steps: Default::default(),
             skill_load_records: Vec::new(),
+            task_progress: TaskProgress::default(),
+            task_only_revisions: None,
         }
     }
 
@@ -931,6 +940,8 @@ impl CanonicalSession {
             run_slices: Default::default(),
             committed_steps: Default::default(),
             skill_load_records: Vec::new(),
+            task_progress: TaskProgress::default(),
+            task_only_revisions: None,
         }
     }
 }
@@ -1024,6 +1035,8 @@ impl From<V2CanonicalSession> for CanonicalSession {
                 .collect(),
             committed_steps: session.committed_steps.into(),
             skill_load_records: Vec::new(),
+            task_progress: TaskProgress::default(),
+            task_only_revisions: None,
         }
     }
 }
@@ -1187,6 +1200,10 @@ pub(crate) struct SessionCodec;
 
 impl SessionCodec {
     pub fn encode(session: &CanonicalSession) -> Result<Vec<u8>, SessionCodecError> {
+        session
+            .task_progress
+            .validate_snapshot(&session.tasks)
+            .map_err(SessionCodecError::Encode)?;
         let mut canonical = session.clone();
         canonical.revision = canonical
             .committed_steps
@@ -1221,20 +1238,20 @@ impl SessionCodec {
                     original_bytes: bytes.to_vec(),
                 })
             }
-            Some(version) if version == u64::from(CURRENT_SESSION_SCHEMA_VERSION) => {
+            Some(version)
+                if version == u64::from(CURRENT_SESSION_SCHEMA_VERSION)
+                    || matches!(version, 3..=5) =>
+            {
                 let envelope: VersionedEnvelope = serde_json::from_value(value)
                     .map_err(|error| SessionCodecError::InvalidJson(error.to_string()))?;
+                let session = envelope.session;
+                session
+                    .task_progress
+                    .validate_snapshot(&session.tasks)
+                    .map_err(SessionCodecError::InvalidJson)?;
                 Ok(DecodedSession {
-                    session: envelope.session,
-                    upgraded_from_legacy: false,
-                })
-            }
-            Some(5) | Some(4) | Some(3) => {
-                let envelope: VersionedEnvelope = serde_json::from_value(value)
-                    .map_err(|error| SessionCodecError::InvalidJson(error.to_string()))?;
-                Ok(DecodedSession {
-                    session: envelope.session,
-                    upgraded_from_legacy: true,
+                    session,
+                    upgraded_from_legacy: version != u64::from(CURRENT_SESSION_SCHEMA_VERSION),
                 })
             }
             Some(2) => {
@@ -1265,6 +1282,8 @@ impl SessionCodec {
                         run_slices: run_slices.into(),
                         committed_steps: legacy.committed_steps.into(),
                         skill_load_records: Vec::new(),
+                        task_progress: TaskProgress::default(),
+                        task_only_revisions: None,
                     },
                     upgraded_from_legacy: true,
                 })
@@ -1365,6 +1384,8 @@ impl SessionCodec {
                 run_slices: run_slices.into(),
                 committed_steps: Default::default(),
                 skill_load_records: Vec::new(),
+                task_progress: TaskProgress::default(),
+                task_only_revisions: None,
             },
             upgraded_from_legacy: true,
         })

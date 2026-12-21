@@ -1,61 +1,31 @@
 # Task 端口与 Published Language
 
 > 层级：02-modules / task（模块战术设计）
-> 状态：Target（目标设计）｜Milestone：v0.1.0｜对应 Issue：#791（S2）/ #887 / #888 / #890 / [#972](https://github.com/rushsinging/aemeath/issues/972)
+> v0.2.0 目标设计。模型和调度的输入输出见[自动任务追踪](03-automatic-tracking.md)，本章规定提交、查询和保存的边界。
 
 ## 1. TaskAccess 与 TaskPersist
 
-Task BC 从同一个 TaskStore backing instance 发布两个窄入站 OHS：Agent Runtime / TaskTool 只获得 `TaskAccess`，Context Management 的联合恢复协调器只获得 `TaskPersist`。两者 **NEVER** 合并成公开 super-trait；Runtime 因而无法在编译期调用高权限 restore commit。消费方也不接触 TaskStore、HashMap 或内部聚合方法。
+同一个 TaskStore 分别向 Runtime 提供 `TaskAccess`，向 Context Management 的 Session 协调器提供 `TaskPersist`。Runtime 无权恢复快照，模型、工具和 UI 无权直接修改聚合。
 
 ### 1.1 端口定义
 
-`TaskAccess` 只发布 crate 外实际消费的 19 个命令/查询（同步、无 I/O）：
+| 操作 | 输入 | 返回及边界 |
+|---|---|---|
+| 读取跟踪状态 | Session 绑定与可选 Goal / Batch 标识 | 同一修订的目标、任务、证据引用及批次统计，禁止分次读取后拼装 |
+| 准备自动变更 | 基线修订、幂等键、来源与一批变更 | 逐项校验后返回不可伪造的一次性候选或拒绝原因，尚不改变可见状态 |
+| 准备用户纠正 | 明确的目标或任务 ID、预期修订、修改字段 | 同一校验链，用户来源只能由可信 SDK 命令标记，分析器不能声明该权限 |
+| 确认候选 | 已持久化候选对应的提交凭据 | 在同一提交保护范围内发布一次新状态、完整视图和有序变化，幂等空操作无事件 |
 
-```rust
-pub trait TaskAccess: Send + Sync {
-    // ── 聚合与批次 ──
-    fn revision(&self) -> TaskRevision;
-    fn clear(&self) -> Result<TaskCommandResult<()>, TaskCommandError>;
-    fn create_batch(&self, spec: BatchCreateSpec, timestamp: u64) -> Result<TaskCommandResult<Batch>, TaskCommandError>;
-    fn archive_batch(&self, id: BatchId) -> Result<TaskCommandResult<Batch>, TaskCommandError>;
+以下列出能力边界。分析与纠正共享一次提交协议，调用方不能循环调用单项写命令。`clear` 属于 Session 清空，不能从模型提案触发。
 
-    // ── Task 命令 ──
-    fn create_task(&self, spec: TaskCreateSpec, timestamp: u64) -> Result<TaskCommandResult<Task>, TaskCommandError>;
-    /// 状态推进并在同一事务返回 TaskProgressSnapshot（含批次 auto-close/reopen 判定）
-    fn transition_with_progress(&self, id: TaskId, to: TaskStatus, updated_at: u64)
-        -> Result<TaskCommandResult<TaskProgressSnapshot>, TaskCommandError>;
-    fn set_subject(&self, id: TaskId, subject: String, updated_at: u64) -> Result<TaskCommandResult<Task>, TaskCommandError>;
-    fn set_description(&self, id: TaskId, description: String, updated_at: u64) -> Result<TaskCommandResult<Task>, TaskCommandError>;
-    fn set_priority(&self, id: TaskId, priority: TaskPriority, updated_at: u64) -> Result<TaskCommandResult<Task>, TaskCommandError>;
-    /// 整组改写该 Task 的依赖边（写入命令内部 MUST 自行复核依赖环）
-    fn replace_dependencies(&self, task_id: TaskId, blocked_by_ids: Vec<TaskId>, updated_at: u64) -> Result<TaskCommandResult<Task>, TaskCommandError>;
-    fn delete_with_progress(&self, id: TaskId, updated_at: u64) -> Result<TaskCommandResult<TaskProgressSnapshot>, TaskCommandError>;
-    /// 在一次 state mutation 中移除该 Task 的全部依赖边，再标记 Deleted
-    fn delete(&self, id: TaskId, updated_at: u64) -> Result<TaskCommandResult<Task>, TaskCommandError>;
+| 范围 | 契约 |
+|---|---|
+| 公开查询 | 按修订读取完整视图、按 ID 查询目标或工作项、按批次读取历史。序号仅供展示，不能充当跨目标身份。 |
+| 公开准备与确认 | 准备阶段返回私有候选、预期修订及变化。Session 协调器通过 `TaskPersist` 收集候选快照。持久化成功后确认，失败即丢弃候选。 |
+| 候选内部命令 | 创建批次与目标，创建、修订、重归属、合并或撤销工作项，处理依赖、标签和状态。单项命令产生的事件在整批发布前不可见。 |
+| 依赖与生命周期 | 在同一候选内校验整组依赖的环和阻塞条件，维护反向边。批次暂停、恢复与归档按 ID 执行，不由当前焦点隐式决定。 |
 
-    // ── 查询 ──
-    fn get(&self, id: TaskId) -> Option<Task>;
-    fn current_task_by_seq(&self, seq: u64) -> Option<Task>;
-    fn list(&self) -> Vec<Task>;
-    fn batch_snapshot(&self, id: BatchId) -> Option<TaskBatchSnapshot>;
-    fn list_batch_snapshots(&self) -> Vec<TaskBatchSnapshot>;
-    fn current_batch(&self) -> Option<BatchId>;
-    fn lifecycle_snapshot(&self, stale_after_silence_turns: u64) -> TaskLifecycleSnapshot;
-}
-```
-
-#### Task-internal 能力（未发布）
-
-以下 12 个能力在生产构建中没有任何 crate 外消费者，**未发布到 `TaskAccess`**，以 `TaskStore` 的 `pub(crate)` 固有方法提供、由 crate 内契约测试锁定行为；消费面激活（如 Runtime 接管 batch 中断/恢复、TUI 接线依赖图提示）时再评估升格发布：
-
-`pause_batch` / `resume_batch` / `record_batch_turn` / `transition`（非 progress 版）/ `add_dependency` / `remove_dependency` / `add_tag` / `remove_tag` / `list_batches` / `is_blocked` / `would_create_cycle` / `stats`。
-
-- 批次细粒度生命周期（pause/resume/record_turn）与全局 batch 列表：crate 外历史发现走 `list_batch_snapshots`；
-- 单边依赖增删：crate 外统一走 `replace_dependencies` 整组改写；
-- tag 增删：尚无外部消费面；
-- `transition`：crate 外状态推进统一走 `transition_with_progress`；
-- blocked / 依赖环探测：写入侧 admission 由原子 `transition_with_progress` 在锁内检查 blocked，探测查询不充当写入 precondition；
-- 全局 `stats`：crate 外 batch 统计走 `batch_snapshot` 家族。
+以下为内部创建参数和持久化端口的示意，目标 ID 由同批候选解析后绑定，错误类型只列代表项。
 
 ```rust
 pub struct TaskCreateSpec {
@@ -127,13 +97,13 @@ impl<T> TaskCommandResult<T> {
 
 所有 mutation command 都返回 `TaskCommandResult<T>`；Runtime 必须先消费 `events` 并经 ACL 投影，再使用 `value` 更新本地 read model。失败没有事件。依赖改写命令（`replace_dependencies` 及 Task-internal 的单边 `add_dependency` / `remove_dependency`）即使调用方先做环探测，也 **MUST** 在同一 store write mutation 内重新检查环；`transition_with_progress(id, InProgress)` 同理必须锁内检查 blocked——探测查询只是规划提示，不能充当写入 precondition。
 
-`TaskCreateSpec` / `BatchCreateSpec` 是 Task-owned typed command input，**NEVER** 与 Tool wire DTO 共用类型。其字段与直接构造器保持私有：`try_new` 校验非空 subject / summary；`create_task` / `create_batch` 再校验当前 state，最后才分配 ID 并在一次 state mutation 中插入。任何校验或 ID 溢出都返回结构化 `TaskCommandError` 且 state / counter 不变，**NEVER** 以 panic、空字符串修补或半创建表示失败。`set_subject` 同样拒绝空白标题；`set_subject` / `set_description` 是保留 Tool 编辑能力的 Task-owned 意图命令，真实修改各产生一次 revision 与对应封闭事件，重复值是无事件、无 revision 的幂等成功，**NEVER** 重新开放通用 update closure。
+`TaskCreateSpec` 和 `BatchCreateSpec` 限于领域内部。创建工作项前必须解析所属目标和有效批次，验证非空标题、摘要和来源。仅在候选内分配 ID。非法输入或 ID 溢出返回结构化错误，整批不发布。用户更正标题和描述时应用同样的校验，等值修改无事件。
 
 `Task.batch` 是非可选引用，因此 `create_task` **MUST** 把新 Task 绑定到 `current_batch` 指向的唯一 `Active` Batch；合法空 snapshot 的 `current_batch=None` 时返回 `NoActiveBatch`，**NEVER** 隐式创建不可见 Batch、写入 `BatchId(0)` 或返回缺少 batch 的 Task。调用方必须先显式 `create_batch`。`create_batch` 要求当前没有 Active Batch，否则返回 `ActiveBatchConflict { active, requested }`；新建命令只接收并持久化 `summary`，**NEVER** 发布 Batch 不拥有的 `description` 参数。
 
-Batch lifecycle 命令全部按 id 且 fallible：`pause_batch(Active)` 原子变为 Paused 并清空 current；`resume_batch(Paused)` 仅在无其他 Active 时原子设为 Active/current；`archive_batch(Active|Paused)` 原子变为 Archived 并按需清空 current，重复 archive 幂等返回 Archived 实体。不存在、非法迁移或另一 Active 存在均返回 typed error 且不改 state。其中 `pause_batch` / `resume_batch` / `record_batch_turn` 当前为 Task-internal 能力（见 §1.1），`archive_batch` 已发布。公开 Target **NEVER** 保留依赖隐式 current 的 `complete_batch()` shortcut。
+批次内部命令明确指定 `BatchId`。暂停清空当前活动指针，恢复前检查无其他活动批次，归档同时清理匹配的活动指针。重复归档是幂等操作。无效引用或非法迁移拒绝整个候选。单个目标的暂停、重开或完成不替代批次生命周期命令。
 
-`TaskProgressSnapshot` 是 Task-owned 原子 mutation result，随 `TaskUpdate(status)` 在同一 state transaction 中返回：包含目标 Batch 元数据、本次更新任务、最近最多 2 个已完成任务、全部 `in_progress`、最多 2 个未阻塞 `pending`、其余 ready/blocked 计数以及自动关闭/重开标记。最近完成项按 `completed_at` 倒序；完成任务重新进入非完成状态时清除时间，再次完成时重写。Tools Adapter 只负责按语言渲染并序列化 typed result，Runtime/Context **NEVER** 另查 Task 或注入独立 reminder。Task BC 同时发布 `TaskBatchStats` / `TaskBatchSnapshot` 作为按 Batch 查询的唯一只读投影：snapshot 包含 Batch 元数据、batch-local live Task 统计与稳定排序任务；`TaskAccess::batch_snapshot(id)` 查询指定 Batch，`list_batch_snapshots()` 用于历史发现。Tools 与 Runtime **NEVER** 从全局 `stats()` 或原始 `list()` 重复计算 Batch 统计。
+`TaskProgressSnapshot` 与同次提交的完整视图、变更明细和修订一致。SDK 根据完整视图呈现目标和任务，Context 只消费尚未确认的净变化。窗口折叠不影响计数、证据和通知。`TaskBatchStats` 与 `TaskBatchSnapshot` 提供按批次查询和历史发现，不能用全局统计替代。
 
 ### 1.2 恢复协议类型（#888 / #890，非 #887 范围）
 
@@ -191,7 +161,7 @@ impl TaskSnapshot {
 
 | 消费方 | 使用方式 |
 |---|---|
-| **Agent Runtime / TaskTool** | 只获得 `TaskAccess`：创建 / 推进 / 删除 Task；真正执行 admission 必须直接调用原子 `transition_with_progress(id, InProgress)` 并处理 `TaskBlocked`，不依赖任何 blocked 探测查询 |
+| **Agent Runtime** | 只获得 `TaskAccess`，提交自动变更或用户纠正。依赖校验失败只影响提案，不参与 Agent 执行准入。 |
 | **Context Management** | 只获得 `TaskPersist`：Session 落盘时 collect；恢复时先取得 exclusive session-switch lease，再在同一 lease 内与 Project 一起 prepare / commit |
 | **TUI** | 经 SDK 事件投影 Task 状态，**NEVER** 直接调用 Task OHS |
 
@@ -204,17 +174,14 @@ Context Map §7 和 §10 决策：Task 类型是 Task BC 的 Published Language�
 | PL 类型 | 说明 | 消费方 |
 |---|---|---|
 | `Task` | 运行期命令 / 查询 read model；含派生 `blocks`，**NEVER** 用作 Session 持久化 DTO | Runtime |
-| `TaskView` | Task-owned、只读、稳定 serde 输出视图；`TaskGetResult` / `TaskListResult` 共用这一唯一字段集，wire 契约由 Tools L3 schema + 精确 JSON 测试锁定，不含 `owner` 或可变字段权限 | TaskTool → Runtime adapter |
-| `TaskId` / `BatchId` | Task-owned 强类型标识；wire 为单 Session 十进制数字字符串 | Runtime、Context Management、TUI（经 SDK DTO） |
-| `TaskStatus` | 状态枚举（Pending / InProgress / Completed / Deleted） | Runtime、TUI |
-| `TaskPriority` | 优先级枚举（Low / Normal / High / Urgent） | Runtime、TUI |
-| `TaskCreateSpec` / `BatchCreateSpec` | Task-owned typed/fallible 新建命令；与 Tool wire DTO 分离 | Runtime、TaskTool ACL |
-| `TaskCommandResult<T>` / `TaskEvent` | mutation 的原子结果与封闭领域事件；Runtime ACL 投影到 SDK | Runtime、TaskTool ACL |
-| `TaskCommandError` | 日常命令的封闭结构化失败类型 | Runtime、TaskTool ACL |
-| `Batch` | `TaskStoreState` 聚合内的批次实体 | Runtime、TUI |
-| `BatchStatus` | 批次状态枚举（Active / Paused / Archived） | Runtime、TUI |
-| `TaskProgressSnapshot` | status mutation 的原子进度结果：更新项、最近完成、全部 doing、最多 2 个 ready、折叠计数与列表生命周期标记 | TaskUpdate Tool |
-| `TaskBatchStats` / `TaskBatchSnapshot` | 指定 Batch 的稳定只读查询投影；统一承载 Batch 元数据、局部 live Task 统计和任务，供按 ID 查询与历史发现复用 | Runtime、TaskTool |
+| `Goal` / `TaskView` | 当前要求、目标归属、状态、来源和纠正记录的只读视图 | Runtime 经 SDK 转交 TUI |
+| `GoalId` / `TaskId` / `BatchId` | 单 Session 内的稳定强类型标识，按十进制字符串编码 | Runtime、Context Management、SDK |
+| `TaskStatus` / `TaskPriority` | 状态依照[领域模型](01-domain-model.md) §2，优先级仅用于排列 | Runtime、SDK |
+| `TaskCommandResult<T>` / `TaskEvent` | 同次提交的结果及有序事件 | Runtime |
+| `TaskCommandError` | 结构化拒绝原因，包括失效基线、非法引用、证据不足和纠正冲突 | Runtime |
+| `Batch` / `BatchStatus` | 批次及其生命周期 | Runtime |
+| `TaskProgressSnapshot` | 同一修订的目标、任务、分组统计与变化 | Runtime |
+| `TaskBatchStats` / `TaskBatchSnapshot` | 按批次查询的统计、元数据与有序任务 | Runtime |
 | `TaskLifecycleSnapshot` | 带显式 stale threshold 的 Batch lifecycle 纯值输入 | Runtime |
 | `TaskSnapshot` | 可持久化快照 | Context Management |
 | `PersistedTask` | `TaskSnapshot` 内部持久化 DTO；不含派生 `blocks` | Context Management（只随 snapshot） |
@@ -234,7 +201,7 @@ Context Map §7 和 §10 决策：Task 类型是 Task BC 的 Published Language�
 - 需要进入 SDK event 的 read model 可实现 serde；Session 持久化只编码 `TaskSnapshot` 内的专用 wire DTO，**NEVER** 直接编码运行时 `Task` / `Batch`。运行时 opaque token 不实现 serde。
 - V2 枚举使用稳定 `snake_case`；Task/Batch/counter/revision ID 写为十进制字符串。对象未知字段忽略以支持 additive compatibility，V2 必填字段、非法 enum 与 future schema version fail-closed。
 - V1 reader 接受无 Task schema version 的历史结构：Task ID 字符串、Batch/counter 数字、`current_batch=0` 哨兵、缺失 `next_batch_id` 与新增字段。V2 envelope **MUST** 拒绝数字 ID 或 mixed representation；Context 的 Session reader 只委托 Task codec，不解析 Task / Batch ID。
-- 新 writer 只输出 V2，tasks/batches/blocked_by/tags 按稳定顺序编码；同一逻辑 state 必须产生相同 bytes。
+- 增强追踪首次真实变更写入 V3，兼容规则见[领域模型](01-domain-model.md) §5。任务、目标、批次、依赖和标签按稳定顺序编码，同一逻辑状态产生相同字节。
 
 ## 3. TaskStore 与 Session 持久化边界
 
@@ -251,16 +218,16 @@ Context Session Repository ──消费 TaskSnapshot──▶ Storage 原子写�
 
 TaskStore 是 Task BC 的内存 backing：
 
-- **持有单一 state slot**：全部可变字段 **MUST** 收进一个 `TaskStoreState { tasks, next_task_id, next_batch_id, current_batch, batches }`，由一把同步 lock / 一次替换守护；**NEVER** 为这些字段分别建锁。
-- **实现两个窄 OHS**：`TaskStore` 同时实现 `TaskAccess` 与 `TaskPersist`，但 production wiring **MUST** 分别分发 view，**NEVER** 向 Runtime / Tool 暴露 Persist。
+- **持有单一状态**。`TaskStoreState` 统一维护批次、目标、任务、修订、证据引用与各自的 ID 计数器。发布时在同一同步锁内替换完整状态。
+- **区分访问与恢复**。Composition 仅向主 Runtime 提供 `TaskAccess`，仅向 Context 的 Session 协调器提供 `TaskPersist`。
 - **不执行文件 I/O**：TaskStore 只发布 / 恢复 snapshot；Context Management 的 Session repository 才把 snapshot 内嵌 Session 并调用 Storage 原子写机制。
 - **数据所有权不变**：Task 数据本体与 schema 归 Task BC，Storage 只保存 Session repository 提交的 bytes，**NEVER** 形成第二条 Task 文件路径。
 
-所有 async CRUD **MUST** 在持锁前完成 await / I/O，且 **NEVER** 跨 await 持有 state guard。`TaskPersist` 的 collect / prepare / commit 均同步且无 I/O：prepare 在独立值上构造完整 `TaskStoreState`，commit 只获取一次同步写锁并执行一次 state swap。Main Run admission、Task 查询/Tool 与 resume commit **MUST** 受同一个 session-switch gate 协调；Sub 使用自己的 isolated state slot，不参与 Main restore。
+分析调用不持有聚合锁。提交时 Session 协调器在同一写入序列中复核会话绑定与预期修订，收集候选快照及待送变化，写入成功才安装候选。`TaskPersist` 的快照收集、恢复和其他写入共用写入互斥锁，避免旧快照覆盖新状态。`TaskAccess` 查询只使用状态锁，保存期间仍能读取上一次完整提交。状态锁不跨越网络或文件 I/O。恢复由排他切换保护，切换前得到的异步响应失去写入资格。
 
 ### 3.3 Production wiring
 
-crate-root 窄 façade `task::wire_task() -> TaskWiring` **MUST** 返回字段私有、仅 Composition 可消费的 opaque handle；`access()` 与 `persist()` 分别返回同一 TaskStore backing 的 `Arc<dyn TaskAccess>` / `Arc<dyn TaskPersist>`。这不是要求新增通用 `api/` 层。`TaskWiring` **NEVER** 进入 Runtime、Tool、Context 的业务类型，且架构守卫 **MUST** 限制 `persist()` 只接线到 Context Management 的 Main session coordinator。Sub 可新建独立 wiring，但只把 Access 注入 Sub Runtime / Tool；Sub 不参与 Main Session restore。
+`task::wire_task()` 只供 Composition 装配。同一实例的 `access()` 提供给主 Runtime，`persist()` 提供给 Context 的 Session 协调器。子运行只上报执行事实，不启动另一套跟踪器。`TaskWiring` 不进入业务类型。
 
 ### 3.4 持久化模型
 
@@ -314,8 +281,9 @@ Context Management                Task BC
 ### 4.3 边界约束
 
 - Context Management **NEVER** 直接操作 Task 内部状态。
-- 快照组装经 `TaskPersist`，不共享内部结构；Runtime / Tool 只持 `TaskAccess`，编译期不可调用 commit。
-- raw wire **MUST** 先经 Task-owned codec 转成 typed `TaskSnapshot`；格式、legacy number → newtype 与 mixed-format 错误只在该阶段产生。`prepare_restore` **MUST** 只校验 typed Task / Batch ID 唯一性、拒绝 persisted `Deleted` tombstone、依赖引用、依赖环、每个 Task 的 batch 引用、`current_batch`、`next_task_id` 与 `next_batch_id` 一致性，且 **NEVER** 修改 live state。
+- 快照组装经 `TaskPersist`，Runtime 只持 `TaskAccess`。Session 协调器可以收集已准备的候选快照用于原子写入，普通查询在发布前仍读取上一份已提交状态。
+- Task codec 负责解码和旧格式转换。`prepare_restore` 在独立值上校验批次、目标、工作项、计数器、合并映射和依赖关系，检查状态与时间、证据归属和纠正记录。拒绝重复 ID、持久化的软删除标记、未知版本和非法引用。任何失败都不替换当前状态。
+- 工具查询和更新回执中的 `blocked_by`、SDK 与压缩摘要中的 `blocked_by_sequences` 只列当前仍阻塞执行的前置任务，编号取自同一列表。已完成的前置任务保留依赖关系，重新打开后可再次阻塞后续任务。目标退出进度统计后，其未完成的前置任务仍按任务本身的状态判定。
 - `blocked_by` 是持久化依赖事实，`blocks` 只是反向投影。prepare **MUST** 忽略 wire 中可能存在的旧 `blocks` 值，并从已验证的 `blocked_by` 在 candidate state 内完整重建，**NEVER** 把损坏的反向投影提交到 live state；新 snapshot writer **MUST** 通过 `PersistedTask` 省略该字段，**NEVER** 直接 serde 运行时 `Task`。
 - `commit_restore` 是全量替换，不做增量合并；captured empty **MUST** 清空旧任务。兼容 reader 遇到 absent legacy **MUST** 调用 Task-owned `TaskSnapshot::empty()` 构造 `tasks=[] / next_task_id=TaskId(1) / next_batch_id=BatchId(1) / current_batch=None / batches=[]`，记录 `LegacyTaskSnapshotAbsent` 诊断，再走同一 prepare / commit；它 **NEVER** 保留当前 Session 的旧 Task，也 **NEVER** 把兼容来源写入 live Task state。legacy snapshot 缺 `next_batch_id` 时，codec 以最大 BatchId + 1 派生并检查溢出。
 - 新 writer **MUST** 始终写出 `Some(TaskSnapshot)`，即使没有任务也写 captured empty；`None` 只允许出现在 legacy wire DTO reader。
@@ -326,17 +294,15 @@ Context Management                Task BC
 
 ### 5.1 Runtime 消费模式
 
-Agent Runtime 通过 `TaskAccess` 管理 Task 作为自身执行规划的投影：
+Runtime 只在启用时调度[后台分析](03-automatic-tracking.md)。分析端口输入为带来源的有限增量，输出为变化提案、明确无变化或分类错误。分析器只读，不能持有 TaskAccess。新话题不隐式归档，查询不创建目标。
 
-| Runtime 动作 | TaskAccess 调用 |
+| 入口 | 行为 |
 |---|---|
-| 开始多步工作 | `BatchCreateSpec::try_new` → `create_batch`；`TaskCreateSpec::try_new` → `create_task` × N，逐次处理 typed error |
-| 开始执行某任务 | `transition_with_progress(id, InProgress)`（锁内检查 blocked，处理 `TaskBlocked`） |
-| 任务完成 | `transition_with_progress(id, Completed)` |
-| 改写依赖 | `replace_dependencies(id, blocked_by_ids)`（整组改写；写入时锁内复核依赖环） |
-| 用户中断 / 新话题 | 现走 `archive_batch(batch_id)` 后创建新 Batch；`pause_batch` / `resume_batch` 为 Task-internal，Runtime 接管中断恢复时升格发布 |
-| 批次完成 / 废弃 | `archive_batch(batch_id)` |
-| 历史批次发现 | `list_batch_snapshots()`；按 ID 查询走 `batch_snapshot(id)` |
+| 异步提案返回 | 复核 Session、配置代次和基线修订，向 Task 提交整批候选 |
+| 用户更正 | 单独校验用户来源和版本，及时提交，旧自动结果失效 |
+| 持久化成功 | 按同一修订发布 SDK 完整视图和提醒增量，监听器不二次查询拼装 |
+| 恢复或切换 | 重绑视图，只还原未确认通知，不推断旧任务发生变化 |
+| 服务暂停 | 单独报告原因，不增加任务修订，不阻塞主运行 |
 
 ### 5.2 边界约束
 

@@ -87,6 +87,8 @@ fn unfinished_tool_session_with_outcome(
         .into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     }
 }
 
@@ -161,6 +163,8 @@ fn two_step_session() -> CanonicalSession {
         .into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     }
 }
 
@@ -436,6 +440,8 @@ fn restore_reads_only_steps_from_active_marker() {
         .into(),
         committed_steps: Default::default(),
         skill_load_records: Vec::new(),
+        task_progress: Default::default(),
+        task_only_revisions: None,
     };
 
     let restore = SessionRestore::from_canonical(&session);

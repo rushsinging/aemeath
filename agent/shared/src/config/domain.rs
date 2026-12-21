@@ -25,6 +25,7 @@ pub mod scoring;
 pub mod skills;
 pub mod snapshot;
 pub mod storage;
+pub mod task;
 pub mod tools;
 pub mod ui;
 pub mod update;

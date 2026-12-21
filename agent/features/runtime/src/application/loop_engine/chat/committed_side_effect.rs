@@ -90,24 +90,32 @@ impl CommittedSideEffectHandler for TaskCommittedSideEffectHandler {
         let Some(change) = execution.outcome.task_change.as_ref() else {
             return;
         };
-        let state = super::task_snapshot::build_task_state_view(
-            self.access.as_ref(),
-            self.session_id.clone(),
-        );
-        if state.revision != change.revision().get() {
+        // 一次一致快照既避免跨版本拼接，也只发布仍等于本次提交修订的视图。
+        // Hook 依据不可变工具事实执行，不能被后续异步提交推进的修订丢弃。
+        let snapshot = self.access.tracking_snapshot();
+        if snapshot.revision().get() == change.revision().get() {
+            let completed = change.facts().iter().find_map(|fact| match fact {
+                tools::TaskChangeFact::Completed { task_id } => Some(*task_id),
+                tools::TaskChangeFact::Created { .. } => None,
+            });
+            let state = super::task_snapshot::build_task_event_view(
+                &snapshot,
+                self.session_id.clone(),
+                completed,
+            );
+            self.sink
+                .send_event(RuntimeStreamEvent::TaskStateChanged {
+                    state: Box::new(state),
+                })
+                .await;
+        } else {
             log::warn!(
                 target: crate::LOG_TARGET,
-                "忽略 revision 不一致的 Task committed observation: committed={} observed={}",
+                "跳过过期的 Task committed 视图: committed={} observed={}",
                 change.revision().get(),
-                state.revision,
+                snapshot.revision().get(),
             );
-            return;
         }
-        self.sink
-            .send_event(RuntimeStreamEvent::TaskStateChanged {
-                state: Box::new(state),
-            })
-            .await;
         for fact in change.facts() {
             let invocation = match fact {
                 tools::TaskChangeFact::Created { .. } => HookInvocationData::TaskCreated {

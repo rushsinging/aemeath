@@ -22,6 +22,11 @@ pub(super) async fn chat_impl(
         .shell
         .background_processes
         .bind_chat_event_sender(tx.clone());
+    // 任务状态事件借用当前 chat 通道的弱引用，不延长 ChatStream 生命周期。
+    me.inner
+        .shell
+        .session_switch
+        .bind_chat_task_state_sender(&tx);
     let sink = (me.inner.shell.event_sink_factory)(tx);
     let shell = me.inner.shell.clone();
     let inner = me.inner.clone();

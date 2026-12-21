@@ -167,7 +167,7 @@ aemeath systemone download
 - `scoring.backend = "local"`（默认）：现状 UDS daemon 路径（§4.1），消费 `scoring.socket_path` / `connect_timeout_secs`。
 - `scoring.backend = "bailian"`：百炼决策模型（TypeSafe System One 协议）HTTPS 直连，`BailianSystemOneClient` 实现 `ScoringPort`：
   - 端点 = `scoring.bailian.full_url`（优先）或 `scoring.bailian.base_url + "/systemone"`；Bearer 鉴权凭证为 `scoring.bailian.api_key`，与 `models.providers` **独立，NEVER 混用**；
-  - wire 协议与本域领域语言逐字段同构（noul/choice/score、probabilities 候选集内归一化），转换在 `domain/bailian_wire.rs`（qid q0..qN 按请求序生成/还原，缺失候选/档位补 0，calibration 恒 `Raw`），契约测试用实测响应 fixture 钉死形状（beta 防漂移）；
+  - `domain/systemone_http_wire.rs` 按请求顺序生成和还原 q0..qN，返回 `Raw` 评分。普通评分对缺失候选或档位补 0。Task 通过 `ScoringState::require_complete_distribution` 要求在校准前验证完整分布，缺项、额外选项、概率和错误或决策与分布矛盾时拒绝响应。此设置仅在本地生效，线上 state 仍为纯文本。
   - 装配（`assemble_bailian_ports`）**NEVER** 读发行 manifest、**NEVER** 拉起 systemone daemon；审计 `engine_revision` 取 `bailian/{model}`（单一真相源）；
   - 配置缺失/非法（缺 api_key 或端点）fail-open：不装配端口 + 单条中文提醒（`BailianConfigInvalid`），主聊天 NEVER 阻断；传输/协议错误映射 `ScoringUnavailable`，消费点按 §4.4 统一降级；
   - 复用 `scoring.infer_timeout_secs` 作单请求超时；四场景开关（rerank/recall/skill_match/policy_triage）语义与 local 后端完全一致。

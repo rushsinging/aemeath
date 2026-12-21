@@ -1,4 +1,5 @@
 use crate::adapters::client::OpenAIProviderConfig;
+use crate::adapters::endpoint::{self, ProviderEndpoint};
 
 use super::driver::{driver_for_provider_driver, ChatApiDriver};
 use super::ReasoningConfig;
@@ -6,12 +7,13 @@ use super::ReasoningConfig;
 pub struct OpenAICompatibleProvider {
     pub(super) config: OpenAIProviderConfig,
     pub(super) api_key: String,
-    pub(super) base_url: String,
+    pub(super) endpoint: ProviderEndpoint,
     pub(super) model: String,
     pub(super) user_agent: String,
     pub(super) http: reqwest::Client,
     pub(super) reasoning_config: Option<ReasoningConfig>,
     pub(super) driver: Box<dyn ChatApiDriver + Send + Sync>,
+    pub(super) diagnostics_enabled: bool,
 }
 
 impl OpenAICompatibleProvider {
@@ -58,14 +60,18 @@ impl OpenAICompatibleProvider {
         let http = crate::adapters::transport::build_http_client_for_endpoint(Some(
             base_url.as_deref().unwrap_or("https://api.openai.com"),
         ));
+        let endpoint = ProviderEndpoint::base_url(
+            base_url.expect("Provider construction 必须传入已解析 base URL"),
+        );
         Self::from_shared_http(
             config,
             api_key,
-            base_url,
+            endpoint,
             model,
             reasoning_config,
             user_agent,
             http,
+            true,
         )
     }
 
@@ -74,33 +80,37 @@ impl OpenAICompatibleProvider {
     pub(crate) fn from_shared_http(
         config: OpenAIProviderConfig,
         api_key: String,
-        base_url: Option<String>,
+        endpoint: ProviderEndpoint,
         model: Option<String>,
         reasoning_config: Option<ReasoningConfig>,
         user_agent: String,
         http: reqwest::Client,
+        diagnostics_enabled: bool,
     ) -> Self {
         let driver = driver_for_provider_driver(config.driver);
-        let raw_base_url = base_url.expect("Provider construction 必须传入已解析 base URL");
         let model = model.expect("Provider construction 必须传入已解析模型");
-        let base_url = if matches!(
-            config.driver,
-            crate::ProviderDriverKind::Minimax
-                | crate::ProviderDriverKind::Mimo
-                | crate::ProviderDriverKind::Agnes
-                // OpenCode Go 的 baseUrl 自带 /v1（.../go/openai/v1），
-                // 剥掉会拼出 .../go/openai/chat/completions（404）。
-                | crate::ProviderDriverKind::OpencodeGo
-        ) {
-            raw_base_url.trim_end_matches('/').to_string()
-        } else {
-            raw_base_url
-                .trim_end_matches('/')
-                .trim_end_matches("/v1")
-                .to_string()
+        // exact finalUrl 原样保留；base URL 维持既有剥尾与 driver 特例。
+        let endpoint = match endpoint {
+            ProviderEndpoint::FinalUrl(url) => ProviderEndpoint::FinalUrl(url),
+            ProviderEndpoint::BaseUrl(raw_base_url) => {
+                let base_url = if matches!(
+                    config.driver,
+                    crate::ProviderDriverKind::Minimax
+                        | crate::ProviderDriverKind::Mimo
+                        | crate::ProviderDriverKind::Agnes
+                        // OpenCode Go 的 baseUrl 自带 /v1（.../go/openai/v1），
+                        // 剥掉会拼出 .../go/openai/chat/completions（404）。
+                        | crate::ProviderDriverKind::OpencodeGo
+                ) {
+                    endpoint::trim_path_trailing_slashes(&raw_base_url)
+                } else {
+                    endpoint::trim_path_suffix(&raw_base_url, "/v1")
+                };
+                ProviderEndpoint::BaseUrl(base_url)
+            }
         };
         Self {
-            base_url,
+            endpoint,
             model,
             config,
             api_key,
@@ -108,24 +118,30 @@ impl OpenAICompatibleProvider {
             http,
             reasoning_config,
             driver,
+            diagnostics_enabled,
         }
     }
 
     pub(crate) fn chat_url(&self) -> String {
-        // #2032 D4：finalUrl 直连——base_url 已是完整 chat endpoint
-        //（以已知 suffix 结尾）时原样使用，跳过剥尾与拼接。
-        const KNOWN_CHAT_SUFFIXES: [&str; 4] = [
-            "/chat/completions",
-            "/messages",
-            "/responses",
-            "/completions",
-        ];
-        if KNOWN_CHAT_SUFFIXES
-            .iter()
-            .any(|suffix| self.base_url.ends_with(suffix))
-        {
-            return self.base_url.clone();
+        match &self.endpoint {
+            // 精确 finalUrl（独立 Task 调用）原样直连，不做任何拼尾。
+            ProviderEndpoint::FinalUrl(url) => url.clone(),
+            ProviderEndpoint::BaseUrl(base_url) => {
+                // 兼容已合并到 base_url 的完整端点，保留已知路径和查询参数。
+                const KNOWN_CHAT_SUFFIXES: [&str; 4] = [
+                    "/chat/completions",
+                    "/messages",
+                    "/responses",
+                    "/completions",
+                ];
+                if KNOWN_CHAT_SUFFIXES
+                    .iter()
+                    .any(|suffix| endpoint::path_ends_with(base_url, suffix))
+                {
+                    return endpoint::trim_path_trailing_slashes(base_url);
+                }
+                endpoint::join_url(base_url, &self.config.chat_api_suffix)
+            }
         }
-        format!("{}{}", self.base_url, self.config.chat_api_suffix)
     }
 }

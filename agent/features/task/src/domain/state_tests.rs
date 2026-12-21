@@ -4,6 +4,28 @@ use crate::{
     TaskPriorityData, TaskRevisionData,
 };
 
+impl TaskStoreState {
+    pub(crate) fn with_next_task_id(mut self, id: TaskIdData) -> Self {
+        self.next_task_id = id;
+        self
+    }
+    pub(crate) fn with_next_batch_id(mut self, id: BatchIdData) -> Self {
+        self.next_batch_id = id;
+        self
+    }
+    pub(crate) fn with_revision(mut self, revision: TaskRevisionData) -> Self {
+        self.revision = revision;
+        self
+    }
+    pub(crate) fn with_batch(mut self, batch: BatchData) -> Self {
+        if batch.status() == BatchStatusData::Active {
+            self.current_batch = Some(batch.id());
+        }
+        self.batches.insert(batch.id(), batch);
+        self
+    }
+}
+
 fn batch_spec(name: &str) -> BatchCreateSpecData {
     BatchCreateSpecData::try_new(name.into()).unwrap()
 }
@@ -25,6 +47,52 @@ fn state_with_tasks(count: usize) -> (TaskStoreState, Vec<TaskIdData>) {
         })
         .collect();
     (state, ids)
+}
+
+#[test]
+fn restored_archived_v3_work_does_not_block_the_next_batch() {
+    use crate::domain::tracking::{
+        Change, Operation, Phase, Proposal, Source, SourceKind, TaskRef,
+    };
+    let (state, ids) = state_with_tasks(1);
+    let batch = state.current_batch().unwrap();
+    let source = Source {
+        event: "pause".into(),
+        kind: SourceKind::UserRequest,
+        summary: "暂停".into(),
+    };
+    let proposal = Proposal {
+        base: state.revision(),
+        key: "pause".into(),
+        changes: vec![Operation {
+            source: source.event.clone(),
+            change: Change::SetPhase(TaskRef::Existing(ids[0]), Phase::Paused),
+        }],
+    };
+    let mut old = state
+        .propose(&proposal, &[source], false, 3)
+        .unwrap()
+        .unwrap()
+        .state;
+    // The old V3 archive command transitioned the batch without consulting tracking.
+    let tracking = std::mem::take(&mut old.tracking);
+    old.archive_batch(batch).unwrap();
+    old.tracking = tracking;
+    let bytes = old.capture_snapshot().encode().unwrap();
+    let mut restored = crate::TaskSnapshotData::decode(&bytes)
+        .unwrap()
+        .prepare()
+        .unwrap()
+        .into_candidate();
+    assert_eq!(
+        restored.batches()[&batch].status(),
+        BatchStatusData::Archived
+    );
+    assert_eq!(restored.get(ids[0]).unwrap().phase(), Phase::Paused);
+    restored.create_batch(batch_spec("新列表"), 4).unwrap();
+    assert_ne!(restored.current_batch(), Some(batch));
+    assert_eq!(restored.get(ids[0]), old.get(ids[0]));
+    restored.capture_snapshot().validate().unwrap();
 }
 
 #[test]

@@ -140,6 +140,7 @@ pub use domain::compact_snapshot::{
 pub use domain::task_restore_access::{
     SessionRestoreTicket, TaskRestoreAccess, TaskRestoreAccessAdapter,
 };
+pub use domain::tracking;
 pub use domain::{
     BatchCreateSpecData, BatchData, BatchIdData, BatchStatusData, InterruptedBatchInfoData,
     PreparedTaskRestoreData, StaleBatchInfoData, TaskAccess, TaskBatchSnapshotData,

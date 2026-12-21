@@ -1,3 +1,4 @@
+use super::task_list::membership_note;
 use crate::domain::types::task_get::{TaskGetInput, TaskGetResult};
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
 use async_trait::async_trait;
@@ -13,13 +14,24 @@ pub struct TaskGetTool {
 #[path = "task_get_tests.rs"]
 mod tests;
 
-fn current_task(access: &dyn TaskAccess, value: &str) -> Result<task::TaskData, String> {
+fn current_task(
+    access: &dyn TaskAccess,
+    value: &str,
+) -> Result<(task::TaskData, TaskViewData), String> {
     let seq = TaskIdData::parse_tool_input(value)
         .map(TaskIdData::get)
         .map_err(|_| format!("Task ID must be a non-zero decimal number: {value}"))?;
-    access
-        .current_task_by_seq(seq)
-        .ok_or_else(|| format!("Task not found: {value}"))
+    let not_found = || format!("Task not found: {value}");
+    let batch = access.current_batch().ok_or_else(not_found)?;
+    let snapshot = access.batch_snapshot(batch).ok_or_else(not_found)?;
+    let task = snapshot
+        .tasks()
+        .iter()
+        .find(|task| task.seq() == seq)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let view = snapshot.task_view(task.id()).ok_or_else(not_found)?;
+    Ok((task, view))
 }
 
 #[async_trait]
@@ -58,20 +70,19 @@ impl TypedTool for TaskGetTool {
             Ok(args) => args,
             Err(error) => return TypedToolResult::error(format!("invalid input: {error}")),
         };
-        let task = match current_task(self.access.as_ref(), &args.task_id) {
-            Ok(task) => task,
+        let (task, view) = match current_task(self.access.as_ref(), &args.task_id) {
+            Ok(found) => found,
             Err(error) => return TypedToolResult::error(error),
         };
-        let blocked_by = task
-            .blocked_by()
-            .iter()
-            .filter_map(|id| self.access.get(*id).map(|task| task.seq().to_string()))
-            .collect();
         TypedToolResult::success(
-            format!("Task #{}: {}", task.seq(), task.subject()),
-            TaskGetResult {
-                task: TaskViewData::from_task(&task, blocked_by),
-            },
+            format!(
+                "Task #{}: {} ({}) — {}",
+                task.seq(),
+                task.subject(),
+                task.phase().as_str(),
+                membership_note(&view)
+            ),
+            TaskGetResult { task: view },
         )
     }
 }

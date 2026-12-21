@@ -41,6 +41,7 @@ inventory = { workspace = true }
 parking_lot = "0.12"
 rand = "0.9"
 regex = "1"
+url = "2"
 thiserror = { workspace = true }
 sdk = { path = "../../../packages/sdk" }
 logging = { path = "../../../packages/global/logging" }

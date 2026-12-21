@@ -562,19 +562,11 @@ impl AgentRunner for CliAgentRunner {
                     progress: progress.clone(),
                 },
             );
-            // Reminder 统一管线（07-reminder-pipeline.md）：sub run 与 main 同一
-            // 机制。#2146 数据化接口：Runtime 推送事实，句柄随 derived run 销毁。
-            let task_progress_source =
-                crate::application::loop_engine::chat::reminder_sources::TaskProgressReminderSource::new(
-                    runtime_context.task(),
-                    share::config::TaskListConfig::default().max_lines,
-                );
-            let mut derived_allowed: Vec<context::ReminderKind> =
-                vec![context::ReminderKind::task_progress()];
+            // Reminder 统一管线（07-reminder-pipeline.md）：sub run 复用同一
+            // 管线，但派生运行不开放 task_progress 白名单，也不推送任务全表
+            // 快照（任务变化提醒只对正常主请求开放，由 Context 从 session 读取）。
+            // 句柄随 derived run 销毁。
             let mut derived_facts: Vec<context::ReminderFactData> = Vec::new();
-            if let Some(fact) = task_progress_source.fact() {
-                derived_facts.push(fact);
-            }
             if model_name != parent_frame.context.provider_ref().model.model {
                 log::debug!(
                     target: crate::LOG_TARGET,
@@ -591,10 +583,9 @@ impl AgentRunner for CliAgentRunner {
                 );
             }
             let derived_context_port = runtime_context.context();
-            derived_context_port.reminders.create_reminder_pipeline(
-                run_id.clone(),
-                std::mem::take(&mut derived_allowed),
-            );
+            derived_context_port
+                .reminders
+                .create_reminder_pipeline(run_id.clone(), Vec::new());
             for fact in derived_facts {
                 derived_context_port
                     .reminders

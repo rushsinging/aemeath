@@ -1353,6 +1353,10 @@ async fn bootstrap_assembly_has_no_scoring_notice_when_scenarios_disabled() {
     let workspace =
         wire_workspace_with_config(&args.cwd.clone().unwrap(), &config).expect("wire workspace");
 
+    let reader = config.reader();
+    let config_path = agents_dir.join("aemeath.json");
+    let mut on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     let assembly =
         crate::runtime::from_args_with_gateways(args, gateways, workspace, config, &agents_dir)
             .await
@@ -1361,6 +1365,70 @@ async fn bootstrap_assembly_has_no_scoring_notice_when_scenarios_disabled() {
     assert!(
         assembly.startup_notices.is_empty(),
         "场景开关全关时不应产生启动提醒"
+    );
+    let client = agent_client_from_runtime(assembly.client);
+    use sdk::task::TaskAnalysisStatus as Status;
+    assert_eq!(
+        client.task_analysis_status().await.unwrap().status,
+        Status::Off
+    );
+    for (task, expected) in [
+        (
+            serde_json::json!({"mode":"llm","model":"local/test-model"}),
+            Status::Available,
+        ),
+        (
+            serde_json::json!({"mode":"llm","model":"local/test-model","session_token_budget":0}),
+            Status::BudgetExhausted,
+        ),
+        (serde_json::json!({"mode":"llm"}), Status::Unavailable),
+        (serde_json::json!({"mode":"off"}), Status::Off),
+    ] {
+        on_disk["task"] = task;
+        std::fs::write(&config_path, on_disk.to_string()).unwrap();
+        reader.refresh_if_sources_changed().await.unwrap();
+        let view = client.task_analysis_status().await.unwrap();
+        assert_eq!(view.status, expected);
+        assert_eq!(view.requests, 0);
+        assert!(!serde_json::to_string(&view)
+            .unwrap()
+            .contains("test-api-key"));
+    }
+    on_disk["task"] = serde_json::json!({"mode":"systemone","allow_cloud":true});
+    for (memory, expected) in [(false, Status::Limited), (true, Status::Limited)] {
+        on_disk["scoring"] = serde_json::json!({"enabled":true,"backend":"bailian","memory_recall":memory,"bailian":{"api_key":"test-scoring-key","base_url":"https://example.invalid/v1"}});
+        std::fs::write(&config_path, on_disk.to_string()).unwrap();
+        reader.refresh_if_sources_changed().await.unwrap();
+        // The first status read starts a non-blocking reload. A cached port may
+        // already be ready when only the memory scenario changed.
+        use sdk::task::{TaskAnalysisReason as Reason, TaskBackend};
+        use std::time::Duration;
+        let view = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let view = client.task_analysis_status().await.unwrap();
+                assert_eq!(view.requests, 0);
+                assert!(!serde_json::to_string(&view)
+                    .unwrap()
+                    .contains("test-scoring-key"));
+                if view.status != Status::Unavailable {
+                    break view;
+                }
+                assert_eq!(view.reason, Reason::Unavailable);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Task scoring port did not load after configuration refresh");
+        assert_eq!(view.status, expected);
+        assert_eq!(view.reason, Reason::ScoringOnly);
+        assert_eq!(view.backend, Some(TaskBackend::SystemOne));
+    }
+    on_disk["task"]["allow_cloud"] = false.into();
+    std::fs::write(&config_path, on_disk.to_string()).unwrap();
+    reader.refresh_if_sources_changed().await.unwrap();
+    assert_eq!(
+        client.task_analysis_status().await.unwrap().status,
+        Status::Unavailable
     );
 }
 

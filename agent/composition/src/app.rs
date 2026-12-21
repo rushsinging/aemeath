@@ -868,6 +868,10 @@ impl PreChatAgentClient {
 
 #[async_trait::async_trait]
 impl AgentClient for PreChatAgentClient {
+    async fn task_analysis_status(&self) -> Result<sdk::task::TaskAnalysisView, SdkError> {
+        self.runtime.task_analysis_status().await
+    }
+
     fn cancel_current_run(&self, deadline: sdk::ControlDeadline) -> sdk::CancelCurrentRunOutcome {
         self.runtime.cancel_current_run(deadline)
     }

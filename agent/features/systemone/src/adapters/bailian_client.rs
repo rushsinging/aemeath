@@ -21,7 +21,7 @@ use crate::ports::ScoringPort;
 /// 额外请求头，请求/响应语义完全一致。
 #[derive(Debug, Clone)]
 struct SystemOneHttpTransport {
-    http: reqwest::Client,
+    http: super::scoring_http::ScoringHttp,
     endpoint: String,
     api_key: String,
     model: String,
@@ -38,7 +38,7 @@ impl SystemOneHttpTransport {
         extra_headers: Vec<(String, String)>,
     ) -> Self {
         Self {
-            http: reqwest::Client::builder().build().unwrap_or_default(),
+            http: super::scoring_http::ScoringHttp::new(reqwest::Client::builder()),
             endpoint,
             api_key,
             model,
@@ -67,7 +67,7 @@ impl SystemOneHttpTransport {
         let request_body = systemone_http_wire::build_request(&self.model, state, questions);
         let mut request = self
             .http
-            .post(&self.endpoint)
+            .post(&self.endpoint)?
             .bearer_auth(&self.api_key)
             .timeout(self.infer_timeout);
         for (name, value) in &self.extra_headers {
@@ -96,9 +96,9 @@ impl SystemOneHttpTransport {
         let wire_response: SystemOneHttpResponse = response.json().await.map_err(|error| {
             ScoringUnavailable::new(UnavailableKind::Schema, format!("响应 JSON 非法：{error}"))
         })?;
-        systemone_http_wire::parse_answers(&wire_response, questions).map_err(|wire_error| {
-            ScoringUnavailable::new(UnavailableKind::Schema, wire_error.to_string())
-        })
+        systemone_http_wire::parse_for_state(&wire_response, questions, state).map_err(
+            |wire_error| ScoringUnavailable::new(UnavailableKind::Schema, wire_error.to_string()),
+        )
     }
 }
 

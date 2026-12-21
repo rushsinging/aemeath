@@ -239,8 +239,8 @@ fn parse_answers_rejects_type_mismatch() {
 }
 
 #[test]
-fn parse_choice_fills_missing_candidates_with_zero_probability() {
-    // 响应 probabilities 缺 m2（协议允许仅返回部分候选时防御性补 0）。
+fn parse_choice_rejects_missing_candidate_probability() {
+    // 响应 probabilities 缺 m2：分布不完整必须拒绝，不能被补 0 归一化绕过校验。
     let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({
         "model": "decision-model-preview",
         "request_id": "r",
@@ -253,23 +253,106 @@ fn parse_choice_fills_missing_candidates_with_zero_probability() {
     }))
     .expect("结构合法");
     let questions = vec![sample_questions()[0].clone()];
-    let answers = parse_answers(&response, &questions).expect("补 0 后应可构造");
+    let state = ScoringState::new("ranking").unwrap();
+    let answers =
+        parse_for_state(&response, &questions, &state).expect("普通评分保留稀疏响应兼容性");
     let ScoringAnswer::Choice { probabilities, .. } = &answers[0] else {
-        panic!("应为 Choice 答案");
+        panic!("应为 Choice 答案")
     };
     assert_eq!(
         probabilities,
-        &vec![
-            ("m1".to_string(), 0.9),
-            ("m2".to_string(), 0.0),
-            ("m3".to_string(), 0.1)
-        ],
-        "缺失候选按请求序补 0"
+        &[("m1".into(), 0.9), ("m2".into(), 0.0), ("m3".into(), 0.1)]
     );
+    let strict = state.require_complete_distribution();
+    assert_eq!(serde_json::to_string(&strict).unwrap(), r#""ranking""#);
+    let error = parse_for_state(&response, &questions, &strict).expect_err("缺失候选必须拒绝");
+    let SystemOneHttpWireError::InvalidAnswer {
+        question_id,
+        reason,
+    } = error
+    else {
+        panic!("应为 InvalidAnswer：{error:?}");
+    };
+    assert_eq!(question_id, "q0");
+    assert!(reason.contains("m2"), "拒绝原因应指出缺失候选 m2：{reason}");
 }
 
 #[test]
-fn parse_score_fills_missing_levels_with_zero_probability() {
+fn strict_scoring_rejects_inconsistent_raw_answers_before_calibration() {
+    let state = ScoringState::new("change")
+        .unwrap()
+        .require_complete_distribution();
+    let questions = sample_questions();
+    for (index, answer) in [
+        (
+            0,
+            serde_json::json!({"type":"choice","choice":"m1","confidence":1.0,"probabilities":{"m1":0.9,"m2":0.7,"m3":0.3}}),
+        ),
+        (
+            2,
+            serde_json::json!({"type":"score","score":2.0,"confidence":1.0,"legend":{"0":"a","1":"b","2":"c"},"probabilities":{"0":0.95,"1":0.05,"2":0.0}}),
+        ),
+    ] {
+        let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({"model":"fixture","request_id":"r","answers":{"q0":answer},"usage":{"input_tokens":1},"latency_ms":1.0})).unwrap();
+        let question = std::slice::from_ref(&questions[index]);
+        assert!(parse_answers(&response, question).is_ok());
+        assert!(parse_for_state(&response, question, &state).is_err());
+    }
+}
+
+#[test]
+fn parse_choice_rejects_unknown_probability_key() {
+    // 响应 probabilities 含候选集外 m4：未知选项必须拒绝，不能被静默丢弃。
+    let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({
+        "model": "decision-model-preview",
+        "request_id": "r",
+        "answers": {
+            "q0": {"type": "choice", "choice": "m1", "confidence": 0.9,
+                   "probabilities": {"m1": 0.9, "m2": 0.1, "m3": 0.0, "m4": 0.0}}
+        },
+        "usage": {"input_tokens": 1},
+        "latency_ms": 1.0
+    }))
+    .expect("结构合法");
+    let questions = vec![sample_questions()[0].clone()];
+    let error = parse_answers(&response, &questions).expect_err("未知选项必须拒绝");
+    let SystemOneHttpWireError::InvalidAnswer {
+        question_id,
+        reason,
+    } = error
+    else {
+        panic!("应为 InvalidAnswer：{error:?}");
+    };
+    assert_eq!(question_id, "q0");
+    assert!(reason.contains("m4"), "拒绝原因应指出未知候选 m4：{reason}");
+}
+
+#[test]
+fn parse_choice_rejects_choice_outside_candidates() {
+    let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({
+        "model": "decision-model-preview",
+        "request_id": "r",
+        "answers": {
+            "q0": {"type": "choice", "choice": "m9", "confidence": 0.9,
+                   "probabilities": {"m1": 0.5, "m2": 0.3, "m3": 0.2}}
+        },
+        "usage": {"input_tokens": 1},
+        "latency_ms": 1.0
+    }))
+    .expect("结构合法");
+    let questions = vec![sample_questions()[0].clone()];
+    let error = parse_answers(&response, &questions).expect_err("被选选项非候选必须拒绝");
+    assert!(matches!(
+        error,
+        SystemOneHttpWireError::InvalidAnswer {
+            question_id,
+            ..
+        } if question_id == "q0"
+    ));
+}
+
+#[test]
+fn parse_score_rejects_missing_level_probability() {
     let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({
         "model": "decision-model-preview",
         "request_id": "r",
@@ -283,11 +366,79 @@ fn parse_score_fills_missing_levels_with_zero_probability() {
     }))
     .expect("结构合法");
     let questions = vec![sample_questions()[2].clone()];
-    let answers = parse_answers(&response, &questions).expect("补 0 后应可构造");
+    let state = ScoringState::new("ranking").unwrap();
+    let answers = parse_for_state(&response, &questions, &state).unwrap();
     let ScoringAnswer::Score { probabilities, .. } = &answers[0] else {
-        panic!("应为 Score 答案");
+        panic!("应为 Score 答案")
     };
-    assert_eq!(probabilities, &vec![0.2, 0.0, 0.8], "缺失档位补 0");
+    assert_eq!(probabilities, &[0.2, 0.0, 0.8]);
+    let error = parse_for_state(
+        &response,
+        &questions,
+        &state.require_complete_distribution(),
+    )
+    .expect_err("缺失档位必须拒绝");
+    let SystemOneHttpWireError::InvalidAnswer {
+        question_id,
+        reason,
+    } = error
+    else {
+        panic!("应为 InvalidAnswer：{error:?}");
+    };
+    assert_eq!(question_id, "q0");
+    assert!(reason.contains('1'), "拒绝原因应指出缺失档位 1：{reason}");
+}
+
+#[test]
+fn parse_score_rejects_unknown_level_key() {
+    let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({
+        "model": "decision-model-preview",
+        "request_id": "r",
+        "answers": {
+            "q0": {"type": "score", "score": 1.4, "confidence": 0.8,
+                   "legend": {"0": "a", "1": "b", "2": "c"},
+                   "probabilities": {"0": 0.2, "1": 0.0, "2": 0.8, "3": 0.0}}
+        },
+        "usage": {"input_tokens": 1},
+        "latency_ms": 1.0
+    }))
+    .expect("结构合法");
+    let questions = vec![sample_questions()[2].clone()];
+    let error = parse_answers(&response, &questions).expect_err("未知档位 key 必须拒绝");
+    let SystemOneHttpWireError::InvalidAnswer {
+        question_id,
+        reason,
+    } = error
+    else {
+        panic!("应为 InvalidAnswer：{error:?}");
+    };
+    assert_eq!(question_id, "q0");
+    assert!(reason.contains('3'), "拒绝原因应指出未知档位键 3：{reason}");
+}
+
+#[test]
+fn parse_score_rejects_non_index_level_key() {
+    let response: SystemOneHttpResponse = serde_json::from_value(serde_json::json!({
+        "model": "decision-model-preview",
+        "request_id": "r",
+        "answers": {
+            "q0": {"type": "score", "score": 1.4, "confidence": 0.8,
+                   "legend": {"0": "a", "1": "b", "2": "c"},
+                   "probabilities": {"0": 0.2, "1": 0.0, "2": 0.8, "x": 0.0}}
+        },
+        "usage": {"input_tokens": 1},
+        "latency_ms": 1.0
+    }))
+    .expect("结构合法");
+    let questions = vec![sample_questions()[2].clone()];
+    let error = parse_answers(&response, &questions).expect_err("非序号档位 key 必须拒绝");
+    assert!(matches!(
+        error,
+        SystemOneHttpWireError::InvalidAnswer {
+            question_id,
+            ..
+        } if question_id == "q0"
+    ));
 }
 
 #[test]
@@ -427,7 +578,7 @@ fn full_http_roundtrip_preserves_domain_semantics() {
     let domain_answers = vec![
         ScoringAnswer::choice(
             "m2",
-            vec![("m1".into(), 0.1), ("m2".into(), 0.9)],
+            vec![("m1".into(), 0.1), ("m2".into(), 0.9), ("m3".into(), 0.0)],
             0.9,
             CalibrationLevel::Raw,
         )

@@ -124,7 +124,7 @@ PromptPipeline 只输出 Session-frozen stable system prefix；Context Window as
 | memory_context | 中（reflection 写入时变） | Context assembler 的 entry fingerprint | 是（非 PromptRequest） |
 | active_summary | 低（compact 时才变） | Context assembler 的 summary hash | 是（非 PromptRequest） |
 | initial_git_context | session 启动时一次 | 普通用户消息；后续由工具按需获取 | 否 |
-| Task 进度 | status mutation 时变化 | `TaskUpdate` tool result | 否（不属于 Context/SystemBlock） |
+| Task 进度 | 提交产生净变化时 | `TaskProgress` 尾部提醒 | 否（不进入静态前缀） |
 | 日期 / 工作区 / commit guidance | 每轮可能变 | **不注入 LLM** | 不适用 |
 
 > **关键**：user_guidance、skills、memory 不是“动态所以不 cache”，而是“变化频率低，不变时 cache，变化时 miss 重算”。Memory / summary 的最终分段由 Context assembler 完成，不因此扩张 PromptRequest。
@@ -142,7 +142,7 @@ let mut blocks = parts.cacheable;
 blocks.extend(memory);
 blocks.extend(summary);
 mark_cache_breakpoint(&mut blocks);       // 唯一 breakpoint
-// Task 进度不参与窗口组装；TaskUpdate(status) 的 tool result 已携带权威摘要。
+// 任务变化按提醒管线放在普通消息尾部，保持可缓存前缀稳定。
 ```
 
 - Provider ACL 只为 Anthropic Messages API 将该逻辑 breakpoint 映射为 `cache_control`；OpenAI Chat Completions、Responses、OpenAI-compatible 与 Ollama **NEVER** 接收该私有字段。
@@ -457,14 +457,14 @@ User guidance 归入 `cacheable_prefix`——变化频率低（用户偶尔编�
 | memory 变化 | 中（reflection 写入时变） | Context-owned cacheable extension | entry fingerprint |
 | active_summary 变化 | 低（compact 时才变） | Context-owned cacheable extension | summary hash |
 | initial_git_context | session 启动时一次 | 普通系统生成消息；后续由工具按需获取 | 否 |
-| Task 进度 | status mutation 时变化 | 普通 `TaskUpdate` tool result | 无独立缓存指纹 |
+| Task 进度 | 已提交的净变化 | `TaskProgress` 尾部提醒 | 由提醒管线去重，不改变前缀 |
 | 日期 / 工作区 / commit guidance | 每轮可能变 | **不注入 LLM** | 不适用 |
 
 ### 9.2 缓存策略
 
 - **Prompt parts**：PromptPipeline 只负责 RunSpec system prompt / execution discipline / guidance / skills / roles / date / git 的物化与 fingerprint，**NEVER** 缓存完整 Context Window。
 - **Context-owned cacheable extension**：Memory 与 active summary 由 Context assembler 插在 Prompt cacheable parts 之后，并把 entry fingerprint / summary hash 纳入最终 window fingerprint；变化时 miss 一次，之后恢复命中。
-- **Task 进度**：不属于 Prompt/Context decoration；Task BC 随 status mutation 返回原子快照，Tools Adapter 将其写入普通 tool result。Context/Runtime 不维护额外提醒状态或缓存指纹。
+- **Task 进度**由 [Reminder 管线](07-reminder-pipeline.md)投递未确认的变化。Prompt 不查询任务，静态提示不要求模型创建或更新任务。
 
 ### 9.3 模型切换时的缓存失效
 

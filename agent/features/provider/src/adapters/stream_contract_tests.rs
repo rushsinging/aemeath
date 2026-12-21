@@ -90,6 +90,7 @@ async fn every_decoder_success_stream_preserves_order_and_ends_after_one_termina
                 "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"an\"}}\n\n",
                 "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"thropic\"}}\n\n",
                 "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
                 "data: {\"type\":\"message_stop\"}\n\n"
             ),
             "text/event-stream",
@@ -423,6 +424,7 @@ async fn anthropic_stream_emits_tool_call_completed_on_content_block_stop() {
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"/tmp\"}}\n\n",
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"/a.txt\\\"}\"}}\n\n",
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
     let response = response_from_fixture(body, "text/event-stream").await;
