@@ -73,6 +73,10 @@ impl TaskCapture {
         self.config.has_changed().is_err()
     }
 
+    pub(super) fn task_epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub(super) fn same_window(&self, other: &Self) -> bool {
         self.epoch == other.epoch
     }
@@ -409,8 +413,13 @@ impl TaskAnalysis {
     }
 
     pub(super) fn note_rejection(&self, session: &str, reason: Reason) {
-        if let Some(usage) = self.sessions.lock().get(session) {
-            usage.lock().last_failure = Some(reason);
-        }
+        // Queue I/O can fail before the first request creates usage counters.
+        let usage = self
+            .sessions
+            .lock()
+            .entry(session.to_owned())
+            .or_default()
+            .clone();
+        usage.lock().last_failure = Some(reason);
     }
 }

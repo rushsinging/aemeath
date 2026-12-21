@@ -1,4 +1,5 @@
-use crate::domain::types::task_list::{TaskListMetadata, TaskListStats};
+use super::task_list::{goals_summary_text, task_list_metadata};
+use crate::domain::types::task_list::TaskListStats;
 use crate::domain::types::task_lists::{TaskListSummary, TaskListsInput, TaskListsResult};
 use crate::domain::{ToolExecutionContext, TypedTool, TypedToolResult};
 use async_trait::async_trait;
@@ -8,10 +9,6 @@ use task::{BatchStatusData, TaskAccess};
 
 pub struct TaskListsTool {
     pub access: Arc<dyn TaskAccess>,
-}
-
-fn status_name(status: BatchStatusData) -> String {
-    format!("{status:?}").to_ascii_lowercase()
 }
 
 #[async_trait]
@@ -72,37 +69,25 @@ impl TypedTool for TaskListsTool {
             .into_iter()
             .filter(|snapshot| status.is_none_or(|status| snapshot.batch().status() == status))
             .map(|snapshot| {
-                let batch = snapshot.batch();
-                let stats = snapshot.stats();
+                let stats = TaskListStats::from(&snapshot);
                 TaskListSummary {
-                    task_list: TaskListMetadata {
-                        id: batch.id().to_string(),
-                        summary: batch.summary().unwrap_or_default().to_owned(),
-                        status: status_name(batch.status()),
-                        created_at: batch.created_at(),
-                        last_active_turn: batch.last_active_turn(),
-                        silence_turns: batch.silence_turns(),
-                    },
-                    stats: TaskListStats {
-                        total: stats.total,
-                        pending: stats.pending,
-                        in_progress: stats.in_progress,
-                        completed: stats.completed,
-                    },
+                    task_list: task_list_metadata(&snapshot),
+                    stats,
                 }
             })
             .collect::<Vec<_>>();
         let mut text = format!("{} task lists", task_lists.len());
         for list in &task_lists {
             text.push_str(&format!(
-                "\n#{} | {} | {} | {} total, {} pending, {} in_progress, {} completed",
+                "\n#{} | {} | {} | {} total, {} | records: {} total ({} excluded from progress) | goals: {}",
                 list.task_list.id,
                 list.task_list.status,
                 list.task_list.summary,
                 list.stats.total,
-                list.stats.pending,
-                list.stats.in_progress,
-                list.stats.completed
+                list.stats,
+                list.stats.record_total,
+                list.stats.excluded_total,
+                goals_summary_text(&list.task_list.goals),
             ));
         }
         TypedToolResult::success(text, TaskListsResult { task_lists })

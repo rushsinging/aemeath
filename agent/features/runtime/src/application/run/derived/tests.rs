@@ -407,6 +407,22 @@ fn sub_logging_path_uses_scopes_and_no_legacy_setters() {
     }
 }
 
+/// 派生运行不开放 task_progress 提醒白名单，也不构造/推送任务全表快照。
+#[test]
+fn derived_runtime_never_produces_or_allows_task_progress_snapshots() {
+    let setup = include_str!("setup.rs");
+    assert!(
+        setup.contains("create_reminder_pipeline"),
+        "derived run still owns a reminder pipeline for its non-task facts"
+    );
+    assert!(
+        setup.contains("create_reminder_pipeline(run_id.clone(), Vec::new())"),
+        "derived reminder whitelist must stay empty (no task_progress)"
+    );
+    assert!(!setup.contains("ReminderKind::task_progress"));
+    assert!(!setup.contains("TaskProgressReminderSource"));
+}
+
 #[test]
 fn sub_request_retry_gets_a_fresh_request_id() {
     let turn = scoped_logging::LogContext {

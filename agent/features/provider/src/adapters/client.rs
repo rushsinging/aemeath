@@ -114,6 +114,7 @@ fn build_provider_and_scope(
     options: ProviderClientSpecData,
     http: reqwest::Client,
     diagnostics_enabled: bool,
+    isolated_transport: bool,
     final_url: Option<&str>,
 ) -> Result<
     (
@@ -163,7 +164,8 @@ fn build_provider_and_scope(
         }
         ProtocolFamily::OpenAi(api_style) => {
             let config = OpenAIProviderConfig::from_driver(driver, &options.source_key)
-                .with_responses_api(api_style == ApiStyle::Responses);
+                .with_responses_api(api_style == ApiStyle::Responses)
+                .with_isolated_transport(isolated_transport);
             Arc::new(crate::adapters::OpenAICompatibleProvider::from_shared_http(
                 config,
                 options.api_key,
@@ -316,6 +318,8 @@ pub(crate) struct OpenAIProviderConfig {
     pub chat_api_suffix: String,
     /// 是否使用 Responses API（/v1/responses）替代 Chat Completions。
     pub use_responses_api: bool,
+    /// 是否来自独立 Task 分析器的隔离 transport。
+    pub isolated_transport: bool,
 }
 
 impl OpenAIProviderConfig {
@@ -343,11 +347,17 @@ impl OpenAIProviderConfig {
                 | ProviderDriverKind::Ollama => "/v1/chat/completions".to_string(),
             },
             use_responses_api: false,
+            isolated_transport: false,
         }
     }
 
     pub(crate) fn with_responses_api(mut self, enabled: bool) -> Self {
         self.use_responses_api = enabled;
+        self
+    }
+
+    pub(crate) fn with_isolated_transport(mut self, isolated: bool) -> Self {
+        self.isolated_transport = isolated;
         self
     }
 }
@@ -400,7 +410,8 @@ impl LlmClient {
         let spec = parse_driver_spec(&options)?;
         let http =
             crate::adapters::transport::build_http_client_for_endpoint(options.base_url.as_deref());
-        let (provider, default_scope) = build_provider_and_scope(spec, options, http, true, None)?;
+        let (provider, default_scope) =
+            build_provider_and_scope(spec, options, http, true, false, None)?;
         Ok(Self {
             provider,
             default_scope,
@@ -437,6 +448,7 @@ impl LlmClient {
             options,
             transport.http().clone(),
             diagnostics_enabled,
+            transport.is_isolated(),
             final_url,
         )?;
         Ok(Self {

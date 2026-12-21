@@ -80,7 +80,7 @@ impl TaskAnalyzer for Analyzer {
             base_url: Some(source.base_url),
             model: name.clone(),
             max_tokens: request.max_output_tokens,
-            reasoning: request.reasoning != ReasoningLevel::Off,
+            reasoning: !matches!(request.reasoning, ReasoningLevel::Off),
             reasoning_config: None,
             timeout_secs: request.timeout.as_millis().div_ceil(1000) as u64,
             user_agent: request.user_agent,
@@ -96,13 +96,22 @@ impl TaskAnalyzer for Analyzer {
             context_limit: (context > 0).then_some(context),
             output_limit: Some(request.max_output_tokens as usize),
         };
-        let (client, model) = match source.final_url {
+        let (client, mut model) = match source.final_url {
             Some(url) => provider::composition::wire_isolated_provider_client(
                 config, model, &self.pool, &url,
             ),
             None => wire_provider_client(config, model, &self.pool),
         }
         .map_err(provider_failure)?;
+        if matches!(request.reasoning, ReasoningLevel::Off) {
+            // Wiring may override supported_reasoning from driver capability
+            // and remap Off through server_effort_map (for example gpt-6.1
+            // maps Off to Medium). This analyzer request was explicitly
+            // configured with reasoning off, so keep the capability boundary
+            // and effort map pinned to Off instead of silently escalating.
+            model.supported_reasoning = vec![ReasoningLevel::Off];
+            model.server_effort_map = vec![(ReasoningLevel::Off, ReasoningLevel::Off)];
+        }
         let mut invocation = ProviderRequestData::new(
             name,
             [Message::user(input::encode(&batch))],
@@ -120,9 +129,24 @@ impl TaskAnalyzer for Analyzer {
 }
 
 fn provider_failure(error: provider::ProviderError) -> Reason {
+    if error.is_output_exhausted() {
+        return Reason::Truncated;
+    }
     match error.kind {
         provider::ProviderErrorKind::Timeout => Reason::Timeout,
         _ => Reason::Unavailable,
+    }
+}
+
+fn stop_code(reason: Option<&ResponseStopReason>) -> &'static str {
+    match reason {
+        Some(ResponseStopReason::EndTurn) => "end_turn",
+        Some(ResponseStopReason::ToolUse) => "tool_use",
+        Some(ResponseStopReason::MaxOutputTokens) => "max_output_tokens",
+        Some(ResponseStopReason::ContentFiltered) => "content_filtered",
+        Some(ResponseStopReason::StopSequence) => "stop_sequence",
+        Some(ResponseStopReason::Other(_)) => "other",
+        None => "none",
     }
 }
 
@@ -132,10 +156,16 @@ fn decode(
     anthropic: bool,
 ) -> Result<AnalysisOutput<Decision>, Reason> {
     let result = if !response.ok {
-        Err(response
-            .error
-            .map(provider_failure)
-            .unwrap_or(Reason::Unavailable))
+        let truncated_stop = matches!(
+            response.stop_reason,
+            Some(ResponseStopReason::MaxOutputTokens)
+        );
+        let error = response.error;
+        if truncated_stop {
+            Err(Reason::Truncated)
+        } else {
+            Err(error.map(provider_failure).unwrap_or(Reason::Unavailable))
+        }
     } else {
         match response.stop_reason {
             Some(ResponseStopReason::MaxOutputTokens) => Err(Reason::Truncated),
@@ -148,13 +178,26 @@ fn decode(
                         match block {
                             ProviderContentData::Text(part) => text.push_str(&part),
                             ProviderContentData::Thinking { .. } => (),
-                            _ => return Err(Reason::InvalidProposal),
+                            _ => {
+                                log::warn!(
+                                    target: crate::LOG_TARGET,
+                                    "task analysis response rejected: reason=InvalidProposal cause=unexpected_content_block"
+                                );
+                                return Err(Reason::InvalidProposal);
+                            }
                         }
                         Ok(())
                     })
                     .and_then(|()| proposal::parse(&text, batch))
             }
-            _ => Err(Reason::InvalidProposal),
+            other => {
+                log::warn!(
+                    target: crate::LOG_TARGET,
+                    "task analysis response rejected: reason=InvalidProposal cause=unexpected_stop_reason stop={}",
+                    stop_code(other.as_ref())
+                );
+                Err(Reason::InvalidProposal)
+            }
         }
     };
     let usage = response.token_usage.unwrap_or_default();

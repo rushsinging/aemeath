@@ -30,13 +30,36 @@ use crate::{TaskAccess, TaskPersist};
 /// 或 legacy storage integration。
 #[derive(Debug, Default)]
 pub struct TaskStore {
+    // Serialize all mutations, including restore, across a durable install.
+    // Readers still see the last committed state while the writer saves.
+    writer: Mutex<()>,
     state: Mutex<TaskStoreState>,
+}
+
+struct TaskWriteGuard<'a> {
+    state: MutexGuard<'a, TaskStoreState>,
+    _writer: MutexGuard<'a, ()>,
+}
+
+impl std::ops::Deref for TaskWriteGuard<'_> {
+    type Target = TaskStoreState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for TaskWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 impl TaskStore {
     /// 构造一个空 backing：`TaskStoreState::empty()`，revision 从 `0` 开始。
     pub fn new() -> Self {
         Self {
+            writer: Mutex::new(()),
             state: Mutex::new(TaskStoreState::empty()),
         }
     }
@@ -44,6 +67,7 @@ impl TaskStore {
     #[cfg(test)]
     pub(crate) fn from_state(state: TaskStoreState) -> Self {
         Self {
+            writer: Mutex::new(()),
             state: Mutex::new(state),
         }
     }
@@ -68,11 +92,25 @@ impl TaskStore {
         *self.lock() = prepared.into_candidate();
     }
 
-    /// 持锁；锁中毒意味着可能曾在事务中途 panic，必须停止而不是继续暴露内部状态。
-    fn lock(&self) -> MutexGuard<'_, TaskStoreState> {
-        self.state
-            .lock()
-            .expect("task store mutex poisoned; refusing to expose potentially partial state")
+    fn reserve_writer(&self) -> MutexGuard<'_, ()> {
+        self.writer.lock().expect("task writer poisoned")
+    }
+
+    fn lock(&self) -> TaskWriteGuard<'_> {
+        self.lock_reserved(self.reserve_writer())
+    }
+
+    fn lock_reserved<'a>(&'a self, writer: MutexGuard<'a, ()>) -> TaskWriteGuard<'a> {
+        TaskWriteGuard {
+            state: self.state.lock().expect("task store mutex poisoned"),
+            _writer: writer,
+        }
+    }
+
+    fn read(&self) -> impl std::ops::Deref<Target = TaskStoreState> + '_ {
+        let committed = self.state.lock().expect("task store mutex poisoned");
+        assert!(!self.writer.is_poisoned(), "task writer poisoned");
+        committed
     }
 
     /// 以下 12 个 Task-internal 能力（batch pause/resume/turn、plain
@@ -205,11 +243,11 @@ impl TaskStore {
 
 impl TaskAccess for TaskStore {
     fn revision(&self) -> TaskRevisionData {
-        self.lock().revision()
+        self.read().revision()
     }
 
     fn tracking_snapshot(&self) -> TaskSnapshotData {
-        self.capture_snapshot()
+        self.read().capture_snapshot()
     }
 
     fn prepare_tracking(
@@ -320,31 +358,31 @@ impl TaskAccess for TaskStore {
     }
 
     fn get(&self, id: TaskIdData) -> Option<TaskData> {
-        self.lock().get(id)
+        self.read().get(id)
     }
 
     fn current_task_by_seq(&self, seq: u64) -> Option<TaskData> {
-        self.lock().current_task_by_seq(seq)
+        self.read().current_task_by_seq(seq)
     }
 
     fn list(&self) -> Vec<TaskData> {
-        self.lock().list()
+        self.read().list()
     }
 
     fn batch_snapshot(&self, id: BatchIdData) -> Option<TaskBatchSnapshotData> {
-        self.lock().batch_snapshot(id)
+        self.read().batch_snapshot(id)
     }
 
     fn list_batch_snapshots(&self) -> Vec<TaskBatchSnapshotData> {
-        self.lock().list_batch_snapshots()
+        self.read().list_batch_snapshots()
     }
 
     fn current_batch(&self) -> Option<BatchIdData> {
-        self.lock().current_batch()
+        self.read().current_batch()
     }
 
     fn lifecycle_snapshot(&self, stale_after_silence_turns: u64) -> TaskLifecycleSnapshotData {
-        self.lock().lifecycle_snapshot(stale_after_silence_turns)
+        self.read().lifecycle_snapshot(stale_after_silence_turns)
     }
 }
 

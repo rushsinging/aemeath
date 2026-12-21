@@ -20,7 +20,7 @@ pub enum Reference<T> {
 pub type GoalRef = Reference<GoalId>;
 pub type TaskRef = Reference<TaskIdData>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum GoalStatus {
     Active,
     Paused,
@@ -28,16 +28,19 @@ pub enum GoalStatus {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Phase {
-    Pending,
-    InProgress,
-    Blocked,
-    Paused,
-    Completed,
-    Cancelled,
-    Deleted,
+impl GoalStatus {
+    /// Stable wire and model-facing spelling for this goal lifecycle state.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
 }
+
+pub use super::model::Phase;
 
 impl From<TaskStatusData> for Phase {
     fn from(value: TaskStatusData) -> Self {
@@ -267,11 +270,11 @@ pub(crate) trait TrackingPublisher: Sync {
         next: Option<super::TaskStoreState>,
     ) -> Result<(), Reject>;
 
-    /// Under one lock acquisition, verify the full baseline, hand the candidate
-    /// snapshot and emitted events to `save`, and publish only after `save`
-    /// succeeds. A stale baseline returns [`Reject::Stale`] without calling
-    /// `save`. `save` runs synchronously while the lock is held and must not
-    /// re-enter the store. Any `save` failure is reported as
+    /// Reserve the writer, verify the full baseline and publish only after
+    /// `save` succeeds. A stale baseline returns [`Reject::Stale`] without
+    /// calling `save`. Readers can inspect the previous committed state during
+    /// the save. `save` must not request another write or persistence snapshot.
+    /// Any `save` failure is reported as
     /// [`Reject::Persistence`] and publishes nothing.
     fn publish_after_save(
         &self,
@@ -312,7 +315,7 @@ impl PreparedTracking<'_> {
 
     /// Save the candidate snapshot (or the unchanged baseline snapshot for a
     /// no-op) before publishing it. Baseline validation, `save`, and the
-    /// infallible publish all happen under one store lock. A stale baseline
+    /// infallible publish share one writer reservation. A stale baseline
     /// never invokes `save`; a `save` failure returns [`Reject::Persistence`]
     /// and leaves the shared state untouched.
     pub fn confirm_after(
@@ -364,6 +367,35 @@ pub(crate) fn is_legacy_origin(origin: &str) -> bool {
     origin.starts_with(LEGACY_GOAL_ORIGIN_PREFIX)
 }
 
+pub(crate) fn legacy_compatibility_goal(
+    id: GoalId,
+    batch: &BatchData,
+    revision: TaskRevisionData,
+) -> Goal {
+    let status = match batch.status() {
+        BatchStatusData::Active => GoalStatus::Active,
+        BatchStatusData::Paused | BatchStatusData::Archived => GoalStatus::Paused,
+    };
+    let description = batch
+        .summary()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .map_or_else(|| format!("历史分组 {}", batch.id().get()), str::to_owned);
+    Goal {
+        id,
+        batch: batch.id(),
+        origin: format!("{LEGACY_GOAL_ORIGIN_PREFIX}{}", batch.id().get()),
+        description,
+        criteria: Vec::new(),
+        requirement: revision,
+        revision,
+        status,
+        corrections: BTreeMap::new(),
+        evidence: Vec::new(),
+        eligible_proofs: BTreeMap::new(),
+    }
+}
+
 impl Tracking {
     pub fn focus(&self) -> Option<GoalId> {
         self.focus
@@ -413,31 +445,7 @@ impl Tracking {
             }
             last_goal = last_goal.saturating_add(1);
             let id = GoalId(last_goal);
-            let status = match batch.status() {
-                BatchStatusData::Active => GoalStatus::Active,
-                BatchStatusData::Paused | BatchStatusData::Archived => GoalStatus::Paused,
-            };
-            let description = batch
-                .summary()
-                .map(str::trim)
-                .filter(|summary| !summary.is_empty())
-                .map_or_else(|| format!("历史分组 {}", batch.id().get()), str::to_owned);
-            goals.insert(
-                id,
-                Goal {
-                    id,
-                    batch: batch.id(),
-                    origin: format!("{LEGACY_GOAL_ORIGIN_PREFIX}{}", batch.id().get()),
-                    description,
-                    criteria: Vec::new(),
-                    requirement: revision,
-                    revision,
-                    status,
-                    corrections: BTreeMap::new(),
-                    evidence: Vec::new(),
-                    eligible_proofs: BTreeMap::new(),
-                },
-            );
+            goals.insert(id, legacy_compatibility_goal(id, batch, revision));
             goal_by_batch.insert(batch.id(), id);
         }
         if goals.is_empty() {

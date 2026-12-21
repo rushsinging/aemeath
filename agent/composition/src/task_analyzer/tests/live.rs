@@ -82,6 +82,9 @@ async fn live_magpie_goals() {
     let (_tx, rx) = tokio::sync::watch::channel(snapshot.clone());
     let analysis = TaskAnalysis::new(rx, snapshot.scoring().clone(), None);
     let store = TaskStore::new();
+    let explicit = batch(&store, 0, "请调用 TaskListCreate 建列表，再用 TaskCreate 创建两项工作，最后用 TaskListGet 核对状态。仅操作本次验收列表。");
+    assert_eq!(run(&analysis, &store, explicit, false).await, Ok(0));
+    assert!(batch(&store, 0, "inspect").goals.is_empty());
     let mut misses = Vec::new();
     let mut original_work = None;
     let prompts = [
@@ -140,7 +143,36 @@ async fn live_magpie_goals() {
         }
     }
     assert!(misses.is_empty(), "unexpected states at {misses:?}");
-    assert_eq!(analysis.status("fixture").requests, 6);
+    // Starting a new list after archival must not reuse stale ids. Exercise
+    // the same empty analysis view with the production batch constructor.
+    let fresh = TaskStore::new();
+    let start = batch(&fresh, 7, "新增独立目标「样本抽检」，两项工作「核对甲样品」和「核对乙样品」。等我提供实物数据，暂不执行。不要调用工具。");
+    assert!(run(&analysis, &fresh, start, false).await.unwrap() > 0);
+    let single = batch(
+        &fresh,
+        8,
+        "只取消核对甲样品。乙样品继续待办，保留样本抽检目标和其余所有状态。",
+    );
+    assert_eq!(single.goals.len(), 1);
+    assert_eq!(single.goals[0].status, GoalStatus::Active);
+    assert_eq!(single.tasks.len(), 2);
+    assert!(single
+        .tasks
+        .iter()
+        .all(|item| item.phase == task::tracking::Phase::Pending));
+    assert!(run(&analysis, &fresh, single, false).await.unwrap() > 0);
+    let after = batch(&fresh, 9, "inspect");
+    assert_eq!(after.goals[0].status, GoalStatus::Active);
+    assert_eq!(after.tasks.len(), 2);
+    assert!(after
+        .tasks
+        .iter()
+        .any(|item| item.subject.contains('甲') && item.phase == task::tracking::Phase::Cancelled));
+    assert!(after
+        .tasks
+        .iter()
+        .any(|item| item.subject.contains('乙') && item.phase == task::tracking::Phase::Pending));
+    assert_eq!(analysis.status("fixture").requests, 9);
 }
 
 #[cfg(feature = "systemone-embedded")]

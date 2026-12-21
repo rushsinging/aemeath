@@ -223,7 +223,7 @@ TaskStore 是 Task BC 的内存 backing：
 - **不执行文件 I/O**：TaskStore 只发布 / 恢复 snapshot；Context Management 的 Session repository 才把 snapshot 内嵌 Session 并调用 Storage 原子写机制。
 - **数据所有权不变**：Task 数据本体与 schema 归 Task BC，Storage 只保存 Session repository 提交的 bytes，**NEVER** 形成第二条 Task 文件路径。
 
-分析调用不持有聚合锁。提交时 Session 协调器在同一写入序列中复核会话绑定与预期修订，收集候选快照及待送变化，写入成功才安装候选。普通快照收集与该过程互斥，禁止用旧快照覆盖刚提交的状态。聚合锁不跨越网络或文件 I/O。恢复由排他切换保护，切换前得到的异步响应失去写入资格。
+分析调用不持有聚合锁。提交时 Session 协调器在同一写入序列中复核会话绑定与预期修订，收集候选快照及待送变化，写入成功才安装候选。`TaskPersist` 的快照收集、恢复和其他写入共用写入互斥锁，避免旧快照覆盖新状态。`TaskAccess` 查询只使用状态锁，保存期间仍能读取上一次完整提交。状态锁不跨越网络或文件 I/O。恢复由排他切换保护，切换前得到的异步响应失去写入资格。
 
 ### 3.3 Production wiring
 
@@ -283,6 +283,7 @@ Context Management                Task BC
 - Context Management **NEVER** 直接操作 Task 内部状态。
 - 快照组装经 `TaskPersist`，Runtime 只持 `TaskAccess`。Session 协调器可以收集已准备的候选快照用于原子写入，普通查询在发布前仍读取上一份已提交状态。
 - Task codec 负责解码和旧格式转换。`prepare_restore` 在独立值上校验批次、目标、工作项、计数器、合并映射和依赖关系，检查状态与时间、证据归属和纠正记录。拒绝重复 ID、持久化的软删除标记、未知版本和非法引用。任何失败都不替换当前状态。
+- 工具查询和更新回执中的 `blocked_by`、SDK 与压缩摘要中的 `blocked_by_sequences` 只列当前仍阻塞执行的前置任务，编号取自同一列表。已完成的前置任务保留依赖关系，重新打开后可再次阻塞后续任务。目标退出进度统计后，其未完成的前置任务仍按任务本身的状态判定。
 - `blocked_by` 是持久化依赖事实，`blocks` 只是反向投影。prepare **MUST** 忽略 wire 中可能存在的旧 `blocks` 值，并从已验证的 `blocked_by` 在 candidate state 内完整重建，**NEVER** 把损坏的反向投影提交到 live state；新 snapshot writer **MUST** 通过 `PersistedTask` 省略该字段，**NEVER** 直接 serde 运行时 `Task`。
 - `commit_restore` 是全量替换，不做增量合并；captured empty **MUST** 清空旧任务。兼容 reader 遇到 absent legacy **MUST** 调用 Task-owned `TaskSnapshot::empty()` 构造 `tasks=[] / next_task_id=TaskId(1) / next_batch_id=BatchId(1) / current_batch=None / batches=[]`，记录 `LegacyTaskSnapshotAbsent` 诊断，再走同一 prepare / commit；它 **NEVER** 保留当前 Session 的旧 Task，也 **NEVER** 把兼容来源写入 live Task state。legacy snapshot 缺 `next_batch_id` 时，codec 以最大 BatchId + 1 派生并检查溢出。
 - 新 writer **MUST** 始终写出 `Some(TaskSnapshot)`，即使没有任务也写 captured empty；`None` 只允许出现在 legacy wire DTO reader。

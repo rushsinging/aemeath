@@ -151,6 +151,29 @@ fn unsupported_source_kind_fails_without_advancing() {
 }
 
 #[test]
+fn failed_prefix_read_preserves_appends_and_concurrent_arrivals_without_duplicates() {
+    let mut inbox = super::Inbox::default();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let write_only = std::fs::OpenOptions::new()
+        .write(true)
+        .open(file.path())
+        .unwrap();
+    inbox.set_empty_spill(write_only);
+    inbox.push(entry(1, "first")).unwrap();
+    inbox.push(entry(2, "second")).unwrap();
+    let (queue, rows) = inbox.detach();
+    inbox.push(entry(3, "concurrent")).unwrap();
+    assert!(inbox.restore(queue.prepare(rows, 3)).is_err());
+    assert_eq!(inbox.len(), 3);
+    inbox.ready.spill.as_mut().unwrap().file = file.reopen().unwrap();
+    let (queue, rows) = inbox.detach();
+    let prefix = inbox.restore(queue.prepare(rows, 3)).unwrap();
+    assert_eq!(seqs(&prefix), [1, 2, 3]);
+    inbox.consume(3);
+    assert_eq!(inbox.len(), 0);
+}
+
+#[test]
 fn consume_requires_prefix_and_allows_partial_consumption() {
     let mut queue = Queue::default();
     for seq in 0..5 {

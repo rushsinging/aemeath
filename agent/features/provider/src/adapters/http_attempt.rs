@@ -213,6 +213,62 @@ pub(super) fn indicates_context_exceeded(code: Option<&str>, message: &str) -> b
     }
 }
 
+/// Whether a bounded upstream error body explicitly reports that generation
+/// exhausted its output budget (length cutoff or reasoning consumed it all).
+///
+/// This only gates a fixed safe marker for HTTP 502 responses; the upstream
+/// text itself is never copied into [`crate::ProviderError`].
+fn error_body_indicates_output_exhaustion(body_text: &str) -> bool {
+    let parsed = serde_json::from_str::<serde_json::Value>(body_text).ok();
+    let message = if let Some(value) = parsed.as_ref() {
+        let error = value.get("error").unwrap_or(value);
+        if error
+            .get("finish_reason")
+            .and_then(serde_json::Value::as_str)
+            == Some("length")
+        {
+            return true;
+        }
+        error
+            .get("message")
+            .unwrap_or(error)
+            .as_str()
+            .unwrap_or_default()
+    } else {
+        body_text
+    }
+    .to_ascii_lowercase();
+    if message.contains("finish_reason=length") {
+        return true;
+    }
+    let output = [
+        "output token",
+        "output budget",
+        "output length",
+        "输出长度",
+        "输出 token",
+        "输出token",
+    ]
+    .iter()
+    .any(|term| message.contains(term));
+    let exhausted = [
+        "exhausted",
+        "limit reached",
+        "exceeded",
+        "truncated",
+        "耗尽",
+        "占满",
+        "超限",
+        "截断",
+    ]
+    .iter()
+    .any(|term| message.contains(term));
+    output
+        && (exhausted
+            || message.contains("consumed by reasoning")
+            || message.contains("reasoning used all"))
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HttpAttemptContext<'a> {
     pub driver: &'a str,
@@ -341,6 +397,7 @@ impl HttpAttemptFailure {
                 status,
                 kind,
                 headers,
+                body,
                 ..
             } => {
                 let mut error = kind.into_provider_error();
@@ -348,6 +405,13 @@ impl HttpAttemptFailure {
                 error.retry_after = headers
                     .retry_after_ms()
                     .map(std::time::Duration::from_millis);
+                if status == reqwest::StatusCode::BAD_GATEWAY
+                    && !body.truncated()
+                    && body.read_error().is_none()
+                    && error_body_indicates_output_exhaustion(body.text())
+                {
+                    error.safe_message = crate::ProviderError::OUTPUT_EXHAUSTED.to_owned();
+                }
                 error
             }
         }

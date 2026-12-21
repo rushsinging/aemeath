@@ -49,6 +49,40 @@ fn tool_use(id: &str, name: &str) -> ContentBlock {
     }
 }
 
+#[test]
+fn task_receipts_never_become_analysis_inputs_but_other_tools_still_do() {
+    let names = [
+        "TaskGet",
+        "TaskLists",
+        "TaskListGet",
+        "TaskListCreate",
+        "TaskListComplete",
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskBlockBy",
+        "TaskStop",
+        "Edit",
+        "BackgroundProcessStop",
+    ];
+    let messages = [assistant(
+        names.iter().map(|name| tool_use(name, name)).collect(),
+    )];
+    for outcome in [ToolOutcomeKindData::Success, ToolOutcomeKindData::Failure] {
+        let receipts: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| receipt(name, index, outcome, false, None))
+            .collect();
+        let facts = finalized_inner(false, "run", "step", &messages, &receipts);
+        assert_eq!(facts.len(), 2);
+        assert!(fact_for(&facts, "Edit").source.summary.contains("Edit"));
+        assert!(fact_for(&facts, "BackgroundProcessStop")
+            .source
+            .summary
+            .contains("BackgroundProcessStop"));
+    }
+}
+
 fn fact_for<'a>(facts: &'a [Fact], call_id: &str) -> &'a Fact {
     facts
         .iter()

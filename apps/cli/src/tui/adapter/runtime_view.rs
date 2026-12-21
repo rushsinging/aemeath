@@ -48,6 +48,9 @@ pub(crate) enum TuiTaskItemStatus {
     Pending,
     InProgress,
     Completed,
+    Blocked,
+    Paused,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

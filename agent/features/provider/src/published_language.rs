@@ -321,6 +321,15 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
+    /// 仅在网关明确报告输出预算耗尽时使用，避免将响应原文传入客户端。
+    pub const OUTPUT_EXHAUSTED: &'static str = "provider upstream output budget exhausted";
+
+    pub fn is_output_exhausted(&self) -> bool {
+        self.kind == ProviderErrorKind::UpstreamUnavailable
+            && self.provider_code.as_deref() == Some("502")
+            && self.safe_message == Self::OUTPUT_EXHAUSTED
+    }
+
     /// 构造一个不可重试的 fatal 错误。
     pub fn fatal(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
         Self {

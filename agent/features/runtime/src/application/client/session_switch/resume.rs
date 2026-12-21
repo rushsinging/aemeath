@@ -31,6 +31,11 @@ impl SessionSwitchCoordinator {
             SessionManagementError::Resume(MainSessionError::GateClosed.to_string())
         })?;
         let _mutation = self.mutation_gate.lock().await;
+        // A delayed watcher must retire the outgoing session's queue, never
+        // the incoming one. Resume of the same ID must also load the new revision.
+        self.sync_task_shutdown_locked()
+            .await
+            .map_err(SessionManagementError::Resume)?;
         let project = self.project_identity();
         log::debug!(
             target: LOG_TARGET,

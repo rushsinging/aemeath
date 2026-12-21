@@ -74,6 +74,9 @@ pub struct SessionSwitchCoordinator {
     pub(super) context_factory: Arc<MainContextFactory>,
     pub(super) context: context::ContextPorts,
     pub(super) mutation_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Last shutdown processed while holding the session mutation gate.
+    pub(super) task_shutdown_epoch: std::sync::atomic::AtomicU64,
+    pub(super) task_shutdown_on_bind: std::sync::atomic::AtomicBool,
 }
 
 impl SessionSwitchCoordinator {
@@ -103,6 +106,12 @@ impl SessionSwitchCoordinator {
             workspace_read: builder.workspace_read,
             workspace_persist: builder.workspace_persist,
             task_restore: builder.task_restore,
+            task_shutdown_on_bind: Default::default(),
+            task_shutdown_epoch: builder
+                .config_reader
+                .committed_snapshot()
+                .task_epoch()
+                .into(),
             config_reader: builder.config_reader,
             config_participant: builder.config_participant,
             memory_opener: builder.memory_opener,
@@ -132,6 +141,12 @@ impl SessionSwitchCoordinator {
             workspace_read: builder.workspace_read,
             workspace_persist: builder.workspace_persist,
             task_restore: builder.task_restore,
+            task_shutdown_on_bind: Default::default(),
+            task_shutdown_epoch: builder
+                .config_reader
+                .committed_snapshot()
+                .task_epoch()
+                .into(),
             config_reader: builder.config_reader,
             config_participant: builder.config_participant,
             memory_opener: builder.memory_opener,

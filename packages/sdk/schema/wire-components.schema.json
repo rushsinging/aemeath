@@ -3007,7 +3007,10 @@
       "enum": [
         "pending",
         "in_progress",
-        "completed"
+        "completed",
+        "blocked",
+        "paused",
+        "cancelled"
       ],
       "title": "TaskItemStatusView",
       "type": "string"

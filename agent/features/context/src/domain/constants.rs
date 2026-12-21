@@ -94,6 +94,12 @@ pub const ENVELOPE_VERSION: u32 = 1;
 /// priority 截断滞留，下一轮优先补入。
 pub const REMINDER_INJECTION_TOKEN_BUDGET: usize = 512;
 
+// 留足中英文标题、尾注与 XML envelope 的空间，整条提醒须能独立送达。
+pub(super) const REMINDER_MAX_CHARS: usize = 720;
+pub(super) const REMINDER_ENTITY_MAX_CHARS: usize = 300;
+pub(super) const REMINDER_VALUE_MAX_CHARS: usize = 80;
+pub(super) const STORED_VALUE_MAX_CHARS: usize = 512;
+
 /// LLM 视图的 user 输入时间前缀格式（渲染与剥离共用的唯一真源）。
 ///
 /// canonical message 与落盘 JSON 不消费该格式：只有 Context window 渲染

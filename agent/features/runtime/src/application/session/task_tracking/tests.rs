@@ -66,10 +66,14 @@ type SaveBarrier = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
 #[derive(Default)]
 struct Checkpoint {
     fail: AtomicBool,
+    stale: AtomicBool,
     block: Mutex<Option<SaveBarrier>>,
+    install_block: Mutex<Option<SaveBarrier>>,
     staged_dropped: Mutex<Option<oneshot::Sender<()>>>,
     saved: Mutex<Vec<(String, u64, u64)>>,
     notified: Mutex<Vec<(String, u64, u64)>>,
+    publication: tokio::sync::Notify,
+    on_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     positions: Mutex<std::collections::HashMap<String, (u64, HashSet<String>)>>,
 }
 
@@ -91,6 +95,9 @@ impl TaskCheckpoint for Checkpoint {
     }
 
     fn stage(&self, commit: &TaskCommit<'_>) -> Result<InstallCheckpoint<'_>, Reject> {
+        if self.stale.load(Ordering::Relaxed) {
+            return Err(Reject::Stale);
+        }
         if let Some((entered, release)) = self.block.lock().take() {
             entered.send(()).unwrap();
             release
@@ -102,6 +109,12 @@ impl TaskCheckpoint for Checkpoint {
         let dropped = self.staged_dropped.lock().take();
         Ok(Box::new(move || {
             let _signal_on_drop = dropped;
+            if let Some((entered, release)) = self.install_block.lock().take() {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| Reject::Persistence)?;
+            }
             if self.fail.load(Ordering::Relaxed) {
                 return Err(Reject::Persistence);
             }
@@ -116,10 +129,46 @@ impl TaskCheckpoint for Checkpoint {
     fn published(&self, commit: &TaskCommit<'_>) {
         assert!(!commit.events.is_empty());
         self.notified.lock().push(record(commit));
+        if let Some(callback) = self.on_publish.lock().take() {
+            callback();
+        }
+        self.publication.notify_one();
     }
 }
 
+mod asynchronous;
 mod recovery;
+
+#[tokio::test]
+async fn checkpoint_lifetime_publication_can_close_the_last_binding() {
+    let mut harness = setup();
+    let lane = harness.lane.clone();
+    let binding = harness.binding;
+    let (closed, result) = oneshot::channel();
+    *harness.checkpoint.on_publish.lock() = Some(Box::new(move || {
+        // Probe first so a regression fails without hanging runtime shutdown.
+        if lane.commit_gate.try_lock().is_none() {
+            // Return the binding to the test for safe teardown outside the lock.
+            let _ = closed.send(Err(binding));
+            return;
+        }
+        drop(binding);
+        let _ = closed.send(Ok(lane.closed.is_cancelled()));
+    }));
+    harness.lane.collect(|| vec![fact("last", true)]);
+    let call = harness.calls.recv().await.unwrap();
+    assert!(call.respond.send(propose("last")).is_ok());
+    let outcome = tokio::time::timeout(Duration::from_secs(5), result)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, Ok(true)),
+        "publication must allow closing the binding after a successful commit"
+    );
+    assert_eq!(*harness.checkpoint.saved.lock(), [("one".into(), 1, 1)]);
+    assert_eq!(*harness.checkpoint.notified.lock(), [("one".into(), 1, 1)]);
+}
 
 struct Harness {
     tx: watch::Sender<ConfigSnapshot>,
@@ -216,6 +265,28 @@ async fn settle() {
     }
 }
 
+async fn wait_for_idle(lane: &Lane) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lane.state.lock().working {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("task worker did not become idle");
+}
+
+// NoChange advances the checkpoint without publishing a task event.
+async fn wait_for_commit(lane: &Lane, expected: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lane.state.lock().through < expected {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("checkpoint did not advance");
+    assert_eq!(lane.state.lock().through, expected);
+}
+
 #[tokio::test(start_paused = true)]
 async fn coalesces_reads_and_consumes_receipts_once_while_other_sessions_progress() {
     let mut h = setup();
@@ -241,7 +312,9 @@ async fn coalesces_reads_and_consumes_receipts_once_while_other_sessions_progres
     assert_eq!(h.analysis.status("one").in_flight, 1);
     assert_eq!(h.analysis.status("two").in_flight, 1);
     assert!(other.respond.send(propose("other")).is_ok());
-    settle().await;
+    tokio::time::timeout(Duration::from_secs(5), h.checkpoint.publication.notified())
+        .await
+        .expect("second session must publish while the first is still in flight");
     assert_eq!(second.task.revision().get(), 1);
     assert!(first.respond.send(Decision::NoChange).is_ok());
     let tail = h.calls.recv().await.unwrap();
@@ -254,7 +327,7 @@ async fn coalesces_reads_and_consumes_receipts_once_while_other_sessions_progres
         ["late-2", "late-1"]
     );
     assert!(tail.respond.send(Decision::NoChange).is_ok());
-    settle().await;
+    wait_for_commit(&h.lane, 12).await;
     assert_eq!(
         h.checkpoint.saved.lock().as_slice(),
         [
@@ -297,7 +370,7 @@ async fn new_user_input_and_external_correction_invalidate_inflight_result() {
     let third = h.calls.recv().await.unwrap();
     assert_eq!(third.batch.goals.len(), 1);
     assert!(third.respond.send(Decision::NoChange).is_ok());
-    settle().await;
+    wait_for_commit(&h.lane, 2).await;
     assert_eq!(h.checkpoint.saved.lock().as_slice(), [("one".into(), 2, 1)]);
     assert!(h.checkpoint.notified.lock().is_empty());
 }
@@ -311,7 +384,7 @@ async fn charged_rejection_keeps_unacknowledged_facts_and_reports_failure() {
         .respond
         .send(Decision::Rejected(Reason::Truncated))
         .is_ok());
-    settle().await;
+    wait_for_idle(&h.lane).await;
     let view = h.analysis.status("one");
     assert_eq!((view.input_tokens, view.output_tokens), (10, 1));
     assert_eq!(view.last_failure, Some(Reason::Truncated));
@@ -395,7 +468,10 @@ async fn scoring_only_skips_reports_and_splits_user_facts_with_lookahead() {
         .unwrap();
     lane.collect(|| vec![fact("report", false)]);
     lane.flush();
-    settle().await;
+    wait_for_idle(&lane).await;
+    assert_eq!(lane.state.lock().queue.len(), 0);
+    assert_eq!(lane.state.lock().through, 0);
+    assert!(checkpoint.saved.lock().is_empty());
     assert_eq!(analysis.status("score").requests, 0);
     lane.collect(|| vec![fact("pause", true), fact("cancel", true)]);
     for (index, name) in ["pause", "cancel"].iter().enumerate() {
@@ -407,9 +483,8 @@ async fn scoring_only_skips_reports_and_splits_user_facts_with_lookahead() {
         assert_eq!(call.batch.later_requests.len(), 1 - index);
         assert!(call.respond.send(Decision::NoChange).is_ok());
     }
-    settle().await;
+    wait_for_commit(&lane, 3).await;
     assert_eq!(analysis.status("score").requests, 2);
-    assert_eq!(lane.state.lock().through, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -418,20 +493,26 @@ async fn failed_save_and_invalid_evidence_do_not_acknowledge_or_publish() {
     h.lane.collect(|| vec![fact("request", true)]);
     let first = h.calls.recv().await.unwrap();
     assert!(first.respond.send(propose("invented")).is_ok());
-    settle().await;
+    // Flush only after the rejected generation has stopped draining.
+    wait_for_idle(&h.lane).await;
     assert_eq!(h.lane.state.lock().through, 0);
     h.checkpoint.fail.store(true, Ordering::Relaxed);
     h.lane.flush();
     let retry = h.calls.recv().await.unwrap();
     assert!(retry.respond.send(propose("request")).is_ok());
-    settle().await;
+    // The next attempt is scheduled only after the failed install.
+    let success = tokio::time::timeout(Duration::from_secs(5), h.calls.recv())
+        .await
+        .expect("failed persistence must schedule one retry")
+        .unwrap();
     assert_eq!(h.lane.task.revision().get(), 0);
     assert!(h.checkpoint.saved.lock().is_empty());
     assert!(h.checkpoint.notified.lock().is_empty());
     h.checkpoint.fail.store(false, Ordering::Relaxed);
-    let success = h.calls.recv().await.unwrap();
     assert!(success.respond.send(propose("request")).is_ok());
-    settle().await;
+    tokio::time::timeout(Duration::from_secs(5), h.checkpoint.publication.notified())
+        .await
+        .expect("successful retry must publish");
     assert_eq!(h.lane.task.revision().get(), 1);
     assert_eq!(h.checkpoint.saved.lock().as_slice(), [("one".into(), 1, 1)]);
     assert_eq!(*h.checkpoint.saved.lock(), *h.checkpoint.notified.lock());
@@ -453,8 +534,15 @@ async fn successful_task_reset_replaces_the_lane_before_any_late_commit() {
     let fresh = h.calls.recv().await.unwrap();
     assert_eq!(fresh.batch.facts, [fact("after", true)]);
     assert!(fresh.respond.send(propose("after")).is_ok());
-    settle().await;
-    assert_eq!(h.checkpoint.notified.lock().len(), 1);
+    // Other blocking-pool jobs can finish before the actual checkpoint.
+    // Wait for the publication itself, including when it already happened.
+    tokio::time::timeout(Duration::from_secs(5), h.checkpoint.publication.notified())
+        .await
+        .expect("new lane did not publish its checkpoint");
+    assert_eq!(
+        h.checkpoint.notified.lock().as_slice(),
+        [("one".into(), 1, 1)]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -567,8 +655,7 @@ async fn disabled_window_is_never_replayed_and_timeout_does_not_consume() {
         [fact("after", true), fact("withdraw", true)]
     );
     assert!(correction_retry.respond.send(Decision::NoChange).is_ok());
-    settle().await;
-    assert_eq!(h.lane.state.lock().through, 3);
+    wait_for_commit(&h.lane, 3).await;
     assert!(h.checkpoint.notified.lock().is_empty());
 }
 
@@ -583,7 +670,7 @@ async fn equivalent_refresh_during_projection_does_not_drop_a_correction() {
     let call = h.calls.recv().await.unwrap();
     assert_eq!(call.batch.facts, [fact("withdraw", true)]);
     assert!(call.respond.send(Decision::NoChange).is_ok());
-    settle().await;
+    wait_for_commit(&h.lane, 1).await;
     h.lane.collect(|| {
         h.tx.send(ConfigSnapshot::new(Config::default())).unwrap();
         vec![fact("disabled", true)]
@@ -648,8 +735,7 @@ async fn refresh_preserves_facts_but_fences_the_previous_proposal() {
     );
     assert!(h.checkpoint.saved.lock().is_empty());
     assert!(next.respond.send(Decision::NoChange).is_ok());
-    settle().await;
-    assert_eq!(h.lane.state.lock().through, 2);
+    wait_for_commit(&h.lane, 2).await;
     assert_eq!(h.lane.task.revision().get(), 0);
 }
 
@@ -687,8 +773,7 @@ async fn later_user_context_survives_count_and_actual_model_token_splits() {
         );
         assert!(tail.batch.later_requests.is_empty());
         assert!(tail.respond.send(Decision::NoChange).is_ok());
-        settle().await;
-        assert_eq!(h.lane.state.lock().through, count as u64 + 2);
+        wait_for_commit(&h.lane, count as u64 + 2).await;
         assert!(h.checkpoint.notified.lock().is_empty());
     }
 }
@@ -710,7 +795,7 @@ async fn oversized_lookahead_can_only_acknowledge_an_explicit_no_change() {
         .unwrap();
     assert!(initial.batch.later_requests_omitted);
     assert!(initial.respond.send(propose("wide-old")).is_ok());
-    settle().await;
+    wait_for_idle(&h.lane).await;
     assert!(h.checkpoint.saved.lock().is_empty());
     assert_eq!(h.lane.state.lock().queue.len(), 3);
     h.lane.flush();
@@ -723,8 +808,7 @@ async fn oversized_lookahead_can_only_acknowledge_an_explicit_no_change() {
     );
     assert!(!next.batch.later_requests_omitted);
     assert!(next.respond.send(Decision::NoChange).is_ok());
-    settle().await;
-    assert_eq!(h.lane.state.lock().through, 3);
+    wait_for_commit(&h.lane, 3).await;
     assert!(h.checkpoint.notified.lock().is_empty());
 }
 
@@ -827,6 +911,6 @@ async fn cancellation_before_finalize_discards_only_that_step_and_duplicate_exit
     assert_eq!(tail.batch.facts.len(), 2);
     assert_eq!(tail.batch.facts[1].source.kind, SourceKind::AgentExited);
     assert!(tail.respond.send(Decision::NoChange).is_ok());
-    settle().await;
+    wait_for_commit(&h.lane, 3).await;
     assert_eq!(h.checkpoint.saved.lock().as_slice(), [("one".into(), 3, 0)]);
 }

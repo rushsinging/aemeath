@@ -1,6 +1,8 @@
 use super::*;
 use crate::MainContextFactory;
 
+mod delivery;
+
 #[tokio::test]
 async fn task_checkpoint_is_private_until_install_and_does_not_publish_on_failure() {
     let writer = Arc::new(RecordingWriter::default());

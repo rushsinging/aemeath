@@ -497,6 +497,58 @@ fn confirm_after_maps_save_failure_to_persistence_without_publishing() {
 }
 
 #[test]
+fn checkpoint_readers_see_the_committed_revision_while_writers_serialize() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let store = setup();
+    let before = store.tracking_snapshot();
+    let (entered, ready) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (observed, read) = mpsc::channel();
+    let (finished, written) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let access = &store;
+        scope.spawn(move || {
+            let pending = access
+                .prepare_tracking(
+                    &proposal(1, "saving", vec![Rename(task(1), "保存中".into())]),
+                    &[source("saving", ModelReport)],
+                    11,
+                )
+                .unwrap();
+            pending
+                .confirm_after(|_, _| {
+                    entered.send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(move || {
+            let revision = access
+                .set_subject(TaskIdData::new(1), "用户更正".into(), 12)
+                .unwrap()
+                .revision();
+            finished.send(revision).unwrap();
+        });
+        scope.spawn(move || {
+            let _ = observed.send(access.tracking_snapshot());
+        });
+        let snapshot = read.recv_timeout(Duration::from_secs(1));
+        let early_write = written.try_recv();
+        release.send(()).unwrap();
+        assert_eq!(snapshot.expect("reader waited for disk"), before);
+        assert_eq!(early_write, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(
+            written.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(TaskRevisionData::new(3))
+        );
+    });
+    assert_eq!(store.tracking_snapshot().tasks()[0].subject(), "用户更正");
+}
+
+#[test]
 fn confirm_after_saves_then_publishes_the_same_revision() {
     let store = setup();
     let access: &dyn TaskAccess = &store;

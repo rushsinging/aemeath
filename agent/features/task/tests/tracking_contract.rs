@@ -702,3 +702,80 @@ fn merge_redirects_both_directions_deduplicates_and_rejects_cycles() {
     )
     .is_err());
 }
+
+#[test]
+fn batch_snapshot_explains_cancelled_goal_members_while_keeping_their_phase() {
+    let store = setup();
+    submit(
+        &store,
+        "cancel-goal",
+        vec![SetGoal(goal(1), Cancelled)],
+        UserRequest,
+        false,
+    )
+    .unwrap();
+
+    let snapshot = store
+        .batch_snapshot(store.current_batch().unwrap())
+        .expect("current batch snapshot");
+    assert_eq!(snapshot.stats().total, 0);
+    assert_eq!(snapshot.progress_total(), 0);
+    assert_eq!(snapshot.record_total(), 1);
+    assert_eq!(snapshot.excluded_total(), 1);
+    assert_eq!(snapshot.goals(), vec![(GoalId(1), Cancelled)]);
+    assert_eq!(snapshot.tasks()[0].phase(), Phase::Pending);
+
+    let view = snapshot
+        .task_view(TaskIdData::new(1))
+        .expect("historical member view");
+    assert_eq!(view.goal_id(), Some(1));
+    assert_eq!(view.goal_status(), Some("cancelled"));
+    assert!(!view.counts_toward_progress());
+    assert_eq!(snapshot.task_views(), vec![view]);
+}
+
+#[test]
+fn batch_snapshot_keeps_completed_goal_evidence_counted_and_pending_history_excluded() {
+    let store = setup();
+    submit(
+        &store,
+        "add-second",
+        vec![new_task(2, goal(1))],
+        UserRequest,
+        false,
+    )
+    .unwrap();
+    submit(
+        &store,
+        "one-done",
+        vec![SetPhase(task(1), Phase::Completed)],
+        verified(&["运行通过"]),
+        false,
+    )
+    .unwrap();
+    submit(
+        &store,
+        "close-goal",
+        vec![SetGoal(goal(1), Completed)],
+        UserRequest,
+        true,
+    )
+    .unwrap();
+
+    let snapshot = store
+        .batch_snapshot(store.current_batch().unwrap())
+        .expect("current batch snapshot");
+    assert_eq!(snapshot.progress_total(), 1);
+    assert_eq!(snapshot.record_total(), 2);
+    assert_eq!(snapshot.excluded_total(), 1);
+    let completed = snapshot
+        .task_view(TaskIdData::new(1))
+        .expect("completed view");
+    assert_eq!(completed.goal_status(), Some("completed"));
+    assert!(completed.counts_toward_progress());
+    let pending = snapshot
+        .task_view(TaskIdData::new(2))
+        .expect("historical view");
+    assert_eq!(pending.goal_status(), Some("completed"));
+    assert!(!pending.counts_toward_progress());
+}

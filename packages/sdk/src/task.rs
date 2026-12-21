@@ -124,6 +124,9 @@ pub enum TaskItemStatusView {
     Pending,
     InProgress,
     Completed,
+    Blocked,
+    Paused,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

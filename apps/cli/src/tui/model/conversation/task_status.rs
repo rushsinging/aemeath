@@ -38,6 +38,9 @@ fn render_task_state(state: &crate::tui::adapter::runtime_view::TuiTaskState) ->
             crate::tui::adapter::runtime_view::TuiTaskItemStatus::Completed => "✓",
             crate::tui::adapter::runtime_view::TuiTaskItemStatus::InProgress => "■",
             crate::tui::adapter::runtime_view::TuiTaskItemStatus::Pending => "□",
+            crate::tui::adapter::runtime_view::TuiTaskItemStatus::Blocked => "⊘",
+            crate::tui::adapter::runtime_view::TuiTaskItemStatus::Paused => "Ⅱ",
+            crate::tui::adapter::runtime_view::TuiTaskItemStatus::Cancelled => "✗",
         };
         let blocked_by = if item.blocked_by_sequences.is_empty() {
             String::new()

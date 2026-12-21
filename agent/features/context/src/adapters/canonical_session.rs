@@ -169,8 +169,9 @@ impl MainContextFactory {
     }
 
     /// Prepare the same generation CAS used by append and compact. Dropping the
-    /// unpolled future discards the candidate. The caller holds the session
-    /// mutation gate from selecting `before` through publishing the result.
+    /// unpolled future discards the candidate. A caller preparing outside the
+    /// mutation gate must recheck the exact `before` snapshot under the gate
+    /// and hold it from that check through publication.
     pub fn stage_task_checkpoint(
         &self,
         before: &CanonicalSession,
@@ -186,7 +187,11 @@ impl MainContextFactory {
             .checked_add(1)
             .ok_or("session revision exhausted")?;
         candidate.updated_at = share::time::now_iso();
+        let mut progress = progress;
         if let Some(snapshot) = snapshot {
+            if progress.pending.len() > before.task_progress.pending.len() {
+                progress.capture_changes(before.task_snapshot(), snapshot);
+            }
             candidate.capture_tasks(snapshot.clone());
         }
         candidate.task_progress = progress;
@@ -1074,9 +1079,32 @@ impl SessionRepository for CanonicalSessionRepository {
         Ok(decision)
     }
 
+    fn task_notice(
+        &self,
+        request: &crate::ContextRequestData,
+        revision: SessionRevision,
+    ) -> Option<crate::ports::TaskNoticeView> {
+        let current = self.session.read().ok()?.clone();
+        if current.id != request.session_id.as_str() || current.revision != revision.get() {
+            return None;
+        }
+        let (cursor, body) = current
+            .task_progress
+            .delivery(current.task_snapshot()?, request.language.as_str())?;
+        Some(crate::ports::TaskNoticeView { cursor, body })
+    }
+
     async fn append_finalized(
         &self,
         append: &ContextAppendData,
+    ) -> Result<SessionAppendReceiptData, ContextAppendError> {
+        self.append_with_task_notice(append, None).await
+    }
+
+    async fn append_with_task_notice(
+        &self,
+        append: &ContextAppendData,
+        cursor: Option<crate::ports::TaskNoticeCursor>,
     ) -> Result<SessionAppendReceiptData, ContextAppendError> {
         let _mutation = self.mutation_gate.lock().await;
         let current = self
@@ -1134,6 +1162,29 @@ impl SessionRepository for CanonicalSessionRepository {
         candidate.updated_at = share::time::now_iso();
         candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
         candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
+        if let Some(cursor) = cursor {
+            let matches = candidate.task_progress.pending.iter().any(|notice| {
+                notice.through == cursor.through && notice.revision == cursor.revision
+            });
+            // Revocation advances `acknowledged` over the withdrawn prefix; a
+            // receipt for that already-delivered step stays idempotent.
+            let revoked_prefix =
+                cursor.through != 0 && cursor.through <= candidate.task_progress.acknowledged;
+            if (!matches && !revoked_prefix)
+                || append.finalize_cause != crate::FinalizeCause::Completed
+            {
+                return Err(ContextAppendError::RevisionConflict {
+                    expected: append.expected_revision,
+                    actual,
+                });
+            }
+            if matches {
+                candidate
+                    .task_progress
+                    .confirm_delivery(&cursor)
+                    .map_err(ContextAppendError::Storage)?;
+            }
+        }
         candidate.append_finalized_outcome(
             append.run_id.as_ref(),
             append.step_id.as_str(),

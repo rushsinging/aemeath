@@ -15,6 +15,69 @@ use super::Entry;
 use codec::{decode, encode, validate};
 use constants::{MAX_RECORD_BYTES, MEMORY_ENTRY_LIMIT};
 
+/// Producers only append to memory. One drain owns the file while it writes
+/// a detached batch and reads the next prefix. Count detached rows against
+/// the same limit until they are returned or the entire window is revoked.
+#[derive(Default)]
+pub(super) struct Inbox {
+    pending: Vec<Entry>,
+    ready: Queue,
+    detached: usize,
+}
+
+impl Inbox {
+    pub(super) fn push(&mut self, entry: Entry) -> io::Result<()> {
+        validate(&entry)?;
+        self.pending.push(entry);
+        Ok(())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pending.len() + self.ready.len() + self.detached
+    }
+
+    pub(super) fn detach(&mut self) -> (Queue, Vec<Entry>) {
+        self.detached = self.len();
+        (
+            std::mem::take(&mut self.ready),
+            std::mem::take(&mut self.pending),
+        )
+    }
+
+    pub(super) fn restore(&mut self, mut batch: Prepared) -> io::Result<Vec<Entry>> {
+        self.ready = batch.queue;
+        self.detached = 0;
+        if !batch.unwritten.is_empty() {
+            batch.unwritten.append(&mut self.pending);
+            self.pending = batch.unwritten;
+        }
+        batch.entries
+    }
+
+    pub(super) fn consume(&mut self, count: usize) {
+        self.ready.consume(count);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_empty_spill(&mut self, file: File) {
+        assert_eq!(self.detached + self.ready.len(), 0);
+        self.ready.spill = Some(Spill::new(file));
+    }
+
+    #[cfg(test)]
+    pub(super) fn spilled(&self) -> bool {
+        self.ready.spill.is_some()
+    }
+}
+
+/// A failed append leaves the successful prefix in `queue` and returns the
+/// failed row and its successors to the front of the producer inbox.
+pub(super) struct Prepared {
+    queue: Queue,
+    unwritten: Vec<Entry>,
+    entries: io::Result<Vec<Entry>>,
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     memory: VecDeque<Entry>,
@@ -24,14 +87,41 @@ pub(super) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn push(&mut self, entry: Entry) -> io::Result<()> {
-        validate(&entry)?;
-        if self.spill.is_some() || self.memory.len() >= MEMORY_ENTRY_LIMIT {
-            self.push_spilled(entry)
-        } else {
-            self.memory.push_back(entry);
-            Ok(())
+    pub(super) fn requires_io(&self, incoming: usize) -> bool {
+        self.spill.is_some() || self.memory.len() + incoming > MEMORY_ENTRY_LIMIT
+    }
+
+    pub(super) fn prepare(mut self, incoming: Vec<Entry>, count: usize) -> Prepared {
+        let mut rows = incoming.into_iter();
+        while let Some(entry) = rows.next() {
+            // Inbox validated the row before accepting it. Keep ownership until
+            // the append succeeds, including a partial write of this record.
+            if self.requires_io(1) {
+                if let Err(error) = self.push_spilled(entry.clone()) {
+                    return Prepared {
+                        queue: self,
+                        unwritten: std::iter::once(entry).chain(rows).collect(),
+                        entries: Err(error),
+                    };
+                }
+            } else {
+                self.memory.push_back(entry);
+            }
         }
+        let entries = self.prefix(count);
+        Prepared {
+            queue: self,
+            unwritten: Vec::new(),
+            entries,
+        }
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, entry: Entry) -> io::Result<()> {
+        validate(&entry)?;
+        let prepared = std::mem::take(self).prepare(vec![entry], 0);
+        *self = prepared.queue;
+        prepared.entries.map(|_| ())
     }
 
     /// Returns up to `count` head entries without consuming them. Repeated

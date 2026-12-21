@@ -60,6 +60,11 @@ impl ProviderTransport {
         &self.http
     }
 
+    /// 是否为隔离 transport（独立 Task 分析器专用）。
+    pub(crate) fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
     /// 是否允许记录包含请求/响应内容的诊断日志；隔离 transport 一律关闭。
     pub(crate) fn diagnostics_enabled(&self) -> bool {
         !self.isolated

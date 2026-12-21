@@ -856,14 +856,15 @@ async fn idle_compact_command_reaches_context_and_emits_result() {
     );
 }
 
-// ─── #1492 task reminder injection ─────────────────────────────────────
+// ─── #2281 T6 task progress snapshot retirement ───────────────────────
 
-/// #1492：run 首步注入 TaskData 进度 reminder（invocation-only，只给 LLM）：
-///  - 首请求 messages 含 `<system-reminder>`（计数 + 任务列表）
-///  - 同 run 第二次请求（tool 往返后）不再注入
-///  - TUI 同步快照（TurnStarted / SessionMessageStateChanged）不含注入内容
+/// #2281 T6：传统 TaskData 全表进度 reminder 的 Runtime 生产推送已退役（启动 /
+/// 周期 / 工具写入边界均不再推送）：
+///  - 首请求与 tool 往返后的第二次请求均不含旧全表快照标记
+///  - TUI 同步快照（TurnStarted / SessionMessageStateChanged）同样不含旧快照
+/// （新的已提交任务变化提醒由 Context 直接从 session 状态读取生成。）
 #[tokio::test]
-async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
+async fn task_progress_snapshot_is_not_injected_by_runtime() {
     let after_first = Arc::new(tokio::sync::Notify::new());
     let after_second = Arc::new(tokio::sync::Notify::new());
 
@@ -925,7 +926,7 @@ async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
         .update_binding(crate::application::model::fakes::binding_from_llm_provider(
             provider.clone(),
         ));
-    shell.set_test_session_id("test-task-reminder-injection");
+    shell.set_test_session_id("test-task-progress-snapshot-not-injected");
     let ctx = test_session_driver_input(sink.clone(), input_events, shell);
 
     let driver_sink = sink.clone();
@@ -958,47 +959,30 @@ async fn task_reminder_injected_once_per_run_and_never_synced_to_tui() {
         "expected exactly two model invocations (tool call + final text)"
     );
 
-    let reminder_text = "Current task progress:";
-    // 首请求注入；同 run 第二次请求不重复。
-    assert!(
-        recorded[0]
-            .iter()
-            .any(|m| m.text_content().contains(reminder_text)),
-        "first invocation must carry the task reminder, got: {:?}",
-        recorded[0]
-            .iter()
-            .map(Message::text_content)
-            .collect::<Vec<_>>()
-    );
-    let first_reminder = recorded[0]
-        .iter()
-        .find(|m| m.text_content().contains(reminder_text))
-        .unwrap();
-    // 任务处于 in_progress，completed 计数为 0。
-    assert!(first_reminder.text_content().contains("━━ Tasks: 0/1 ━━"));
-    assert!(first_reminder
-        .text_content()
-        .contains("■ #1 修复 compact 收敛"));
-    // #1848 落盘语义：首个 step 的 reminder 已随 append_and_persist 提交
-    // canonical，第二次请求**包含**它（历史前缀稳定，cache 命中），
-    // 但不再**新增注入**（出现次数仍为 1）。
-    let second_request_reminder_count = recorded[1]
-        .iter()
-        .filter(|m| m.text_content().contains(reminder_text))
-        .count();
-    assert_eq!(
-        second_request_reminder_count, 1,
-        "第二次请求含已落盘 reminder（前缀稳定）且不新增注入"
-    );
+    // Runtime 不再在启动、周期或工具写入边界推送传统全表任务快照；
+    // 任务变化提醒改由 Context 从已提交 session 状态生成。
+    let legacy_snapshot_markers = ["Current task progress:", "当前任务进度：", "━━ Tasks:"];
+    for (index, request) in recorded.iter().enumerate() {
+        for message in request {
+            for marker in legacy_snapshot_markers {
+                assert!(
+                    !message.text_content().contains(marker),
+                    "request {index} must not carry legacy task snapshot marker {marker:?}, got: {:?}",
+                    message.text_content()
+                );
+            }
+        }
+    }
 
-    // TUI 同步快照不含注入内容。
+    // TUI 同步快照也不含传统任务全表注入。
     let synced = sink.synced_messages();
     assert!(
-        synced
-            .iter()
-            .flatten()
-            .all(|m| !m.text_content().contains(reminder_text)),
-        "TUI JSON (synced messages) must not contain the injected reminder"
+        synced.iter().flatten().all(|m| {
+            legacy_snapshot_markers
+                .iter()
+                .all(|marker| !m.text_content().contains(marker))
+        }),
+        "TUI JSON (synced messages) must not contain legacy task snapshots"
     );
 }
 

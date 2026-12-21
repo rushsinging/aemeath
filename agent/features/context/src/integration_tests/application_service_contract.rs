@@ -228,7 +228,7 @@ impl SessionRepository for FakeSession {
     }
 }
 
-struct FakePrompt;
+pub(super) struct FakePrompt;
 #[async_trait]
 impl ContextPromptSource for FakePrompt {
     async fn materialize(
@@ -242,7 +242,7 @@ impl ContextPromptSource for FakePrompt {
     }
 }
 
-struct FakeMemory;
+pub(super) struct FakeMemory;
 #[async_trait]
 impl ContextMemorySource for FakeMemory {
     async fn materialize(

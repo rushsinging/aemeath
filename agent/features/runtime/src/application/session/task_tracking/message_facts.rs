@@ -121,6 +121,16 @@ fn finalized_inner(
     }
     let tool_names = collect_tool_names(messages);
     for receipt in receipts {
+        // Task 回执已由工具与任务域处理。重新分析这些回执会让一次维护
+        // 生成新的自动提案，甚至把查询本身当成进度。
+        if tool_names
+            .get(receipt.call_id.as_str())
+            .copied()
+            .and_then(safe_tool_name)
+            .is_some_and(|name| name.starts_with("Task"))
+        {
+            continue;
+        }
         facts.push(receipt_fact(run, step, receipt, &tool_names));
     }
     facts

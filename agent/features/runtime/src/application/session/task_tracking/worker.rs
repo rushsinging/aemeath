@@ -29,7 +29,8 @@ impl Lane {
     /// Acquire/release worker ownership under the enqueue lock. A final receipt
     /// cannot be stranded between observing empty and exiting.
     pub(super) async fn drain(self: Arc<Self>) {
-        let mut retried_generation = None;
+        let mut retried_position = None;
+        let mut retried_io = None;
         loop {
             let immediate = {
                 let mut state = self.state.lock();
@@ -49,7 +50,7 @@ impl Lane {
             // Re-authorize pending inputs against the latest configuration.
             // An unrelated config reload invalidates the request, not its facts.
             let admitted = self.admission();
-            let window = {
+            let (capture, epoch, position, queue, incoming) = {
                 let mut state = self.state.lock();
                 let capture = match state.apply_admission(admitted) {
                     Ok(capture) => capture,
@@ -62,25 +63,75 @@ impl Lane {
                 if capture.stale() {
                     continue;
                 }
-                let Some(window) = state.window(capture) else {
-                    state.working = false;
-                    return;
-                };
-                window
+                // A flush that woke the merge timer is covered by this attempt.
+                // A later flush remains pending until this attempt settles.
+                state.urgent = false;
+                // Compare against all accepted input, including the backlog beyond
+                // this batch. Arrivals during spill I/O belong to the next attempt.
+                let position = state.position();
+                let (queue, incoming) = state.queue.detach();
+                (capture, state.queue_epoch, position, queue, incoming)
             };
-            let generation = window.generation;
-            let end = window.entries.last().expect("nonempty window").seq;
+            // File access never takes the producer lock or runs on the async
+            // executor. New arrivals retain their position behind this prefix.
+            let prepared = if queue.requires_io(incoming.len()) {
+                tokio::task::spawn_blocking(move || queue.prepare(incoming, TASK_BATCH_SIZE)).await
+            } else {
+                Ok(queue.prepare(incoming, TASK_BATCH_SIZE))
+            };
+            let window = {
+                let mut state = self.state.lock();
+                if self.closed.is_cancelled() || state.queue_epoch != epoch {
+                    continue;
+                }
+                let Ok(batch) = prepared else {
+                    // A panicked worker, unlike a file error, lost the batch.
+                    state.fail_closed();
+                    continue;
+                };
+                let entries = state.queue.restore(batch);
+                if capture.stale() || state.incomplete {
+                    continue;
+                }
+                match entries {
+                    Ok(entries) => {
+                        retried_io = None;
+                        let Some(window) = state.window(capture, entries) else {
+                            continue;
+                        };
+                        Some(window)
+                    }
+                    Err(error) => {
+                        log::warn!(target: crate::LOG_TARGET, "Task queue I/O deferred: {}", error.kind());
+                        self.analysis
+                            .note_rejection(&self.session, Reason::Unavailable);
+                        if retried_io == Some(position) && state.position() == position {
+                            state.working = false;
+                            return;
+                        }
+                        retried_io = Some(position);
+                        None
+                    }
+                }
+            };
+            let Some(window) = window else {
+                tokio::select! {
+                    _ = self.closed.cancelled() => return,
+                    _ = tokio::time::sleep(TASK_MERGE_WINDOW) => continue,
+                }
+            };
             let outcome = tokio::select! {
                 biased;
                 _ = self.closed.cancelled() => return,
                 outcome = self.analyze(window) => outcome,
             };
+            let stale = matches!(outcome, Outcome::Rebase | Outcome::Failed(Reason::Stale));
             let delay = match outcome {
                 Outcome::Consumed => {
-                    retried_generation = None;
+                    retried_position = None;
                     continue;
                 }
-                Outcome::Rebase | Outcome::Failed(Reason::Stale) => continue,
+                Outcome::Rebase | Outcome::Failed(Reason::Stale) => None,
                 Outcome::Failed(reason) => {
                     self.analysis.note_rejection(&self.session, reason);
                     log::warn!(target: crate::LOG_TARGET, "Task analysis deferred: {reason:?}");
@@ -106,20 +157,27 @@ impl Lane {
                     (reason == Reject::Persistence).then_some(Duration::from_secs(1))
                 }
             };
-            if let Some(delay) = delay.filter(|_| retried_generation != Some(generation)) {
-                retried_generation = Some(generation);
+            {
+                let mut state = self.state.lock();
+                // A flush alone can request one retry. Only a changed input
+                // position or a successful commit renews that budget.
+                let retry = retried_position != Some(position)
+                    && (stale || state.urgent || delay.is_some());
+                if state.position() == position && !retry {
+                    state.working = false;
+                    drop(state);
+                    if stale {
+                        self.analysis.note_rejection(&self.session, Reason::Stale);
+                    }
+                    return;
+                }
+                retried_position = Some(position);
+            }
+            if let Some(delay) = delay {
                 tokio::select! {
                     _ = self.closed.cancelled() => return,
                     _ = tokio::time::sleep(delay) => (),
                 }
-            } else {
-                let mut state = self.state.lock();
-                if state.next > end && state.urgent {
-                    state.urgent = false;
-                    continue;
-                }
-                state.working = false;
-                return;
             }
         }
     }
@@ -275,20 +333,22 @@ impl Lane {
             .collect();
         // Encoding and file writes can be slow. Only the final atomic install
         // belongs in the critical section, after rechecking every baseline.
-        let Ok(install) = persist.stage(&TaskCommit {
+        let install = match persist.stage(&TaskCommit {
             session: &self.session,
             binding: self.binding,
+            task_epoch: window.capture.task_epoch(),
             through,
             consumed: &consumed,
             snapshot: &snapshot,
             events: candidate.events(),
-        }) else {
-            return Outcome::Rejected(Reject::Persistence);
+        }) {
+            Ok(install) => install,
+            Err(Reject::Stale) => return Outcome::Rebase,
+            Err(reason) => return Outcome::Rejected(reason),
         };
-        let _commit = self.commit_gate.lock();
-        window
-            .capture
-            .guarded(|| {
+        let events = {
+            let _commit = self.commit_gate.lock();
+            match window.capture.guarded(|| {
                 let mut state = self.state.lock();
                 state.observe_cancel();
                 if self.closed.is_cancelled()
@@ -296,29 +356,41 @@ impl Lane {
                     || state.incomplete
                     || state.through >= through
                 {
-                    return Outcome::Rebase;
+                    return Err(Reject::Stale);
                 }
-                let events = match candidate.confirm_after(|_, _| install()) {
-                    Ok(events) => events,
-                    Err(Reject::Stale) => return Outcome::Rebase,
-                    Err(other) => return Outcome::Rejected(other),
-                };
-                state.consume(window.entries.len(), through);
-                state.through = through;
+                // The prefix is reserved here. Later inputs and cancellations
+                // belong to the following window. Only this worker can advance
+                // the cursor, and close still serializes on the commit gate.
+                let epoch = state.queue_epoch;
                 drop(state);
-                if !events.is_empty() {
-                    persist.published(&TaskCommit {
-                        session: &self.session,
-                        binding: self.binding,
-                        through,
-                        consumed: &consumed,
-                        snapshot: &snapshot,
-                        events: &events,
-                    });
+                let events = candidate.confirm_after(|_, _| install())?;
+                let mut state = self.state.lock();
+                if state.queue_epoch == epoch {
+                    state.consume(window.entries.len(), through);
                 }
-                Outcome::Consumed
-            })
-            .unwrap_or_else(Outcome::Failed)
+                state.through = through;
+                Ok(events)
+            }) {
+                Ok(Ok(events)) => events,
+                Ok(Err(Reject::Stale)) => return Outcome::Rebase,
+                Ok(Err(other)) => return Outcome::Rejected(other),
+                Err(reason) => return Outcome::Failed(reason),
+            }
+        };
+        // Publication can release the last Binding or race a session switch.
+        // Both paths take the commit gate again when closing this lane.
+        if !events.is_empty() {
+            persist.published(&TaskCommit {
+                session: &self.session,
+                binding: self.binding,
+                task_epoch: window.capture.task_epoch(),
+                through,
+                consumed: &consumed,
+                snapshot: &snapshot,
+                events: &events,
+            });
+        }
+        Outcome::Consumed
     }
 }
 
@@ -342,38 +414,29 @@ impl State {
                 .any(|prefix| item.fact.source.event.starts_with(prefix))
     }
 
-    fn window(&mut self, capture: TaskCapture) -> Option<Window> {
-        if self.incomplete {
+    fn window(&mut self, capture: TaskCapture, mut entries: Vec<Entry>) -> Option<Window> {
+        self.observe_cancel();
+        let cancelled = entries.iter().take_while(|item| !self.active(item)).count();
+        if cancelled != 0 {
+            self.consume(cancelled, entries[cancelled - 1].seq);
+            entries.drain(..cancelled);
+        }
+        if entries.is_empty() {
+            self.urgent = self.queue.len() > 0;
             return None;
         }
-        self.observe_cancel();
-        loop {
-            let Ok(mut entries) = self.queue.prefix(TASK_BATCH_SIZE) else {
-                self.fail_closed();
-                return None;
-            };
-            if entries.is_empty() {
-                return None;
-            }
-            let cancelled = entries.iter().take_while(|item| !self.active(item)).count();
-            if cancelled != 0 {
-                self.consume(cancelled, entries[cancelled - 1].seq);
-                continue;
-            }
-            entries.truncate(entries.iter().take_while(|item| self.active(item)).count());
-            self.urgent = false;
-            return Some(Window {
-                entries,
-                capture,
-                generation: self.generation,
-                pending_users: self
-                    .pending_users
-                    .iter()
-                    .filter(|item| self.active(item))
-                    .cloned()
-                    .collect(),
-                base: TaskRevisionData::new(0),
-            });
-        }
+        entries.truncate(entries.iter().take_while(|item| self.active(item)).count());
+        Some(Window {
+            entries,
+            capture,
+            generation: self.generation,
+            pending_users: self
+                .pending_users
+                .iter()
+                .filter(|item| self.active(item))
+                .cloned()
+                .collect(),
+            base: TaskRevisionData::new(0),
+        })
     }
 }

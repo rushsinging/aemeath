@@ -50,6 +50,52 @@ fn state_with_tasks(count: usize) -> (TaskStoreState, Vec<TaskIdData>) {
 }
 
 #[test]
+fn restored_archived_v3_work_does_not_block_the_next_batch() {
+    use crate::domain::tracking::{
+        Change, Operation, Phase, Proposal, Source, SourceKind, TaskRef,
+    };
+    let (state, ids) = state_with_tasks(1);
+    let batch = state.current_batch().unwrap();
+    let source = Source {
+        event: "pause".into(),
+        kind: SourceKind::UserRequest,
+        summary: "暂停".into(),
+    };
+    let proposal = Proposal {
+        base: state.revision(),
+        key: "pause".into(),
+        changes: vec![Operation {
+            source: source.event.clone(),
+            change: Change::SetPhase(TaskRef::Existing(ids[0]), Phase::Paused),
+        }],
+    };
+    let mut old = state
+        .propose(&proposal, &[source], false, 3)
+        .unwrap()
+        .unwrap()
+        .state;
+    // The old V3 archive command transitioned the batch without consulting tracking.
+    let tracking = std::mem::take(&mut old.tracking);
+    old.archive_batch(batch).unwrap();
+    old.tracking = tracking;
+    let bytes = old.capture_snapshot().encode().unwrap();
+    let mut restored = crate::TaskSnapshotData::decode(&bytes)
+        .unwrap()
+        .prepare()
+        .unwrap()
+        .into_candidate();
+    assert_eq!(
+        restored.batches()[&batch].status(),
+        BatchStatusData::Archived
+    );
+    assert_eq!(restored.get(ids[0]).unwrap().phase(), Phase::Paused);
+    restored.create_batch(batch_spec("新列表"), 4).unwrap();
+    assert_ne!(restored.current_batch(), Some(batch));
+    assert_eq!(restored.get(ids[0]), old.get(ids[0]));
+    restored.capture_snapshot().validate().unwrap();
+}
+
+#[test]
 fn deleting_last_unfinished_task_returns_progress_and_auto_closes_batch() {
     let (mut state, ids) = state_with_tasks(1);
 

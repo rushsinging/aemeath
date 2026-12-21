@@ -52,129 +52,6 @@ fn task_state_view_empty_without_active_batch_keeps_revision() {
     assert!(state.items.is_empty());
 }
 
-#[test]
-fn task_status_lines_orders_statuses_and_formats_dependencies() {
-    let store = access_with_active_batch();
-    let access: &dyn TaskAccess = &store;
-    let completed = access.create_task(task_spec("completed"), 2).unwrap().value;
-    let in_progress = access.create_task(task_spec("working"), 3).unwrap().value;
-    let pending = access.create_task(task_spec("blocked"), 4).unwrap().value;
-    access
-        .transition_with_progress(completed.id(), TaskStatusData::Completed, 5)
-        .unwrap();
-    access
-        .transition_with_progress(in_progress.id(), TaskStatusData::InProgress, 6)
-        .unwrap();
-    access
-        .replace_dependencies(pending.id(), vec![completed.id()], 7)
-        .unwrap();
-
-    let lines = task_status_lines(&access.list(), 7);
-
-    assert_eq!(lines[0], "━━ Tasks: 1/3 ━━");
-    assert_eq!(lines[1], "✓ #1 completed");
-    assert_eq!(lines[2], "■ #2 working");
-    assert_eq!(lines[3], "□ #3 blocked (blocked by #1)");
-}
-
-#[test]
-fn blocked_by_omits_dependencies_outside_current_batch() {
-    let known = TaskIdData::new(1);
-    let unknown = TaskIdData::new(u64::MAX);
-    let display_map = [(known, 1_u64)].into_iter().collect();
-
-    let rendered = format_blocked_by(&[known, unknown], &display_map);
-
-    assert_eq!(rendered, " (blocked by #1)");
-    assert!(!rendered.contains(&unknown.to_string()));
-}
-
-#[test]
-fn task_status_lines_limits_visible_tasks_and_reports_hidden_count() {
-    let store = access_with_active_batch();
-    let access: &dyn TaskAccess = &store;
-    // 先创建全部任务再依次完成：`transition_with_progress` 完成 batch 内
-    // 最后一个未完成任务时会 auto-close 批次，逐个"创建即完成"会清掉
-    // active batch，使后续 create_task 失败。
-    let mut completed_ids = Vec::new();
-    for index in 0..3 {
-        let task = access
-            .create_task(task_spec(&format!("completed-{index}")), index + 2)
-            .unwrap()
-            .value;
-        completed_ids.push(task.id());
-    }
-    access.create_task(task_spec("pending"), 20).unwrap();
-    for (index, task_id) in completed_ids.into_iter().enumerate() {
-        access
-            .transition_with_progress(task_id, TaskStatusData::Completed, (index + 10) as u64)
-            .unwrap();
-    }
-
-    let lines = task_status_lines(&access.list(), 2);
-
-    assert_eq!(lines[0], "━━ Tasks: 3/4 ━━");
-    assert_eq!(lines.len(), 4);
-    assert!(lines[1].contains("completed-2"));
-    assert!(lines[2].contains("pending"));
-    assert_eq!(lines[3], "… +2 more");
-}
-
-#[test]
-fn task_status_lines_returns_empty_when_line_limit_is_zero() {
-    let store = access_with_active_batch();
-    let access: &dyn TaskAccess = &store;
-    access.create_task(task_spec("pending"), 2).unwrap();
-
-    assert!(task_status_lines(&access.list(), 0).is_empty());
-}
-
-#[test]
-fn task_reminder_intent_preserves_count_and_active_list() {
-    let store = access_with_active_batch();
-    let access: &dyn TaskAccess = &store;
-    let completed = access.create_task(task_spec("done"), 2).unwrap().value;
-    let _pending = access.create_task(task_spec("todo"), 3).unwrap().value;
-    access
-        .transition_with_progress(completed.id(), TaskStatusData::Completed, 4)
-        .unwrap();
-
-    let reminder = build_task_reminder_intent(access, 7).expect("reminder intent");
-    let context::InvocationReminderData::TaskProgress(progress) = reminder else {
-        panic!("expected task progress reminder");
-    };
-
-    assert_eq!(progress.completed, 1);
-    assert_eq!(progress.total, 2);
-    assert_eq!(progress.items.len(), 2);
-    assert_eq!(progress.items[0].sequence, 1);
-    assert_eq!(progress.items[0].subject, "done");
-    assert_eq!(
-        progress.items[0].status,
-        context::TaskProgressStatus::Completed
-    );
-    assert_eq!(progress.items[1].sequence, 2);
-    assert_eq!(progress.items[1].subject, "todo");
-    assert_eq!(
-        progress.items[1].status,
-        context::TaskProgressStatus::Pending
-    );
-}
-
-#[test]
-fn task_reminder_intent_none_without_tasks() {
-    let store = access_with_active_batch();
-    let access: &dyn TaskAccess = &store;
-    assert!(build_task_reminder_intent(access, 7).is_none());
-}
-
-#[test]
-fn task_reminder_intent_none_without_active_batch() {
-    let store = task::TaskStore::new();
-    let access: &dyn TaskAccess = &store;
-    assert!(build_task_reminder_intent(access, 7).is_none());
-}
-
 /// typed compact snapshot 与 companion 使用同一份 TaskData 状态。
 #[test]
 fn compact_task_snapshot_renders_with_full_identifiers() {
@@ -208,10 +85,202 @@ fn compact_task_snapshot_renders_with_full_identifiers() {
     assert!(text.contains("□"));
 }
 
-/// 无任务时 typed compact snapshot 返回 None。
+/// 显式取消仍显示在明细，但不增加进度分母。
+#[test]
+fn compact_and_sdk_preserve_non_pending_tracking_phases() {
+    use task::tracking::{Change, Operation, Phase, Proposal, Source, SourceKind, TaskRef};
+    use task::CompactTaskStatusData as Compact;
+    let store = access_with_active_batch();
+    for (phase, compact, sdk) in [
+        (Phase::Paused, Compact::Paused, TaskItemStatusView::Paused),
+        (
+            Phase::Blocked,
+            Compact::Blocked,
+            TaskItemStatusView::Blocked,
+        ),
+        (
+            Phase::Cancelled,
+            Compact::Cancelled,
+            TaskItemStatusView::Cancelled,
+        ),
+    ] {
+        let id = store
+            .create_task(task_spec(phase.as_str()), 2)
+            .unwrap()
+            .value
+            .id();
+        let event = phase.as_str().to_owned();
+        let proposal = Proposal {
+            base: store.revision(),
+            key: event.clone(),
+            changes: vec![Operation {
+                source: event.clone(),
+                change: Change::SetPhase(TaskRef::Existing(id), phase),
+            }],
+        };
+        let source = Source {
+            event,
+            kind: SourceKind::UserRequest,
+            summary: "调整状态".into(),
+        };
+        store
+            .prepare_tracking(&proposal, &[source], 3)
+            .unwrap()
+            .confirm()
+            .unwrap();
+        let projected = build_compact_task_snapshot(&store).unwrap();
+        assert_eq!(projected.items().last().unwrap().status(), &compact);
+        assert!(projected
+            .render_companion()
+            .contains(&format!("{} [task:", phase.as_str())));
+        let state = build_task_state_view(&store, "session");
+        assert_eq!(state.items.last().unwrap().status, sdk);
+        let stats = store
+            .batch_snapshot(store.current_batch().unwrap())
+            .unwrap()
+            .stats();
+        assert_eq!(state.total, stats.total);
+        assert_eq!(state.completed, stats.completed);
+        assert_eq!(state.in_progress, stats.in_progress);
+        assert!(projected
+            .render_companion()
+            .contains(&format!("Tasks: {}/{}", stats.completed, stats.total)));
+    }
+}
+
+#[test]
+fn completed_prerequisites_stop_blocking_in_compact_and_sdk() {
+    let store = access_with_active_batch();
+    let done = store.create_task(task_spec("done"), 2).unwrap().value;
+    let open = store.create_task(task_spec("open"), 3).unwrap().value;
+    let next = store.create_task(task_spec("next"), 4).unwrap().value;
+    store
+        .replace_dependencies(next.id(), vec![done.id(), open.id()], 5)
+        .unwrap();
+    store
+        .transition_with_progress(done.id(), TaskStatusData::Completed, 6)
+        .unwrap();
+    let state = build_task_state_view(&store, "session");
+    let compact = build_compact_task_snapshot(&store).unwrap();
+    let shown = state
+        .items
+        .iter()
+        .find(|item| item.subject == "next")
+        .unwrap();
+    let saved = compact
+        .items()
+        .iter()
+        .find(|item| item.subject() == "next")
+        .unwrap();
+    assert_eq!(shown.blocked_by_sequences, [open.seq()]);
+    assert_eq!(saved.blocked_by_sequences(), &[open.seq()]);
+    assert!(!compact.render_companion().contains("blocked by #1"));
+    assert_eq!(
+        store.get(next.id()).unwrap().blocked_by(),
+        &[done.id(), open.id()]
+    );
+}
+
+#[test]
+fn completed_goal_does_not_reintroduce_pending_members_in_compact_or_sdk() {
+    use task::tracking::{
+        Change, GoalRef, GoalStatus, Operation, Proposal, Source, SourceKind, TaskRef,
+    };
+    let store = access_with_active_batch();
+    let remaining = store.create_task(task_spec("remaining"), 2).unwrap().value;
+    let source = Source {
+        event: "done".into(),
+        kind: SourceKind::UserRequest,
+        summary: "直接确认目标完成".into(),
+    };
+    let changes = [
+        Change::AddGoal {
+            local: 1,
+            description: "目标".into(),
+            criteria: vec!["验收".into()],
+        },
+        Change::AddTask {
+            local: 1,
+            goal: GoalRef::Local(1),
+            subject: "residual".into(),
+            description: String::new(),
+            criteria: Vec::new(),
+        },
+        Change::Depend(TaskRef::Existing(remaining.id()), TaskRef::Local(1)),
+        Change::SetGoal(GoalRef::Local(1), GoalStatus::Completed),
+    ]
+    .into_iter()
+    .map(|change| Operation {
+        source: source.event.clone(),
+        change,
+    })
+    .collect();
+    let proposal = Proposal {
+        base: store.revision(),
+        key: source.event.clone(),
+        changes,
+    };
+    store
+        .prepare_correction(&proposal, &[source], 3)
+        .unwrap()
+        .confirm()
+        .unwrap();
+    let state = build_task_state_view(&store, "session");
+    assert_eq!((state.completed, state.total, state.items.len()), (0, 1, 1));
+    assert_eq!(state.items[0].subject, "remaining");
+    let compact = build_compact_task_snapshot(&store).unwrap();
+    assert_eq!(compact.revision(), state.revision);
+    assert_eq!(compact.items().len(), 1);
+    assert_eq!(compact.items()[0].subject(), "remaining");
+    assert_eq!(store.list().len(), 2);
+    assert!(store
+        .transition_with_progress(remaining.id(), TaskStatusData::Completed, 4)
+        .is_err());
+    assert_eq!(state.items[0].blocked_by_sequences, vec![2]);
+    assert_eq!(compact.items()[0].blocked_by_sequences(), &[2]);
+    assert!(compact.render_companion().contains("blocked by #2"));
+}
+
 #[test]
 fn compact_task_snapshot_none_without_tasks() {
     let store = access_with_active_batch();
     let access: &dyn TaskAccess = &store;
     assert!(build_compact_task_snapshot(access).is_none());
+}
+
+#[test]
+fn task_state_view_from_snapshot_matches_single_access_read() {
+    let store = access_with_active_batch();
+    let access: &dyn TaskAccess = &store;
+    access.create_task(task_spec("当前批次"), 2).unwrap();
+
+    let snapshot = access.tracking_snapshot();
+    let from_access = build_task_state_view(access, "session-a");
+    let from_snapshot = build_task_state_view_from_snapshot(&snapshot, "session-a");
+
+    assert_eq!(from_snapshot, from_access);
+    assert_eq!(from_snapshot.revision, snapshot.revision().get());
+}
+
+#[test]
+fn task_state_view_from_snapshot_projects_only_the_current_batch() {
+    let store = access_with_active_batch();
+    let access: &dyn TaskAccess = &store;
+    access.create_task(task_spec("旧批次任务"), 2).unwrap();
+    access
+        .create_batch(BatchCreateSpecData::try_new("next".into()).unwrap(), 3)
+        .unwrap();
+    access.create_task(task_spec("当前批次任务"), 4).unwrap();
+
+    let snapshot = access.tracking_snapshot();
+    let state = build_task_state_view_from_snapshot(&snapshot, "session-c");
+
+    assert_eq!(state.revision, snapshot.revision().get());
+    assert_eq!(
+        state.current_batch.as_ref().unwrap().summary.as_deref(),
+        Some("next")
+    );
+    assert_eq!(state.total, 1);
+    assert_eq!(state.items.len(), 1);
+    assert_eq!(state.items[0].subject, "当前批次任务");
 }

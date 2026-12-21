@@ -174,6 +174,19 @@ impl OpenAICompatibleProvider {
             });
         self.driver
             .apply_reasoning_fields(request_body, Some(&scoped_config), reasoning_enabled);
+        // OpenAI Chat Completions accepts the standard top-level
+        // `reasoning_effort: "none"` to disable reasoning. For the isolated
+        // Task transport, Off must be stated explicitly: omitting the field
+        // lets reasoning-capable models consume the whole output budget before
+        // answering. Ordinary chat, other drivers and non-Off scopes keep
+        // their existing wire shape.
+        if self.config.isolated_transport
+            && !self.config.use_responses_api
+            && matches!(self.config.driver, crate::ProviderDriverKind::OpenAI)
+            && matches!(resolved.effective_reasoning, ReasoningLevel::Off)
+        {
+            request_body["reasoning_effort"] = serde_json::Value::String("none".to_owned());
+        }
     }
 }
 

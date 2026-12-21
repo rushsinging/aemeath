@@ -490,6 +490,11 @@ impl ReminderQueue {
         self.sort_entries();
     }
 
+    pub(crate) fn reserve_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
     fn append_entry(
         &mut self,
         kind: ReminderKind,
@@ -497,13 +502,13 @@ impl ReminderQueue {
         policy: ReminderPolicy,
         rollback_keys: Vec<String>,
     ) {
-        self.next_seq += 1;
+        let seq = self.reserve_seq();
         let fingerprint = ReminderFingerprint::of(&kind, &snapshot);
         let entry = ReminderQueueEntry {
             kind: kind.clone(),
             snapshot,
             fingerprint,
-            seq: self.next_seq,
+            seq,
             policy,
             rollback_keys,
         };

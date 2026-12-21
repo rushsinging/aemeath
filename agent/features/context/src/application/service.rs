@@ -8,10 +8,9 @@ use crate::application::reminder_pipeline::ReminderPipeline;
 use crate::domain::reminder::{ReminderEventSource, ReminderFactData, ReminderKind};
 use crate::domain::{
     AcceptedInputAppendData, AcceptedInputError, CompactOutcome, CompactRequestData,
-    CompactionDecisionData, ContextAppendData, ContextAppendError, ContextMessage,
-    ContextPortError, ContextRequestData, ContextWindowData, RunId, SessionAppendReceiptData,
-    SessionRevision, SystemBlock, ToolReceiptMutationData, ToolReceiptMutationError,
-    ToolReceiptMutationReceiptData,
+    CompactionDecisionData, ContextAppendData, ContextAppendError, ContextPortError,
+    ContextRequestData, ContextWindowData, RunId, SessionAppendReceiptData, SessionRevision,
+    SystemBlock, ToolReceiptMutationData, ToolReceiptMutationError, ToolReceiptMutationReceiptData,
 };
 use crate::ports::{
     ContextAppendPort, ContextCompactPort, ContextMemorySource, ContextPromptSource,
@@ -104,17 +103,6 @@ impl ContextApplicationService {
     }
 
     /// compact 改写了对话历史，冻结的注入内容随之过期。
-    /// 取走本 Run 待落盘的注入 reminder 消息（无管线返回空）。
-    fn take_pending_reminder_messages(&self, run_id: &RunId) -> Vec<ContextMessage> {
-        self.reminder_state
-            .lock()
-            .expect("reminder state lock poisoned")
-            .pipelines
-            .get_mut(run_id)
-            .map(|pipeline| pipeline.take_pending_persist_messages())
-            .unwrap_or_default()
-    }
-
     fn mark_injection_stale(&self) {
         self.injection_refresh_pending
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -157,6 +145,7 @@ impl ContextApplicationService {
     async fn build_candidate(
         &self,
         request: &ContextRequestData,
+        model_window: bool,
     ) -> Result<ContextWindowData, ContextPortError> {
         #[cfg(test)]
         let build_started = std::time::Instant::now();
@@ -201,13 +190,9 @@ impl ContextApplicationService {
         } else {
             snapshot.messages.clone()
         };
-        let mut messages = committed_messages.with_pending(request.pending_messages.clone());
-        // Reminder 统一管线注入（07-reminder-pipeline.md）：Run-scoped
-        // 管线按 policy 注入（placement / dedup / 预算 / 拼装）。
+        let messages = committed_messages.with_pending(request.pending_messages.clone());
         let reminder_injection = self.reminder_injection_for(request);
-        if let Some(tail_message) = reminder_injection.tail_user_message.clone() {
-            messages = messages.with_pending(vec![share::message::Message::user(tail_message)]);
-        }
+        let mut tail = reminder_injection.tail_user_message;
         // LLM 视图收口（specs/3.7 §18）：为带输入时刻的 user 消息渲染时间前缀；
         // canonical 与持久化 JSON 不含前缀，无 created_at 的消息原样保留。
         let messages = messages.map_messages(render_user_input_timestamp_prefix);
@@ -279,6 +264,45 @@ impl ContextApplicationService {
         }
         blocks.extend(prompt.uncached);
 
+        if model_window {
+            let notice = if request.sub_agent.is_none()
+                && request.config_snapshot.task().mode != share::config::task::TaskMode::Off
+            {
+                self.session.task_notice(request, snapshot.revision)
+            } else {
+                None
+            };
+            let mut budget = crate::domain::REMINDER_INJECTION_TOKEN_BUDGET
+                .saturating_sub(reminder_injection.budget_used);
+            if notice.is_some() {
+                let used =
+                    crate::domain::context_decision::token_budget(request, &messages, &blocks)
+                        .total_tokens;
+                let remaining = crate::domain::effective_context_window(
+                    request.context_size,
+                    request.max_output_tokens,
+                )
+                .saturating_sub(used)
+                .saturating_sub(crate::domain::estimate_message_tokens(
+                    &share::message::Message::user(tail.as_deref().unwrap_or_default()),
+                ));
+                budget = budget.min(remaining);
+            }
+            if let Some(pipeline) = self
+                .reminder_state
+                .lock()
+                .expect("reminder state lock poisoned")
+                .pipelines
+                .get_mut(&request.run_id)
+            {
+                pipeline.stage_task_notice(request, notice, &mut tail, budget);
+            }
+        }
+        let messages = match tail {
+            Some(text) => messages.with_pending(vec![share::message::Message::user(text)]),
+            None => messages,
+        };
+
         #[cfg(test)]
         {
             let (tool_result_blocks, tool_result_content_bytes) =
@@ -329,7 +353,7 @@ impl ContextApplicationService {
         // 不代表提交后的状态，强制走 heuristic 估算路径。
         let mut source = source.clone();
         source.last_api_total_tokens = None;
-        match self.build_candidate(&source).await {
+        match self.build_candidate(&source, false).await {
             Ok(candidate) => Some(PostCompactionUsageReport {
                 decision_token_count: candidate.compaction_decision.decision_token_count,
                 threshold: candidate.compaction_decision.threshold,
@@ -394,7 +418,7 @@ impl ContextWindowPort for ContextApplicationService {
         &self,
         request: &ContextRequestData,
     ) -> Result<ContextWindowData, ContextPortError> {
-        self.build_candidate(request).await
+        self.build_candidate(request, true).await
     }
 }
 
@@ -404,7 +428,10 @@ impl ContextCompactPort for ContextApplicationService {
         &self,
         request: &ContextRequestData,
     ) -> Result<CompactionDecisionData, ContextPortError> {
-        Ok(self.build_candidate(request).await?.compaction_decision)
+        Ok(self
+            .build_candidate(request, false)
+            .await?
+            .compaction_decision)
     }
 
     async fn compact(
@@ -437,6 +464,15 @@ impl ContextCompactPort for ContextApplicationService {
 impl ContextAppendPort for ContextApplicationService {
     async fn clear_session(&self, session_id: &SessionId) -> Result<(), ContextPortError> {
         let cleared = self.session.clear(session_id).await?;
+        for pipeline in self
+            .reminder_state
+            .lock()
+            .expect("reminder state lock poisoned")
+            .pipelines
+            .values_mut()
+        {
+            pipeline.clear_task_delivery();
+        }
         // 清除的是该 Session 的冻结注入，下一次窗口重新注入。
         let mut frozen = self
             .frozen_injection
@@ -500,20 +536,36 @@ impl ContextAppendPort for ContextApplicationService {
         &self,
         append: &ContextAppendData,
     ) -> Result<SessionAppendReceiptData, ContextAppendError> {
-        // #1848 尾部注入类 reminder 显式落盘：flush 本 Run 待落盘的注入
-        // 消息并前置到提交消息头部（canonical 顺序 u → R → a/tool），
-        // 使注入轮后的请求前缀逐 token 稳定（prompt cache 命中）。
-        // runtime 调用零改动；fingerprint 保留调用方原值——重试路径
-        //（pending 已 flush）幂等早退不重复插入。
-        let pending_reminders = self.take_pending_reminder_messages(&append.run_id);
-        if pending_reminders.is_empty() {
+        // 同一步的提醒和任务确认随 outcome 一次提交。失败时保留原始消息，
+        // 以便同一请求重试仍使用完全相同的内容指纹。
+        let (mut messages, cursor) = self
+            .reminder_state
+            .lock()
+            .expect("reminder state lock poisoned")
+            .pipelines
+            .get(&append.run_id)
+            .map(|pipeline| pipeline.reminders_for_append(append))
+            .unwrap_or_default();
+        if messages.is_empty() && cursor.is_none() {
             return self.session.append_finalized(append).await;
         }
         let mut enriched = append.clone();
-        let mut messages = pending_reminders;
-        messages.extend(append.messages.iter().cloned());
+        messages.append(&mut enriched.messages);
         enriched.messages = messages;
-        self.session.append_finalized(&enriched).await
+        let receipt = self
+            .session
+            .append_with_task_notice(&enriched, cursor)
+            .await?;
+        if let Some(pipeline) = self
+            .reminder_state
+            .lock()
+            .expect("reminder state lock poisoned")
+            .pipelines
+            .get_mut(&append.run_id)
+        {
+            pipeline.take_pending_persist_messages();
+        }
+        Ok(receipt)
     }
 }
 

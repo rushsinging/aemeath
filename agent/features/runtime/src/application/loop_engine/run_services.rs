@@ -119,33 +119,12 @@ where
         execution: &mut RunExecutionState,
         step_id: &RunStepId,
     ) -> Result<(), LoopEngineError> {
-        // Reminder 统一管线：step 边界推进 OnStepInterval 周期重建
-        // （07-reminder-pipeline.md；run_started 已以 step=0 提供首次注入）。
-        // Main 与 Derived 统一在此推进 step 计数（历史实现 Derived 在
-        // invoke 前递增、Main 不递增导致 OnStepInterval 在 Main 从不触发）。
+        // Reminder 统一管线：step 边界推进步进计数
+        // （07-reminder-pipeline.md）。
+        // Main 与 Derived 统一在此推进 step 计数。
         let step_ordinal = execution.advance_step_ordinal();
-        // #2146 数据化：step 边界推送任务进度事实（数据在 Runtime），
-        // 管线下一次 step_advanced 按 OnStepInterval 倍数入队。
-        let task_progress_source =
-            crate::application::loop_engine::chat::reminder_sources::TaskProgressReminderSource::new(
-                self.context_request.runtime_context.task(),
-                share::config::TaskListConfig::default().max_lines,
-            );
-        match task_progress_source.fact() {
-            Some(fact) => self
-                .context_request
-                .runtime_context
-                .context()
-                .reminders
-                .push_reminder_fact(&self.run_id, fact),
-            // 无任务 = 无内容：显式失效，避免 Rebuild 时重注入陈旧进度。
-            None => self
-                .context_request
-                .runtime_context
-                .context()
-                .reminders
-                .remove_reminder_fact(&context::ReminderKind::task_progress()),
-        }
+        // 传统 task_progress 全表快照不再由 Runtime 在 step 边界推送：
+        // 任务变化提醒由 Context 从已提交 session 状态直接读取生成。
         self.context_request
             .runtime_context
             .context()

@@ -27,16 +27,16 @@ impl TrackingPublisher for TaskStore {
         events: &[TrackingEvent],
         save: &mut crate::domain::tracking::SaveTracking<'_>,
     ) -> Result<(), Reject> {
-        let mut live = self.lock();
-        // A restore may install different content at the same revision.
-        if *live != *baseline {
+        let snapshot = next.as_ref().unwrap_or(baseline).capture_snapshot();
+        let writer = self.reserve_writer();
+        // A restore may install different content at the same revision. The
+        // reservation excludes all competing writers until publication.
+        if *self.read() != *baseline {
             return Err(Reject::Stale);
         }
-        let snapshot = next.as_ref().unwrap_or(baseline).capture_snapshot();
         save(&snapshot, events).map_err(|_| Reject::Persistence)?;
-        // Publishing after a successful save is a single infallible assignment.
         if let Some(state) = next {
-            *live = state;
+            *self.lock_reserved(writer) = state;
         }
         Ok(())
     }
@@ -50,7 +50,7 @@ impl TaskStore {
         now: u64,
         correction: bool,
     ) -> Result<PreparedTracking<'_>, Reject> {
-        let baseline = self.lock().clone();
+        let baseline = self.read().clone();
         let candidate = baseline.propose(proposal, catalog, correction, now)?;
         let (next, events) = match candidate {
             Some(candidate) => (Some(candidate.state), candidate.events),

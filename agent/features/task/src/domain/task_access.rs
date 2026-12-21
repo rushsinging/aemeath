@@ -1,8 +1,8 @@
 use crate::domain::tracking::{PreparedTracking, Proposal, Reject, Source};
 use crate::domain::{
-    BatchCreateSpecData, BatchData, BatchIdData, TaskBatchSnapshotData, TaskCommandResultData,
-    TaskCreateSpecData, TaskData, TaskIdData, TaskLifecycleSnapshotData, TaskPriorityData,
-    TaskProgressSnapshotData, TaskRevisionData, TaskSnapshotData, TaskStatusData,
+    BatchCreateSpecData, BatchData, BatchIdData, TaskBatchSnapshotData, TaskCommandError,
+    TaskCommandResultData, TaskCreateSpecData, TaskData, TaskIdData, TaskLifecycleSnapshotData,
+    TaskPriorityData, TaskProgressSnapshotData, TaskRevisionData, TaskSnapshotData, TaskStatusData,
 };
 
 /// Narrow, TaskData-owned capability for typed TaskData commands and queries.
@@ -107,4 +107,15 @@ pub trait TaskAccess: Send + Sync {
     fn list_batch_snapshots(&self) -> Vec<TaskBatchSnapshotData>;
     fn current_batch(&self) -> Option<BatchIdData>;
     fn lifecycle_snapshot(&self, stale_after_silence_turns: u64) -> TaskLifecycleSnapshotData;
+
+    /// 将领域命令错误折叠为模型可见文案：错误涉及的任务使用其所属列表内的
+    /// seq 而不是全局内部 task ID；无法安全映射时原样返回错误消息。
+    fn command_error_text(&self, error: &share::error::DomainError) -> String {
+        error
+            .source_downcast_ref::<TaskCommandError>()
+            .and_then(|command_error| {
+                command_error.seq_message(|task_id| self.get(task_id).map(|task| task.seq()))
+            })
+            .unwrap_or_else(|| error.to_string())
+    }
 }

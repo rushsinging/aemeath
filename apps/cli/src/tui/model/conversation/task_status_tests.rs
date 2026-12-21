@@ -40,6 +40,23 @@ fn replacement_is_session_scoped_and_revision_ordered() {
 }
 
 #[test]
+fn tracked_states_are_distinct_from_pending_and_completed() {
+    use crate::tui::adapter::runtime_view::TuiTaskItemStatus;
+    let mut snapshot = TaskStatusSnapshot::default();
+    for (status, icon) in [
+        (TuiTaskItemStatus::Blocked, "⊘"),
+        (TuiTaskItemStatus::Paused, "Ⅱ"),
+        (TuiTaskItemStatus::Cancelled, "✗"),
+    ] {
+        let mut view = state("session-a", snapshot.revision + 1, "check");
+        view.items[0].status = status;
+        assert!(snapshot.replace(view));
+        assert_eq!(snapshot.lines[1], format!("{icon} #1 check"));
+        assert_eq!(snapshot.completed, 0);
+    }
+}
+
+#[test]
 fn duplicate_revision_replay_is_idempotent() {
     let mut snapshot = TaskStatusSnapshot::default();
     let replayed = state("session-a", 42, "same");

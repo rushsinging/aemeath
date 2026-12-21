@@ -129,6 +129,8 @@ pub trait TaskAnalyzer: Send + Sync {
 pub struct TaskCommit<'a> {
     pub session: &'a str,
     pub binding: uuid::Uuid,
+    /// An off/on transition revokes notifications even for the same binding.
+    pub task_epoch: u64,
     pub through: u64,
     /// Stable input identities for this window only. A retry must not mark
     /// later, merely queued facts as consumed.
@@ -150,6 +152,7 @@ pub trait TaskCheckpoint: Send + Sync {
     /// commit protection and must not re-enter the store, scheduler or config.
     /// Failure at either boundary leaves the previous checkpoint intact.
     fn stage(&self, commit: &TaskCommit<'_>) -> Result<InstallCheckpoint<'_>, Reject>;
-    /// Notify only after a successful publication, using its exact snapshot.
+    /// Notify after a successful commit, outside all commit locks. Use its
+    /// exact snapshot and reject a binding that has since been replaced.
     fn published(&self, commit: &TaskCommit<'_>);
 }

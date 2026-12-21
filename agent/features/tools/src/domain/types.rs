@@ -95,7 +95,9 @@ pub use read_mcp_resource::ReadMcpResourceResult;
 pub use task_block_by::{TaskBlockByInput, TaskBlockByResult};
 pub use task_create::{TaskCreateInput, TaskCreateResult};
 pub use task_get::{TaskGetInput, TaskGetResult};
-pub use task_list::{TaskListInput, TaskListMetadata, TaskListResult, TaskListStats};
+pub use task_list::{
+    TaskListGoalSummary, TaskListInput, TaskListMetadata, TaskListResult, TaskListStats,
+};
 pub use task_list_complete::TaskListCompleteResult;
 pub use task_list_create::{TaskListCreateInput, TaskListCreateResult};
 pub use task_lists::{TaskListSummary, TaskListsInput, TaskListsResult};

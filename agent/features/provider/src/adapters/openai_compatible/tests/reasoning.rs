@@ -553,3 +553,83 @@ fn minimax_toggle_models_never_send_reasoning_effort() {
         );
     }
 }
+
+fn provider_with_isolation(
+    driver_kind: ProviderDriverKind,
+    isolated: bool,
+) -> OpenAICompatibleProvider {
+    let config =
+        OpenAIProviderConfig::from_driver(driver_kind, "test").with_isolated_transport(isolated);
+    OpenAICompatibleProvider::new(
+        config,
+        "test-key".to_string(),
+        Some("https://api.openai.com".to_string()),
+        Some("test-model".to_string()),
+        8192,
+        false,
+        None,
+        30,
+    )
+}
+
+#[test]
+fn isolated_openai_chat_off_sends_explicit_none() {
+    let provider = provider_with_isolation(ProviderDriverKind::OpenAI, true);
+    let off = scope_with_effective_reasoning(ReasoningLevel::Off);
+    let mut body = base_body();
+
+    provider.apply_reasoning_fields(&mut body, &off);
+
+    assert_eq!(
+        body.get("reasoning_effort"),
+        Some(&serde_json::json!("none"))
+    );
+    assert!(body.get("reasoning").is_none());
+    assert!(body.get("thinking").is_none());
+}
+
+#[test]
+fn default_openai_chat_off_keeps_existing_omission() {
+    let provider = provider_with_isolation(ProviderDriverKind::OpenAI, false);
+    let off = scope_with_effective_reasoning(ReasoningLevel::Off);
+    let mut body = base_body();
+
+    provider.apply_reasoning_fields(&mut body, &off);
+
+    assert_no_reasoning_fields(&body);
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn isolated_openai_chat_non_off_matches_default_wire_fields() {
+    let scope = scope_with_effective_reasoning(ReasoningLevel::Medium);
+    let mut isolated_body = base_body();
+    provider_with_isolation(ProviderDriverKind::OpenAI, true)
+        .apply_reasoning_fields(&mut isolated_body, &scope);
+    let mut default_body = base_body();
+    provider_with_isolation(ProviderDriverKind::OpenAI, false)
+        .apply_reasoning_fields(&mut default_body, &scope);
+
+    assert_eq!(isolated_body, default_body);
+    assert_eq!(
+        isolated_body.get("reasoning_effort"),
+        Some(&serde_json::json!("medium"))
+    );
+}
+
+#[test]
+fn isolated_other_drivers_keep_existing_off_wire_fields() {
+    for driver in [ProviderDriverKind::DeepSeek, ProviderDriverKind::Zhipu] {
+        let off = scope_with_effective_reasoning(ReasoningLevel::Off);
+        let mut isolated_body = base_body();
+        provider_with_isolation(driver, true).apply_reasoning_fields(&mut isolated_body, &off);
+        let mut default_body = base_body();
+        provider_with_isolation(driver, false).apply_reasoning_fields(&mut default_body, &off);
+
+        assert_eq!(isolated_body, default_body, "driver={driver:?}");
+        assert!(
+            isolated_body.get("reasoning_effort").is_none(),
+            "driver={driver:?}"
+        );
+    }
+}

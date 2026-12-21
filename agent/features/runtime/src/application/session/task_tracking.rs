@@ -60,6 +60,8 @@ pub(crate) struct Binding {
     analysis: Arc<TaskAnalysis>,
     task: Arc<dyn TaskAccess>,
     current: Mutex<Option<Arc<Lane>>>,
+    /// 当前 chat 调用的 SDK 事件通道弱引用；不持有通道，chat 结束后升级失败。
+    chat_sender: Mutex<Option<tokio::sync::mpsc::WeakUnboundedSender<sdk::ChatEvent>>>,
 }
 
 impl Binding {
@@ -72,6 +74,7 @@ impl Binding {
             analysis,
             task,
             current: Mutex::default(),
+            chat_sender: Mutex::default(),
         });
         this.rebind(session);
         this
@@ -83,6 +86,53 @@ impl Binding {
             .as_ref()
             .filter(|lane| lane.session == session)
             .cloned()
+    }
+
+    /// 绑定当前 chat 调用的事件通道。弱引用不会阻止 `ChatStream` 随 chat
+    /// 任务结束关闭，后续绑定覆盖为最新 chat。
+    pub(crate) fn bind_chat_sender(
+        &self,
+        sender: &tokio::sync::mpsc::UnboundedSender<sdk::ChatEvent>,
+    ) {
+        *self.chat_sender.lock() = Some(sender.downgrade());
+    }
+
+    /// 只在真实提交与当前会话代次匹配时，用该提交自身的快照生成一次
+    /// `TaskStateChanged`。提交事实本身不可变，不读取变化中的全局状态。
+    pub(crate) fn publish_task_state(&self, commit: &TaskCommit<'_>) {
+        // Keep the binding stable through the nonblocking send. A suspend or
+        // rebind that won the race with publication invalidates this event.
+        let current = self.current.lock();
+        if !current
+            .as_ref()
+            .is_some_and(|lane| lane.session == commit.session && lane.binding == commit.binding)
+        {
+            return;
+        }
+        let Some(sender) = self
+            .chat_sender
+            .lock()
+            .as_ref()
+            .and_then(|sender| sender.upgrade())
+        else {
+            return;
+        };
+        let completed = commit.events.iter().find_map(|event| match event {
+            task::tracking::TrackingEvent::TaskStatusChanged(
+                id,
+                _,
+                task::tracking::Phase::Completed,
+            ) => Some(*id),
+            _ => None,
+        });
+        let state = crate::application::loop_engine::chat::task_snapshot::build_task_event_view(
+            commit.snapshot,
+            commit.session,
+            completed,
+        );
+        let _ = sender.send(sdk::ChatEvent::TaskStateChanged {
+            state: Box::new(state),
+        });
     }
 
     /// Stop the previous incarnation before replacing any TaskStore state.
@@ -165,7 +215,8 @@ struct State {
     through: u64,
     generation: u64,
     capture: Option<TaskCapture>,
-    queue: queue::Queue,
+    queue: queue::Inbox,
+    queue_epoch: u64,
     seen: HashSet<String>,
     cancelled: HashSet<String>,
     step: Option<(String, String, CancellationToken)>,
@@ -434,7 +485,8 @@ impl State {
 
     fn reset_window(&mut self) {
         self.pending_users.clear();
-        self.queue = queue::Queue::default();
+        self.queue = queue::Inbox::default();
+        self.queue_epoch += 1;
         self.capture = None;
         self.generation += 1;
         self.urgent = false;

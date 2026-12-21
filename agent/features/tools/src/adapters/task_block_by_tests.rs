@@ -114,3 +114,55 @@ async fn task_block_by_not_found_on_empty_current_list_gives_taskcreate_guidance
     );
     assert!(result.text.contains("TaskCreate"), "{}", result.text);
 }
+
+#[tokio::test]
+async fn task_block_by_cycle_error_uses_list_seq_across_batches() {
+    let store = Arc::new(task::TaskStore::new());
+    // 首列表占位一项：次列表内部任务 ID 为 2、3，而列表内 seq 仍为 1、2。
+    store
+        .create_batch(
+            task::BatchCreateSpecData::try_new("first".into()).unwrap(),
+            1,
+        )
+        .unwrap();
+    store.create_task(task_spec("首列表任务"), 2).unwrap();
+    store
+        .create_batch(
+            task::BatchCreateSpecData::try_new("second".into()).unwrap(),
+            3,
+        )
+        .unwrap();
+    let first = store.create_task(task_spec("任务一"), 4).unwrap().value;
+    let second = store.create_task(task_spec("任务二"), 5).unwrap().value;
+    assert_eq!(first.id().get(), 2);
+    assert_eq!(second.id().get(), 3);
+    let tool = TaskBlockByTool {
+        access: store.clone(),
+    };
+
+    let linked = tool
+        .call(
+            serde_json::json!({"id": "1", "block_by_ids": ["2"]}),
+            &test_ctx(),
+        )
+        .await;
+    assert!(!linked.is_error, "{}", linked.text);
+
+    let revision_before = store.revision();
+    let cyclic = tool
+        .call(
+            serde_json::json!({"id": "2", "block_by_ids": ["1"]}),
+            &test_ctx(),
+        )
+        .await;
+
+    assert!(cyclic.is_error);
+    assert!(
+        cyclic.text.contains("依赖边会形成环：#2 -> #1"),
+        "{}",
+        cyclic.text
+    );
+    assert!(!cyclic.text.contains("3 -> 2"), "{}", cyclic.text);
+    assert_eq!(store.revision(), revision_before);
+    assert!(store.get(second.id()).unwrap().blocked_by().is_empty());
+}

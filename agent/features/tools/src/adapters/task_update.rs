@@ -12,6 +12,22 @@ pub struct TaskUpdateTool {
     pub access: Arc<dyn TaskAccess>,
 }
 
+fn current_blockers(access: &dyn TaskAccess, updated: &task::TaskData) -> Vec<String> {
+    if updated.blocked_by().is_empty() {
+        return Vec::new();
+    }
+    access
+        .batch_snapshot(updated.batch())
+        .and_then(|batch| batch.task_view(updated.id()))
+        .map(|view| {
+            view.blocking_sequences()
+                .iter()
+                .map(|seq| format!("#{seq}"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_seq(value: &str, field: &str) -> Result<u64, String> {
     TaskIdData::parse_tool_input(value)
         .map(TaskIdData::get)
@@ -297,7 +313,9 @@ impl TypedTool for TaskUpdateTool {
             };
             let command_result = match snapshot {
                 Ok(result) => result,
-                Err(error) => return TypedToolResult::error(error.to_string()),
+                Err(error) => {
+                    return TypedToolResult::error(self.access.command_error_text(&error))
+                }
             };
             let task_change = CommittedTaskChange::from_command_result(&command_result);
             let snapshot = command_result.value;
@@ -306,7 +324,7 @@ impl TypedTool for TaskUpdateTool {
                 .get(id)
                 .expect("updated task must remain readable");
             let task_id = updated.seq().to_string();
-            let status = status_label(updated.status()).to_owned();
+            let status = updated.phase().as_str().to_owned();
             let text = format!(
                 "Task #{} updated. Status: {}\n\n{}",
                 task_id,
@@ -320,13 +338,7 @@ impl TypedTool for TaskUpdateTool {
                     status,
                     subject: updated.subject().to_owned(),
                     priority: priority_label(updated.priority()).to_owned(),
-                    blocked_by: updated
-                        .blocked_by()
-                        .iter()
-                        .filter_map(|id| {
-                            self.access.get(*id).map(|task| format!("#{}", task.seq()))
-                        })
-                        .collect(),
+                    blocked_by: current_blockers(self.access.as_ref(), &updated),
                     progress: Some(progress_result(&snapshot)),
                 },
             )
@@ -352,17 +364,13 @@ impl TypedTool for TaskUpdateTool {
         };
         let command_result = match result {
             Ok(result) => result,
-            Err(error) => return TypedToolResult::error(error.to_string()),
+            Err(error) => return TypedToolResult::error(self.access.command_error_text(&error)),
         };
         let task_change = CommittedTaskChange::from_command_result(&command_result);
         let updated = command_result.value;
         let task_id = updated.seq().to_string();
-        let status = status_label(updated.status()).to_owned();
-        let blocked_by = updated
-            .blocked_by()
-            .iter()
-            .filter_map(|id| self.access.get(*id).map(|task| format!("#{}", task.seq())))
-            .collect();
+        let status = updated.phase().as_str().to_owned();
+        let blocked_by = current_blockers(self.access.as_ref(), &updated);
         TypedToolResult::success(
             format!("Task #{} updated. Status: {}", task_id, status),
             TaskUpdateResult {

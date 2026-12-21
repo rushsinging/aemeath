@@ -21,6 +21,7 @@ impl SessionSwitchCoordinator {
     pub fn gate_aware_config_reader(&self) -> Arc<dyn ConfigReader> {
         Arc::new(GateAwareConfigReader {
             gate: self.gate.clone(),
+            mutation_gate: Arc::clone(&self.mutation_gate),
             config_reader: Arc::clone(&self.config_reader),
         })
     }
@@ -44,6 +45,7 @@ impl SessionSwitchCoordinator {
 /// `watch::Receiver` 在 permit 释放后继续接收更新。
 pub struct GateAwareConfigReader {
     gate: SessionSwitchGate,
+    mutation_gate: Arc<tokio::sync::Mutex<()>>,
     config_reader: Arc<dyn ConfigReader>,
 }
 
@@ -62,7 +64,9 @@ impl ConfigReader for GateAwareConfigReader {
     async fn refresh_if_sources_changed(
         &self,
     ) -> Result<config::ConfigRefreshOutcomeData, share::error::DomainError> {
-        // Err 原样透传：刷新失败的降级语义由最外层消费方（runtime turn 边界）判定。
+        // 热刷新会发布 Task 关停代次，必须与会话切换串行。当前 Run 可能已持有
+        // shared permit，若再次排在等待切换的写者之后，会与该写者互相等待。
+        let _mutation = self.mutation_gate.lock().await;
         self.config_reader.refresh_if_sources_changed().await
     }
 

@@ -36,9 +36,36 @@ pub(crate) struct SessionItem {
     pub active_summary: Option<String>,
 }
 
+pub(crate) use crate::domain::session::TaskNoticeCursor;
+
+pub(crate) struct TaskNoticeView {
+    pub cursor: TaskNoticeCursor,
+    /// 净变化为空时可静默收敛该前缀，不产生消息。
+    pub body: Option<String>,
+}
+
 #[async_trait]
 pub(crate) trait SessionRepository: Send + Sync {
     async fn snapshot(&self, session_id: &SessionId) -> Result<SessionItem, String>;
+
+    fn task_notice(
+        &self,
+        _request: &ContextRequestData,
+        _revision: SessionRevision,
+    ) -> Option<TaskNoticeView> {
+        None
+    }
+
+    async fn append_with_task_notice(
+        &self,
+        append: &ContextAppendData,
+        cursor: Option<TaskNoticeCursor>,
+    ) -> Result<SessionAppendReceiptData, ContextAppendError> {
+        if cursor.is_some() {
+            return Err(ContextAppendError::Storage("会话不支持任务提醒确认".into()));
+        }
+        self.append_finalized(append).await
+    }
 
     /// 会话当前提交修订号：Step 收口提交的 CAS 基准。
     ///
