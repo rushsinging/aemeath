@@ -6,12 +6,13 @@
 //! 磁盘布局（每个 DatasetKeyData 一个目录）：
 //! - `dataset.lock`            每 DatasetKeyData 的 OS 排他锁文件
 //! - `members/<内容摘要>`       跨代共享的不可变成员内容
-//! - `primary/manifest.json`   当前代权威 manifest（名称到内容摘要的完整映射）
-//! - `previous/manifest.json`  上一代权威 manifest
+//! - `primary/manifest.json`   当前代完整清单或会话增量日志的提交头
+//! - `primary/session.wal`     会话检查点与增量记录，仅提交头确认的前缀有效
+//! - `previous/manifest.json`  完整清单模式下的上一代，日志模式由最后一次增量还原
 //! - `journal.json`            事务 journal（阶段：已准备 → 已提交）
 //! - `.stage-<随机数>/members`  本次新增内容暂存区
 //!
-//! manifest 是权威的完整成员集合；一致性读取按内容摘要从共享 member store 取回字节。
+//! 完整清单或已提交日志确定成员集合，一致性读取按内容摘要从共享 member store 取回字节。
 //! 旧版 `primary|previous/blobs/<成员>` 仅用于首次增量提交时迁移。
 
 pub(crate) use super::constants::{
@@ -233,7 +234,7 @@ pub(super) enum SyncMode {
 }
 
 impl SyncMode {
-    fn sync(self, handle: &cap_std::fs::File) -> Result<(), StorageError> {
+    pub(super) fn sync(self, handle: &cap_std::fs::File) -> Result<(), StorageError> {
         // Darwin 的 sync_all 还会刷新设备写缓存。热更新使用 POSIX fsync，
         // 同步文件和目录项，满足进程崩溃恢复契约；不声称提供断电保证。
         #[cfg(target_os = "macos")]

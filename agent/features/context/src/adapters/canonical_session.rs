@@ -76,6 +76,63 @@ pub trait CanonicalSessionWriter: Send + Sync {
     ) -> Result<(), String> {
         Err("Session writer 不支持空数据集全量重建".to_string())
     }
+
+    /// 提交完整候选；仅 writer 能明确确认目标数据集为空且可安全重建时
+    /// 才在失败后执行一次全量重建。默认实现对既有 writer 保持兼容。
+    async fn commit_with_empty_rebuild(
+        &self,
+        session_id: &str,
+        expected_revision: u64,
+        plan: SessionCommitPlan,
+        after: &CanonicalSession,
+    ) -> Result<(), String> {
+        match self.commit(session_id, expected_revision, plan).await {
+            Ok(()) => Ok(()),
+            Err(commit_error) => match self.rebuild_empty_dataset(&after.id, after).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(commit_error),
+            },
+        }
+    }
+
+    /// 推进 step 并保留外部清空后的安全重建语义；默认实现兼容既有 writer。
+    async fn commit_step_advance_with_empty_rebuild(
+        &self,
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+        advanced_steps: &[crate::domain::session::RunStepCursor],
+    ) -> Result<(), String> {
+        match self
+            .commit_step_advance(before, after, advanced_steps)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(commit_error) => match self.rebuild_empty_dataset(&after.id, after).await {
+                Ok(()) => Ok(()),
+                Err(_) => Err(commit_error),
+            },
+        }
+    }
+
+    /// `/clear` 提交并保留外部清空后的安全重建语义；默认实现兼容既有 writer。
+    async fn commit_clearing_history_with_empty_rebuild(
+        &self,
+        before: &CanonicalSession,
+        after: CanonicalSession,
+    ) -> Result<CanonicalSession, String> {
+        let fallback = after.clone();
+        match self.commit_clearing_history(before, after).await {
+            Ok(cleared) => Ok(cleared),
+            Err(commit_error) => {
+                let mut fallback = fallback;
+                fallback.cleared_after = None;
+                match self.rebuild_empty_dataset(&before.id, &fallback).await {
+                    Ok(()) => Ok(fallback),
+                    Err(_) => Err(commit_error),
+                }
+            }
+        }
+    }
 }
 
 pub struct NoOpCanonicalSessionWriter;
@@ -350,15 +407,29 @@ mod receipt_batch;
 /// 同一活跃会话的所有写者共享。回执可以同时登记，但每次只有一个批次能读改写。
 #[derive(Default)]
 pub struct SessionMutationGate {
-    admission: tokio::sync::RwLock<()>,
-    receipt_commit: tokio::sync::Mutex<()>,
+    admission: Arc<tokio::sync::RwLock<()>>,
+    receipt_commit: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SessionMutationGate {
-    /// 非回执变更独占会话，阻止后来登记的回执越过已排队的写者。
-    pub async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
-        self.admission.write().await
+    /// 非回执变更独占会话。许可可以随已接纳的提交一起移交，直至内存发布完成。
+    pub async fn write(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.admission).write_owned().await
     }
+}
+
+/// 接纳前仍允许取消。接纳后，由同一任务持有许可直到写入和发布均结束，
+/// 等待者消失不能让下一位写者读到落后于磁盘的内存版本。
+async fn finish_commit<T: Send + 'static>(
+    permit: impl Send + 'static,
+    commit: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(async move {
+        let _permit = permit;
+        commit.await
+    })
+    .await
+    .map_err(|error| format!("会话提交任务中断，需重新读取已提交版本：{error}"))
 }
 
 struct StepAdvance {
@@ -367,8 +438,9 @@ struct StepAdvance {
     disk_only: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct CanonicalSessionRepository {
-    receipt_batch: receipt_batch::ReceiptBatch,
+    receipt_batch: Arc<receipt_batch::ReceiptBatch>,
     session: Arc<RwLock<Arc<CanonicalSession>>>,
     task_persist: Arc<dyn task::TaskPersist>,
     workspace_persist: Arc<dyn project::WorkspaceWriter>,
@@ -393,7 +465,7 @@ impl CanonicalSessionRepository {
             workspace_persist,
             writer,
             mutation_gate,
-            receipt_batch: receipt_batch::ReceiptBatch::default(),
+            receipt_batch: Arc::default(),
             auto_compact_state: Arc::new(std::sync::Mutex::new(
                 crate::domain::compact::AutoCompactState::default(),
             )),
@@ -690,11 +762,16 @@ impl CanonicalSessionRepository {
         candidate.skill_load_records.clear();
         candidate.revision += 1;
         candidate.updated_at = share::time::now_iso();
-        self.persist_candidate(&current, &candidate)
-            .await
-            .map_err(ContextPortError::Compact)?;
-        self.publish_generation(&current, candidate)
-            .map_err(ContextPortError::SessionRepository)?;
+        let repo = self.clone();
+        finish_commit(_mutation, async move {
+            repo.persist_candidate(&current, &candidate)
+                .await
+                .map_err(ContextPortError::Compact)?;
+            repo.publish_generation(&current, candidate)
+                .map_err(ContextPortError::SessionRepository)
+        })
+        .await
+        .map_err(ContextPortError::SessionRepository)??;
         Ok(CompactOutcome::Committed(crate::domain::CompactResult {
             summary: generated.summary,
             recent_messages: generated.recent_messages,
@@ -788,8 +865,9 @@ impl CanonicalSessionRepository {
         after: &CanonicalSession,
     ) -> Result<(), String> {
         let plan = Self::build_commit_plan(before, after)?;
-        let result = self.writer.commit(&after.id, before.revision, plan).await;
-        self.persist_with_rebuild_fallback(after, result).await
+        self.writer
+            .commit_with_empty_rebuild(&after.id, before.revision, plan, after)
+            .await
     }
 
     /// 分页窗口外或 clear 前的步骤只临时装入本次变更，避免丢失同一步的其它字段。
@@ -843,39 +921,20 @@ impl CanonicalSessionRepository {
             candidate.compact = current.compact.clone();
             candidate.committed_steps = current.committed_steps.clone();
         }
-        let result = self
-            .writer
-            .commit_step_advance(current, &candidate, &[cursor])
-            .await;
+        let advanced_steps = [cursor];
         if disk_only {
             // 临时装入的步骤不能充当全量快照。若原代消失，拒绝重建和发布。
-            result?;
+            self.writer
+                .commit_step_advance(current, &candidate, &advanced_steps)
+                .await?;
             candidate.run_slices = current.run_slices.clone();
         } else {
-            self.persist_with_rebuild_fallback(&candidate, result)
+            self.writer
+                .commit_step_advance_with_empty_rebuild(current, &candidate, &advanced_steps)
                 .await?;
         }
         self.publish_generation(current, candidate)?;
         Ok(revision)
-    }
-
-    async fn persist_with_rebuild_fallback(
-        &self,
-        after: &CanonicalSession,
-        result: Result<(), String>,
-    ) -> Result<(), String> {
-        match result {
-            Ok(()) => Ok(()),
-            Err(commit_error) => {
-                // 数据集可能被外部清空（空集 + 内存修订号 N > 0）：磁盘是空集、
-                // 内存是唯一真相源，尝试以全量快照重建一次。writer 对非空
-                // 数据集 fail-closed，普通 IO 错误不会被此兜底掩盖。
-                match self.writer.rebuild_empty_dataset(&after.id, after).await {
-                    Ok(()) => Ok(()),
-                    Err(_) => Err(commit_error),
-                }
-            }
-        }
     }
 
     fn publish_generation(
@@ -978,10 +1037,13 @@ impl SessionRepository for CanonicalSessionRepository {
             ),
         );
         // C 阶段：sidecar 退役——accepted input 随 Session member 一次原子提交。
-        let revision = self
-            .commit_step_advance(&current, advance)
-            .await
-            .map_err(AcceptedInputError::Storage)?;
+        let repo = self.clone();
+        let revision = finish_commit(_mutation, async move {
+            repo.commit_step_advance(&current, advance).await
+        })
+        .await
+        .and_then(std::convert::identity)
+        .map_err(AcceptedInputError::Storage)?;
         Ok(Self::accepted_receipt(append, revision))
     }
 
@@ -1046,11 +1108,14 @@ impl SessionRepository for CanonicalSessionRepository {
         candidate.updated_at = share::time::now_iso();
         candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
         candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
-        self.persist_candidate(&current, &candidate)
-            .await
-            .map_err(tools::published::skill::SkillLoadStateError::Storage)?;
-        self.publish_generation(&current, candidate)
-            .map_err(tools::published::skill::SkillLoadStateError::Storage)?;
+        let repo = self.clone();
+        finish_commit(_mutation_guard, async move {
+            repo.persist_candidate(&current, &candidate).await?;
+            repo.publish_generation(&current, candidate)
+        })
+        .await
+        .flatten()
+        .map_err(tools::published::skill::SkillLoadStateError::Storage)?;
         Ok(decision)
     }
 
@@ -1130,10 +1195,13 @@ impl SessionRepository for CanonicalSessionRepository {
             committed_revision: candidate.revision,
         });
 
-        let revision = self
-            .commit_step_advance(&current, advance)
-            .await
-            .map_err(ContextAppendError::Storage)?;
+        let repo = self.clone();
+        let revision = finish_commit(_mutation, async move {
+            repo.commit_step_advance(&current, advance).await
+        })
+        .await
+        .and_then(std::convert::identity)
+        .map_err(ContextAppendError::Storage)?;
         Ok(Self::receipt(append, revision))
     }
 
@@ -1200,30 +1268,17 @@ impl SessionRepository for CanonicalSessionRepository {
         candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
         // `/clear` 是逻辑断点：磁盘 step 成员无限保留，state 记录 clear
         // 边界，由 writer 按 persisted manifest 计算并返回对齐后的快照。
-        let fallback = candidate.clone();
-        let cleared = match self
-            .writer
-            .commit_clearing_history(&current, candidate)
-            .await
-        {
-            Ok(cleared) => cleared,
-            Err(commit_error) => {
-                // 数据集可能被外部清空（空集 + 内存修订号 N > 0）：磁盘是空集、
-                // 内存是唯一真相源，尝试以全量快照重建一次。writer 对非空
-                // 数据集 fail-closed，普通 IO 错误不会被此兜底掩盖。空数据集
-                // 没有可截断的持久化 step，边界保持 None。
-                let mut fallback = fallback;
-                fallback.cleared_after = None;
-                self.writer
-                    .rebuild_empty_dataset(&current.id, &fallback)
-                    .await
-                    .map_err(|_| ContextPortError::SessionRepository(commit_error))?;
-                fallback
-            }
-        };
-        self.publish_generation(&current, cleared)
-            .map_err(ContextPortError::SessionRepository)?;
-        Ok(())
+        let repo = self.clone();
+        finish_commit(_mutation, async move {
+            let cleared = repo
+                .writer
+                .commit_clearing_history_with_empty_rebuild(&current, candidate)
+                .await?;
+            repo.publish_generation(&current, cleared)
+        })
+        .await
+        .flatten()
+        .map_err(ContextPortError::SessionRepository)
     }
 }
 

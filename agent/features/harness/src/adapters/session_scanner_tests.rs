@@ -1,7 +1,22 @@
 //! session scanner 契约测试：真实 dataset 形态 fixture → 事件流提取。
 
-use crate::adapters::session_scanner::SessionDatasetScanner;
+use crate::adapters::session_scanner::{CommittedDatasetMembers, SessionDatasetScanner};
 use crate::domain::evidence::EvidenceSourceRef;
+
+/// 测试夹具专用：把 fixture 的 `members/` 普通文件名当作已提交成员映射。
+/// 生产入口由 composition 经 storage 在数据集锁内验证清单后生成映射，
+/// NEVER 使用本 helper 回退扫描目录。
+fn committed_members(dataset: &std::path::Path) -> CommittedDatasetMembers {
+    let mut members = CommittedDatasetMembers::new();
+    let Ok(entries) = std::fs::read_dir(dataset.join("members")) else {
+        return members;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        members.insert(name.clone(), name);
+    }
+    members
+}
 
 /// 构造一个 dataset 目录（含两条 step 成员 + 一条非 step 成员 + 一条损坏成员）。
 fn make_dataset(root: &std::path::Path) -> std::path::PathBuf {
@@ -79,7 +94,8 @@ fn make_dataset(root: &std::path::Path) -> std::path::PathBuf {
 fn scan_extracts_paired_tool_events_and_outcomes() {
     let root = tempfile::tempdir().unwrap();
     let dataset = make_dataset(root.path());
-    let report = SessionDatasetScanner::scan_dataset(&dataset);
+    let members = committed_members(&dataset);
+    let report = SessionDatasetScanner::scan_dataset(&dataset, &members);
 
     // 工具事件：Bash×1 成功 + Edit×2 失败；run 级：Completed×2
     let tool_events: Vec<_> = report
@@ -138,7 +154,9 @@ fn scan_dataset_under_root_preserves_project_scope() {
             .and_then(|name| name.to_str())
             .unwrap_or_default()
     );
-    let report = SessionDatasetScanner::scan_dataset_under_root(root.path(), &session_key);
+    let members = committed_members(&dataset);
+    let report =
+        SessionDatasetScanner::scan_dataset_under_root(root.path(), &session_key, &members);
     assert!(!report.events.is_empty());
     assert!(report
         .events
@@ -150,8 +168,9 @@ fn scan_dataset_under_root_preserves_project_scope() {
         run_id: "run-1".into(),
         step_id: "step-1".into(),
     };
-    let excerpt = SessionDatasetScanner::read_step_context_under_root(root.path(), &source)
-        .expect("项目布局来源 MUST 可回读");
+    let excerpt =
+        SessionDatasetScanner::read_step_context_under_root(root.path(), &source, &members)
+            .expect("项目布局来源 MUST 可回读");
     assert!(excerpt.text.contains("[step-1]"));
 }
 
@@ -176,7 +195,9 @@ fn scan_skips_missing_or_mismatched_step_identity() {
     ] {
         std::fs::write(members.join(name), member.to_string()).unwrap();
     }
-    let report = SessionDatasetScanner::scan_dataset(&root.path().join("bad.dataset"));
+    let dataset = root.path().join("bad.dataset");
+    let members = committed_members(&dataset);
+    let report = SessionDatasetScanner::scan_dataset(&dataset, &members);
     assert_eq!(report.events.len(), 0);
     assert_eq!(report.skipped_members, 2);
 }
@@ -191,7 +212,8 @@ fn read_step_context_includes_neighbor_steps_and_tool_facts() {
         run_id: "run-1".into(),
         step_id: "step-2".into(),
     };
-    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source)
+    let members = committed_members(&dataset);
+    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source, &members)
         .expect("来源 step 上下文必须可回读");
     assert_eq!(excerpt.source, source);
     assert!(
@@ -220,13 +242,14 @@ fn read_step_context_returns_none_for_missing_source() {
         run_id: "run-1".into(),
         step_id: "missing".into(),
     };
-    assert!(SessionDatasetScanner::read_step_context(&dataset, &missing_step).is_none());
+    let members = committed_members(&dataset);
+    assert!(SessionDatasetScanner::read_step_context(&dataset, &missing_step, &members).is_none());
     let wrong_run = EvidenceSourceRef {
         session_id: "0199abcd-0000-7000-8000-000000000001".into(),
         run_id: "other-run".into(),
         step_id: "step-1".into(),
     };
-    assert!(SessionDatasetScanner::read_step_context(&dataset, &wrong_run).is_none());
+    assert!(SessionDatasetScanner::read_step_context(&dataset, &wrong_run, &members).is_none());
 }
 
 /// 超长 step 上下文按来源预算截断，NEVER 无界注入 prompt。
@@ -262,8 +285,9 @@ fn read_step_context_is_bounded_for_large_steps() {
         run_id: "run-1".into(),
         step_id: "step-1".into(),
     };
-    let excerpt =
-        SessionDatasetScanner::read_step_context(&dataset, &source).expect("上下文必须可回读");
+    let members = committed_members(&dataset);
+    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source, &members)
+        .expect("上下文必须可回读");
     assert!(
         share::token_budget::estimate_tokens(&excerpt.text)
             <= crate::constants::SESSION_CONTEXT_SOURCE_TOKENS
@@ -286,8 +310,10 @@ fn read_step_context_under_root_rejects_path_escape() {
         run_id: "run-1".into(),
         step_id: "step-1".into(),
     };
+    let members = committed_members(&dataset);
     assert!(
-        SessionDatasetScanner::read_step_context_under_root(root.path(), &source).is_some(),
+        SessionDatasetScanner::read_step_context_under_root(root.path(), &source, &members)
+            .is_some(),
         "合法项目布局 dataset 必须可读"
     );
     let legacy = EvidenceSourceRef {
@@ -296,7 +322,8 @@ fn read_step_context_under_root_rejects_path_escape() {
         step_id: "step-1".into(),
     };
     assert!(
-        SessionDatasetScanner::read_step_context_under_root(root.path(), &legacy).is_none(),
+        SessionDatasetScanner::read_step_context_under_root(root.path(), &legacy, &members)
+            .is_none(),
         "顶层 legacy dataset NEVER 进入生产回读"
     );
 
@@ -311,7 +338,8 @@ fn read_step_context_under_root_rejects_path_escape() {
             step_id: "step-1".into(),
         };
         assert!(
-            SessionDatasetScanner::read_step_context_under_root(root.path(), &escaped).is_none(),
+            SessionDatasetScanner::read_step_context_under_root(root.path(), &escaped, &members)
+                .is_none(),
             "非法 session id 必须拒绝：{session_id}"
         );
     }
@@ -326,7 +354,8 @@ fn read_step_context_under_root_rejects_path_escape() {
         step_id: "step-1".into(),
     };
     assert!(
-        SessionDatasetScanner::read_step_context_under_root(root.path(), &symlink_source).is_none(),
+        SessionDatasetScanner::read_step_context_under_root(root.path(), &symlink_source, &members)
+            .is_none(),
         "symlink 指向 root 外 MUST 拒绝"
     );
 
@@ -342,9 +371,15 @@ fn read_step_context_under_root_rejects_path_escape() {
         run_id: "run-1".into(),
         step_id: "step-1".into(),
     };
+    let mut only_link = CommittedDatasetMembers::new();
+    only_link.insert("escape.json".into(), "escape.json".into());
     assert!(
-        SessionDatasetScanner::read_step_context_under_root(root.path(), &member_escape_source)
-            .is_none(),
+        SessionDatasetScanner::read_step_context_under_root(
+            root.path(),
+            &member_escape_source,
+            &only_link
+        )
+        .is_none(),
         "成员级 symlink 指向 root 外 MUST 拒绝"
     );
 }
@@ -375,13 +410,14 @@ fn read_step_context_prefers_latest_revision_for_same_step() {
         .unwrap();
     }
     let dataset = root.path().join("revisions.dataset");
+    let members = committed_members(&dataset);
     let source = EvidenceSourceRef {
         session_id: "revisions.dataset".into(),
         run_id: "run-1".into(),
         step_id: "step-1".into(),
     };
-    let excerpt =
-        SessionDatasetScanner::read_step_context(&dataset, &source).expect("上下文必须可回读");
+    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source, &members)
+        .expect("上下文必须可回读");
     assert!(excerpt.text.contains("新版本事实"));
     assert!(!excerpt.text.contains("旧版本事实"));
 }
@@ -390,7 +426,8 @@ fn read_step_context_prefers_latest_revision_for_same_step() {
 #[test]
 fn scan_missing_members_dir_yields_empty() {
     let root = tempfile::tempdir().unwrap();
-    let report = SessionDatasetScanner::scan_dataset(&root.path().join("absent.dataset"));
+    let absent = root.path().join("absent.dataset");
+    let report = SessionDatasetScanner::scan_dataset(&absent, &CommittedDatasetMembers::new());
     assert_eq!(report.events.len(), 0);
     assert_eq!(report.skipped_members, 0);
 }
@@ -400,7 +437,8 @@ fn scan_missing_members_dir_yields_empty() {
 fn scan_then_aggregate_yields_repeated_failure() {
     let root = tempfile::tempdir().unwrap();
     let dataset = make_dataset(root.path());
-    let report = SessionDatasetScanner::scan_dataset(&dataset);
+    let members = committed_members(&dataset);
+    let report = SessionDatasetScanner::scan_dataset(&dataset, &members);
     let bundle = crate::domain::evidence::aggregate_evidence(&report.events);
 
     assert!(
@@ -429,20 +467,124 @@ fn read_real_session_context_smoke() {
             std::path::PathBuf::from(std::env::var("HOME").expect("HOME")).join(".agents/session")
         });
     let dataset = find_dataset_with_members(&root, 2).expect("真实 session dataset");
-    let report = SessionDatasetScanner::scan_dataset(&dataset);
+    let members = committed_members(&dataset);
+    let report = SessionDatasetScanner::scan_dataset(&dataset, &members);
     let event = report.events.first().expect("dataset 至少有一条事件");
     let source = EvidenceSourceRef {
         session_id: event.session_id.clone(),
         run_id: event.run_id.clone(),
         step_id: event.step_id.clone(),
     };
-    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source)
+    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source, &members)
         .expect("真实来源必须可回读上下文");
     assert!(!excerpt.text.trim().is_empty());
     assert!(
         share::token_budget::estimate_tokens(&excerpt.text)
             <= crate::constants::SESSION_CONTEXT_SOURCE_TOKENS
     );
+}
+
+/// 只读取调用者传入的已提交成员映射：未提交成员与旧代正文不可见。
+#[test]
+fn scan_reads_only_committed_members_and_hides_uncommitted_or_old_generations() {
+    let root = tempfile::tempdir().unwrap();
+    let dataset = root.path().join("committed.dataset");
+    let members_dir = dataset.join("members");
+    std::fs::create_dir_all(&members_dir).unwrap();
+    let committed = serde_json::json!({
+        "cursor": {"run_id": "run-current", "step_id": "step-current"},
+        "step": {
+            "step_id": "step-current",
+            "outcome": {
+                "finalize_cause": "Completed",
+                "messages": []
+            }
+        }
+    });
+    let uncommitted = serde_json::json!({
+        "cursor": {"run_id": "run-uncommitted", "step_id": "step-uncommitted"},
+        "step": {
+            "step_id": "step-uncommitted",
+            "outcome": {
+                "finalize_cause": "Completed",
+                "messages": []
+            }
+        }
+    });
+    std::fs::write(members_dir.join("digest-current"), committed.to_string()).unwrap();
+    // 同目录存在未提交/旧代文件，但不在已提交映射中。
+    std::fs::write(
+        members_dir.join("digest-uncommitted"),
+        uncommitted.to_string(),
+    )
+    .unwrap();
+
+    let mut members = CommittedDatasetMembers::new();
+    members.insert("step-current.json".into(), "digest-current".into());
+
+    let report = SessionDatasetScanner::scan_dataset(&dataset, &members);
+    assert_eq!(report.events.len(), 1);
+    assert_eq!(report.events[0].run_id, "run-current");
+    assert!(report
+        .events
+        .iter()
+        .all(|event| event.run_id != "run-uncommitted"));
+    assert_eq!(
+        crate::adapters::session_scanner::dataset_run_ids(&dataset, &members),
+        vec!["run-current".to_string()]
+    );
+
+    let source = EvidenceSourceRef {
+        session_id: "committed.dataset".into(),
+        run_id: "run-current".into(),
+        step_id: "step-current".into(),
+    };
+    let excerpt = SessionDatasetScanner::read_step_context(&dataset, &source, &members)
+        .expect("已提交来源可回读");
+    assert!(excerpt.text.contains("[step-current]"));
+}
+
+/// 不可信摘要文件名（路径分隔符、父目录引用）与成员 symlink 一律拒绝。
+#[test]
+fn committed_members_reject_untrusted_file_names_and_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_member = outside.path().join("escaped.json");
+    std::fs::write(
+        &outside_member,
+        serde_json::json!({
+            "cursor": {"run_id": "run-escape", "step_id": "step-escape"},
+            "step": {
+                "step_id": "step-escape",
+                "outcome": {"finalize_cause": "Completed", "messages": []}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dataset = root.path().join("unsafe.dataset");
+    let members_dir = dataset.join("members");
+    std::fs::create_dir_all(&members_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_member, members_dir.join("link-digest")).unwrap();
+    std::fs::copy(&outside_member, dataset.join("escaped.json")).unwrap();
+
+    let mut members = CommittedDatasetMembers::new();
+    members.insert("escape.json".into(), "../escaped.json".into());
+    members.insert(
+        "absolute".into(),
+        outside_member.to_string_lossy().into_owned(),
+    );
+    members.insert("symlink".into(), "link-digest".into());
+    let report = SessionDatasetScanner::scan_dataset(&dataset, &members);
+    assert!(report.events.is_empty());
+    assert!(crate::adapters::session_scanner::dataset_run_ids(&dataset, &members).is_empty());
+
+    let source = EvidenceSourceRef {
+        session_id: "unsafe.dataset".into(),
+        run_id: "run-escape".into(),
+        step_id: "step-escape".into(),
+    };
+    assert!(SessionDatasetScanner::read_step_context(&dataset, &source, &members).is_none());
 }
 
 fn find_dataset_with_members(root: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {

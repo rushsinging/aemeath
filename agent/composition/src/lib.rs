@@ -15,6 +15,7 @@ mod prompt_rebuild;
 /// 本 crate 的日志 target。所有 log::xxx! 调用必须引用此常量。
 pub mod provider;
 pub mod runtime;
+pub mod session_dataset;
 pub mod state_layout_migration;
 pub mod systemone;
 pub mod tools;

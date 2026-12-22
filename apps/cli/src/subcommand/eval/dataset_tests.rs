@@ -16,69 +16,60 @@ fn write_json(path: &Path, value: &serde_json::Value) {
     std::fs::write(path, serde_json::to_string(value).expect("json")).expect("write member");
 }
 
-/// 构造最小 dataset：metadata + session-state + 一个 committed step。
+/// 写一个 storage 可验证的已提交数据集，返回成员名 → 内容摘要索引。
+fn write_committed_dataset(
+    dataset: &Path,
+    members: &[(String, Vec<u8>)],
+) -> std::collections::BTreeMap<String, String> {
+    composition::session_dataset::write_fixture(dataset, members)
+}
+
+/// 构造最小已提交 dataset：metadata + session-state + 一个 committed step。
 fn build_dataset(root: &Path) -> PathBuf {
     let dataset = root.join("proj").join("sess-1.dataset");
-    let members = dataset.join("members");
-    std::fs::create_dir_all(&members).expect("members");
-
     let step_name = step_member_name("run_abc", "stp_def");
-    let members_payload = [
-        (
-            "metadata.json",
-            serde_json::json!({
-                "id": "sess-1",
-                "metadata": { "model": "Zhipu/glm-5.3" }
-            }),
-        ),
-        (
-            "session-state.json",
-            serde_json::json!({
-                "id": "sess-1",
-                "compact": {
-                    "summary": "之前的摘要",
-                    "start_at": { "run_id": "run_abc", "step_id": "stp_def" }
-                },
-                "committed_steps": [
-                    { "run_id": "run_abc", "step_id": "stp_def" },
-                    { "run_id": "run_missing", "step_id": "stp_missing" }
+    let metadata = serde_json::json!({
+        "id": "sess-1",
+        "metadata": { "model": "Zhipu/glm-5.3" }
+    });
+    let state = serde_json::json!({
+        "id": "sess-1",
+        "compact": {
+            "summary": "之前的摘要",
+            "start_at": { "run_id": "run_abc", "step_id": "stp_def" }
+        },
+        "committed_steps": [
+            { "run_id": "run_abc", "step_id": "stp_def" },
+            { "run_id": "run_missing", "step_id": "stp_missing" }
+        ]
+    });
+    let step = serde_json::json!({
+        "cursor": { "run_id": "run_abc", "step_id": "stp_def" },
+        "step": {
+            "step_id": "stp_def",
+            "outcome": {
+                "finalize_cause": "Completed",
+                "messages": [
+                    { "role": "user", "content": [{ "type": "text", "text": "第一问" }] },
+                    { "role": "assistant", "content": [{ "type": "tool_use", "id": "c1", "name": "Grep", "input": { "pattern": "compact" } }] }
                 ]
-            }),
-        ),
-        (
-            "step-placeholder",
-            serde_json::json!({
-                "cursor": { "run_id": "run_abc", "step_id": "stp_def" },
-                "step": {
-                    "step_id": "stp_def",
-                    "outcome": {
-                        "finalize_cause": "Completed",
-                        "messages": [
-                            { "role": "user", "content": [{ "type": "text", "text": "第一问" }] },
-                            { "role": "assistant", "content": [{ "type": "tool_use", "id": "c1", "name": "Grep", "input": { "pattern": "compact" } }] }
-                        ]
-                    }
-                }
-            }),
-        ),
-    ];
-
-    let evidence = vec![
-        serde_json::json!({ "名称": "manifest.json", "内容摘要": "manifest" }),
-        serde_json::json!({ "名称": "metadata.json", "内容摘要": "metadata" }),
-        serde_json::json!({ "名称": "session-state.json", "内容摘要": "state" }),
-        serde_json::json!({ "名称": step_name, "内容摘要": "step" }),
-    ];
-    for (name, payload) in members_payload {
-        let digest = match name {
-            "metadata.json" => "metadata",
-            "session-state.json" => "state",
-            _ => "step",
-        };
-        write_json(&members.join(digest), &payload);
-    }
-    let manifest = serde_json::json!({ "成员证据": evidence });
-    write_json(&dataset.join("primary/manifest.json"), &manifest);
+            }
+        }
+    });
+    write_committed_dataset(
+        &dataset,
+        &[
+            (
+                "metadata.json".to_string(),
+                serde_json::to_vec(&metadata).expect("json"),
+            ),
+            (
+                "session-state.json".to_string(),
+                serde_json::to_vec(&state).expect("json"),
+            ),
+            (step_name, serde_json::to_vec(&step).expect("json")),
+        ],
+    );
     dataset
 }
 
@@ -163,12 +154,7 @@ fn write_step_dataset(
     compact_start: Option<(&str, &str)>,
 ) -> PathBuf {
     let dataset = root.join("proj").join(format!("{name}.dataset"));
-    let members = dataset.join("members");
-    std::fs::create_dir_all(&members).expect("members");
-    write_json(
-        &members.join("metadata"),
-        &serde_json::json!({ "id": name, "metadata": { "model": "m" } }),
-    );
+    let metadata = serde_json::json!({ "id": name, "metadata": { "model": "m" } });
     let compact = compact_start.map(|(run, step)| {
         serde_json::json!({
             "summary": "s",
@@ -183,23 +169,23 @@ fn write_step_dataset(
             .map(|(run, step)| serde_json::json!({ "run_id": run, "step_id": step }))
             .collect::<Vec<_>>()
     });
-    write_json(&members.join("state"), &state);
-    let mut evidence = vec![
-        serde_json::json!({ "名称": "metadata.json", "内容摘要": "metadata" }),
-        serde_json::json!({ "名称": "session-state.json", "内容摘要": "state" }),
+    let mut members = vec![
+        (
+            "metadata.json".to_string(),
+            serde_json::to_vec(&metadata).expect("json"),
+        ),
+        (
+            "session-state.json".to_string(),
+            serde_json::to_vec(&state).expect("json"),
+        ),
     ];
     for (run, step, blob) in blobs {
-        let digest = format!("blob-{run}-{step}");
-        write_json(&members.join(&digest), blob);
-        evidence.push(serde_json::json!({
-            "名称": step_member_name(run, step),
-            "内容摘要": digest
-        }));
+        members.push((
+            step_member_name(run, step),
+            serde_json::to_vec(blob).expect("json"),
+        ));
     }
-    write_json(
-        &dataset.join("primary/manifest.json"),
-        &serde_json::json!({ "成员证据": evidence }),
-    );
+    write_committed_dataset(&dataset, &members);
     dataset
 }
 
@@ -389,28 +375,28 @@ fn loader_completeness_covers_malformed_missing_outcome_and_zero_messages() {
     // malformed reference（缺 run_id）计入 malformed；Compact 游标对应 step 缺失标记不可测。
     let blob = step_blob("stp_1", vec![read_message("A")]);
     let dataset = root.join("proj").join("malformed.dataset");
-    let members = dataset.join("members");
-    std::fs::create_dir_all(&members).unwrap();
-    write_json(
-        &members.join("metadata"),
-        &serde_json::json!({"id":"malformed"}),
-    );
-    write_json(
-        &members.join("state"),
-        &serde_json::json!({
-            "id":"malformed",
-            "compact":{"summary":"s","start_at":{"run_id":"run_a","step_id":"stp_missing"}},
-            "committed_steps":[{"step_id":"stp_1"},{"run_id":"run_a","step_id":"stp_1"}]
-        }),
-    );
-    write_json(&members.join("blob-stp_1"), &blob);
-    write_json(
-        &dataset.join("primary/manifest.json"),
-        &serde_json::json!({"成员证据":[
-            {"名称":"metadata.json","内容摘要":"metadata"},
-            {"名称":"session-state.json","内容摘要":"state"},
-            {"名称":step_member_name("run_a","stp_1"),"内容摘要":"blob-stp_1"}
-        ]}),
+    let metadata = serde_json::json!({"id":"malformed"});
+    let state = serde_json::json!({
+        "id":"malformed",
+        "compact":{"summary":"s","start_at":{"run_id":"run_a","step_id":"stp_missing"}},
+        "committed_steps":[{"step_id":"stp_1"},{"run_id":"run_a","step_id":"stp_1"}]
+    });
+    write_committed_dataset(
+        &dataset,
+        &[
+            (
+                "metadata.json".to_string(),
+                serde_json::to_vec(&metadata).expect("json"),
+            ),
+            (
+                "session-state.json".to_string(),
+                serde_json::to_vec(&state).expect("json"),
+            ),
+            (
+                step_member_name("run_a", "stp_1"),
+                serde_json::to_vec(&blob).expect("json"),
+            ),
+        ],
     );
     let session = load_session(&dataset).expect("load malformed");
     let c = session.completeness.as_ref().unwrap();
@@ -654,9 +640,12 @@ fn feedback_run_reports_load_failures_with_reason() {
     );
     let _ = dataset;
     let broken = root.join("broken").join("broken.dataset");
-    write_json(
-        &broken.join("primary/manifest.json"),
-        &serde_json::json!({ "成员证据": [] }),
+    write_committed_dataset(
+        &broken,
+        &[(
+            "metadata.json".to_string(),
+            serde_json::to_vec(&serde_json::json!({ "id": "broken" })).expect("json"),
+        )],
     );
     let output = root.join("report.json");
     run(root.clone(), 200, Some(output.clone())).expect("run feedback");
@@ -674,5 +663,214 @@ fn feedback_run_reports_load_failures_with_reason() {
         .as_str()
         .expect("reason")
         .contains("session-state.json"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 未提交正文与待恢复事务不可见：已提交清单之外的成员即使落在 members/ 也不读；
+/// 有未决 journal 时加载失败而不是退化扫描目录。
+#[test]
+fn load_session_hides_uncommitted_members_and_pending_transactions() {
+    let root = temp_root("uncommitted-members");
+    let dataset = root.join("proj").join("uncommitted.dataset");
+    let metadata = serde_json::json!({ "id": "uncommitted", "metadata": { "model": "m" } });
+    let committed_state = serde_json::json!({
+        "id": "uncommitted",
+        "committed_steps": [{ "run_id": "run_a", "step_id": "stp_1" }]
+    });
+    let committed_step = step_for_run(
+        "run_a",
+        "stp_1",
+        vec![serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "已提交正文" }]
+        })],
+    );
+    write_committed_dataset(
+        &dataset,
+        &[
+            (
+                "metadata.json".to_string(),
+                serde_json::to_vec(&metadata).expect("json"),
+            ),
+            (
+                "session-state.json".to_string(),
+                serde_json::to_vec(&committed_state).expect("json"),
+            ),
+            (
+                step_member_name("run_a", "stp_1"),
+                serde_json::to_vec(&committed_step).expect("json"),
+            ),
+        ],
+    );
+
+    // 未提交的新 state（引用未提交 step）与未提交正文已落入 members/，但清单未更新。
+    let uncommitted_step = step_for_run(
+        "run_a",
+        "stp_2",
+        vec![serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "未提交正文" }]
+        })],
+    );
+    let uncommitted_state = serde_json::json!({
+        "id": "uncommitted",
+        "committed_steps": [
+            { "run_id": "run_a", "step_id": "stp_1" },
+            { "run_id": "run_a", "step_id": "stp_2" }
+        ]
+    });
+    // 在独立路径按生产写入协议生成真实记录，再把未提交成员拷入目标 members/。
+    let source = root.join("uncommitted-source.dataset");
+    let source_members = [
+        (
+            "metadata.json".to_string(),
+            serde_json::to_vec(&metadata).expect("json"),
+        ),
+        (
+            "session-state.json".to_string(),
+            serde_json::to_vec(&uncommitted_state).expect("json"),
+        ),
+        (
+            step_member_name("run_a", "stp_2"),
+            serde_json::to_vec(&uncommitted_step).expect("json"),
+        ),
+    ];
+    let source_index = write_committed_dataset(&source, &source_members);
+    let uncommitted_state_name = "session-state.json".to_string();
+    let uncommitted_step_name = step_member_name("run_a", "stp_2");
+    for name in [&uncommitted_state_name, &uncommitted_step_name] {
+        let digest = source_index
+            .get(name.as_str())
+            .unwrap_or_else(|| panic!("fixture index missing {name}"));
+        std::fs::copy(
+            source.join("members").join(digest),
+            dataset.join("members").join(digest),
+        )
+        .expect("copy uncommitted body");
+    }
+    let session = load_session(&dataset).expect("load committed view");
+    assert_eq!(session.steps.len(), 1);
+    assert!(session
+        .messages
+        .iter()
+        .all(|message| !message_text(message).contains("未提交正文")));
+    assert!(session
+        .messages
+        .iter()
+        .any(|message| message_text(message).contains("已提交正文")));
+
+    // 未决事务（journal 存在）：清单/WAL 校验失败，拒绝回退扫描 members/。
+    write_json(
+        &dataset.join("journal.json"),
+        &serde_json::json!({ "阶段": "已准备" }),
+    );
+    assert!(
+        load_session(&dataset).is_err(),
+        "存在未提交事务时必须跳过数据集而不是扫描 members/"
+    );
+    std::fs::remove_file(dataset.join("journal.json")).expect("remove journal");
+
+    // 只剩旧代（primary 清单缺失、previous 清单存在）：旧代不可见。
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dataset.join("primary/manifest.json")).expect("manifest"),
+    )
+    .expect("manifest json");
+    std::fs::remove_file(dataset.join("primary/manifest.json")).expect("remove primary manifest");
+    write_json(&dataset.join("previous/manifest.json"), &manifest);
+    assert!(
+        load_session(&dataset).is_err(),
+        "旧代 previous 清单不得在 primary 缺失时作为回退"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 当前代正文与旧代正文同时在 members/ 时，只读取当前已提交清单指向的正文。
+#[test]
+fn load_session_reads_current_generation_not_previous_body() {
+    let root = temp_root("old-generation");
+    let dataset = root.join("proj").join("generation.dataset");
+    let metadata = serde_json::json!({ "id": "generation", "metadata": { "model": "m" } });
+    let state = serde_json::json!({
+        "id": "generation",
+        "committed_steps": [{ "run_id": "run_a", "step_id": "stp_1" }]
+    });
+    let current_step = step_for_run(
+        "run_a",
+        "stp_1",
+        vec![serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "当前代正文" }]
+        })],
+    );
+    write_committed_dataset(
+        &dataset,
+        &[
+            (
+                "metadata.json".to_string(),
+                serde_json::to_vec(&metadata).expect("json"),
+            ),
+            (
+                "session-state.json".to_string(),
+                serde_json::to_vec(&state).expect("json"),
+            ),
+            (
+                step_member_name("run_a", "stp_1"),
+                serde_json::to_vec(&current_step).expect("json"),
+            ),
+        ],
+    );
+
+    // 旧代正文同样留在不可变 members/ 中，并把完整旧代清单写入 previous/manifest.json。
+    let old_step = step_for_run(
+        "run_a",
+        "stp_1",
+        vec![serde_json::json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "旧代正文" }]
+        })],
+    );
+    let old_source = root.join("old-generation-source.dataset");
+    let old_index = write_committed_dataset(
+        &old_source,
+        &[
+            (
+                "metadata.json".to_string(),
+                serde_json::to_vec(&metadata).expect("json"),
+            ),
+            (
+                "session-state.json".to_string(),
+                serde_json::to_vec(&state).expect("json"),
+            ),
+            (
+                step_member_name("run_a", "stp_1"),
+                serde_json::to_vec(&old_step).expect("json"),
+            ),
+        ],
+    );
+    let old_step_name = step_member_name("run_a", "stp_1");
+    let old_digest = old_index
+        .get(&old_step_name)
+        .unwrap_or_else(|| panic!("fixture index missing {old_step_name}"));
+    std::fs::copy(
+        old_source.join("members").join(old_digest),
+        dataset.join("members").join(old_digest),
+    )
+    .expect("copy old body");
+    std::fs::create_dir_all(dataset.join("previous")).expect("previous dir");
+    std::fs::copy(
+        old_source.join("primary/manifest.json"),
+        dataset.join("previous/manifest.json"),
+    )
+    .expect("copy previous manifest");
+
+    let session = load_session(&dataset).expect("load current generation");
+    assert!(session
+        .messages
+        .iter()
+        .any(|message| message_text(message).contains("当前代正文")));
+    assert!(session
+        .messages
+        .iter()
+        .all(|message| !message_text(message).contains("旧代正文")));
     let _ = std::fs::remove_dir_all(&root);
 }

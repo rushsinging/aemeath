@@ -28,6 +28,7 @@ use context::{
 use sdk::{RunId, RunStepId};
 use share::ids::BackgroundProcessId;
 use share::ids::SessionId;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use testkit::tools::{sequential_test_tool_catalog, TestToolExecutionContextBuilder};
 use tools::published::execution::{
@@ -859,5 +860,86 @@ async fn background_placeholder_duration_measures_foreground_wait_not_receipt_co
     assert!(
         total_ms >= pending_ms + running_ms + backgrounded_ms + execution_ms,
         "总耗时日志应覆盖各阶段之和：{timing_message}"
+    );
+}
+
+// ── 同一 durable receipt 身份的重复派发边界 ──────────────────────────
+
+fn counting_tool_port(
+    count: Arc<AtomicUsize>,
+) -> Arc<dyn tools::published::execution::ToolExecutionPort> {
+    testkit::tools::scripted_tool_execution_async(move |_invocation, _context| {
+        let count = Arc::clone(&count);
+        async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            ToolExecutionOutcome::success_text("counted")
+        }
+    })
+}
+
+/// 首次提交 Pending 后、进入 Running 前重放同一身份，不能再次派发。
+#[tokio::test]
+async fn repeated_pending_receipt_does_not_dispatch_ordinary_tool() {
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let ports = context::wire_isolated_context("session-1");
+    let call = supervised_call(test_context(), None, None);
+    let pending =
+        ToolReceiptMutationData::pending(call.identity.clone(), call.input_preview.clone());
+    assert!(
+        ports
+            .append
+            .advance_tool_receipt(pending)
+            .await
+            .unwrap()
+            .changed
+    );
+    let supervisor = ToolExecutionSupervisor::new(
+        counting_tool_port(Arc::clone(&invocations)),
+        sequential_test_tool_catalog("SleepTool", 300),
+        ContextCoordinator::new(ports),
+    );
+    let replay = supervisor.execute(call).await;
+    assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        replay,
+        Err(super::ToolExecutionSupervisorError::Receipt(
+            ToolReceiptMutationError::InvalidTransition
+        ))
+    ));
+}
+
+/// 相同 provider_call_id 但 durable receipt 身份（runtime_call_id / call_index）不同
+/// 的合法调用不受去重边界影响，各自照常执行。
+#[tokio::test]
+async fn same_provider_call_id_with_different_receipt_identity_still_executes() {
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let supervisor = ToolExecutionSupervisor::new(
+        counting_tool_port(Arc::clone(&invocations)),
+        sequential_test_tool_catalog("SleepTool", 300),
+        ContextCoordinator::new(context::wire_isolated_context("session-1")),
+    );
+    let mut first = supervised_call(test_context(), None, None);
+    first.identity.provider_call_id = Some("provider-call-duplicate".to_string());
+    first.identity.call_index = 0;
+    let mut second = supervised_call(test_context(), None, None);
+    second.identity.provider_call_id = Some("provider-call-duplicate".to_string());
+    second.identity.runtime_call_id = "runtime-call-2".to_string();
+    second.identity.call_index = 1;
+
+    let (first_result, second_result) =
+        tokio::join!(supervisor.execute(first), supervisor.execute(second),);
+
+    assert!(
+        first_result.is_ok(),
+        "首个合法调用应执行成功：{first_result:?}"
+    );
+    assert!(
+        second_result.is_ok(),
+        "相同 provider_call_id 但不同 durable 身份的调用应照常执行：{second_result:?}"
+    );
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        2,
+        "两个不同真实身份的调用应各自执行一次"
     );
 }

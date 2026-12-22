@@ -12,6 +12,7 @@
 //! - 幂等；dry-run 与执行同扫描口径；
 //! - 单条目删除失败记入 errors 继续其余条目，不整体中止。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -93,13 +94,13 @@ fn dir_newest_mtime(path: &Path, now: SystemTime) -> SystemTime {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let child = entry.path();
-            let child_newest = if child.is_dir() {
-                dir_newest_mtime(&child, now)
-            } else {
-                entry
+            let child_newest = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dir_newest_mtime(&child, now),
+                Ok(kind) if kind.is_file() => entry
                     .metadata()
                     .and_then(|metadata| metadata.modified())
-                    .unwrap_or(now)
+                    .unwrap_or(now),
+                _ => return now,
             };
             newest = Some(match newest {
                 Some(current) if current >= child_newest => current,
@@ -116,12 +117,10 @@ fn dir_newest_mtime(path: &Path, now: SystemTime) -> SystemTime {
 
 /// 条目判定用 mtime：目录取树内最新，文件取自身。
 fn entry_mtime(path: &Path, now: SystemTime) -> SystemTime {
-    if path.is_dir() {
-        dir_newest_mtime(path, now)
-    } else {
-        fs::symlink_metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(now)
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => dir_newest_mtime(path, now),
+        Ok(meta) if meta.is_file() => meta.modified().unwrap_or(now),
+        _ => now,
     }
 }
 
@@ -212,15 +211,17 @@ fn rel_name(root: &Path, name: &str) -> String {
 
 /// session 三件套联动面。
 ///
-/// 锚点是 dataset 目录（`<session_root>/<id>.dataset/`，会话本体在
-/// 其内）：
-/// - dataset 过期 → 联动回收 `<id>.dataset*`（含 stale-revision/bak
-///   残留目录）、`<sessions_root>/<id>.lock`、
-///   `<sessions_root>/<id>.background-process/`、
-///   `<session_root>/accepted-input-ledger-<id>*`、
-///   `<tool_results_root>/<id>/`；
+/// 锚点是 session dataset 目录：直接位于 `session_root` 下的
+/// `<id>.dataset/`，以及一层 scoped 目录 `<scope>/<id>.dataset/`。
+/// - 现代 dataset（包括锁文件丢失的情况）必须在 storage 数据集锁内经
+///   [`storage::SafeStorageRoot::cleanup_expired_session`] 复查与清理；
+///   仅当返回 `true`（已删除或预览）才回收伴随残留，`false`/`Err` 整组
+///   跳过，锁文件独存目录不计作可清理；
+/// - 旧版非数据集目录（仅含普通文件 `session.json`）沿用
+///   按 mtime 整目录回收；
 /// - dataset 已不存在的孤儿（tool-results / lock / background-process /
-///   ledger / stale-revision 残留）按自身 mtime 兜底过期回收。
+///   ledger / stale-revision 残留）按自身 mtime 兜底过期回收；
+/// - 同 id 任一 dataset 仍活跃或未能清理时，不回收该 id 的伴随残留。
 #[allow(clippy::too_many_arguments)]
 fn sweep_sessions_face(
     session_root: &Path,
@@ -243,48 +244,84 @@ fn sweep_sessions_face(
         return report;
     }
 
-    // 现存 session id（dataset 锚点，忽略 stale-revision/bak 后缀变体）。
-    let mut live_ids: Vec<String> = Vec::new();
-    if session_root.is_dir() {
-        if let Ok(entries) = fs::read_dir(session_root) {
-            for entry in entries.flatten() {
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if let Some(id) = name.strip_suffix(".dataset") {
-                    live_ids.push(id.to_owned());
+    let (datasets, scope_dirs) = collect_session_datasets(session_root);
+    // 现存 session id（dataset 锚点，忽略 stale-revision/bak 后缀变体）：
+    // flat 与 scoped dataset 的 id 全部纳入，保证活跃同 id 的伴随残留与
+    // 锁文件独存目录不被孤儿路径误删。
+    let live_ids: Vec<String> = datasets.iter().map(|entry| entry.id.clone()).collect();
+
+    let mut cleared_bytes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut cleared_ids: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_ids: BTreeSet<String> = BTreeSet::new();
+
+    for entry in &datasets {
+        if entry.only_lock {
+            // gc 后只剩 dataset.lock 的目录：不计作可清理，也不进入删除路径。
+            continue;
+        }
+        report.scanned += 1;
+        if !is_expired(&entry.path, days, now) {
+            blocked_ids.insert(entry.id.clone());
+            continue;
+        }
+        match entry.kind {
+            SessionDatasetKind::Managed => {
+                let payload_bytes = dataset_payload_size(&entry.path);
+                let still_expired = || is_expired(&entry.path, days, now);
+                match cleanup_managed_session(&entry.path, dry_run, still_expired) {
+                    Ok(true) => {
+                        cleared_ids.insert(entry.id.clone());
+                        *cleared_bytes.entry(entry.id.clone()).or_insert(0) += payload_bytes;
+                    }
+                    Ok(false) => {
+                        blocked_ids.insert(entry.id.clone());
+                    }
+                    Err(error) => {
+                        blocked_ids.insert(entry.id.clone());
+                        report.errors.push(format!(
+                            "{}: 数据集清理失败: {}",
+                            entry.path.display(),
+                            error.message()
+                        ));
+                    }
+                }
+            }
+            SessionDatasetKind::Legacy => {
+                if dry_run {
+                    cleared_ids.insert(entry.id.clone());
+                    *cleared_bytes.entry(entry.id.clone()).or_insert(0) += path_size(&entry.path);
+                } else {
+                    match remove_entry(&entry.path) {
+                        Ok(bytes) => {
+                            cleared_ids.insert(entry.id.clone());
+                            *cleared_bytes.entry(entry.id.clone()).or_insert(0) += bytes;
+                        }
+                        Err(error) => {
+                            blocked_ids.insert(entry.id.clone());
+                            report
+                                .errors
+                                .push(format!("{}: 删除失败: {error}", entry.path.display()));
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 面一：过期 dataset 联动三件套。
-    for id in &live_ids {
-        report.scanned += 1;
-        let dataset = session_root.join(format!("{id}.dataset"));
-        if !is_expired(&dataset, days, now) {
+    // 同 id 全组均清空（无活跃/跳过/失败的 dataset）才回收伴随残留。
+    for id in cleared_ids.iter() {
+        if blocked_ids.contains(id) {
             continue;
         }
-        // accepted-input-ledger 平铺残留按前缀匹配。
-        let mut companions = vec![
-            dataset,
-            sessions_root.join(format!("{id}.lock")),
-            sessions_root.join(format!("{id}.background-process")),
-            tool_results_root.join(id),
-        ];
-        let ledger_prefix = format!("accepted-input-ledger-{id}");
-        if let Ok(entries) = fs::read_dir(session_root) {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(&ledger_prefix))
-                {
-                    companions.push(entry.path());
-                }
-            }
+        let companions = session_companions(session_root, sessions_root, tool_results_root, id);
+        let label = format!("session {id}");
+        let before = report.removed.len();
+        reclaim_companions(&companions, &label, dry_run, &mut report);
+        report.reclaimed_bytes += cleared_bytes.get(id).copied().unwrap_or(0);
+        if report.removed.len() == before {
+            // dataset 本体已清理/预览，即使没有伴随残留也记一条。
+            report.removed.push(label);
         }
-        reclaim_companions(&companions, &format!("session {id}"), dry_run, &mut report);
     }
 
     // 面二：孤儿兜底（dataset 锚点已消失的残留）。
@@ -299,6 +336,7 @@ fn sweep_sessions_face(
         days,
         now,
         dry_run,
+        &[],
         &mut report,
     );
     sweep_orphans(
@@ -308,10 +346,12 @@ fn sweep_sessions_face(
         days,
         now,
         dry_run,
+        &[],
         &mut report,
     );
     // dataset 目录内的变体残留（.dataset.stale-revision-* / .dataset.bak.*）
     // 与 accepted-input-ledger 孤儿：dataset 锚点不在时按自身 mtime 回收。
+    // scope 目录整体跳过，避免把活跃 scoped dataset 所在目录当作孤儿回收。
     sweep_orphans(
         session_root,
         &live_ids,
@@ -335,10 +375,178 @@ fn sweep_sessions_face(
         days,
         now,
         dry_run,
+        &scope_dirs,
         &mut report,
     );
 
     report
+}
+
+use crate::constants::DATASET_LOCK_FILE;
+
+/// session dataset 条目来源：真实锁内数据集与旧版非数据集目录区分处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionDatasetKind {
+    /// 现代或未知布局只能走 storage 的锁内清理入口，无法取得原锁时跳过。
+    Managed,
+    /// 旧版仅含普通文件 `session.json` 的目录沿用整目录过期回收。
+    Legacy,
+}
+
+#[derive(Debug, Clone)]
+struct SessionDatasetEntry {
+    id: String,
+    path: PathBuf,
+    kind: SessionDatasetKind,
+    /// 真实 dataset 清理后只剩锁文件的残留目录：不计作可清理，也不删除。
+    only_lock: bool,
+}
+
+fn is_dataset_leftover_name(name: &str) -> bool {
+    name.contains(".dataset.stale-revision-") || name.contains(".dataset.bak.")
+}
+
+/// 顶层非 dataset 目录是否可作为 scoped session 的 scope 目录扫描。
+fn is_scope_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("accepted-input-ledger-")
+        && !is_dataset_leftover_name(name)
+}
+
+fn dataset_is_only_lock(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    let mut has_lock = false;
+    for entry in entries.flatten() {
+        if entry.file_name().to_str() == Some(DATASET_LOCK_FILE) {
+            has_lock = true;
+        } else {
+            return false;
+        }
+    }
+    has_lock
+}
+
+fn classify_dataset(path: &Path, id: &str) -> SessionDatasetEntry {
+    // 锁丢失、权限不足或清单损坏都不能把现代数据集降为可递归删除的旧目录。
+    let legacy = fs::read_dir(path).is_ok_and(|mut entries| {
+        matches!(entries.next(), Some(Ok(file)) if file.file_name() == "session.json"
+            && file.file_type().is_ok_and(|kind| kind.is_file()))
+            && entries.next().is_none()
+    });
+    if legacy {
+        return SessionDatasetEntry {
+            id: id.to_owned(),
+            path: path.to_path_buf(),
+            kind: SessionDatasetKind::Legacy,
+            only_lock: false,
+        };
+    }
+    SessionDatasetEntry {
+        id: id.to_owned(),
+        path: path.to_path_buf(),
+        kind: SessionDatasetKind::Managed,
+        only_lock: dataset_is_only_lock(path),
+    }
+}
+
+/// 扫描 `<session_root>/<id>.dataset` 与一层 scoped 目录
+/// `<session_root>/<scope>/<id>.dataset`；不跟随符号链接。
+fn collect_session_datasets(session_root: &Path) -> (Vec<SessionDatasetEntry>, Vec<PathBuf>) {
+    let mut datasets = Vec::new();
+    let mut scope_dirs = Vec::new();
+    let Ok(entries) = fs::read_dir(session_root) else {
+        return (datasets, scope_dirs);
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        if let Some(id) = name.strip_suffix(".dataset").filter(|id| !id.is_empty()) {
+            datasets.push(classify_dataset(&path, id));
+            continue;
+        }
+        if !is_scope_dir_name(&name) {
+            continue;
+        }
+        scope_dirs.push(path.clone());
+        let Ok(scoped_entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        for child in scoped_entries.flatten() {
+            let Ok(child_type) = child.file_type() else {
+                continue;
+            };
+            if child_type.is_symlink() || !child_type.is_dir() {
+                continue;
+            }
+            let Some(child_name) = child.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(id) = child_name
+                .strip_suffix(".dataset")
+                .filter(|id| !id.is_empty())
+            {
+                datasets.push(classify_dataset(&child.path(), id));
+            }
+        }
+    }
+    datasets.sort_by(|left, right| left.path.cmp(&right.path));
+    (datasets, scope_dirs)
+}
+
+/// 真实 dataset 的负载字节数（不含保留的锁文件）。
+fn dataset_payload_size(dataset: &Path) -> u64 {
+    let total = path_size(dataset);
+    let lock_bytes = fs::symlink_metadata(dataset.join(DATASET_LOCK_FILE))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    total.saturating_sub(lock_bytes)
+}
+
+/// 通过 storage 锁内入口清理/预览真实 dataset；锁、事务恢复现场与隔离证据
+/// 由 storage 复查，任何 `Err`/`false` 都交由调用方跳过整组。
+fn cleanup_managed_session(
+    dataset: &Path,
+    dry_run: bool,
+    still_expired: impl FnOnce() -> bool,
+) -> Result<bool, share::error::DomainError> {
+    storage::SafeStorageRoot::open(dataset)?.cleanup_expired_session(dry_run, still_expired)
+}
+
+/// 构造某 session id 的伴随残留路径（不含 dataset 目录本体）。
+fn session_companions(
+    session_root: &Path,
+    sessions_root: &Path,
+    tool_results_root: &Path,
+    id: &str,
+) -> Vec<PathBuf> {
+    let mut companions = vec![
+        sessions_root.join(format!("{id}.lock")),
+        sessions_root.join(format!("{id}.background-process")),
+        tool_results_root.join(id),
+    ];
+    let ledger_prefix = format!("accepted-input-ledger-{id}");
+    if let Ok(entries) = fs::read_dir(session_root) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&ledger_prefix))
+            {
+                companions.push(entry.path());
+            }
+        }
+    }
+    companions
 }
 
 /// 联动回收一组伴随路径：聚合为**一个**报告条目（同一 session 的
@@ -383,6 +591,8 @@ fn reclaim_companions(
 
 /// 孤儿兜底：`root` 下条目经 `extract_id` 归属 session id；
 /// 归属 id 不在 `live_ids`（dataset 锚点已消失）且自身过期时回收。
+/// 符号链接与 `skip_dirs` 中的目录不跟随、不回收。
+#[allow(clippy::too_many_arguments)]
 fn sweep_orphans(
     root: &Path,
     live_ids: &[String],
@@ -390,6 +600,7 @@ fn sweep_orphans(
     days: u64,
     now: SystemTime,
     dry_run: bool,
+    skip_dirs: &[PathBuf],
     report: &mut FaceCleanupReport,
 ) {
     if !root.is_dir() {
@@ -399,6 +610,16 @@ fn sweep_orphans(
         return;
     };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if skip_dirs.iter().any(|skip| skip == &path) {
+            continue;
+        }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -409,7 +630,6 @@ fn sweep_orphans(
         if live_ids.iter().any(|live| live == &id) {
             continue;
         }
-        let path = entry.path();
         if is_expired(&path, days, now) {
             if dry_run {
                 report.reclaimed_bytes += path_size(&path);

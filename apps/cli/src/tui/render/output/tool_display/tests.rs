@@ -965,12 +965,27 @@ fn test_format_tool_call_without_duration_omits_suffix() {
 }
 
 #[test]
-fn test_format_call_duration_auto_carries_across_units() {
-    // <1s：小数秒，NEVER 输出 ms
-    assert_eq!(super::format::format_call_duration(0), "0.00s");
-    assert_eq!(super::format::format_call_duration(850), "0.85s");
-    assert_eq!(super::format::format_call_duration(999), "1.00s");
+fn test_format_call_duration_uses_integer_ms_below_one_second() {
+    // <1s：降级为整数毫秒；输入精度本身是整数毫秒，不捏造 `<1ms` 或小数毫秒。
+    assert_eq!(super::format::format_call_duration(0), "0ms");
+    assert_eq!(super::format::format_call_duration(1), "1ms");
+    assert_eq!(super::format::format_call_duration(850), "850ms");
+    assert_eq!(super::format::format_call_duration(999), "999ms");
 
+    // 相邻边界：999ms 不提前进位，1000ms 进入秒档。
+    assert_eq!(super::format::format_call_duration(1_000), "1.00s");
+
+    for sample_ms in [0_u64, 1, 850, 999] {
+        let rendered = super::format::format_call_duration(sample_ms);
+        assert!(
+            rendered.ends_with("ms") && !rendered.contains('.'),
+            "亚秒耗时应为整数 ms：{sample_ms} → {rendered}"
+        );
+    }
+}
+
+#[test]
+fn test_format_call_duration_auto_carries_across_units() {
     // s 档（百分秒）
     assert_eq!(super::format::format_call_duration(1_000), "1.00s");
     assert_eq!(super::format::format_call_duration(1_240), "1.24s");
@@ -978,6 +993,8 @@ fn test_format_call_duration_auto_carries_across_units() {
     assert_eq!(super::format::format_call_duration(59_400), "59.40s");
 
     // s→m 自动进位：秒四舍五入后 ≥60s 升档，NEVER 显示 60.00s
+    assert_eq!(super::format::format_call_duration(59_499), "59.50s");
+    assert_eq!(super::format::format_call_duration(59_500), "1m 0s");
     assert_eq!(super::format::format_call_duration(59_600), "1m 0s");
     assert_eq!(super::format::format_call_duration(65_000), "1m 5s");
     assert_eq!(super::format::format_call_duration(90_000), "1m 30s");
@@ -989,13 +1006,36 @@ fn test_format_call_duration_auto_carries_across_units() {
     assert_eq!(super::format::format_call_duration(3_725_000), "1h 2m");
     assert_eq!(super::format::format_call_duration(7_925_000), "2h 12m");
 
-    for sample_ms in [0_u64, 1, 850, 999, 1_000, 12_500, 65_000, 3_600_000] {
+    for sample_ms in [1_000_u64, 1_240, 12_500, 59_500, 65_000, 3_600_000] {
         let rendered = super::format::format_call_duration(sample_ms);
         assert!(
             !rendered.contains("ms"),
-            "用户可见耗时 NEVER 含 ms：{sample_ms} → {rendered}"
+            "≥1s 耗时保留秒档格式，不含 ms：{sample_ms} → {rendered}"
         );
     }
+}
+
+#[test]
+fn test_format_tool_call_task_create_shows_integer_ms_under_one_second() {
+    let render = |duration_ms: u64| {
+        let payload = ToolResultPayload::new(
+            "ok".to_string(),
+            serde_json::json!({ "text": "ok" }),
+            false,
+            0,
+        )
+        .with_duration(Some(duration_ms));
+        let (header, _) = format_tool_call("TaskCreate", "{}", Some(&payload), None);
+        line_to_string(&header)
+    };
+
+    // 真实 New Task 卡片（空 subject 回退 display name）在亚秒档降级为 ms。
+    assert_eq!(render(0), "New Task · 0ms");
+    assert_eq!(render(1), "New Task · 1ms");
+    assert_eq!(render(999), "New Task · 999ms");
+    // 相邻边界与正常秒级保持既有秒格式。
+    assert_eq!(render(1_000), "New Task · 1.00s");
+    assert_eq!(render(1_240), "New Task · 1.24s");
 }
 
 #[test]

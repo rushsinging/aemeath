@@ -48,6 +48,24 @@ impl SafeStorageRoot {
         Ok(Self { dir: Arc::new(dir) })
     }
 
+    /// 同步读取已提交代的逻辑名称与不可变内容地址，仅用于离线扫描。
+    /// 读者遇到待恢复事务或损坏清单时必须跳过该数据集。
+    pub fn committed_session_members(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, share::error::DomainError> {
+        super::dataset_filesystem::committed_session_members(&self.dir).map_err(Into::into)
+    }
+
+    /// 在已有会话锁内复查清理条件。活动写者、未恢复事务和隔离证据均阻止过期清理。
+    pub fn cleanup_expired_session(
+        &self,
+        dry_run: bool,
+        still_expired: impl FnOnce() -> bool,
+    ) -> Result<bool, share::error::DomainError> {
+        super::dataset_filesystem::cleanup_expired_session(&self.dir, dry_run, still_expired)
+            .map_err(Into::into)
+    }
+
     pub fn ensure_dir(
         &self,
         segments: &[SafePathSegmentData],

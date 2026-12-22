@@ -252,29 +252,33 @@ impl SessionSwitchCoordinator {
             return Ok(());
         }
 
-        self.session_management
-            .update_metadata_for_project(&session_id, &project, update)
-            .await?;
-
-        let disk = self
-            .session_management
-            .load_for_project(&session_id, &project)
-            .await?;
-        if disk.id != before.id {
-            return Err(SessionManagementError::Storage(format!(
-                "active session id 在 metadata 更新后不一致: before={}, disk={}",
-                before.id, disk.id
-            )));
-        }
-
-        let mut merged = (*before).clone();
-        merged.revision = disk.revision;
-        merged.updated_at = disk.updated_at;
-        merged.metadata = disk.metadata;
-        *self
-            .committed_session
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(merged);
-        Ok(())
+        // 一旦提交开始，取消调用方也必须完成回读、发布后才能让其它写者进入。
+        let management = Arc::clone(&self.session_management);
+        let committed = Arc::clone(&self.committed_session);
+        tokio::spawn(async move {
+            let _permit = _mutation;
+            management
+                .update_metadata_for_project(&session_id, &project, update)
+                .await?;
+            let disk = management.load_for_project(&session_id, &project).await?;
+            if disk.id != before.id {
+                return Err(SessionManagementError::Storage(format!(
+                    "active session id 在 metadata 更新后不一致: before={}, disk={}",
+                    before.id, disk.id
+                )));
+            }
+            let mut merged = (*before).clone();
+            merged.revision = disk.revision;
+            merged.updated_at = disk.updated_at;
+            merged.metadata = disk.metadata;
+            *committed
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(merged);
+            Ok(())
+        })
+        .await
+        .map_err(|error| {
+            SessionManagementError::Storage(format!("会话元数据提交任务中断：{error}"))
+        })?
     }
 }

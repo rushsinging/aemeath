@@ -2285,6 +2285,8 @@
         "provider_tests.rs",
         "runtime.rs",
         "runtime_tests.rs",
+        "session_dataset.rs",
+        "session_dataset_tests.rs",
         "state.rs",
         "state_layout_migration.rs",
         "systemone.rs",

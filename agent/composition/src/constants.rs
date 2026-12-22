@@ -2,6 +2,9 @@
 
 pub(crate) const LOG_TARGET: &str = "aemeath:composition";
 
+/// 识别受 AtomicDataset 保护的会话目录，锁操作由 storage 执行。
+pub(crate) const DATASET_LOCK_FILE: &str = "dataset.lock";
+
 /// System One 当前发行 revision（安装目录名与升级检测的单一真相）。
 pub(crate) const SYSTEMONE_RELEASE_REVISION: &str = "kev-0.8b-q8-r1";
 

@@ -52,12 +52,20 @@ pub fn format_subagent_tool_header(
 }
 
 /// #1666 / #1959：执行耗时展示格式（自动进位，风格对齐 spinner 的空格分隔/零值省略）：
-/// `0.85s`（<1s，百分秒，NEVER 输出 ms）→ `1.24s`（<59.5s）→ `1m 5s`（<60min，
+/// `<1s` 用整数毫秒（`0ms` / `1ms` / `850ms` / `999ms`；输入精度为整数毫秒，
+/// 不捏造 `<1ms` 或小数毫秒）→ `1.00s`（<59.5s，百分秒）→ `1m 5s`（<60min，
 /// 秒四舍五入后 ≥60s 升档，NEVER 显示 60.00s）→ `1h 2m`（≥60min，分钟四舍五入
 /// 升档，零分钟省略为 `1h`）。
+///
+/// 工具卡片 header 后缀与 BackgroundProcess Status / Watch 等用户可见耗时统一
+/// 走这里，实时与恢复历史共用同一格式。
 pub(crate) fn format_call_duration(duration_ms: u64) -> String {
+    if duration_ms < 1_000 {
+        // 输入为整数毫秒，没有可分辨的亚毫秒信息，不渲染 `<1ms` 或小数毫秒。
+        return format!("{duration_ms}ms");
+    }
     if duration_ms < 59_500 {
-        // <1s 与秒档统一百分秒；上限 59_499 舍入后 < 60.00s，避免显示 60.00s。
+        // 秒档统一百分秒；上限 59_499 舍入后 < 60.00s，避免显示 60.00s。
         return format!("{:.2}s", duration_ms as f64 / 1_000.0);
     }
     // 自动进位：四舍五入到整秒后跨档（59_600ms → 1m 0s；3_599_700ms → 1h）。
