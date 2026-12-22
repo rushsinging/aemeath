@@ -114,10 +114,11 @@ async fn opener_reads_legacy_storage_manifest_without_member_evidence() {
         &std::fs::read(&primary_manifest_path).expect("read seeded manifest"),
     )
     .expect("decode seeded manifest");
+    // 旧版 blobs 清单只含这两个字段，不能带入新版依赖成员证据的地址校验。
     legacy_manifest
         .as_object_mut()
         .expect("manifest object")
-        .remove("成员证据");
+        .retain(|name, _| matches!(name.as_str(), "修订号" | "成员集合"));
     let primary_blobs = dataset_path.join("primary/blobs");
     std::fs::create_dir_all(&primary_blobs).expect("create legacy member layout");
     std::fs::write(primary_blobs.join("active"), active_member.bytes())

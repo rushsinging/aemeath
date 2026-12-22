@@ -6,6 +6,7 @@ include!("session_driver_stop_hook_tests.rs");
 include!("session_driver_session_lifecycle_tests.rs");
 include!("session_driver_input_adoption_tests.rs");
 include!("session_driver_streaming_tools_tests.rs");
+include!("session_driver_input_eof_tests.rs");
 
 /// LLM 视图中的 user 输入带 `metadata.created_at` 时间前缀
 /// `[YYYY-MM-DD HH:MM ±ZZZZ]: `；断言 canonical 文本时先剥离。

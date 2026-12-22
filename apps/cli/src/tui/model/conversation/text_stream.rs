@@ -84,16 +84,15 @@ impl ConversationModel {
         let active_id = self.active_text_block_id_in(&context, thinking);
 
         if let Some(block_id) = active_id {
-            if let Some(
+            let extended = self.timeline.update_item(&block_id, |item| match item {
                 OutputTimelineItem::AssistantText { text: existing, .. }
-                | OutputTimelineItem::Thinking { text: existing, .. },
-            ) = self
-                .timeline
-                .items_mut()
-                .iter_mut()
-                .find(|item| item.id().as_ref() == block_id)
-            {
-                existing.push_str(&text);
+                | OutputTimelineItem::Thinking { text: existing, .. } => {
+                    existing.push_str(&text);
+                    true
+                }
+                _ => false,
+            });
+            if extended == Some(true) {
                 return block_id;
             }
         }

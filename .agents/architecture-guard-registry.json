@@ -1699,6 +1699,7 @@
         "SessionManagementError",
         "SessionManagementPort",
         "SessionMetadata",
+        "SessionMutationGate",
         "SessionPromptInputsData",
         "SessionRestore",
         "SessionRestoreStepData",

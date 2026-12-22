@@ -66,6 +66,18 @@ pub trait AtomicDatasetPort: Send + Sync {
         options: WriteOptionsData,
     ) -> Result<DatasetCommitReceiptData, share::error::DomainError>;
 
+    /// Atomically insert or replace the supplied members. Omitted members stay
+    /// archived under their original content addresses. Their bytes are checked
+    /// on explicit read, transaction recovery, promotion and full commits.
+    /// A stale generation must never be rebased onto a more recent one.
+    async fn commit_patch(
+        &self,
+        dataset: &DatasetKeyData,
+        expected: &DatasetRevisionData,
+        replacements: &[DatasetMemberData],
+        options: WriteOptionsData,
+    ) -> Result<DatasetCommitReceiptData, share::error::DomainError>;
+
     /// Promotes the complete retained previous generation to primary.
     async fn promote_previous(
         &self,

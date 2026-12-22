@@ -228,7 +228,7 @@ impl RunStepCursor {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveCompactMarker {
     pub summary: String,
     /// First visible complete Step; `None` means compacted history has no visible tail yet.
@@ -538,13 +538,18 @@ impl SessionHistory {
         Self::default()
     }
 
-    fn step(&self, run_id: &str, step_id: &str) -> Option<&CommittedRunStep> {
+    pub(crate) fn step(&self, run_id: &str, step_id: &str) -> Option<&CommittedRunStep> {
         self.slices
             .iter()
             .find(|slice| slice.run_id == run_id)?
             .steps
             .iter()
             .find(|step| step.step_id == step_id)
+    }
+
+    pub(crate) fn with_persisted_step(&self, run_id: &str, step: CommittedRunStep) -> Self {
+        let step_id = step.step_id.clone();
+        self.replace_or_append_step(run_id, &step_id, |target| *target = step)
     }
 
     fn replace_or_append_step(

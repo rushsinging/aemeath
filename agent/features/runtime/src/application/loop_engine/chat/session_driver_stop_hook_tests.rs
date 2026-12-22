@@ -942,6 +942,7 @@ async fn test_stall_triggers_stop_hook_check() {
 struct ChannelInputEvents {
     rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<sdk::ChatInputEvent>>>,
     deferred: Arc<Mutex<VecDeque<sdk::ChatInputEvent>>>,
+    recv_next_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ChannelInputEvents {
@@ -955,8 +956,14 @@ impl ChannelInputEvents {
             Self {
                 rx: Arc::new(tokio::sync::Mutex::new(rx)),
                 deferred: Arc::new(Mutex::new(VecDeque::new())),
+                recv_next_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
         )
+    }
+
+    fn recv_next_input_call_count(&self) -> usize {
+        self.recv_next_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -984,6 +991,8 @@ impl InputEventDrainPort for ChannelInputEvents {
         &'a self,
     ) -> crate::application::loop_engine::chat::InputEventOptFuture<'a> {
         Box::pin(async move {
+            self.recv_next_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(event) = self.deferred.lock().unwrap().pop_front() {
                 return Some(event);
             }

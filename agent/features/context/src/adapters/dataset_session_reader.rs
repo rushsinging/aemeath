@@ -290,6 +290,7 @@ impl DatasetSessionReader {
             let owner = super::dataset_session_writer::dataset_project_dir(
                 &self.dataset,
                 dataset_key,
+                manifest_read.revision(),
                 session_id,
                 manifest.state_member_name(),
                 manifest.metadata_member_name(),

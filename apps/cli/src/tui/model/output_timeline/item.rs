@@ -98,8 +98,15 @@ pub enum OutputTimelineItem {
     },
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static ID_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OutputTimelineItem {
     pub fn id(&self) -> Cow<'_, str> {
+        #[cfg(test)]
+        ID_READS.set(ID_READS.get() + 1);
         match self {
             OutputTimelineItem::UserMessage { id, .. }
             | OutputTimelineItem::AssistantText { id, .. }
@@ -110,18 +117,28 @@ impl OutputTimelineItem {
             | OutputTimelineItem::QueuedUserMessage { id, .. }
             | OutputTimelineItem::OrphanToolResult { id, .. }
             | OutputTimelineItem::AskUserBatch { id, .. } => Cow::Borrowed(id),
-            OutputTimelineItem::ToolCall { reference } => Cow::Owned(format!(
-                "tool-call-{}/{}/{}",
-                reference.context.chat_id.as_ref(),
-                reference.context.run_id.as_ref(),
-                reference.tool_call_id.as_ref()
-            )),
-            OutputTimelineItem::ToolResult { reference } => Cow::Owned(format!(
-                "tool-result-{}/{}/{}",
-                reference.context.chat_id.as_ref(),
-                reference.context.run_id.as_ref(),
-                reference.tool_call_id.as_ref()
-            )),
+            OutputTimelineItem::ToolCall { reference } => Cow::Owned(tool_call_item_id(reference)),
+            OutputTimelineItem::ToolResult { reference } => {
+                Cow::Owned(tool_result_item_id(reference))
+            }
         }
     }
+}
+
+pub(super) fn tool_call_item_id(reference: &TimelineToolCallRef) -> String {
+    format!(
+        "tool-call-{}/{}/{}",
+        reference.context.chat_id.as_ref(),
+        reference.context.run_id.as_ref(),
+        reference.tool_call_id.as_ref()
+    )
+}
+
+pub(super) fn tool_result_item_id(reference: &TimelineToolCallRef) -> String {
+    format!(
+        "tool-result-{}/{}/{}",
+        reference.context.chat_id.as_ref(),
+        reference.context.run_id.as_ref(),
+        reference.tool_call_id.as_ref()
+    )
 }

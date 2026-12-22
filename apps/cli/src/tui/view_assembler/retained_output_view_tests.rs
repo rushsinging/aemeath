@@ -6,6 +6,7 @@ use crate::tui::model::conversation::intent::{
 };
 use crate::tui::model::conversation::model::ConversationModel;
 use crate::tui::model::conversation::resumed_history::ResumedHistoryBacking;
+use crate::tui::model::output_timeline::OutputTimelineItem;
 use crate::tui::view_model::OutputRenderWindow;
 use std::sync::Arc;
 
@@ -465,4 +466,93 @@ fn workspace_change_rebuilds_tool_sensitive_roots_once() {
     assert!(update.stats.did_rebuild);
     assert!(!Arc::ptr_eq(&first, &view.roots()[0]));
     assert_eq!(update.stats.rebuilt_roots, 1);
+}
+
+#[test]
+fn retained_window_lookups_stay_constant_time_in_a_long_session() {
+    let mut model = ConversationModel::default();
+    for index in 0..16_000 {
+        model.timeline.push(OutputTimelineItem::UserMessage {
+            id: format!("history-{index}"),
+            text: format!("history message {index}"),
+        });
+    }
+    let _ = model.timeline.take_pending_view_changes();
+    let display_history = crate::tui::model::display_history::DisplayHistoryModel::default();
+    let mut view = RetainedOutputView::default();
+    let window = OutputRenderWindow {
+        line_limit: 40,
+        tail_offset: 0,
+    };
+    view.materialize_window(&model, &display_history, None, window);
+    model.apply(AppendUserMessage {
+        text: "latest question".to_string(),
+    });
+    model.timeline.reset_identity_read_count();
+    let update = view.materialize_window(&model, &display_history, None, window);
+
+    assert_eq!(
+        update
+            .view_model
+            .roots
+            .last()
+            .map(|root| root.block_id.as_str()),
+        Some("user-1")
+    );
+    assert_eq!(
+        model.timeline.identity_read_count(),
+        0,
+        "retained view lookups must resolve ids without scanning the full timeline"
+    );
+    let expected_ids = model
+        .timeline
+        .items()
+        .iter()
+        .map(|item| item.id().into_owned())
+        .collect::<Vec<_>>();
+    let visible_ids = root_ids(&view);
+    assert_eq!(
+        visible_ids,
+        expected_ids[expected_ids.len() - visible_ids.len()..]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(visible_ids.last().copied(), Some("user-1"));
+}
+
+#[test]
+#[ignore = "性能基线；手动运行：cargo test -p cli --release retained_window_lookup_release_workload -- --ignored --nocapture"]
+#[allow(clippy::print_stdout)]
+fn retained_window_lookup_release_workload() {
+    for scale in [4_000usize, 16_000] {
+        let mut model = ConversationModel::default();
+        for index in 0..scale {
+            model.timeline.push(OutputTimelineItem::UserMessage {
+                id: format!("history-{index}"),
+                text: format!("history message {index}"),
+            });
+        }
+        let _ = model.timeline.take_pending_view_changes();
+        let display_history = crate::tui::model::display_history::DisplayHistoryModel::default();
+        let mut view = RetainedOutputView::default();
+        let window = OutputRenderWindow {
+            line_limit: 40,
+            tail_offset: 0,
+        };
+        view.materialize_window(&model, &display_history, None, window);
+        model.apply(AppendUserMessage {
+            text: format!("latest-{scale}"),
+        });
+
+        model.timeline.reset_identity_read_count();
+        let started = std::time::Instant::now();
+        let update = view.materialize_window(&model, &display_history, None, window);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "scale={scale} visible_roots={} lookup_identity_reads={} warm_materialize_ms={elapsed_ms:.3}",
+            update.view_model.roots.len(),
+            model.timeline.identity_read_count(),
+        );
+    }
 }

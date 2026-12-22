@@ -71,6 +71,12 @@ impl ToolExecutionSupervisor {
 
     /// 超阈值转后台：receipt 推进 Backgrounded，spawn detached 驱动在
     /// 后台等待真实终态（唯一取消源 = deadline 快照），前台立即返回占位结果。
+    ///
+    /// 返回的 Duration 是前台观察耗时（从工具开始执行到转后台判定，与
+    /// `tool moved to background` 日志 elapsed_ms 同源），不含 Backgrounded
+    /// 回执提交等待，也不含后台真实执行耗时（后台终态耗时由
+    /// `background process terminal` 日志 elapsed_ms 单独表示）。
+    /// Backgrounded 回执仍在返回前 durable 提交。
     async fn move_to_background(
         &self,
         mut call: SupervisedToolCall,
@@ -79,6 +85,7 @@ impl ToolExecutionSupervisor {
         cancellation_declaration: CancellationDeclaration,
         started: std::time::Instant,
         direct: Option<DirectDispatch>,
+        timing: ToolExecutionTiming,
     ) -> Result<(PublishedToolOutcome, Duration), ToolExecutionSupervisorError> {
         // #252 PR2：有 session 级账本时以账本登记的 task id 为唯一身份
         // （占位、receipt、通知同源）；无装配（Sub Run / 测试）则临时生成。
@@ -121,6 +128,7 @@ impl ToolExecutionSupervisor {
             .background
             .as_ref()
             .and_then(|runtime| runtime.supervisor().log_file_of(&task_id));
+        let foreground_elapsed = started.elapsed();
         log::info!(
             target: crate::LOG_TARGET,
             "tool moved to background: run_id={} step_id={} call_id={} tool={} task_id={} elapsed_ms={} deadline_snapshot={:?}",
@@ -129,16 +137,19 @@ impl ToolExecutionSupervisor {
             call.identity.runtime_call_id,
             call.identity.tool_name,
             task_id.as_str(),
-            started.elapsed().as_millis(),
+            foreground_elapsed.as_millis(),
             deadline_snapshot,
         );
+        let backgrounded_commit_started = std::time::Instant::now();
         self.context
             .advance_tool_receipt(ToolReceiptMutationData::backgrounded(call.identity.clone()))
             .await?;
+        let backgrounded_commit_wait = backgrounded_commit_started.elapsed();
 
         let driver_context = self.context.clone();
         let grace = self.grace;
         let identity = call.identity.clone();
+        let background_started = started;
         let child_cancellation = call.child_cancellation.clone();
         let task_id_for_logs = task_id.clone();
         // PR2 通知链路：转后台即标记 Backgrounded（带 deadline 快照）。
@@ -185,14 +196,18 @@ impl ToolExecutionSupervisor {
                 None => join_result_to_outcome(join_handle.await),
             };
             let terminal = terminal_receipt(&outcome);
+            // 后台终态耗时口径：从工具开始执行到真实终态确定（含前台等待与
+            // 后台运行），不含其后 Backgrounded→Terminal 回执提交等待。
+            let background_elapsed = background_started.elapsed();
             log::info!(
                 target: crate::LOG_TARGET,
-                "background process terminal: run_id={} step_id={} call_id={} tool={} task_id={} outcome={:?}",
+                "background process terminal: run_id={} step_id={} call_id={} tool={} task_id={} elapsed_ms={} outcome={:?}",
                 identity.run_id,
                 identity.step_id,
                 identity.runtime_call_id,
                 identity.tool_name,
                 task_id_for_logs.as_str(),
+                background_elapsed.as_millis(),
                 terminal.outcome,
             );
             // #252 PR2：终态推进监督器账本并路由通知（无装配时只推进 receipt）。
@@ -218,21 +233,40 @@ impl ToolExecutionSupervisor {
             }
         });
 
+        log::debug!(
+            target: crate::LOG_TARGET,
+            "tool execution timing completed: run_id={} step_id={} call_id={} tool={} disposition=backgrounded pending_commit_wait_ms={} running_commit_wait_ms={} execution_ms={} backgrounded_commit_wait_ms={} total_ms={}",
+            call.identity.run_id,
+            call.identity.step_id,
+            call.identity.runtime_call_id,
+            call.identity.tool_name,
+            timing.pending_commit_wait.as_millis(),
+            timing.running_commit_wait.as_millis(),
+            foreground_elapsed.as_millis(),
+            backgrounded_commit_wait.as_millis(),
+            timing.execute_started.elapsed().as_millis(),
+        );
         let placeholder = placeholder_tool_result(&task_id, task_log_path.as_deref());
         call.background_threshold = None; // 已转后台，防止重复判定
-        Ok((placeholder, started.elapsed()))
+        Ok((placeholder, foreground_elapsed))
     }
 
+    /// 返回的 Duration 与 `tool execution terminal` 日志 elapsed_ms 同源：从工具开始
+    /// 执行到终态确定（含取消/超时收敛）的耗时，不含 Pending/Running/Terminal 回执
+    /// 提交等待；各回执提交等待与总耗时由 `tool execution timing completed` 日志单独观测。
+    /// 终态回执仍在返回前 durable 提交。转后台路径口径见 `move_to_background`。
     pub(crate) async fn execute(
         &self,
         mut call: SupervisedToolCall,
     ) -> Result<(PublishedToolOutcome, Duration), ToolExecutionSupervisorError> {
+        let execute_started = std::time::Instant::now();
         let descriptor = self
             .catalog
             .find(&call.invocation.tool_name)
             .ok_or_else(|| {
                 ToolExecutionSupervisorError::ToolUnavailable(call.invocation.tool_name.to_string())
             })?;
+        let pending_commit_started = std::time::Instant::now();
         let pending = self
             .context
             .advance_tool_receipt(ToolReceiptMutationData::pending(
@@ -240,6 +274,7 @@ impl ToolExecutionSupervisor {
                 call.input_preview.clone(),
             ))
             .await?;
+        let pending_commit_wait = pending_commit_started.elapsed();
         if call.identity.agent {
             // 同一调用只有首次提交 Pending 的执行者可以派发，重放不能共用子档。
             if !pending.changed {
@@ -261,9 +296,16 @@ impl ToolExecutionSupervisor {
             call.identity.tool_name,
             call.identity.call_index,
         );
+        let running_commit_started = std::time::Instant::now();
         self.context
             .advance_tool_receipt(ToolReceiptMutationData::running(call.identity.clone()))
             .await?;
+        let running_commit_wait = running_commit_started.elapsed();
+        let timing = ToolExecutionTiming {
+            execute_started,
+            pending_commit_wait,
+            running_commit_wait,
+        };
         let tool_timeout_secs = get_timeout_secs(
             extract_timeout_from_input(&call.invocation.input),
             descriptor.timeout_secs,
@@ -397,6 +439,7 @@ impl ToolExecutionSupervisor {
                                 descriptor.cancellation,
                                 started,
                                 direct_dispatch,
+                                timing,
                             )
                             .await;
                     }
@@ -426,12 +469,14 @@ impl ToolExecutionSupervisor {
                             descriptor.cancellation,
                             started,
                             direct_dispatch,
+                            timing,
                         )
                         .await;
                 }
             },
         };
 
+        let execution_elapsed = started.elapsed();
         let terminal = terminal_receipt(&outcome);
         let unconfirmed = matches!(outcome, PublishedToolOutcome::CancellationUnconfirmed(_));
         if unconfirmed {
@@ -442,7 +487,7 @@ impl ToolExecutionSupervisor {
                 call.identity.step_id,
                 call.identity.runtime_call_id,
                 call.identity.tool_name,
-                started.elapsed().as_millis(),
+                execution_elapsed.as_millis(),
                 terminal.outcome,
             );
         } else {
@@ -453,13 +498,16 @@ impl ToolExecutionSupervisor {
                 call.identity.step_id,
                 call.identity.runtime_call_id,
                 call.identity.tool_name,
-                started.elapsed().as_millis(),
+                execution_elapsed.as_millis(),
                 terminal.outcome,
             );
         }
+        let timing_identity = call.identity.clone();
+        let terminal_commit_started = std::time::Instant::now();
         self.context
             .advance_tool_receipt(ToolReceiptMutationData::terminal(call.identity, terminal))
             .await?;
+        let terminal_commit_wait = terminal_commit_started.elapsed();
         // #1890 快路径清理：前台完成的直绑任务输出已直接进 tool_result，
         // 任务日志文件删除不留垃圾（转后台路径已在 move_to_background
         // 消费 direct_dispatch）。
@@ -472,10 +520,33 @@ impl ToolExecutionSupervisor {
                 );
             }
         }
-        // #1666：与 [tool execution terminal] 日志同源的执行耗时，随 outcome
-        // 返回给调用方进入事件流（ChatEvent::ToolResult.duration_ms）。
-        Ok((outcome, started.elapsed()))
+        log::debug!(
+            target: crate::LOG_TARGET,
+            "tool execution timing completed: run_id={} step_id={} call_id={} tool={} disposition=foreground pending_commit_wait_ms={} running_commit_wait_ms={} execution_ms={} terminal_commit_wait_ms={} total_ms={}",
+            timing_identity.run_id,
+            timing_identity.step_id,
+            timing_identity.runtime_call_id,
+            timing_identity.tool_name,
+            timing.pending_commit_wait.as_millis(),
+            timing.running_commit_wait.as_millis(),
+            execution_elapsed.as_millis(),
+            terminal_commit_wait.as_millis(),
+            timing.execute_started.elapsed().as_millis(),
+        );
+        // 与 [tool execution terminal] 日志同源的执行耗时，随 outcome
+        // 返回给调用方进入事件流（ChatEvent::ToolResult.duration_ms）；
+        // 终态回执已在返回前 durable 提交，提交等待不计入卡片耗时。
+        Ok((outcome, execution_elapsed))
     }
+}
+
+/// 单次工具调用的回执提交计时上下文：用于把 Pending/Running 提交等待与
+/// 总耗时和工具执行耗时分开观测。
+#[derive(Clone, Copy)]
+struct ToolExecutionTiming {
+    execute_started: std::time::Instant,
+    pending_commit_wait: Duration,
+    running_commit_wait: Duration,
 }
 
 /// #1890 直绑派发件：前移生成的进程 id + 任务日志文件。

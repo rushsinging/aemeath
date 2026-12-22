@@ -31,6 +31,10 @@ pub use envelope::{
     SkillLoadRecord,
 };
 pub use envelope::{CommittedRunSlice, CommittedRunStep, FinalizedOutcomeRecord, SessionHistory};
+#[cfg(test)]
+pub(crate) use generation::{
+    observed_encoded_manifests, observed_encoded_steps, reset_wire_encoding_observation,
+};
 pub use generation::{
     DisplayHistoryStepIndexData, DisplayHistoryStepWindowData, SessionStepMember,
     SessionStepReference,

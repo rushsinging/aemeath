@@ -9,7 +9,6 @@
 //! 协议独立于 blob，不复用 `AtomicBlobPort`。
 
 #[cfg(any(test, feature = "test-fault-injection"))]
-#[cfg(any(test, feature = "test-fault-injection"))]
 use super::constants::{DATASET_FAULT_ABORT_ENV, DATASET_FAULT_POINT_ENV};
 use super::error_map::{map_io, map_lock_io, reject_symlink};
 use crate::domain::{CorruptTransactionError, CorruptionReason, QuarantineDisposition};
@@ -101,9 +100,17 @@ impl DatasetFaultInjector {
     }
 }
 
+#[path = "dataset_patch.rs"]
+mod dataset_patch;
+use dataset_patch::Publication;
+#[path = "verified_content.rs"]
+mod verified_content;
+use verified_content::VerifiedContent;
+
 /// 受约束目录内的多成员数据集事务 adapter。
 pub struct FileSystemDatasetAdapter {
     root: Dir,
+    last_patch: std::sync::Mutex<Option<dataset_patch::PatchBase>>,
     #[cfg(any(test, feature = "test-fault-injection"))]
     faults: DatasetFaultInjector,
 }
@@ -116,6 +123,7 @@ impl FileSystemDatasetAdapter {
             let root = Dir::open_ambient_dir(root.as_ref(), ambient_authority()).map_err(map_io)?;
             Ok::<Self, StorageError>(Self {
                 root,
+                last_patch: std::sync::Mutex::new(None),
                 #[cfg(any(test, feature = "test-fault-injection"))]
                 faults: DatasetFaultInjector::from_env(),
             })
@@ -290,8 +298,8 @@ impl FileSystemDatasetAdapter {
         Ok(lock)
     }
 
-    /// 取锁并跑一次恢复，返回数据集目录句柄与锁守卫。所有入口都经此路径：
-    /// 锁内恢复保证并发读永不看到半代，且校验前滚合法性。
+    /// 取锁并恢复后执行完整回收。局部提交使用相同的锁与恢复流程，
+    /// 仅检查本次可能失去最后一个引用的成员。
     fn locked(&self, key: &DatasetKeyData) -> Result<(Dir, std::fs::File), StorageError> {
         let dir = self.open_dataset_dir(key)?;
         let lock = self.lock(&dir)?;
@@ -303,9 +311,8 @@ impl FileSystemDatasetAdapter {
     /// 回收不被 primary / previous 任一代 manifest 引用的成员内容文件（孤儿）。
     ///
     /// 每次增量修订都会让 envelope / state / metadata 类成员产生新内容摘要，被替换
-    /// 的旧内容在 previous 代被下一次提交覆盖后即无任何引用。本清理在每个数据集
-    /// 入口（recover 后）与每次提交收尾时执行，使 `members/` 稳态收敛为
-    /// 「primary + previous 两代引用集」。
+    /// 的旧内容可能在 previous 代被覆盖后失去最后一个引用。普通入口在恢复后
+    /// 全量清理，局部提交只检查上一轮换出的地址。
     ///
     /// 纯清理动作：被删除的文件不被任何存活代引用，中断后由下一次入口补跑，
     /// 绝不影响提交语义与崩溃恢复。legacy 布局的成员内容位于各代 blobs/ 目录，
@@ -314,13 +321,19 @@ impl FileSystemDatasetAdapter {
         let mut referenced_digests = BTreeSet::new();
         for generation_dir in [PRIMARY_DIR, PREVIOUS_DIR] {
             if let Some(record) = proto::read_manifest(dir, Path::new(generation_dir))? {
-                referenced_digests.extend(
-                    record
-                        .成员证据
-                        .iter()
-                        .filter(|member| !member.内容摘要.is_empty())
-                        .map(|member| member.内容摘要.clone()),
-                );
+                // 旧清单尚未验证地址，不能仅凭引用集合推断哪些正文可以删除。
+                if record.地址校验.is_none() && !record.成员集合.is_empty() {
+                    return Ok(0);
+                }
+                for entry in record.成员证据 {
+                    if entry.内容摘要.is_empty() {
+                        continue;
+                    }
+                    if !proto::is_content_address(&entry.内容摘要) {
+                        return Err(dataset_member_mismatch());
+                    }
+                    referenced_digests.insert(entry.内容摘要);
+                }
             }
         }
         let member_store = PathBuf::from(MEMBERS_DIR);
@@ -890,38 +903,36 @@ impl FileSystemDatasetAdapter {
                     .all(|member| member.内容摘要.is_empty()));
         let mut result = Vec::with_capacity(members.len());
         for name in members {
+            let evidence = record
+                .成员证据
+                .iter()
+                .find(|member| member.名称 == name.as_str());
             let content_path = if uses_legacy_member_layout {
-                if !record
-                    .成员集合
-                    .iter()
-                    .any(|member_name| member_name == name.as_str())
-                {
+                if !record.成员集合.iter().any(|entry| entry == name.as_str()) {
                     return Ok(DatasetReadOutcomeData::NotFound);
                 }
                 legacy_blobs.join(name.as_str())
             } else {
-                let Some(member_record) = record
-                    .成员证据
-                    .iter()
-                    .find(|member| member.名称 == name.as_str())
-                else {
+                let Some(entry) = evidence else {
+                    if record.成员集合.iter().any(|entry| entry == name.as_str()) {
+                        return Err(dataset_member_mismatch());
+                    }
                     return Ok(DatasetReadOutcomeData::NotFound);
                 };
-                PathBuf::from(MEMBERS_DIR).join(&member_record.内容摘要)
+                if !proto::is_content_address(&entry.内容摘要) {
+                    return Err(dataset_member_mismatch());
+                }
+                PathBuf::from(MEMBERS_DIR).join(&entry.内容摘要)
             };
-            let Some(bytes) = proto::read_file(dir, &content_path)? else {
-                return Ok(DatasetReadOutcomeData::NotFound);
-            };
-            if !uses_legacy_member_layout
-                && proto::digest_bytes(&bytes)
-                    != record
-                        .成员证据
-                        .iter()
-                        .find(|member| member.名称 == name.as_str())
-                        .map(|member| member.内容摘要.as_str())
-                        .unwrap_or_default()
-            {
-                return Err(dataset_member_mismatch());
+            let bytes =
+                proto::read_file(dir, &content_path)?.ok_or_else(dataset_member_mismatch)?;
+            if let Some(entry) = evidence {
+                if entry.字节数 != bytes.len() as u64
+                    || proto::revision_member_digest_hex(&bytes) != entry.修订摘要
+                    || (!uses_legacy_member_layout && proto::digest_bytes(&bytes) != entry.内容摘要)
+                {
+                    return Err(dataset_member_mismatch());
+                }
             }
             result.push(DatasetMemberData::new(name.clone(), bytes));
         }
@@ -937,7 +948,11 @@ impl FileSystemDatasetAdapter {
         dir: &Dir,
         changes: &DatasetChangeSetData,
     ) -> Result<DatasetCommitReceiptData, StorageError> {
-        let current = self.current_manifest(dir)?;
+        let current_record = proto::read_manifest(dir, Path::new(PRIMARY_DIR))?;
+        let current = match current_record.as_ref() {
+            Some(record) => manifest_from_record(dir, PRIMARY_DIR, record)?,
+            None => DatasetManifestData::new(Vec::new())?,
+        };
         if current.revision() != changes.expected_revision() {
             return Err(StorageError::new(
                 StorageErrorKind::ConcurrentWrite,
@@ -958,54 +973,32 @@ impl FileSystemDatasetAdapter {
             ));
         }
 
-        let primary_blobs = PathBuf::from(PRIMARY_DIR).join(BLOBS_DIR);
-        let current_record = proto::read_manifest(dir, Path::new(PRIMARY_DIR))?;
+        let member_store = Path::new(MEMBERS_DIR);
+        reject_symlink(dir, member_store)?;
+        dir.create_dir_all(member_store).map_err(map_io)?;
+        let members = dir.open_dir(member_store).map_err(map_io)?;
+        let mut verified = VerifiedContent::default();
+        let mut current_record = current_record;
+        if let Some(record) = &mut current_record {
+            verified.migrate_legacy(dir, &members, &current, record)?;
+        }
         let current_members_by_name = current_record
-            .as_ref()
-            .into_iter()
+            .iter()
             .flat_map(|record| record.成员证据.iter())
             .map(|member| (member.名称.as_str(), member))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let uses_legacy_member_layout = current_record
-            .as_ref()
-            .is_some_and(|record| record.成员证据.is_empty() && !record.成员集合.is_empty());
+            .collect::<std::collections::HashMap<_, _>>();
         let mut reused_content = Vec::with_capacity(changes.reused_members().len());
-        let member_store = PathBuf::from(MEMBERS_DIR);
-        dir.create_dir_all(&member_store).map_err(map_io)?;
         for reference in changes.reused_members() {
-            if !current_names.contains(reference.name()) || removed_names.contains(reference.name())
-            {
+            if current.member_evidence(reference.name()) != Some(reference) {
                 return Err(dataset_member_mismatch());
             }
-            let content_path = if uses_legacy_member_layout {
-                primary_blobs.join(reference.name().as_str())
-            } else {
-                let member_record = current_members_by_name
-                    .get(reference.name().as_str())
-                    .copied()
-                    .ok_or_else(dataset_member_mismatch)?;
-                if member_record.内容摘要.is_empty() {
-                    primary_blobs.join(reference.name().as_str())
-                } else {
-                    PathBuf::from(MEMBERS_DIR).join(&member_record.内容摘要)
-                }
-            };
-            let bytes =
-                proto::read_file(dir, &content_path)?.ok_or_else(dataset_member_mismatch)?;
-            if bytes.len() as u64 != reference.byte_len()
-                || revision_member_digest(&bytes) != *reference.member_digest()
-            {
-                return Err(dataset_member_mismatch());
-            }
-            let content_digest = proto::digest_bytes(&bytes);
-            let stored_content = member_store.join(&content_digest);
-            if !proto::exists(dir, &stored_content)? {
-                proto::write_new_file(dir, &stored_content, &bytes)?;
-            }
-            reused_content.push((reference.name().clone(), content_digest));
+            let record = current_members_by_name
+                .get(reference.name().as_str())
+                .copied()
+                .ok_or_else(dataset_member_mismatch)?;
+            verified.verify(&members, record)?;
+            reused_content.push(JournalMember::from(record));
         }
-
-        proto::sync_subdir(dir, &member_store)?;
 
         let target_names = changes
             .new_members()
@@ -1029,7 +1022,14 @@ impl FileSystemDatasetAdapter {
             ));
         }
 
-        self.commit_incremental_verified(dir, &current, changes, &reused_content)
+        self.commit_incremental_verified(
+            dir,
+            &current,
+            changes,
+            reused_content,
+            current_record.as_ref(),
+            verified,
+        )
     }
 
     fn commit_incremental_verified(
@@ -1037,9 +1037,10 @@ impl FileSystemDatasetAdapter {
         dir: &Dir,
         current: &DatasetManifestData,
         changes: &DatasetChangeSetData,
-        reused_content: &[(SafePathSegmentData, String)],
+        reused_content: Vec<JournalMember>,
+        current_record: Option<&DatasetManifestRecord>,
+        verified: VerifiedContent,
     ) -> Result<DatasetCommitReceiptData, StorageError> {
-        let current_record = proto::read_manifest(dir, Path::new(PRIMARY_DIR))?;
         let new_members = changes
             .new_members()
             .iter()
@@ -1095,36 +1096,8 @@ impl FileSystemDatasetAdapter {
                 修订摘要: proto::revision_member_digest_hex(member.bytes()),
             })
             .collect::<Vec<_>>();
-        for reference in changes.reused_members() {
-            let digest = reused_content
-                .iter()
-                .find(|(name, _)| name == reference.name())
-                .map(|(_, digest)| digest.clone())
-                .ok_or_else(dataset_member_mismatch)?;
-            journal_members.push(JournalMember {
-                名称: reference.name().as_str().to_string(),
-                摘要: digest,
-                字节数: reference.byte_len(),
-                修订摘要: proto::encode_revision(reference.member_digest()),
-            });
-        }
+        journal_members.extend(reused_content);
         journal_members.sort_by(|left, right| left.名称.cmp(&right.名称));
-        let record = DatasetManifestRecord {
-            修订号: proto::encode_revision(new_revision.as_bytes()),
-            成员集合: journal_members
-                .iter()
-                .map(|member| member.名称.clone())
-                .collect(),
-            成员证据: journal_members
-                .iter()
-                .map(|member| DatasetManifestMemberRecord {
-                    名称: member.名称.clone(),
-                    字节数: member.字节数,
-                    修订摘要: member.修订摘要.clone(),
-                    内容摘要: member.摘要.clone(),
-                })
-                .collect(),
-        };
         let journal = DatasetJournal {
             随机数: nonce.clone(),
             操作: JournalKind::Commit,
@@ -1133,83 +1106,98 @@ impl FileSystemDatasetAdapter {
             成员集合: journal_members,
             阶段: JournalPhase::Prepared,
         };
-        let existing_content_by_digest = current_record
-            .as_ref()
-            .into_iter()
-            .flat_map(|record| record.成员证据.iter())
-            .filter(|member| !member.内容摘要.is_empty())
-            .map(|member| member.内容摘要.as_str())
-            .collect::<BTreeSet<_>>();
+        let record = manifest_record_from_journal(&journal);
+        self.publish(
+            dir,
+            Publication {
+                previous: current_record.map(proto::encode_manifest).transpose()?,
+                new_members,
+                journal,
+                record,
+                new_revision,
+                verification: dataset_patch::Verification::Complete(verified),
+            },
+        )
+    }
+
+    fn publish(
+        &self,
+        dir: &Dir,
+        plan: Publication<'_>,
+    ) -> Result<DatasetCommitReceiptData, StorageError> {
+        let Publication {
+            previous,
+            new_members,
+            mut journal,
+            record,
+            new_revision,
+            mut verification,
+        } = plan;
+        let encoded = proto::encode_manifest(&record)?;
+        let sync = verification.sync_mode();
+        let nonce = journal.随机数.clone();
         let stage_dir = PathBuf::from(format!(".stage-{nonce}"));
         let stage_members = stage_dir.join(MEMBERS_DIR);
         let primary_dir = PathBuf::from(PRIMARY_DIR);
-
+        let member_store = Path::new(MEMBERS_DIR);
         let mut crossed_commit = false;
         let result = (|| -> Result<(), StorageError> {
             dir.create_dir_all(&stage_members).map_err(map_io)?;
-            for member in &new_members {
-                let content_digest = proto::digest_bytes(member.bytes());
-                let stored_content = PathBuf::from(MEMBERS_DIR).join(&content_digest);
-                if !proto::exists(dir, &stored_content)?
-                    && !existing_content_by_digest.contains(content_digest.as_str())
-                {
-                    proto::write_new_file(
-                        dir,
-                        &stage_members.join(content_digest),
-                        member.bytes(),
-                    )?;
-                }
-            }
-            proto::write_manifest(dir, &stage_dir, &record, &nonce)?;
-            proto::sync_subdir(dir, &stage_members)?;
-            proto::sync_subdir(dir, &stage_dir)?;
-            proto::sync_dir(dir)?;
-
-            self.stage_previous_manifest(dir)?;
+            let pending =
+                dataset_patch::stage_members(dir, &stage_members, &record, &new_members, sync)?;
+            let staged_manifest = stage_dir.join(MANIFEST_FILE);
+            sync.write_new_file(dir, &staged_manifest, &encoded)?;
+            sync.sync_subdir(dir, &stage_members)?;
+            sync.sync_subdir(dir, &stage_dir)?;
+            sync.sync_dir(dir)?;
+            self.stage_previous_manifest(dir, previous.as_deref(), sync)?;
             if !proto::exists(dir, &primary_dir)? {
                 dir.create_dir_all(&primary_dir).map_err(map_io)?;
             }
-            proto::write_journal(dir, &journal)?;
-            proto::sync_dir(dir)?;
+            sync.write_journal(dir, &journal)?;
             crossed_commit = true;
+            sync.sync_dir(dir)?;
             self.inject_post_prepared_fault(&FaultPoint::AfterPrepared)?;
-
-            let member_store = PathBuf::from(MEMBERS_DIR);
-            dir.create_dir_all(&member_store).map_err(map_io)?;
-            for member in &new_members {
-                let content_digest = proto::digest_bytes(member.bytes());
-                let staged_content = stage_members.join(&content_digest);
-                let stored_content = member_store.join(&content_digest);
+            dir.create_dir_all(member_store).map_err(map_io)?;
+            for member in &pending {
+                let stored_content = member_store.join(&member.内容摘要);
                 if !proto::exists(dir, &stored_content)? {
-                    dir.rename(&staged_content, dir, &stored_content)
+                    dir.rename(stage_members.join(&member.内容摘要), dir, &stored_content)
                         .map_err(map_io)?;
-                    proto::sync_subdir(dir, &stage_members)?;
-                    proto::sync_subdir(dir, &member_store)?;
+                    sync.sync_subdir(dir, &stage_members)?;
+                    sync.sync_subdir(dir, member_store)?;
                 }
                 self.inject_post_prepared_fault(&FaultPoint::AfterMemberPublish(
-                    member.name().as_str().to_string(),
+                    member.名称.clone(),
                 ))?;
             }
-            proto::write_manifest(dir, &primary_dir, &record, &nonce)?;
-            proto::sync_subdir(dir, &primary_dir)?;
-            proto::sync_dir(dir)?;
-            self.validate_shared_generation(dir, &record)?;
-            proto::write_journal(
-                dir,
-                &DatasetJournal {
-                    阶段: JournalPhase::Committed,
-                    ..journal.clone()
-                },
-            )?;
-            proto::sync_dir(dir)?;
+            let primary = primary_dir.join(MANIFEST_FILE);
+            reject_symlink(dir, &primary)?;
+            dir.rename(&staged_manifest, dir, primary).map_err(map_io)?;
+            sync.sync_subdir(dir, &primary_dir)?;
+            sync.sync_dir(dir)?;
+            reject_symlink(dir, member_store)?;
+            let published = dir.open_dir(member_store).map_err(map_io)?;
+            verification.verify(&published, &record, &pending)?;
+            journal.阶段 = JournalPhase::Committed;
+            sync.write_journal(dir, &journal)?;
+            sync.sync_dir(dir)?;
             self.finalize_previous_swap(dir)?;
             self.remove_legacy_generation_blobs(dir)?;
-            proto::sync_dir(dir)?;
+            sync.sync_dir(dir)?;
             let _ = dir.remove_dir_all(&stage_dir);
             proto::remove_journal(dir)?;
-            // 提交收尾：previous 前进后，旧 previous 代独有内容已成孤儿，立即回收。
-            self.collect_orphan_member_content_best_effort(dir);
-            proto::sync_dir(dir)
+            verification.collect(self, dir);
+            sync.sync_dir(dir)?;
+            if let dataset_patch::Verification::Changed { mut cache, .. } = verification {
+                cache.encoded = encoded;
+                cache.entries = journal.成员集合;
+                *self
+                    .last_patch
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(cache);
+            }
+            Ok(())
         })();
 
         match result {
@@ -1235,20 +1223,24 @@ impl FileSystemDatasetAdapter {
         }
     }
 
-    fn stage_previous_manifest(&self, dir: &Dir) -> Result<(), StorageError> {
+    fn stage_previous_manifest(
+        &self,
+        dir: &Dir,
+        current: Option<&[u8]>,
+        sync: proto::SyncMode,
+    ) -> Result<(), StorageError> {
         let previous_next = PathBuf::from(PREVIOUS_NEXT_DIR);
         if proto::exists(dir, &previous_next)? {
             dir.remove_dir_all(&previous_next).map_err(map_io)?;
-            proto::sync_dir(dir)?;
+            sync.sync_dir(dir)?;
         }
-        let primary_manifest = PathBuf::from(PRIMARY_DIR).join(MANIFEST_FILE);
-        let Some(bytes) = proto::read_file(dir, &primary_manifest)? else {
-            return proto::sync_dir(dir);
+        let Some(current) = current else {
+            return sync.sync_dir(dir);
         };
         dir.create_dir_all(&previous_next).map_err(map_io)?;
-        proto::write_new_file(dir, &previous_next.join(MANIFEST_FILE), &bytes)?;
-        proto::sync_subdir(dir, &previous_next)?;
-        proto::sync_dir(dir)
+        sync.write_new_file(dir, &previous_next.join(MANIFEST_FILE), current)?;
+        sync.sync_subdir(dir, &previous_next)?;
+        sync.sync_dir(dir)
     }
 
     fn remove_legacy_generation_blobs(&self, dir: &Dir) -> Result<(), StorageError> {
@@ -1701,7 +1693,8 @@ fn dataset_member_mismatch() -> StorageError {
 }
 
 fn manifest_record_from_journal(journal: &DatasetJournal) -> DatasetManifestRecord {
-    DatasetManifestRecord {
+    let mut record = DatasetManifestRecord {
+        地址校验: None,
         修订号: journal.新修订号.clone(),
         成员集合: journal
             .成员集合
@@ -1718,7 +1711,9 @@ fn manifest_record_from_journal(journal: &DatasetJournal) -> DatasetManifestReco
                 内容摘要: member.摘要.clone(),
             })
             .collect(),
-    }
+    };
+    record.地址校验 = Some(record.address_checksum());
+    record
 }
 
 fn manifest_from_record(
@@ -1852,6 +1847,17 @@ impl AtomicDatasetPort for FileSystemDatasetAdapter {
         self.commit_incremental_inner(dataset, changes, _options)
             .await
             .map_err(share::error::DomainError::from)
+    }
+
+    async fn commit_patch(
+        &self,
+        dataset: &DatasetKeyData,
+        expected: &DatasetRevisionData,
+        replacements: &[DatasetMemberData],
+        _options: WriteOptionsData,
+    ) -> Result<DatasetCommitReceiptData, share::error::DomainError> {
+        self.patch(dataset, expected, replacements)
+            .map_err(Into::into)
     }
 
     async fn promote_previous(

@@ -43,6 +43,362 @@ fn member_reference(
 }
 
 #[tokio::test]
+async fn patch_keeps_history_cold_and_checks_it_when_read_or_promoted() {
+    let temp = tempfile::tempdir().unwrap();
+    let adapter = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    let key = key();
+    let options = || WriteOptionsData::new(DurabilityData::ProcessCrashSafe);
+    let empty = adapter.read_manifest(&key).await.unwrap();
+    let history = (0..64)
+        .map(|i| member(&format!("archive-{i}"), format!("body-{i}").as_bytes()))
+        .collect::<Vec<_>>();
+    let start = adapter
+        .commit_atomic(&key, empty.revision(), &history, options())
+        .await
+        .unwrap();
+    let mut current = start.revision().clone();
+    for data in [b"a1", b"a2", b"a3"] {
+        super::proto::MEMBER_READS.set(0);
+        let receipt = adapter
+            .commit_patch(&key, &current, &[member("active", data)], options())
+            .await
+            .unwrap();
+        assert_eq!(receipt.visibility(), DatasetCommitVisibilityData::Visible);
+        assert!(
+            super::proto::MEMBER_READS.get() <= 2,
+            "patch must not read the 64 archived bodies"
+        );
+        current = receipt.revision().clone();
+    }
+    assert!(adapter
+        .commit_patch(
+            &key,
+            start.revision(),
+            &[member("active", b"stale")],
+            options()
+        )
+        .await
+        .is_err());
+    let store = temp.path().join("memory/conv-log/members");
+    assert!(!store.join(super::proto::digest_bytes(b"a1")).exists());
+    let active = member("active", b"a2");
+    let DatasetReadOutcomeData::Found(old) = adapter
+        .read_previous(&key, std::slice::from_ref(active.name()))
+        .await
+        .unwrap()
+    else {
+        panic!("missing previous")
+    };
+    assert_eq!(old.members(), &[active]);
+    let archive = store.join(super::proto::digest_bytes(b"body-0"));
+    std::fs::write(&archive, b"forged").unwrap();
+    adapter
+        .commit_patch(&key, &current, &[member("active", b"a4")], options())
+        .await
+        .unwrap();
+    let reopened = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    let target = std::slice::from_ref(history[0].name());
+    assert!(reopened.read_consistent(&key, target).await.is_err());
+    assert!(reopened.read_previous(&key, target).await.is_err());
+    assert!(reopened.promote_previous(&key).await.is_err());
+}
+
+#[tokio::test]
+async fn patch_cannot_mask_misdirected_archived_content_or_collect_a_case_alias() {
+    let temp = tempfile::tempdir().unwrap();
+    let adapter = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    let key = key();
+    let options = || WriteOptionsData::new(DurabilityData::ProcessCrashSafe);
+    let empty = adapter.read_manifest(&key).await.unwrap();
+    let history = member("archive", b"orig");
+    let first = adapter
+        .commit_atomic(
+            &key,
+            empty.revision(),
+            &[history.clone(), member("live", b"fake")],
+            options(),
+        )
+        .await
+        .unwrap();
+    let current = adapter
+        .commit_patch(
+            &key,
+            first.revision(),
+            &[member("active", b"one")],
+            options(),
+        )
+        .await
+        .unwrap();
+    let root = temp.path().join("memory/conv-log");
+    let rewrite = |generation: &str, address: String| {
+        let path = root.join(generation).join("manifest.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = value["成员证据"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|m| m["名称"] == "archive")
+            .unwrap();
+        entry["内容摘要"] = address.into();
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    rewrite(
+        "previous",
+        super::proto::digest_bytes(b"orig").to_uppercase(),
+    );
+    let cold = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    assert!(cold
+        .commit_patch(
+            &key,
+            current.revision(),
+            &[member("active", b"two")],
+            options()
+        )
+        .await
+        .is_err());
+    assert!(root
+        .join("members")
+        .join(super::proto::digest_bytes(b"orig"))
+        .exists());
+    rewrite("previous", super::proto::digest_bytes(b"orig"));
+    let published = cold
+        .commit_patch(
+            &key,
+            current.revision(),
+            &[member("active", b"two")],
+            options(),
+        )
+        .await
+        .unwrap();
+    assert!(root
+        .join("members")
+        .join(super::proto::digest_bytes(b"orig"))
+        .exists());
+    rewrite("primary", super::proto::digest_bytes(b"fake"));
+    let corrupted = std::fs::read(root.join("primary/manifest.json")).unwrap();
+    assert!(cold
+        .commit_patch(
+            &key,
+            published.revision(),
+            &[member("active", b"three")],
+            options()
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(root.join("primary/manifest.json")).unwrap(),
+        corrupted
+    );
+    assert!(cold
+        .read_consistent(&key, std::slice::from_ref(history.name()))
+        .await
+        .is_err());
+    // 已有的共享成员清单没有地址校验，读取仍须核对独立的修订摘要。
+    let mut legacy: serde_json::Value = serde_json::from_slice(&corrupted).unwrap();
+    legacy.as_object_mut().unwrap().remove("地址校验").unwrap();
+    std::fs::write(
+        root.join("primary/manifest.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let previous_path = root.join("previous/manifest.json");
+    let mut previous: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&previous_path).unwrap()).unwrap();
+    previous
+        .as_object_mut()
+        .unwrap()
+        .remove("地址校验")
+        .unwrap();
+    let previous = serde_json::to_vec(&previous).unwrap();
+    std::fs::write(&previous_path, &previous).unwrap();
+    assert!(cold
+        .read_consistent(&key, std::slice::from_ref(history.name()))
+        .await
+        .is_err());
+    assert!(
+        cold.commit_patch(
+            &key,
+            published.revision(),
+            &[member("active", b"retry")],
+            options()
+        )
+        .await
+        .is_err(),
+        "旧清单不能在未验证的情况下覆盖健康的 previous"
+    );
+    assert_eq!(std::fs::read(&previous_path).unwrap(), previous);
+    let DatasetReadOutcomeData::Found(read) = cold
+        .read_previous(&key, std::slice::from_ref(history.name()))
+        .await
+        .unwrap()
+    else {
+        panic!("missing previous")
+    };
+    assert_eq!(read.members(), std::slice::from_ref(&history));
+    rewrite("primary", super::proto::digest_bytes(b"orig"));
+    super::proto::MEMBER_READS.set(0);
+    let migrated = cold
+        .commit_patch(
+            &key,
+            published.revision(),
+            &[member("active", b"three")],
+            options(),
+        )
+        .await
+        .unwrap();
+    assert!(super::proto::MEMBER_READS.get() >= 4);
+    for generation in ["primary", "previous"] {
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(generation).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(record["地址校验"].is_string());
+    }
+    let reopened = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    super::proto::MEMBER_READS.set(0);
+    reopened
+        .commit_patch(
+            &key,
+            migrated.revision(),
+            &[member("active", b"four")],
+            options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(super::proto::MEMBER_READS.get(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn incremental_commit_verifies_each_stable_member_once_and_rejects_restored_mtime() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let adapter = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    let key = key();
+    let options = || WriteOptionsData::new(DurabilityData::ProcessCrashSafe);
+    let empty = adapter.read_manifest(&key).await.unwrap();
+    let history = (0..64)
+        .map(|index| {
+            member(
+                &format!("archive-{index}"),
+                &format!("body-{index}").into_bytes(),
+            )
+        })
+        .collect::<Vec<_>>();
+    adapter
+        .commit_atomic(&key, empty.revision(), &history, options())
+        .await
+        .unwrap();
+    let archive = temp
+        .path()
+        .join("memory/conv-log/members")
+        .join(super::proto::digest_bytes(b"body-0"));
+    let modified = archive.metadata().unwrap().modified().unwrap();
+    // 时间精度或文件身份不足时，发布后必须保守地重读这些文件。
+    let fallback_reads = std::fs::read_dir(archive.parent().unwrap())
+        .unwrap()
+        .filter(|entry| {
+            let meta = entry.as_ref().unwrap().metadata().unwrap();
+            meta.ino() == 0 || meta.ctime_nsec() <= 0
+        })
+        .count();
+    let update = |manifest: &DatasetManifestData, data: &[u8]| {
+        DatasetChangeSetData::new(
+            manifest.revision().clone(),
+            vec![DatasetMemberChangeData::Replace(member("active", data))],
+            history
+                .iter()
+                .map(|entry| manifest.member_evidence(entry.name()).unwrap().clone())
+                .collect(),
+        )
+        .unwrap()
+    };
+    let mut manifest = adapter.read_manifest(&key).await.unwrap();
+    for data in [b"a1", b"a2"] {
+        super::proto::MEMBER_READS.set(0);
+        let receipt = adapter
+            .commit_incremental(&key, &update(&manifest, data), options())
+            .await
+            .unwrap();
+        assert_eq!(receipt.visibility(), DatasetCommitVisibilityData::Visible);
+        assert_eq!(
+            super::proto::MEMBER_READS.get(),
+            history.len() + fallback_reads + 1,
+            "each commit must verify history from disk once, plus the new member"
+        );
+        manifest = adapter.read_manifest(&key).await.unwrap();
+    }
+    std::fs::write(&archive, b"forged").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(adapter
+        .commit_incremental(&key, &update(&manifest, b"a3"), options())
+        .await
+        .is_err());
+    assert_eq!(
+        adapter.read_manifest(&key).await.unwrap().revision(),
+        manifest.revision()
+    );
+}
+
+#[tokio::test]
+async fn replacement_restages_missing_content_before_prepared_and_deduplicates_equal_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut adapter = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    let options = || WriteOptionsData::new(DurabilityData::ProcessCrashSafe);
+    let key = key();
+    let empty = adapter.read_manifest(&key).await.unwrap();
+    let active = member("active", b"same");
+    let archive = member("archive", b"same");
+    adapter
+        .commit_atomic(
+            &key,
+            empty.revision(),
+            std::slice::from_ref(&active),
+            options(),
+        )
+        .await
+        .unwrap();
+    let current = adapter.read_manifest(&key).await.unwrap();
+    let content = temp
+        .path()
+        .join("memory/conv-log/members")
+        .join(super::proto::digest_bytes(b"same"));
+    std::fs::remove_file(&content).unwrap();
+    let changes = DatasetChangeSetData::new(
+        current.revision().clone(),
+        vec![
+            DatasetMemberChangeData::Replace(active.clone()),
+            DatasetMemberChangeData::Replace(archive.clone()),
+        ],
+        vec![],
+    )
+    .unwrap();
+    adapter.set_faults(DatasetFaultInjector::requested("after_prepared"));
+    let receipt = adapter
+        .commit_incremental(&key, &changes, options())
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.visibility(),
+        DatasetCommitVisibilityData::RecoveryPending
+    );
+    let reopened = FileSystemDatasetAdapter::new(temp.path()).unwrap();
+    let requested = [active.name().clone(), archive.name().clone()];
+    let DatasetReadOutcomeData::Found(read) =
+        reopened.read_consistent(&key, &requested).await.unwrap()
+    else {
+        panic!("the complete prepared generation must recover");
+    };
+    assert_eq!(read.members(), &[active, archive]);
+}
+
+#[tokio::test]
 async fn incremental_commit_persists_only_changed_member_content() {
     let root = root();
     let adapter = FileSystemDatasetAdapter::new(&root).expect("adapter init");
@@ -299,7 +655,13 @@ async fn legacy_manifest_without_member_evidence_reads_and_migrates_on_increment
 
     assert!(!dataset_path.join("primary/blobs").exists());
     assert!(!dataset_path.join("previous/blobs").exists());
-    assert_eq!(dataset_member_content_file_count(&dataset_path), 2);
+    assert_eq!(dataset_member_content_file_count(&dataset_path), 3);
+    let DatasetReadOutcomeData::Found(previous) =
+        adapter.read_previous(&key(), &requested).await.unwrap()
+    else {
+        panic!("migrated previous generation must still exist");
+    };
+    assert_eq!(previous.members(), &[active, archive]);
     let persisted_manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dataset_path.join("primary/manifest.json")).expect("read migrated manifest"),
     )
@@ -384,7 +746,13 @@ async fn legacy_manifest_with_revision_evidence_but_without_content_digests_read
 
     assert!(!dataset_path.join("primary/blobs").exists());
     assert!(!dataset_path.join("previous/blobs").exists());
-    assert_eq!(dataset_member_content_file_count(&dataset_path), 2);
+    assert_eq!(dataset_member_content_file_count(&dataset_path), 3);
+    let DatasetReadOutcomeData::Found(previous) =
+        adapter.read_previous(&key(), &requested).await.unwrap()
+    else {
+        panic!("migrated previous generation must still exist");
+    };
+    assert_eq!(previous.members(), &[active, archive]);
     let persisted_manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dataset_path.join("primary/manifest.json")).expect("read migrated manifest"),
     )

@@ -19,7 +19,12 @@ use crate::application::tool::execution_supervisor::{
     dispatch_started_time, SupervisedToolCall, ToolExecutionSupervisor,
 };
 use async_trait::async_trait;
-use context::ToolCallIdentityData;
+use context::{
+    AcceptedInputAppendData, AcceptedInputError, ContextAppendData, ContextAppendError,
+    ContextAppendPort, ContextPortError, ContextPorts, SessionAppendReceiptData, SessionRevision,
+    ToolCallIdentityData, ToolReceiptMutationData, ToolReceiptMutationError,
+    ToolReceiptMutationReceiptData,
+};
 use sdk::{RunId, RunStepId};
 use share::ids::BackgroundProcessId;
 use share::ids::SessionId;
@@ -47,7 +52,114 @@ impl CancellationSignal for NeverCancelSignal {
     }
 }
 
+/// 阻塞回执提交的 ContextAppendPort 替身：每次 advance_tool_receipt 先等待
+/// commit_wait 再委托 StubContextService 落状态，用于证明提交等待与工具耗时分离。
+struct GatedAppendPort {
+    inner: Arc<testkit::context::StubContextService>,
+    commit_wait: Duration,
+}
+
+#[async_trait]
+impl ContextAppendPort for GatedAppendPort {
+    async fn clear_session(&self, session_id: &SessionId) -> Result<(), ContextPortError> {
+        self.inner.clear_session(session_id).await
+    }
+
+    async fn current_revision(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionRevision>, ContextPortError> {
+        self.inner.current_revision(session_id).await
+    }
+
+    async fn append_accepted_input(
+        &self,
+        append: &AcceptedInputAppendData,
+    ) -> Result<SessionAppendReceiptData, AcceptedInputError> {
+        self.inner.append_accepted_input(append).await
+    }
+
+    async fn advance_tool_receipt(
+        &self,
+        mutation: ToolReceiptMutationData,
+    ) -> Result<ToolReceiptMutationReceiptData, ToolReceiptMutationError> {
+        tokio::time::sleep(self.commit_wait).await;
+        self.inner.advance_tool_receipt(mutation).await
+    }
+
+    async fn step_receipts(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        step_id: &RunStepId,
+    ) -> Result<Vec<context::RunStepReceiptData>, ToolReceiptMutationError> {
+        self.inner.step_receipts(session_id, run_id, step_id).await
+    }
+
+    async fn compare_and_record_skill_load(
+        &self,
+        mutation: tools::published::skill::SkillLoadMutation,
+    ) -> Result<
+        tools::published::skill::SkillLoadDecision,
+        tools::published::skill::SkillLoadStateError,
+    > {
+        self.inner.compare_and_record_skill_load(mutation).await
+    }
+
+    async fn append_and_persist(
+        &self,
+        append: &ContextAppendData,
+    ) -> Result<SessionAppendReceiptData, ContextAppendError> {
+        self.inner.append_and_persist(append).await
+    }
+}
+
 // ── helpers ──────────────────────────────────────────────────────────
+
+fn gated_supervisor(
+    tool_sleep: Duration,
+    commit_wait: Duration,
+) -> (
+    ToolExecutionSupervisor,
+    Arc<testkit::context::StubContextService>,
+) {
+    let inner = Arc::new(testkit::context::StubContextService::read_only_failing(
+        "test port 不支持",
+    ));
+    let ports = ContextPorts {
+        window: Arc::clone(&inner) as Arc<dyn context::ContextWindowPort>,
+        compact: Arc::clone(&inner) as Arc<dyn context::ContextCompactPort>,
+        append: Arc::new(GatedAppendPort {
+            inner: Arc::clone(&inner),
+            commit_wait,
+        }),
+        reminders: Arc::clone(&inner) as Arc<dyn context::ReminderControlPort>,
+    };
+    let supervisor = ToolExecutionSupervisor::new(
+        sleeping_tool_port(tool_sleep),
+        sequential_test_tool_catalog("SleepTool", 300),
+        ContextCoordinator::new(ports),
+    );
+    (supervisor, inner)
+}
+
+fn find_log_message<'a>(records: &'a [(log::Level, String)], prefix: &str) -> &'a str {
+    records
+        .iter()
+        .map(|(_, message)| message.as_str())
+        .find(|message| message.starts_with(prefix))
+        .unwrap_or_else(|| panic!("未捕获以 {prefix} 开头的日志：{records:?}"))
+}
+
+fn log_timing_field(message: &str, field: &str) -> u64 {
+    let prefix = format!("{field}=");
+    message
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("日志缺少字段 {field}：{message}"))
+        .parse()
+        .unwrap_or_else(|error| panic!("日志字段 {field} 无法解析：{message}：{error}"))
+}
 
 fn supervised_call(
     context: ToolExecutionContext,
@@ -605,4 +717,147 @@ async fn explicit_timeout_wins_over_background_budget() {
     call.invocation.input = serde_json::json!({ "timeout": 42 });
     supervisor.execute(call).await.expect("执行应成功");
     assert_eq!(*captured.lock().unwrap(), Some(42));
+}
+
+#[tokio::test]
+async fn receipt_commit_waits_are_excluded_from_tool_duration_and_logged_separately() {
+    let _capture = crate::test_log::begin();
+    let commit_wait = Duration::from_millis(180);
+    let tool_sleep = Duration::from_millis(30);
+    let (supervisor, states) = gated_supervisor(tool_sleep, commit_wait);
+
+    let execute_started = std::time::Instant::now();
+    let (outcome, tool_duration) = supervisor
+        .execute(supervised_call(test_context(), None, None))
+        .await
+        .expect("执行应成功");
+    let total_wait = execute_started.elapsed();
+
+    assert!(matches!(outcome, ToolExecutionOutcome::Success(_)));
+    let recorded_states = states.receipt_states();
+    assert_eq!(
+        recorded_states.len(),
+        3,
+        "Pending/Running/Terminal 三次回执提交都应发生：{recorded_states:?}"
+    );
+    assert_eq!(recorded_states[0], "Pending");
+    assert_eq!(recorded_states[1], "Running");
+    assert!(
+        recorded_states[2].starts_with("Terminal("),
+        "返回前终态回执必须已 durable：{recorded_states:?}"
+    );
+    assert!(
+        total_wait >= commit_wait * 3,
+        "三次回执提交阻塞都应发生在返回前，实际总等待 {total_wait:?}"
+    );
+    assert!(
+        tool_duration >= Duration::from_millis(25),
+        "工具耗时不得丢失真实执行时间：{tool_duration:?}"
+    );
+    assert!(
+        total_wait.saturating_sub(tool_duration) >= commit_wait * 3,
+        "总耗时扣除工具执行后仍须包含三次回执等待：{total_wait:?} / {tool_duration:?}"
+    );
+
+    let records = crate::test_log::drain();
+    let timing_message = find_log_message(&records, "tool execution timing completed:");
+    let pending_ms = log_timing_field(timing_message, "pending_commit_wait_ms");
+    let running_ms = log_timing_field(timing_message, "running_commit_wait_ms");
+    let terminal_ms = log_timing_field(timing_message, "terminal_commit_wait_ms");
+    let execution_ms = log_timing_field(timing_message, "execution_ms");
+    let total_ms = log_timing_field(timing_message, "total_ms");
+    assert!(
+        pending_ms >= 160,
+        "Pending 提交等待应被单独观测：{timing_message}"
+    );
+    assert!(
+        running_ms >= 160,
+        "Running 提交等待应被单独观测：{timing_message}"
+    );
+    assert!(
+        terminal_ms >= 160,
+        "Terminal 提交等待应被单独观测：{timing_message}"
+    );
+    assert_eq!(
+        execution_ms,
+        tool_duration.as_millis() as u64,
+        "返回耗时与 timing 日志 execution_ms 必须同源"
+    );
+    let terminal_message = find_log_message(&records, "tool execution terminal:");
+    assert_eq!(
+        log_timing_field(terminal_message, "elapsed_ms"),
+        execution_ms,
+        "原 terminal 日志 elapsed_ms 必须与返回耗时同源"
+    );
+    assert!(
+        total_ms >= pending_ms + running_ms + terminal_ms + execution_ms,
+        "总耗时日志应覆盖各阶段之和：{timing_message}"
+    );
+}
+
+#[tokio::test]
+async fn background_placeholder_duration_measures_foreground_wait_not_receipt_commit() {
+    let _capture = crate::test_log::begin();
+    let commit_wait = Duration::from_millis(180);
+    let threshold = Duration::from_millis(60);
+    let (supervisor, states) = gated_supervisor(Duration::from_millis(800), commit_wait);
+
+    let execute_started = std::time::Instant::now();
+    let (outcome, placeholder_duration) = supervisor
+        .execute(supervised_call(test_context(), Some(threshold), None))
+        .await
+        .expect("转后台执行应成功");
+    let total_wait = execute_started.elapsed();
+
+    assert!(success_text(&outcome).contains("background"));
+    assert!(
+        placeholder_duration >= Duration::from_millis(50),
+        "后台占位耗时口径应覆盖前台观察窗口：{placeholder_duration:?}"
+    );
+    assert!(
+        total_wait.saturating_sub(placeholder_duration) >= commit_wait * 3,
+        "扣除前台观察窗口后仍须包含三次回执等待：{total_wait:?} / {placeholder_duration:?}"
+    );
+    assert!(
+        total_wait >= commit_wait * 3,
+        "Pending/Running/Backgrounded 三次提交阻塞都应发生在返回前，实际总等待 {total_wait:?}"
+    );
+    let recorded_states = states.receipt_states();
+    assert!(
+        recorded_states.iter().any(|state| state == "Backgrounded"),
+        "返回前 Backgrounded 回执必须已 durable：{recorded_states:?}"
+    );
+
+    let records = crate::test_log::drain();
+    let timing_message = find_log_message(&records, "tool execution timing completed:");
+    assert!(
+        timing_message.contains("disposition=backgrounded"),
+        "后台耗时日志应明确时间口径：{timing_message}"
+    );
+    let pending_ms = log_timing_field(timing_message, "pending_commit_wait_ms");
+    let running_ms = log_timing_field(timing_message, "running_commit_wait_ms");
+    let execution_ms = log_timing_field(timing_message, "execution_ms");
+    let backgrounded_ms = log_timing_field(timing_message, "backgrounded_commit_wait_ms");
+    let total_ms = log_timing_field(timing_message, "total_ms");
+    assert!(
+        pending_ms >= 160,
+        "Pending 提交等待应被观测：{timing_message}"
+    );
+    assert!(
+        running_ms >= 160,
+        "Running 提交等待应被观测：{timing_message}"
+    );
+    assert!(
+        backgrounded_ms >= 160,
+        "Backgrounded 提交等待应被观测：{timing_message}"
+    );
+    assert_eq!(
+        execution_ms,
+        placeholder_duration.as_millis() as u64,
+        "后台占位返回耗时与 timing 日志 execution_ms 必须同源"
+    );
+    assert!(
+        total_ms >= pending_ms + running_ms + backgrounded_ms + execution_ms,
+        "总耗时日志应覆盖各阶段之和：{timing_message}"
+    );
 }
