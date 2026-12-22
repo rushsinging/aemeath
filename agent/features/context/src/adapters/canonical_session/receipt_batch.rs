@@ -1,5 +1,5 @@
 //! 同一步并发到达的独立工具共享一次提交。每次调用先获得会话共享许可，
-//! 先得到提交锁的调用代同批提交。没有后台写任务，也不跨工具生命周期阶段。
+//! 先得到提交锁的调用代同批提交。批次在同一生命周期阶段内完成持久化与结果发布。
 
 use super::{
     CanonicalSessionRepository, ToolReceiptMutationData, ToolReceiptMutationError,
@@ -74,9 +74,11 @@ impl CanonicalSessionRepository {
     ) -> ReceiptResult {
         // Tokio 的 FIFO 读写锁让已排队的 clear / 切换 / 其它写者隔开两批回执。
         // 共享许可只允许并发登记，真正读改写会话仍由 commit 锁串行化。
-        let _admission = self.mutation_gate.admission.read().await;
+        let admission = Arc::clone(&self.mutation_gate.admission).read_owned().await;
         let request = self.receipt_batch.register(mutation);
-        let _guard = self.mutation_gate.receipt_commit.lock().await;
+        let guard = Arc::clone(&self.mutation_gate.receipt_commit)
+            .lock_owned()
+            .await;
         if let Some(result) = request.result.get() {
             return result.clone();
         }
@@ -116,28 +118,32 @@ impl CanonicalSessionRepository {
                 Ok(ToolReceiptMutationReceiptData { receipt, changed })
             })
             .collect::<Vec<ReceiptResult>>();
-        if results
-            .iter()
-            .any(|result| result.as_ref().is_ok_and(|receipt| receipt.changed))
-        {
-            if let Err(error) = self.commit_step_advance(&current, advance).await {
-                for result in &mut results {
-                    // 幂等回放和非法迁移只依赖已提交状态，保留它们各自的结果。
-                    if result.as_ref().is_ok_and(|receipt| receipt.changed) {
-                        *result = Err(ToolReceiptMutationError::Storage(error.clone()));
+        let repo = self.clone();
+        super::finish_commit((admission, guard), async move {
+            if results
+                .iter()
+                .any(|result| result.as_ref().is_ok_and(|receipt| receipt.changed))
+            {
+                if let Err(error) = repo.commit_step_advance(&current, advance).await {
+                    for result in &mut results {
+                        // 幂等回放和非法迁移只依赖已提交状态，保留它们各自的结果。
+                        if result.as_ref().is_ok_and(|receipt| receipt.changed) {
+                            *result = Err(ToolReceiptMutationError::Storage(error.clone()));
+                        }
                     }
                 }
             }
-        }
-        // 持有提交锁直到所有结果就绪。若提交者在等待期间被丢弃，其他等待者
-        // 仍会各自取得提交锁，从已提交会话重新判定。
-        for (entry, result) in batch.iter().zip(results) {
-            entry.result.set(result).expect("receipt resolved twice");
-        }
-        request
-            .result
-            .get()
-            .expect("request belongs to its batch")
-            .clone()
+            // 先发布同批结果再释放锁，提交者退出不会让等待者重复提交。
+            for (entry, result) in batch.iter().zip(results) {
+                entry.result.set(result).expect("receipt resolved twice");
+            }
+            request
+                .result
+                .get()
+                .expect("request belongs to its batch")
+                .clone()
+        })
+        .await
+        .map_err(ToolReceiptMutationError::Storage)?
     }
 }

@@ -275,11 +275,11 @@ impl ToolExecutionSupervisor {
             ))
             .await?;
         let pending_commit_wait = pending_commit_started.elapsed();
+        // 只有首次持久化 Pending 的调用者可以派发。幂等回执不能再次执行副作用。
+        if !pending.changed {
+            return Err(context::ToolReceiptMutationError::InvalidTransition.into());
+        }
         if call.identity.agent {
-            // 同一调用只有首次提交 Pending 的执行者可以派发，重放不能共用子档。
-            if !pending.changed {
-                return Err(context::ToolReceiptMutationError::InvalidTransition.into());
-            }
             let child = pending
                 .receipt
                 .sub_session_id

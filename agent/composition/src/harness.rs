@@ -698,6 +698,30 @@ struct ProductionEvidenceStream {
     harness_dir: std::path::PathBuf,
 }
 
+/// 取得数据集已提交成员（逻辑名 → 摘要文件名）；清单/WAL 不可读时告警并
+/// 返回 None，NEVER 回退扫描 `members/` 目录（未提交/旧代不可见）。
+fn committed_session_members(
+    dataset_dir: &Path,
+) -> Option<harness::adapters::session_scanner::CommittedDatasetMembers> {
+    match crate::session_dataset::committed_session_members(dataset_dir) {
+        Ok(members) => Some(members),
+        Err(error) => {
+            log::warn!(target: crate::LOG_TARGET, "跳过不可读会话数据集：{error}");
+            None
+        }
+    }
+}
+
+fn dataset_run_ids_for(datasets_root: &Path, session_key: &str) -> Option<Vec<String>> {
+    let dataset_dir =
+        harness::adapters::session_scanner::resolve_dataset_under_root(datasets_root, session_key)?;
+    let members = committed_session_members(&dataset_dir)?;
+    Some(harness::adapters::session_scanner::dataset_run_ids(
+        &dataset_dir,
+        &members,
+    ))
+}
+
 impl harness::EvidenceStreamPort for ProductionEvidenceStream {
     fn plan(&self, params: &harness::StreamPlanParams) -> Vec<harness::EvidenceBlockPlan> {
         let entries = enumerate_session_entries(&self.datasets_root);
@@ -708,12 +732,11 @@ impl harness::EvidenceStreamPort for ProductionEvidenceStream {
                 harness::EvidenceStreamState::default()
             }
         };
-        // session → run 清单（轻量 cursor 提取）
+        // session → run 清单（轻量 cursor 提取；仅已提交成员）
         let mut session_runs = std::collections::BTreeMap::new();
         for entry in &entries {
-            let run_ids = harness::adapters::session_scanner::dataset_run_ids(
-                &self.datasets_root.join(&entry.session_key),
-            );
+            let run_ids =
+                dataset_run_ids_for(&self.datasets_root, &entry.session_key).unwrap_or_default();
             session_runs.insert(entry.session_key.clone(), run_ids);
         }
         harness::plan_evidence_stream(entries, &state, &session_runs, params)
@@ -731,10 +754,20 @@ impl harness::EvidenceStreamPort for ProductionEvidenceStream {
                 .insert(run_ref.run_id.as_str());
         }
         for (session_key, run_ids) in by_session {
+            let Some(dataset_dir) = harness::adapters::session_scanner::resolve_dataset_under_root(
+                &self.datasets_root,
+                session_key,
+            ) else {
+                continue;
+            };
+            let Some(members) = committed_session_members(&dataset_dir) else {
+                continue;
+            };
             let report =
                 harness::adapters::session_scanner::SessionDatasetScanner::scan_dataset_under_root(
                     &self.datasets_root,
                     session_key,
+                    &members,
                 );
             events.extend(
                 report
@@ -750,9 +783,15 @@ impl harness::EvidenceStreamPort for ProductionEvidenceStream {
         &self,
         source: &harness::domain::evidence::EvidenceSourceRef,
     ) -> Option<harness::domain::evidence::SessionContextExcerpt> {
-        harness::adapters::session_scanner::SessionDatasetScanner::read_step_context_under_root(
+        let dataset_dir = harness::adapters::session_scanner::resolve_dataset_under_root(
             &self.datasets_root,
+            &source.session_id,
+        )?;
+        let members = committed_session_members(&dataset_dir)?;
+        harness::adapters::session_scanner::SessionDatasetScanner::read_step_context(
+            &dataset_dir,
             source,
+            &members,
         )
     }
 
@@ -794,15 +833,15 @@ impl harness::EvidenceStreamPort for ProductionEvidenceStream {
         }
         // session_complete：该 session 盘上全部 run 均已处理
         for session_key in touched_sessions {
-            let all_runs = harness::adapters::session_scanner::dataset_run_ids(
-                &self.datasets_root.join(&session_key),
-            );
-            let source_updated_at_secs = std::fs::metadata(self.datasets_root.join(&session_key))
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
+            let Some(source_updated_at_secs) =
+                session_updated_at_secs(&self.datasets_root.join(&session_key))
+            else {
+                continue;
+            };
+            // 清单/WAL 不可读时不更新完成态（NEVER 回退扫描成员目录）。
+            let Some(all_runs) = dataset_run_ids_for(&self.datasets_root, &session_key) else {
+                continue;
+            };
             if let Some(progress) = state.sessions.get_mut(&session_key) {
                 progress.session_complete = all_runs
                     .iter()
@@ -881,17 +920,26 @@ fn push_session_entry(
         Some(project) => format!("{project}/{session_name}"),
         None => session_name,
     };
-    let updated_at_secs = dataset_path
-        .metadata()
-        .and_then(|meta| meta.modified())
+    if let Some(updated_at_secs) = session_updated_at_secs(dataset_path) {
+        entries.push(harness::SessionStreamEntry {
+            session_key,
+            updated_at_secs,
+        });
+    }
+}
+
+/// 局部提交仅替换 primary 内的清单，外层目录 mtime 不随日志追加变化。
+fn session_updated_at_secs(dataset: &Path) -> Option<u64> {
+    dataset
+        .join("primary/manifest.json")
+        .symlink_metadata()
         .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .filter(|meta| meta.is_file())?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
         .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    entries.push(harness::SessionStreamEntry {
-        session_key,
-        updated_at_secs,
-    });
 }
 
 /// 最小配置加载：默认值 + `~/.agents/aemeath.json` patch 层合并。

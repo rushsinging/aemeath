@@ -175,6 +175,7 @@ mod integration_tests {
     mod isolated_context_with_skill;
     mod session_envelope_codec;
     mod session_management_port_contract;
+    mod session_persistence_failure;
     mod session_persistence_service;
     mod session_recovery_scenarios;
     mod session_snapshot_store_contract;

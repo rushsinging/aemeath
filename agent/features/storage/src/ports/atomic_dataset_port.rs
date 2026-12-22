@@ -23,8 +23,8 @@ pub trait AtomicDatasetPort: Send + Sync {
         namespace: crate::domain::StorageNamespaceData,
     ) -> Result<Vec<DatasetKeyData>, share::error::DomainError>;
 
-    /// Removes the complete dataset directory, including both retained generations
-    /// and optional quarantine evidence.
+    /// Removes both generations and optionally quarantine evidence. Session datasets
+    /// retain their directory and lock file to serialize concurrent writers.
     async fn delete_all_generations(
         &self,
         dataset: &DatasetKeyData,

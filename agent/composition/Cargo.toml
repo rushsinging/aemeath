@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
+# 仅 CLI 的开发依赖启用，通过生产存储写入评测夹具。
+session-fixtures = []
 # System One 引擎（llama.cpp worker）仅供 `aemeath scoring serve` / 真机门禁。
 # 会话进程的生产装配走 DaemonScoringClient（#1935），**NEVER** 因会话需要而
 # 默认启用本 feature。`systemone-embedded` 保留给历史测试与同引擎别名；

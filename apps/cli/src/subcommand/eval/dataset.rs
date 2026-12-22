@@ -1,7 +1,7 @@
 //! session dataset 读取：把 content-addressed 存储还原成压缩输入快照。
 //!
 //! 结构（与 runtime 落盘一致）：
-//!   `<session>.dataset/primary/manifest.json`   成员名 → 内容摘要
+//!   `<session>.dataset/primary/manifest.json`   完整清单或指定 session.wal 已提交前缀的日志头
 //!   `<session>.dataset/members/<内容摘要>`       实际 JSON blob
 //!
 //! 本模块只读，不修改任何文件。
@@ -69,25 +69,48 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|error| format!("解析失败 {}: {error}", path.display()))
 }
 
+/// 已提交成员索引：成员逻辑名 → `members/` 下不可变内容摘要文件名。
+/// 由 storage 在数据集锁内验证 WAL 与清单，不含旧代或未提交正文。
 fn member_index(dataset: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let manifest = read_json(&dataset.join("primary/manifest.json"))?;
-    let evidence = manifest
-        .get("成员证据")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "manifest 缺少「成员证据」".to_string())?;
-    let mut index = std::collections::BTreeMap::new();
-    for entry in evidence {
-        let (Some(name), Some(digest)) = (
-            entry.get("名称").and_then(Value::as_str),
-            entry.get("内容摘要").and_then(Value::as_str),
-        ) else {
-            return Err(format!(
-                "manifest 成员证据条目缺少「名称」或「内容摘要」: {entry}"
-            ));
-        };
-        index.insert(name.to_string(), digest.to_string());
+    composition::session_dataset::committed_session_members(dataset)
+}
+
+/// 成员摘要文件名只允许单段普通文件名（不可信清单不得逃逸 `members/`）。
+fn is_safe_member_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
     }
-    Ok(index)
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// `members/` 下的普通文件路径；拒绝目录级/成员级 symlink 与路径逃逸。
+fn safe_member_path(dataset: &Path, digest: &str) -> Result<PathBuf, String> {
+    if !is_safe_member_file_name(digest) {
+        return Err(format!("成员摘要文件名不安全: {digest}"));
+    }
+    let members_dir = dataset.join("members");
+    let dir_metadata = std::fs::symlink_metadata(&members_dir)
+        .map_err(|error| format!("读取失败 {}: {error}", members_dir.display()))?;
+    if dir_metadata.file_type().is_symlink() || !dir_metadata.is_dir() {
+        return Err(format!("成员目录不是普通目录 {}", members_dir.display()));
+    }
+    let path = members_dir.join(digest);
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("读取失败 {}: {error}", path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("成员文件不是普通文件 {}", path.display()));
+    }
+    Ok(path)
 }
 
 fn optional_u64_field(container: &Value, field: &str) -> Result<Option<u64>, ()> {
@@ -120,7 +143,8 @@ fn load_blob(
     let Some(digest) = index.get(name) else {
         return Ok(None);
     };
-    read_json(&dataset.join("members").join(digest)).map(Some)
+    let path = safe_member_path(dataset, digest)?;
+    read_json(&path).map(Some)
 }
 
 /// 与 runtime 的 step 成员命名保持一致（hex 编码）。
@@ -135,9 +159,18 @@ fn hex(value: &str) -> String {
 /// 读取 session：按 committed steps 顺序还原消息序列。
 pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
     let index = member_index(dataset)?;
-    let state = load_blob(dataset, &index, "session-state.json")?
+    load_session_with_members(dataset, &index)
+}
+
+/// 以显式已提交成员索引还原消息序列（解析逻辑入口；索引必须来自
+/// `member_index`，测试不得借此绕过生产清单校验）。
+pub(crate) fn load_session_with_members(
+    dataset: &Path,
+    index: &std::collections::BTreeMap<String, String>,
+) -> Result<SessionSnapshot, String> {
+    let state = load_blob(dataset, index, "session-state.json")?
         .ok_or_else(|| "dataset 缺少 session-state.json".to_string())?;
-    let metadata = load_blob(dataset, &index, "metadata.json")?.unwrap_or(Value::Null);
+    let metadata = load_blob(dataset, index, "metadata.json")?.unwrap_or(Value::Null);
 
     let committed = state
         .get("committed_steps")
@@ -172,7 +205,7 @@ pub(crate) fn load_session(dataset: &Path) -> Result<SessionSnapshot, String> {
             continue;
         }
         let name = step_member_name(run_id, step_id);
-        let Some(blob) = load_blob(dataset, &index, &name)? else {
+        let Some(blob) = load_blob(dataset, index, &name)? else {
             missing_step_blobs += 1;
             continue;
         };

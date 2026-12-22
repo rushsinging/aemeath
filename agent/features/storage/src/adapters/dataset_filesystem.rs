@@ -39,10 +39,20 @@ use crate::{
     TransactionScopeData, WriteOptionsData,
 };
 
-// ---- 私有、仅供 crash 测试驱动的故障注入接缝（不对外导出） ----
+/// 主清单缺失或存在未固化日志时，各入口所需的恢复与回收条件不同。
+enum GenerationAccess {
+    ReadPrimary,
+    ReadPrevious,
+    Commit,
+    Recover,
+}
 
-/// 受测的 post-Prepared 故障点。
+/// 事务提交及会话检查点的故障注入位置。
 enum FaultPoint {
+    BeforePrepared,
+    WalBeforeHead,
+    WalCheckpointPrevious,
+    WalCheckpointPrimary,
     AfterPrepared,
     AfterMemberPublish(#[allow(dead_code)] String),
     PromoteAfterPrepared,
@@ -87,6 +97,10 @@ impl DatasetFaultInjector {
             return false;
         };
         match point {
+            FaultPoint::BeforePrepared => requested == "before_prepared",
+            FaultPoint::WalBeforeHead => requested == "wal_before_head",
+            FaultPoint::WalCheckpointPrevious => requested == "wal_checkpoint_previous",
+            FaultPoint::WalCheckpointPrimary => requested == "wal_checkpoint_primary",
             FaultPoint::AfterPrepared => requested == "after_prepared",
             FaultPoint::AfterMemberPublish(name) => {
                 *requested == format!("after_member_publish:{name}")
@@ -100,6 +114,9 @@ impl DatasetFaultInjector {
     }
 }
 
+#[path = "session_wal.rs"]
+mod session_wal;
+pub(super) use session_wal::{cleanup_expired_session, committed_session_members};
 #[path = "dataset_patch.rs"]
 mod dataset_patch;
 use dataset_patch::Publication;
@@ -111,6 +128,8 @@ use verified_content::VerifiedContent;
 pub struct FileSystemDatasetAdapter {
     root: Dir,
     last_patch: std::sync::Mutex<Option<dataset_patch::PatchBase>>,
+    wal_index: std::sync::Mutex<Option<session_wal::Index>>,
+    maintenance: session_wal::Maintenance,
     #[cfg(any(test, feature = "test-fault-injection"))]
     faults: DatasetFaultInjector,
 }
@@ -121,12 +140,7 @@ impl FileSystemDatasetAdapter {
         let result = (|| {
             std::fs::create_dir_all(root.as_ref()).map_err(map_io)?;
             let root = Dir::open_ambient_dir(root.as_ref(), ambient_authority()).map_err(map_io)?;
-            Ok::<Self, StorageError>(Self {
-                root,
-                last_patch: std::sync::Mutex::new(None),
-                #[cfg(any(test, feature = "test-fault-injection"))]
-                faults: DatasetFaultInjector::from_env(),
-            })
+            Ok::<Self, StorageError>(Self::from_dir(root))
         })();
         match &result {
             Ok(_) => log::info!(target: crate::LOG_TARGET, "dataset_adapter init ok"),
@@ -147,10 +161,9 @@ impl FileSystemDatasetAdapter {
         self.faults = DatasetFaultInjector::from_env();
     }
 
-    /// 在 post-Prepared 故障点触发注入。命中且请求了 abort → 直接 abort；
-    /// 否则返回一个普通 I/O 错误，由提交路径转化为 committed `RecoveryPending` 收据。
+    /// 测试可在提交前后中止进程或返回 I/O 错误，由对应提交点判定是否已提交。
     #[cfg(any(test, feature = "test-fault-injection"))]
-    fn inject_post_prepared_fault(&self, point: &FaultPoint) -> Result<(), StorageError> {
+    fn inject_fault(&self, point: &FaultPoint) -> Result<(), StorageError> {
         if !self.faults.is_requested(point) {
             return Ok(());
         }
@@ -159,12 +172,12 @@ impl FileSystemDatasetAdapter {
         }
         Err(StorageError::new(
             StorageErrorKind::Io,
-            "注入的数据集事务故障（post-Prepared）",
+            "注入的数据集事务故障",
         ))
     }
 
     #[cfg(not(any(test, feature = "test-fault-injection")))]
-    fn inject_post_prepared_fault(&self, _point: &FaultPoint) -> Result<(), StorageError> {
+    fn inject_fault(&self, _point: &FaultPoint) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -259,12 +272,31 @@ impl FileSystemDatasetAdapter {
         let Some(dir) = self.open_existing_dataset_dir(key)? else {
             return Ok(DeleteOutcomeData::new(false, false, false));
         };
-        let lock = self.lock(&dir)?;
+        let lock = self.lock_for(key, &dir)?;
         self.recover(&dir)?;
         let deleted_primary = proto::exists(&dir, Path::new(PRIMARY_DIR))?;
-        let deleted_previous = proto::exists(&dir, Path::new(PREVIOUS_DIR))?;
-        let deleted_quarantine = false;
-        if options.include_quarantine() {
+        let deleted_previous = proto::exists(&dir, Path::new(PREVIOUS_DIR))?
+            || (key.namespace() == crate::StorageNamespaceData::Session
+                && session_wal::has_log(&dir)?
+                && self.session_record(&dir, true)?.is_some());
+        let mut deleted_quarantine = false;
+        if key.namespace() == crate::StorageNamespaceData::Session {
+            for entry in dir.entries().map_err(map_io)? {
+                let name = entry.map_err(map_io)?.file_name();
+                let text = name.to_string_lossy();
+                if text.starts_with("primary.quarantine.")
+                    || text.starts_with("previous.quarantine.")
+                {
+                    if options.include_quarantine() {
+                        deleted_quarantine = true;
+                    } else {
+                        // 对旧版只隔离了清单的会话，先保住仍可读取的正文。
+                        session_wal::retain_evidence(&dir, Path::new(&name))?;
+                    }
+                }
+            }
+            Self::clear_session_locked(&dir, options.include_quarantine())?;
+        } else if options.include_quarantine() {
             drop(lock);
             self.root.remove_dir_all(&rel).map_err(map_io)?;
         } else {
@@ -282,7 +314,18 @@ impl FileSystemDatasetAdapter {
             deleted_quarantine,
         ))
     }
-    fn lock(&self, dir: &Dir) -> Result<std::fs::File, StorageError> {
+    fn from_dir(root: Dir) -> Self {
+        Self {
+            root,
+            last_patch: std::sync::Mutex::new(None),
+            wal_index: std::sync::Mutex::new(None),
+            maintenance: session_wal::Maintenance::default(),
+            #[cfg(any(test, feature = "test-fault-injection"))]
+            faults: DatasetFaultInjector::from_env(),
+        }
+    }
+
+    fn lock_for(&self, key: &DatasetKeyData, dir: &Dir) -> Result<std::fs::File, StorageError> {
         reject_symlink(dir, Path::new(LOCK_FILE))?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
@@ -294,25 +337,61 @@ impl FileSystemDatasetAdapter {
         if let Some(marker) = std::env::var_os("AEMEATH_STORAGE_DATASET_LOCK_ATTEMPT") {
             std::fs::write(marker, b"attempt").map_err(map_io)?;
         }
-        lock.lock_exclusive().map_err(map_lock_io)?;
+        if key.namespace() == crate::StorageNamespaceData::Session {
+            session_wal::lock_session(&lock)?;
+        } else {
+            lock.lock_exclusive().map_err(map_lock_io)?;
+        }
         Ok(lock)
     }
 
-    /// 取锁并恢复后执行完整回收。局部提交使用相同的锁与恢复流程，
-    /// 仅检查本次可能失去最后一个引用的成员。
+    fn locked_read(&self, key: &DatasetKeyData) -> Result<(Dir, std::fs::File), StorageError> {
+        self.lock_generation(key, GenerationAccess::ReadPrimary)
+    }
+
     fn locked(&self, key: &DatasetKeyData) -> Result<(Dir, std::fs::File), StorageError> {
+        self.lock_generation(key, GenerationAccess::Commit)
+    }
+
+    fn lock_generation(
+        &self,
+        key: &DatasetKeyData,
+        access: GenerationAccess,
+    ) -> Result<(Dir, std::fs::File), StorageError> {
         let dir = self.open_dataset_dir(key)?;
-        let lock = self.lock(&dir)?;
+        let lock = self.lock_for(key, &dir)?;
         self.recover(&dir)?;
+        if key.namespace() == crate::StorageNamespaceData::Session {
+            if !proto::exists(&dir, &Path::new(PRIMARY_DIR).join(MANIFEST_FILE))? {
+                // 缺主清单时不能推断孤儿。独立读取和显式恢复均不得放宽普通提交条件。
+                match access {
+                    GenerationAccess::ReadPrevious => {}
+                    GenerationAccess::Recover if proto::exists(&dir, Path::new(PREVIOUS_DIR))? => {
+                        session_wal::check_quarantined_primary(&dir)?;
+                    }
+                    _ => session_wal::check_missing_head(&dir)?,
+                }
+                return Ok((dir, lock));
+            }
+            if session_wal::has_log(&dir)? {
+                if matches!(
+                    access,
+                    GenerationAccess::ReadPrimary | GenerationAccess::ReadPrevious
+                ) {
+                    return Ok((dir, lock));
+                }
+                // 完整事务、隔离与代提升在同一排他锁内先固化两代。
+                self.checkpoint_session(&dir)?;
+            }
+        }
         self.collect_orphan_member_content_best_effort(&dir);
         Ok((dir, lock))
     }
 
     /// 回收不被 primary / previous 任一代 manifest 引用的成员内容文件（孤儿）。
     ///
-    /// 每次增量修订都会让 envelope / state / metadata 类成员产生新内容摘要，被替换
-    /// 的旧内容可能在 previous 代被覆盖后失去最后一个引用。普通入口在恢复后
-    /// 全量清理，局部提交只检查上一轮换出的地址。
+    /// 完整清单在恢复后清理。会话日志的当前代和上一代可能都尚未固化，
+    /// 须等检查点完成，或依据日志索引单独清理未发布的尾部。
     ///
     /// 纯清理动作：被删除的文件不被任何存活代引用，中断后由下一次入口补跑，
     /// 绝不影响提交语义与崩溃恢复。legacy 布局的成员内容位于各代 blobs/ 目录，
@@ -336,6 +415,13 @@ impl FileSystemDatasetAdapter {
                 }
             }
         }
+        Self::remove_unreferenced(dir, &referenced_digests)
+    }
+
+    fn remove_unreferenced(
+        dir: &Dir,
+        referenced_digests: &BTreeSet<String>,
+    ) -> Result<usize, StorageError> {
         let member_store = PathBuf::from(MEMBERS_DIR);
         if !proto::exists(dir, &member_store)? {
             return Ok(0);
@@ -888,9 +974,15 @@ impl FileSystemDatasetAdapter {
         dir: &Dir,
         generation_dir: &str,
         members: &[SafePathSegmentData],
+        namespace: crate::StorageNamespaceData,
     ) -> Result<DatasetReadOutcomeData, StorageError> {
         let generation_path = PathBuf::from(generation_dir);
-        let Some(record) = proto::read_manifest(dir, &generation_path)? else {
+        let record = if namespace == crate::StorageNamespaceData::Session {
+            self.read_record(dir, generation_dir)?
+        } else {
+            proto::read_manifest(dir, &generation_path)?
+        };
+        let Some(record) = record else {
             return Ok(DatasetReadOutcomeData::NotFound);
         };
         let revision = DatasetRevisionData::from_bytes(proto::decode_revision(&record.修订号)?);
@@ -1154,10 +1246,11 @@ impl FileSystemDatasetAdapter {
             if !proto::exists(dir, &primary_dir)? {
                 dir.create_dir_all(&primary_dir).map_err(map_io)?;
             }
+            self.inject_fault(&FaultPoint::BeforePrepared)?;
             sync.write_journal(dir, &journal)?;
             crossed_commit = true;
             sync.sync_dir(dir)?;
-            self.inject_post_prepared_fault(&FaultPoint::AfterPrepared)?;
+            self.inject_fault(&FaultPoint::AfterPrepared)?;
             dir.create_dir_all(member_store).map_err(map_io)?;
             for member in &pending {
                 let stored_content = member_store.join(&member.内容摘要);
@@ -1167,9 +1260,7 @@ impl FileSystemDatasetAdapter {
                     sync.sync_subdir(dir, &stage_members)?;
                     sync.sync_subdir(dir, member_store)?;
                 }
-                self.inject_post_prepared_fault(&FaultPoint::AfterMemberPublish(
-                    member.名称.clone(),
-                ))?;
+                self.inject_fault(&FaultPoint::AfterMemberPublish(member.名称.clone()))?;
             }
             let primary = primary_dir.join(MANIFEST_FILE);
             reject_symlink(dir, &primary)?;
@@ -1400,7 +1491,7 @@ impl FileSystemDatasetAdapter {
             proto::write_journal(dir, &journal)?;
             proto::sync_dir(dir)?;
             crossed_commit = true;
-            self.inject_post_prepared_fault(&FaultPoint::PromoteAfterPrepared)?;
+            self.inject_fault(&FaultPoint::PromoteAfterPrepared)?;
 
             // 前滚三次 rename 交换（含中途故障点）。
             self.advance_promote_swap(dir, &journal)?;
@@ -1483,12 +1574,12 @@ impl FileSystemDatasetAdapter {
                 dir.rename(&primary_dir, dir, &swap).map_err(map_io)?;
                 proto::sync_dir(dir)?;
             }
-            self.inject_post_prepared_fault(&FaultPoint::PromoteAfterPrimaryToSwap)?;
+            self.inject_fault(&FaultPoint::PromoteAfterPrimaryToSwap)?;
             // previous→primary。
             dir.rename(&previous_dir, dir, &primary_dir)
                 .map_err(map_io)?;
             proto::sync_dir(dir)?;
-            self.inject_post_prepared_fault(&FaultPoint::PromoteAfterPreviousToPrimary)?;
+            self.inject_fault(&FaultPoint::PromoteAfterPreviousToPrimary)?;
             // swap→previous（如存在）。
             if proto::exists(dir, &swap)? {
                 dir.rename(&swap, dir, &previous_dir).map_err(map_io)?;
@@ -1507,7 +1598,7 @@ impl FileSystemDatasetAdapter {
             dir.rename(&previous_dir, dir, &primary_dir)
                 .map_err(map_io)?;
             proto::sync_dir(dir)?;
-            self.inject_post_prepared_fault(&FaultPoint::PromoteAfterPreviousToPrimary)?;
+            self.inject_fault(&FaultPoint::PromoteAfterPreviousToPrimary)?;
             dir.rename(&swap, dir, &previous_dir).map_err(map_io)?;
             proto::sync_dir(dir)?;
         }
@@ -1573,7 +1664,12 @@ impl FileSystemDatasetAdapter {
         &self,
         dataset: &DatasetKeyData,
     ) -> Result<DatasetManifestData, StorageError> {
-        let (dir, _lock) = self.locked(dataset)?;
+        let (dir, _lock) = self.locked_read(dataset)?;
+        if dataset.namespace() == crate::StorageNamespaceData::Session {
+            if let Some(record) = self.session_record(&dir, false)? {
+                return manifest_from_record(&dir, PRIMARY_DIR, &record);
+            }
+        }
         self.current_manifest(&dir)
     }
 
@@ -1582,8 +1678,8 @@ impl FileSystemDatasetAdapter {
         dataset: &DatasetKeyData,
         members: &[SafePathSegmentData],
     ) -> Result<DatasetReadOutcomeData, StorageError> {
-        let (dir, _lock) = self.locked(dataset)?;
-        self.read_generation(&dir, PRIMARY_DIR, members)
+        let (dir, _lock) = self.locked_read(dataset)?;
+        self.read_generation(&dir, PRIMARY_DIR, members, dataset.namespace())
     }
 
     async fn read_previous_inner(
@@ -1591,8 +1687,8 @@ impl FileSystemDatasetAdapter {
         dataset: &DatasetKeyData,
         members: &[SafePathSegmentData],
     ) -> Result<DatasetReadOutcomeData, StorageError> {
-        let (dir, _lock) = self.locked(dataset)?;
-        self.read_generation(&dir, PREVIOUS_DIR, members)
+        let (dir, _lock) = self.lock_generation(dataset, GenerationAccess::ReadPrevious)?;
+        self.read_generation(&dir, PREVIOUS_DIR, members, dataset.namespace())
     }
 
     async fn commit_atomic_inner(
@@ -1620,7 +1716,7 @@ impl FileSystemDatasetAdapter {
         &self,
         dataset: &DatasetKeyData,
     ) -> Result<DatasetCommitReceiptData, StorageError> {
-        let (dir, _lock) = self.locked(dataset)?;
+        let (dir, _lock) = self.lock_generation(dataset, GenerationAccess::Recover)?;
         self.promote_sync(&dir)
     }
 
@@ -1631,8 +1727,21 @@ impl FileSystemDatasetAdapter {
         scope: TransactionScopeData,
         reason: QuarantineReason,
     ) -> Result<QuarantineOutcomeData, StorageError> {
-        let (dir, _lock) = self.locked(dataset)?;
-        self.quarantine_sync(&dir, generation, scope, reason)
+        let (dir, _lock) = self.lock_generation(dataset, GenerationAccess::Recover)?;
+        let session = dataset.namespace() == crate::StorageNamespaceData::Session;
+        if session {
+            let name = match generation {
+                GenerationData::Primary => PRIMARY_DIR,
+                GenerationData::Previous => PREVIOUS_DIR,
+            };
+            session_wal::retain_evidence(&dir, Path::new(name))?;
+        }
+        let outcome = self.quarantine_sync(&dir, generation, scope, reason)?;
+        if session && matches!(outcome, QuarantineOutcomeData::Moved(_)) {
+            // 本次移走的清单已经固定正文，可回收其独占的共享目录项。
+            self.collect_orphan_member_content_best_effort(&dir);
+        }
+        Ok(outcome)
     }
 }
 
@@ -1882,6 +1991,9 @@ impl AtomicDatasetPort for FileSystemDatasetAdapter {
     }
 }
 
+#[cfg(test)]
+#[path = "session_wal_tests.rs"]
+mod session_wal_tests;
 #[cfg(test)]
 #[path = "dataset_filesystem_tests.rs"]
 mod tests;

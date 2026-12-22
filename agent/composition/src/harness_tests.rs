@@ -62,10 +62,19 @@ fn synthetic_bootstrap_registry_lists_missing_builtin_components_for_dry_run() {
 fn session_enumeration_only_accepts_project_scoped_datasets() {
     let root = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(root.path().join("legacy.dataset")).unwrap();
-    std::fs::create_dir_all(root.path().join("0123456789abcdef/scoped.dataset")).unwrap();
+    let dataset = root.path().join("0123456789abcdef/scoped.dataset");
+    std::fs::create_dir_all(dataset.join("primary")).unwrap();
+    let head = std::fs::File::create(dataset.join("primary/manifest.json")).unwrap();
+    head.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123456))
+        .unwrap();
+    let cleared = root.path().join("0123456789abcdef/cleared.dataset");
+    std::fs::create_dir_all(&cleared).unwrap();
+    std::fs::File::create(cleared.join("dataset.lock")).unwrap();
     std::fs::create_dir_all(root.path().join("not-a-project/other.dataset")).unwrap();
     std::fs::create_dir_all(root.path().join("0123456789abcdef/not-a-dataset")).unwrap();
     let entries = super::enumerate_session_entries(root.path());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].updated_at_secs, 123456);
     let keys: Vec<_> = entries.into_iter().map(|entry| entry.session_key).collect();
     assert!(!keys.contains(&"legacy.dataset".to_string()));
     assert!(keys.contains(&"0123456789abcdef/scoped.dataset".to_string()));

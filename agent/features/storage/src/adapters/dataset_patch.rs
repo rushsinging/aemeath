@@ -1,5 +1,5 @@
-//! 只替换活跃成员。历史正文保留在不可变内容目录中。完整清单、CAS、
-//! Prepared 提交点、恢复路径与普通提交相同，旧 reader 也能读取新代。
+//! 只替换活跃成员，历史正文保留在不可变内容目录中。
+//! 已绑定内容地址的会话走增量日志，旧档升级与其他数据集沿用 Prepared 协议。
 use super::{
     dataset_member_mismatch, manifest_from_record, manifest_record_from_journal, map_io, proto,
     reject_symlink, DatasetCommitReceiptData, DatasetJournal, DatasetKeyData,
@@ -179,13 +179,19 @@ impl FileSystemDatasetAdapter {
         replacements: &[DatasetMemberData],
     ) -> Result<DatasetCommitReceiptData, StorageError> {
         let dir = self.open_dataset_dir(key)?;
-        let _lock = self.lock(&dir)?;
+        let _lock = self.lock_for(key, &dir)?;
         self.recover(&dir)?;
         let Some(encoded) =
             proto::read_file(&dir, &Path::new(PRIMARY_DIR).join(proto::MANIFEST_FILE))?
         else {
+            if key.namespace() == crate::StorageNamespaceData::Session {
+                super::session_wal::check_missing_head(&dir)?;
+            }
             return self.commit_sync(&dir, expected, replacements);
         };
+        if let Some(receipt) = self.append_session(&dir, key, expected, replacements, &encoded)? {
+            return Ok(receipt);
+        }
         let store = Path::new(MEMBERS_DIR);
         reject_symlink(&dir, store)?;
         dir.create_dir_all(store).map_err(map_io)?;

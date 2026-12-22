@@ -2,7 +2,13 @@
 
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::{Duration, SystemTime};
+
+use storage::{
+    DatasetKeyData, DatasetMemberData, DurabilityData, SafePathSegmentData, StorageNamespaceData,
+    WriteOptionsData,
+};
 
 use super::*;
 
@@ -345,5 +351,406 @@ fn missing_roots_report_empty_not_error() {
         assert!(face.removed.is_empty());
     }
     assert!(!report.has_pending());
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn segment(value: &str) -> SafePathSegmentData {
+    SafePathSegmentData::from_str(value).expect("safe segment")
+}
+
+/// 经真实生产存储写入端造 `<state_root>/session/[<scope>/]<id>.dataset`。
+fn seed_real_dataset(state_root: &Path, scope: Option<&str>, id: &str) -> PathBuf {
+    let store = storage::wire_file_system_dataset(state_root).expect("dataset adapter");
+    let mut segments = Vec::new();
+    if let Some(scope) = scope {
+        segments.push(segment(scope));
+    }
+    let dataset_name = format!("{id}.dataset");
+    segments.push(segment(&dataset_name));
+    let key = DatasetKeyData::new(StorageNamespaceData::Session, segments).expect("dataset key");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async {
+        let empty = store.read_manifest(&key).await.expect("initial manifest");
+        let members = [
+            DatasetMemberData::new(segment("metadata.json"), br#"{"id":"sess"}"#.to_vec()),
+            DatasetMemberData::new(
+                segment("session-state.json"),
+                br#"{"committed_steps":[]}"#.to_vec(),
+            ),
+        ];
+        store
+            .commit_atomic(
+                &key,
+                empty.revision(),
+                &members,
+                WriteOptionsData::new(DurabilityData::ProcessCrashSafe),
+            )
+            .await
+            .expect("seed commit");
+    });
+    match scope {
+        Some(scope) => state_root.join("session").join(scope).join(dataset_name),
+        None => state_root.join("session").join(dataset_name),
+    }
+}
+
+fn seed_expired_companions(roots: &DiskCleanupRoots, id: &str) {
+    for dir in [
+        &roots.sessions,
+        &roots.tool_results,
+        &roots.session_datasets,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let lock = roots.sessions.join(format!("{id}.lock"));
+    fs::write(&lock, b"").unwrap();
+    let bgp = roots.sessions.join(format!("{id}.background-process"));
+    fs::create_dir_all(&bgp).unwrap();
+    fs::write(bgp.join("bgp.log"), b"log").unwrap();
+    let tool_results = roots.tool_results.join(id);
+    fs::create_dir_all(&tool_results).unwrap();
+    fs::write(tool_results.join("call_1"), b"body").unwrap();
+    let ledger = roots
+        .session_datasets
+        .join(format!("accepted-input-ledger-{id}.lock"));
+    fs::write(&ledger, b"").unwrap();
+    let when = SystemTime::now() - EXPIRED_AGO;
+    backdate_tree(&bgp, when);
+    backdate_tree(&tool_results, when);
+    set_mtime(&lock, when);
+    set_mtime(&ledger, when);
+}
+
+fn assert_companions_present(roots: &DiskCleanupRoots, id: &str) {
+    assert!(
+        roots.sessions.join(format!("{id}.lock")).is_file(),
+        "lock 伴随残留应保留"
+    );
+    assert!(
+        roots
+            .sessions
+            .join(format!("{id}.background-process"))
+            .is_dir(),
+        "background-process 应保留"
+    );
+    assert!(roots.tool_results.join(id).is_dir(), "tool-results 应保留");
+    assert!(
+        roots
+            .session_datasets
+            .join(format!("accepted-input-ledger-{id}.lock"))
+            .is_file(),
+        "accepted-input-ledger 应保留"
+    );
+}
+
+fn assert_companions_absent(roots: &DiskCleanupRoots, id: &str) {
+    assert!(!roots.sessions.join(format!("{id}.lock")).exists());
+    assert!(!roots
+        .sessions
+        .join(format!("{id}.background-process"))
+        .exists());
+    assert!(!roots.tool_results.join(id).exists());
+    assert!(!roots
+        .session_datasets
+        .join(format!("accepted-input-ledger-{id}.lock"))
+        .exists());
+}
+
+#[test]
+fn scoped_real_dataset_cleanup_keeps_lock_and_reclaims_companions() {
+    let root = temp_root("scoped-real");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a111-1111-7000-8000-000000000011";
+    let dataset = seed_real_dataset(&state_root, Some("proj-alpha"), id);
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+
+    let report = run(&roots, false);
+    let sessions = face(&report, "sessions");
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(
+        sessions
+            .removed
+            .iter()
+            .any(|entry| entry == &format!("session {id}")),
+        "removed: {:?}",
+        sessions.removed
+    );
+    assert!(dataset.join("dataset.lock").is_file(), "锁文件保留");
+    assert!(!dataset.join("primary").exists(), "已提交负载已清理");
+    assert!(!dataset.join("members").exists(), "成员目录已清理");
+    assert_companions_absent(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn flat_real_dataset_cleanup_keeps_lock_and_reclaims_companions() {
+    let root = temp_root("flat-real");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a222-2222-7000-8000-000000000012";
+    let dataset = seed_real_dataset(&state_root, None, id);
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+
+    let report = run(&roots, false);
+    let sessions = face(&report, "sessions");
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(dataset.join("dataset.lock").is_file(), "锁文件保留");
+    assert!(!dataset.join("primary").exists());
+    assert_companions_absent(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dry_run_real_dataset_previews_without_deleting() {
+    let root = temp_root("dryrun-real");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a333-3333-7000-8000-000000000013";
+    let dataset = seed_real_dataset(&state_root, Some("proj-dry"), id);
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+
+    let report = run(&roots, true);
+    let sessions = face(&report, "sessions");
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(report.has_pending());
+    assert!(report.total_reclaimed_bytes() > 0);
+    assert!(dataset.join("primary").is_dir(), "dry-run 不删数据集负载");
+    assert!(dataset.join("members").is_dir());
+    assert!(dataset.join("dataset.lock").is_file());
+    assert_companions_present(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn held_dataset_lock_skips_dry_run_and_execution() {
+    let root = temp_root("locked");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a444-4444-7000-8000-000000000014";
+    let dataset = seed_real_dataset(&state_root, Some("proj-lock"), id);
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dataset.join("dataset.lock"))
+        .expect("open dataset lock");
+    held.try_lock().expect("hold dataset lock");
+
+    let dry = run(&roots, true);
+    assert!(face(&dry, "sessions").removed.is_empty());
+    let exec = run(&roots, false);
+    let sessions = face(&exec, "sessions");
+    assert!(
+        sessions.removed.is_empty(),
+        "锁持有时不清理: {:?}",
+        sessions.removed
+    );
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(dataset.join("primary").is_dir(), "dataset 负载保留");
+    assert!(dataset.join("members").is_dir());
+    assert_companions_present(&roots, id);
+
+    drop(held);
+    let after = run(&roots, false);
+    assert!(!face(&after, "sessions").removed.is_empty());
+    assert!(!dataset.join("primary").exists());
+    assert!(dataset.join("dataset.lock").is_file());
+    assert_companions_absent(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn corruption_evidence_blocks_cleanup_without_touching_companions() {
+    let root = temp_root("corrupt");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a555-5555-7000-8000-000000000015";
+    let dataset = seed_real_dataset(&state_root, Some("proj-corrupt"), id);
+    fs::write(dataset.join("corruption.marker"), b"preserve").unwrap();
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+
+    let report = run(&roots, false);
+    let sessions = face(&report, "sessions");
+    assert!(
+        sessions.removed.is_empty(),
+        "损坏证据必须跳过整组: {:?}",
+        sessions.removed
+    );
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert_eq!(
+        fs::read(dataset.join("corruption.marker")).unwrap(),
+        b"preserve"
+    );
+    assert!(dataset.join("primary").is_dir());
+    assert!(dataset.join("members").is_dir());
+    assert_companions_present(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lost_lock_file_never_downgrades_real_session_to_recursive_deletion() {
+    let root = temp_root("lost-lock");
+    let roots = make_roots(&root);
+    let id = "0199a555-5555-7000-8000-000000000018";
+    let dataset = seed_real_dataset(&root.join("state"), Some("proj-lost-lock"), id);
+    fs::remove_file(dataset.join("dataset.lock")).unwrap();
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+    let report = run(&roots, false);
+    assert!(face(&report, "sessions").removed.is_empty());
+    assert!(dataset.join("primary/manifest.json").is_file());
+    assert_companions_present(&roots, id);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn gc_leftover_lock_only_directory_is_not_cleanable() {
+    let root = temp_root("lock-only");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a666-6666-7000-8000-000000000016";
+    let dataset = seed_real_dataset(&state_root, None, id);
+    seed_expired_companions(&roots, id);
+    backdate_tree(&dataset, SystemTime::now() - EXPIRED_AGO);
+
+    let first = run(&roots, false);
+    assert!(!face(&first, "sessions").removed.is_empty());
+    assert!(dataset.join("dataset.lock").is_file());
+    assert_companions_absent(&roots, id);
+
+    let second = run(&roots, false);
+    let sessions = face(&second, "sessions");
+    assert!(
+        !second.has_pending() && sessions.removed.is_empty(),
+        "gc 后残留目录再次运行不计作可清理: {:?}",
+        sessions.removed
+    );
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(
+        dataset.join("dataset.lock").is_file(),
+        "锁文件独存目录不删除"
+    );
+    assert!(dataset.is_dir());
+
+    // 手工造的仅锁文件过期目录同样不计作可清理。
+    let only_lock_id = "0199a677-6777-7000-8000-000000000017";
+    let only_lock = roots
+        .session_datasets
+        .join(format!("{only_lock_id}.dataset"));
+    fs::create_dir_all(&only_lock).unwrap();
+    fs::write(only_lock.join("dataset.lock"), b"").unwrap();
+    set_mtime(
+        &only_lock.join("dataset.lock"),
+        SystemTime::now() - EXPIRED_AGO,
+    );
+    let third = run(&roots, false);
+    assert!(face(&third, "sessions").removed.is_empty());
+    assert!(only_lock.join("dataset.lock").is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn active_scoped_same_id_protects_companions_from_orphan_sweep() {
+    let root = temp_root("active-scoped");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a777-7777-7000-8000-000000000018";
+    let dataset = seed_real_dataset(&state_root, Some("proj-active"), id);
+    seed_expired_companions(&roots, id);
+
+    let report = run(&roots, false);
+    let sessions = face(&report, "sessions");
+    assert!(
+        sessions.removed.is_empty(),
+        "活跃 scoped dataset 伴随残留不得误删: {:?}",
+        sessions.removed
+    );
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(dataset.join("primary").is_dir());
+    assert!(dataset.join("members").is_dir());
+    assert_companions_present(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn active_same_id_in_one_scope_blocks_companions_for_expired_sibling() {
+    let root = temp_root("same-id-scopes");
+    let roots = make_roots(&root);
+    let state_root = root.join("state");
+    let id = "0199a888-8888-7000-8000-000000000019";
+    let active = seed_real_dataset(&state_root, Some("proj-active"), id);
+    let expired = seed_real_dataset(&state_root, Some("proj-expired"), id);
+    seed_expired_companions(&roots, id);
+    backdate_tree(&expired, SystemTime::now() - EXPIRED_AGO);
+
+    let report = run(&roots, false);
+    let sessions = face(&report, "sessions");
+    assert!(sessions.errors.is_empty(), "errors: {:?}", sessions.errors);
+    assert!(!expired.join("primary").exists(), "过期副本已清空");
+    assert!(expired.join("dataset.lock").is_file(), "过期副本锁文件保留");
+    assert!(active.join("primary").is_dir(), "活跃副本保留");
+    assert!(active.join("members").is_dir());
+    assert!(
+        sessions.removed.is_empty(),
+        "活跃同 id 存在时 companions 不得回收: {:?}",
+        sessions.removed
+    );
+    assert_companions_present(&roots, id);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_scoped_and_flat_datasets_are_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_root("symlink");
+    let roots = make_roots(&root);
+    let external_root = root.join("external-state");
+    let scoped_id = "0199a999-9999-7000-8000-000000000020";
+    let flat_id = "0199aaaa-aaaa-7000-8000-000000000021";
+    let external_scoped = seed_real_dataset(&external_root, Some("ext-scope"), scoped_id);
+    let external_flat = seed_real_dataset(&external_root, None, flat_id);
+    let when = SystemTime::now() - EXPIRED_AGO;
+    backdate_tree(&external_scoped, when);
+    backdate_tree(&external_flat, when);
+
+    fs::create_dir_all(&roots.session_datasets).unwrap();
+    let scope_link = roots.session_datasets.join("scope-link");
+    symlink(external_root.join("session").join("ext-scope"), &scope_link).unwrap();
+    let flat_link = roots.session_datasets.join(format!("{flat_id}.dataset"));
+    symlink(&external_flat, &flat_link).unwrap();
+
+    let report = run(&roots, false);
+    let sessions = face(&report, "sessions");
+    assert!(
+        sessions.removed.is_empty(),
+        "符号链接不得进入清理: {:?}",
+        sessions.removed
+    );
+    assert!(
+        external_scoped.join("primary").is_dir(),
+        "scope 符号链接不跟随"
+    );
+    assert!(external_scoped.join("members").is_dir());
+    assert!(
+        external_flat.join("primary").is_dir(),
+        "flat 符号链接不跟随"
+    );
+    assert!(external_flat.join("members").is_dir());
+    assert!(
+        fs::symlink_metadata(&scope_link).is_ok(),
+        "符号链接本身保留"
+    );
+    assert!(fs::symlink_metadata(&flat_link).is_ok());
     let _ = fs::remove_dir_all(&root);
 }

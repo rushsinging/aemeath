@@ -4,11 +4,15 @@
 //! limited to transaction evidence and the documented private on-disk boundary.
 //! The child-process cases reserve a private, tests-only fault seam:
 //!
+//! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=before_prepared`
 //! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=after_prepared`
 //! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=after_member_publish:<name>`
 //! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=promote_after_prepared`
 //! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=promote_after_primary_to_swap`
 //! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=promote_after_previous_to_primary`
+//! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=wal_before_head`
+//! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=wal_checkpoint_previous`
+//! - `AEMEATH_STORAGE_DATASET_FAULT_POINT=wal_checkpoint_primary`
 //! - `AEMEATH_STORAGE_DATASET_FAULT_ABORT=1` aborts at that point.
 //!
 //! Without `...FAULT_ABORT`, a fault after the durable Prepared record must be
@@ -1170,6 +1174,430 @@ fn post_prepared_failure_returns_committed_recovery_pending_receipt() {
     assert_eq!(
         read_pair(&root),
         (b"new-active".to_vec(), b"new-archive".to_vec())
+    );
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+// ---- Session WAL crash coverage (#2298) -----------------------------------
+//
+// Session-scoped datasets keep a redo log under `primary/session.wal`; the
+// manifest in `primary/manifest.json` is only a head pointer (version,
+// committed byte length, digest). The four child-process fault points below
+// abort the writer process mid-protocol:
+//
+// - `wal_before_head`: delta appended, head not renamed yet.
+// - `after_prepared`: head renamed (WAL commit point), directory sync pending.
+// - `wal_checkpoint_previous`: checkpoint materialized `previous/`, primary
+//   still points at the WAL head.
+// - `wal_checkpoint_primary`: checkpoint materialized `primary/`, log not yet
+//   removed.
+//
+// Each case reopens the dataset with a fresh adapter, verifies both exact
+// generations, and then writes once more to prove the recovered state is live.
+
+const SESSION_HELPER_MODE: &str = "AEMEATH_SESSION_WAL_CHILD_MODE";
+const SESSION_HELPER_ROOT: &str = "AEMEATH_SESSION_WAL_CHILD_ROOT";
+const SESSION_ARCHIVE: &[u8] = b"seed-archive";
+
+fn session_key() -> DatasetKeyData {
+    DatasetKeyData::new(
+        StorageNamespaceData::Session,
+        vec![SafePathSegmentData::from_str("wal.dataset").expect("valid session dataset segment")],
+    )
+    .expect("valid session dataset key")
+}
+
+fn session_dataset_dir(root: &Path) -> PathBuf {
+    root.join("session").join("wal.dataset")
+}
+
+fn session_manifest_path(root: &Path, generation: &str) -> PathBuf {
+    session_dataset_dir(root)
+        .join(generation)
+        .join("manifest.json")
+}
+
+fn session_wal_path(root: &Path) -> PathBuf {
+    session_dataset_dir(root)
+        .join("primary")
+        .join("session.wal")
+}
+
+fn session_manifest_is_wal_head(root: &Path, generation: &str) -> bool {
+    let bytes =
+        std::fs::read(session_manifest_path(root, generation)).expect("read session manifest");
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("session manifest must be JSON");
+    value.get("已提交字节数").is_some()
+}
+
+fn session_members(active: &[u8]) -> Vec<DatasetMemberData> {
+    let mut members = (0..128)
+        .map(|index| member(&format!("step-{index}"), &i32::to_le_bytes(index)))
+        .collect::<Vec<_>>();
+    members.push(member("active", active));
+    members.push(member("archive", SESSION_ARCHIVE));
+    members
+}
+
+fn session_read_generation(
+    root: &Path,
+    previous: bool,
+) -> (Vec<u8>, Vec<u8>, storage::DatasetRevisionData) {
+    let adapter = adapter(root);
+    let runtime = runtime();
+    let members = [name("active"), name("archive")];
+    let outcome = if previous {
+        runtime.block_on(adapter.read_previous(&session_key(), &members))
+    } else {
+        runtime.block_on(adapter.read_consistent(&session_key(), &members))
+    }
+    .expect("reopen must recover before reading a session generation");
+    let DatasetReadOutcomeData::Found(read) = outcome else {
+        panic!("recovered session generation must contain both requested members");
+    };
+    assert_eq!(
+        read.members().len(),
+        2,
+        "session read must return exactly the requested active and archive members"
+    );
+    let active = read
+        .members()
+        .iter()
+        .find(|entry| entry.name().as_str() == "active")
+        .expect("active member")
+        .bytes()
+        .to_vec();
+    let archive = read
+        .members()
+        .iter()
+        .find(|entry| entry.name().as_str() == "archive")
+        .expect("archive member")
+        .bytes()
+        .to_vec();
+    (active, archive, read.revision().clone())
+}
+
+fn assert_session_primary(root: &Path, active: &[u8], revision: &storage::DatasetRevisionData) {
+    let (actual_active, archive, actual_revision) = session_read_generation(root, false);
+    assert_eq!(
+        actual_active, active,
+        "primary active member must match exactly"
+    );
+    assert_eq!(
+        archive, SESSION_ARCHIVE,
+        "primary archive member must match exactly"
+    );
+    assert_eq!(
+        &actual_revision, revision,
+        "primary revision must match exactly"
+    );
+}
+
+fn assert_session_previous(root: &Path, active: &[u8], revision: &storage::DatasetRevisionData) {
+    let (actual_active, archive, actual_revision) = session_read_generation(root, true);
+    assert_eq!(
+        actual_active, active,
+        "previous active member must match exactly"
+    );
+    assert_eq!(
+        archive, SESSION_ARCHIVE,
+        "previous archive member must match exactly"
+    );
+    assert_eq!(
+        &actual_revision, revision,
+        "previous revision must match exactly"
+    );
+}
+
+/// Seed a Session dataset with one atomic commit, then patch two more
+/// generations through the WAL. Returns the two patch revisions (gen1, gen2).
+fn session_two_patch_generations(
+    root: &Path,
+) -> (storage::DatasetRevisionData, storage::DatasetRevisionData) {
+    let adapter = adapter(root);
+    let runtime = runtime();
+    let key = session_key();
+    let empty = runtime
+        .block_on(adapter.read_manifest(&key))
+        .expect("initial session manifest read")
+        .revision()
+        .clone();
+    let seeded = runtime
+        .block_on(adapter.commit_atomic(&key, &empty, &session_members(b"seed-active"), options()))
+        .expect("session seed commit must succeed")
+        .revision()
+        .clone();
+    let first = runtime
+        .block_on(adapter.commit_patch(&key, &seeded, &[member("active", b"one")], options()))
+        .expect("first session patch must succeed")
+        .revision()
+        .clone();
+    let second = runtime
+        .block_on(adapter.commit_patch(&key, &first, &[member("active", b"two")], options()))
+        .expect("second session patch must succeed")
+        .revision()
+        .clone();
+    assert!(
+        session_wal_path(root).exists(),
+        "session patches must publish a write-ahead log under primary/session.wal"
+    );
+    assert!(
+        session_manifest_is_wal_head(root, "primary"),
+        "primary manifest must be the WAL head pointer after patches"
+    );
+    (first, second)
+}
+
+fn session_continue_patch(
+    root: &Path,
+    expected: &storage::DatasetRevisionData,
+    active: &[u8],
+) -> storage::DatasetRevisionData {
+    let adapter = adapter(root);
+    let runtime = runtime();
+    runtime
+        .block_on(adapter.commit_patch(
+            &session_key(),
+            expected,
+            &[member("active", active)],
+            options(),
+        ))
+        .expect("session patch after crash recovery must succeed")
+        .revision()
+        .clone()
+}
+
+fn session_continue_atomic(
+    root: &Path,
+    expected: &storage::DatasetRevisionData,
+    active: &[u8],
+) -> storage::DatasetRevisionData {
+    let adapter = adapter(root);
+    let runtime = runtime();
+    runtime
+        .block_on(adapter.commit_atomic(
+            &session_key(),
+            expected,
+            &session_members(active),
+            options(),
+        ))
+        .expect("session atomic commit after crash recovery must succeed")
+        .revision()
+        .clone()
+}
+
+fn spawn_session_fault_child(root: &Path, mode: &str, point: &str) -> std::process::ExitStatus {
+    Command::new(std::env::current_exe().expect("test executable"))
+        .arg("--exact")
+        .arg("session_wal_fault_child_runs_operation")
+        .arg("--nocapture")
+        .env(SESSION_HELPER_MODE, mode)
+        .env(SESSION_HELPER_ROOT, root)
+        .env(FAULT_POINT, point)
+        .env(FAULT_ABORT, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("session WAL fault child must launch")
+}
+
+fn assert_fault_aborted(status: &std::process::ExitStatus, point: &str) {
+    assert!(
+        !status.success(),
+        "fault point {point} must terminate the child abnormally: {status}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            status.signal(),
+            Some(6),
+            "fault point {point} must abort the child with SIGABRT, not exit normally: {status}"
+        );
+    }
+}
+
+/// Child-process driver for the Session WAL fault cases. Only runs when the
+/// parent test launches this exact test with `SESSION_HELPER_MODE` set.
+#[test]
+fn session_wal_fault_child_runs_operation() {
+    let Some(mode) = std::env::var_os(SESSION_HELPER_MODE) else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os(SESSION_HELPER_ROOT).expect("session child root"));
+    let adapter = adapter(&root);
+    let runtime = runtime();
+    let key = session_key();
+    let expected = runtime
+        .block_on(adapter.read_manifest(&key))
+        .expect("session child manifest read")
+        .revision()
+        .clone();
+    let label = match mode.to_str() {
+        Some("patch") => match runtime.block_on(adapter.commit_patch(
+            &key,
+            &expected,
+            &[member("active", b"three")],
+            options(),
+        )) {
+            Ok(_) => "completed",
+            Err(_) => "error",
+        },
+        Some("atomic") => match runtime.block_on(adapter.commit_atomic(
+            &key,
+            &expected,
+            &session_members(b"three"),
+            options(),
+        )) {
+            Ok(_) => "completed",
+            Err(_) => "error",
+        },
+        other => panic!("unknown session WAL child mode: {other:?}"),
+    };
+    panic!("fault point must abort the session WAL child, but the operation returned {label}");
+}
+
+#[test]
+fn missing_first_manifest_before_prepared_allows_retry() {
+    let root = unique_root("session-before-prepared");
+    let status = spawn_session_fault_child(&root, "atomic", "before_prepared");
+    assert_fault_aborted(&status, "before_prepared");
+    let dir = session_dataset_dir(&root);
+    assert!(dir.join("members").is_dir() && dir.join("primary").is_dir());
+    assert!(!dir.join("journal.json").exists());
+    let store = adapter(&root);
+    let empty = runtime()
+        .block_on(store.read_manifest(&session_key()))
+        .unwrap();
+    assert!(empty.members().is_empty());
+    let revision = session_continue_atomic(&root, empty.revision(), b"retry");
+    assert_session_primary(&root, b"retry", &revision);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn session_wal_before_head_abort_keeps_old_generations_and_discards_unpublished_tail() {
+    let root = unique_root("session-wal-before-head");
+    let (first, second) = session_two_patch_generations(&root);
+    let head_before =
+        std::fs::read(session_manifest_path(&root, "primary")).expect("head before fault");
+    let status = spawn_session_fault_child(&root, "patch", "wal_before_head");
+    assert_fault_aborted(&status, "wal_before_head");
+    assert_eq!(
+        std::fs::read(session_manifest_path(&root, "primary")).expect("head after fault"),
+        head_before,
+        "wal_before_head aborts before the head rename, so the published head must not move"
+    );
+    assert!(
+        session_wal_path(&root).exists(),
+        "the appended-but-unpublished delta must still be in the log before reopen"
+    );
+    assert_session_primary(&root, b"two", &second);
+    assert_session_previous(&root, b"one", &first);
+    let resumed = session_continue_patch(&root, &second, b"four");
+    assert_session_primary(&root, b"four", &resumed);
+    assert_session_previous(&root, b"two", &second);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn session_wal_after_prepared_abort_keeps_committed_generations_and_allows_more_writes() {
+    let root = unique_root("session-wal-after-prepared");
+    let (_first, second) = session_two_patch_generations(&root);
+    let status = spawn_session_fault_child(&root, "patch", "after_prepared");
+    assert_fault_aborted(&status, "after_prepared");
+    assert!(
+        session_manifest_is_wal_head(&root, "primary"),
+        "after_prepared aborts after the head rename published the WAL commit"
+    );
+    let (active, archive, committed) = session_read_generation(&root, false);
+    assert_eq!(
+        active,
+        b"three".to_vec(),
+        "published WAL head must expose the new generation"
+    );
+    assert_eq!(archive, SESSION_ARCHIVE.to_vec());
+    assert_ne!(
+        committed, second,
+        "committed WAL revision must advance beyond the previous head"
+    );
+    let manifest_revision = runtime()
+        .block_on(adapter(&root).read_manifest(&session_key()))
+        .expect("manifest read")
+        .revision()
+        .clone();
+    assert_eq!(
+        committed, manifest_revision,
+        "WAL head read and manifest read must agree on the committed revision"
+    );
+    assert_session_previous(&root, b"two", &second);
+    let resumed = session_continue_patch(&root, &committed, b"four");
+    assert_session_primary(&root, b"four", &resumed);
+    assert_session_previous(&root, b"three", &committed);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn session_wal_checkpoint_previous_abort_keeps_wal_head_and_recovers_both_generations() {
+    let root = unique_root("session-wal-checkpoint-previous");
+    let (first, second) = session_two_patch_generations(&root);
+    let status = spawn_session_fault_child(&root, "atomic", "wal_checkpoint_previous");
+    assert_fault_aborted(&status, "wal_checkpoint_previous");
+    assert!(
+        session_wal_path(&root).exists(),
+        "checkpoint aborted before removing the log"
+    );
+    assert!(
+        session_manifest_path(&root, "previous").exists(),
+        "wal_checkpoint_previous aborts only after previous was written"
+    );
+    assert!(
+        !session_manifest_is_wal_head(&root, "previous"),
+        "previous must be a complete materialized manifest"
+    );
+    assert!(
+        session_manifest_is_wal_head(&root, "primary"),
+        "primary must still be the WAL head pointer at wal_checkpoint_previous"
+    );
+    assert_session_primary(&root, b"two", &second);
+    assert_session_previous(&root, b"one", &first);
+    let resumed = session_continue_atomic(&root, &second, b"four");
+    assert_session_primary(&root, b"four", &resumed);
+    assert_session_previous(&root, b"two", &second);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn session_wal_checkpoint_primary_abort_keeps_surviving_log_and_recovers_both_generations() {
+    let root = unique_root("session-wal-checkpoint-primary");
+    let (first, second) = session_two_patch_generations(&root);
+    let status = spawn_session_fault_child(&root, "atomic", "wal_checkpoint_primary");
+    assert_fault_aborted(&status, "wal_checkpoint_primary");
+    assert!(
+        session_wal_path(&root).exists(),
+        "wal_checkpoint_primary aborts before the log is removed"
+    );
+    assert!(
+        session_manifest_path(&root, "previous").exists(),
+        "previous must already be materialized at wal_checkpoint_primary"
+    );
+    assert!(
+        !session_manifest_is_wal_head(&root, "previous"),
+        "previous must be a complete materialized manifest"
+    );
+    assert!(
+        !session_manifest_is_wal_head(&root, "primary"),
+        "primary must already be the materialized checkpoint at wal_checkpoint_primary"
+    );
+    assert_session_primary(&root, b"two", &second);
+    assert_session_previous(&root, b"one", &first);
+    let resumed = session_continue_atomic(&root, &second, b"four");
+    assert_session_primary(&root, b"four", &resumed);
+    assert_session_previous(&root, b"two", &second);
+    assert!(
+        !session_wal_path(&root).exists(),
+        "reopening after wal_checkpoint_primary must consume the surviving log before the next write"
     );
     std::fs::remove_dir_all(root).expect("cleanup");
 }

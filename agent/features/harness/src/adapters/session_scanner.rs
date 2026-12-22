@@ -1,8 +1,11 @@
 //! session dataset 扫描 adapter（#2048，设计 04 分片 §2A.1/2A.2）。
 //!
-//! 从 `~/.agents/session/<id>.dataset/members/*.json` 的 step 记录提取
-//! 扁平事件流（`SessionEventRecord`），交 domain 聚合。只读落盘，
+//! 从已提交成员映射（逻辑名 → `members/` 下内容摘要文件名，由生产
+//! composition 经 storage 在数据集锁内验证 WAL/清单后取得）提取 step
+//! 记录为扁平事件流（`SessionEventRecord`），交 domain 聚合。只读落盘，
 //! NEVER 依赖主进程内存态；流式逐成员解析，NEVER 全量载入。
+//! 本 adapter 不自行扫描 `members/` 目录：未提交成员与旧代不可见由调用者
+//! 传入的成员映射限定。
 
 use crate::constants::{
     EVIDENCE_EXCERPT_BOUND, SESSION_CONTEXT_NEIGHBOR_TOKENS, SESSION_CONTEXT_SOURCE_TOKENS,
@@ -13,7 +16,13 @@ use crate::domain::evidence::{
 };
 
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
+use std::path::{Component, Path, PathBuf};
+
+/// 已提交数据集成员视图：成员逻辑名 → `members/` 下的内容摘要文件名。
+/// 仅允许读取该映射列出的成员，禁止回退扫描 `members/` 目录。
+pub type CommittedDatasetMembers = BTreeMap<String, String>;
 
 /// 只投影 cursor.run_id 的成员探针（未知字段由 serde 跳过）。
 #[derive(Deserialize)]
@@ -28,17 +37,19 @@ struct MemberProbe {
 
 /// 提取 dataset 的 run id 清单（有序去重；cursor 投影逐成员流式读取，
 /// NEVER 物化完整成员 JSON）。
-pub fn dataset_run_ids(dataset_dir: &std::path::Path) -> Vec<String> {
+pub fn dataset_run_ids(dataset_dir: &Path, members: &CommittedDatasetMembers) -> Vec<String> {
     let mut run_ids: Vec<String> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dataset_dir.join("members")) else {
+    let Some(members_dir) = safe_members_dir(dataset_dir) else {
         return run_ids;
     };
-    let members_dir = dataset_dir.join("members");
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() || !member_path_is_inside(&members_dir, &path) {
+    let mut seen_digests: BTreeSet<&str> = BTreeSet::new();
+    for digest in members.values() {
+        if !seen_digests.insert(digest.as_str()) {
             continue;
         }
+        let Some(path) = safe_member_path(&members_dir, digest) else {
+            continue;
+        };
         let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -58,16 +69,68 @@ pub fn dataset_run_ids(dataset_dir: &std::path::Path) -> Vec<String> {
     run_ids
 }
 
-/// members 内的普通文件才可作为输入；canonicalize 后必须仍在 members 目录内，
-/// 拒绝成员级 symlink 指向 dataset 外（防上下文/凭据注入）。
-fn member_path_is_inside(members_dir: &std::path::Path, path: &std::path::Path) -> bool {
-    let Ok(members_canonical) = members_dir.canonicalize() else {
+/// 成员文件名只允许单段普通文件名（不可信摘要名不得逃逸 `members/`）。
+fn is_safe_member_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
         return false;
-    };
-    let Ok(member_canonical) = path.canonicalize() else {
-        return false;
-    };
-    member_canonical.starts_with(&members_canonical)
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// `members/` 目录本身必须是普通目录（拒绝目录级 symlink 逃逸）。
+fn safe_members_dir(dataset_dir: &Path) -> Option<PathBuf> {
+    let members_dir = dataset_dir.join("members");
+    let metadata = std::fs::symlink_metadata(&members_dir).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return None;
+    }
+    Some(members_dir)
+}
+
+/// 成员文件必须位于 `members/` 下的普通文件，拒绝 symlink 与路径分隔符。
+fn safe_member_path(members_dir: &Path, digest: &str) -> Option<PathBuf> {
+    if !is_safe_member_file_name(digest) {
+        return None;
+    }
+    let path = members_dir.join(digest);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    Some(path)
+}
+
+/// 在 datasets root 内安全定位 `<project>/<session>.dataset` 并返回
+/// canonical 路径；全部组件 MUST 是 Normal，canonicalize 后仍在 root 内。
+pub fn resolve_dataset_under_root(datasets_root: &Path, session_key: &str) -> Option<PathBuf> {
+    let session_path = Path::new(session_key);
+    let normal_count = session_path
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count();
+    if normal_count != 2
+        || normal_count != session_path.components().count()
+        || !session_key.ends_with(".dataset")
+    {
+        return None;
+    }
+    let dataset_dir = datasets_root.join(session_path);
+    let root_canonical = datasets_root.canonicalize().ok()?;
+    let dataset_canonical = dataset_dir.canonicalize().ok()?;
+    if !dataset_canonical.starts_with(&root_canonical) {
+        return None;
+    }
+    Some(dataset_canonical)
 }
 
 /// 扫描单个 session dataset 目录，产出事件流（成员损坏跳过并计数）。
@@ -81,56 +144,48 @@ pub struct ScanReport {
 }
 
 impl SessionDatasetScanner {
-    pub fn scan_dataset(dataset_dir: &std::path::Path) -> ScanReport {
+    /// 扫描单个已解析 dataset 目录的已提交成员，产出事件流（成员损坏跳过并计数）。
+    pub fn scan_dataset(dataset_dir: &Path, members: &CommittedDatasetMembers) -> ScanReport {
         // 顶层 legacy 布局：session id 就是 dataset 目录名。
         let session_id = dataset_dir
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("unknown")
             .to_string();
-        Self::scan_dataset_as(dataset_dir, &session_id)
+        Self::scan_dataset_as(dataset_dir, &session_id, members)
     }
 
     /// 项目布局：session id 保留 `<project>/<session>.dataset` 相对键，
     /// 供 RSI 区分项目/全局落点；路径逃逸返回空报告。
+    /// 只接受调用者传入的已提交成员映射，不扫描目录。
     pub fn scan_dataset_under_root(
-        datasets_root: &std::path::Path,
+        datasets_root: &Path,
         session_key: &str,
+        members: &CommittedDatasetMembers,
     ) -> ScanReport {
-        let session_path = std::path::Path::new(session_key);
-        let normal_count = session_path
-            .components()
-            .filter(|component| matches!(component, std::path::Component::Normal(_)))
-            .count();
-        if normal_count != 2
-            || normal_count != session_path.components().count()
-            || !session_key.ends_with(".dataset")
-        {
-            return ScanReport::default();
-        }
-        let dataset_dir = datasets_root.join(session_path);
-        let Ok(root_canonical) = datasets_root.canonicalize() else {
+        let Some(dataset_dir) = resolve_dataset_under_root(datasets_root, session_key) else {
             return ScanReport::default();
         };
-        let Ok(dataset_canonical) = dataset_dir.canonicalize() else {
-            return ScanReport::default();
-        };
-        if !dataset_canonical.starts_with(&root_canonical) {
-            return ScanReport::default();
-        }
-        Self::scan_dataset_as(&dataset_dir, session_key)
+        Self::scan_dataset_as(&dataset_dir, session_key, members)
     }
 
-    fn scan_dataset_as(dataset_dir: &std::path::Path, session_id: &str) -> ScanReport {
+    fn scan_dataset_as(
+        dataset_dir: &Path,
+        session_id: &str,
+        members: &CommittedDatasetMembers,
+    ) -> ScanReport {
         let mut report = ScanReport::default();
-        let Ok(entries) = std::fs::read_dir(dataset_dir.join("members")) else {
+        let Some(members_dir) = safe_members_dir(dataset_dir) else {
             return report;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !member_path_is_inside(&dataset_dir.join("members"), &path) {
+        let mut seen_digests: BTreeSet<&str> = BTreeSet::new();
+        for digest in members.values() {
+            if !seen_digests.insert(digest.as_str()) {
                 continue;
             }
+            let Some(path) = safe_member_path(&members_dir, digest) else {
+                continue;
+            };
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 report.skipped_members += 1;
                 continue;
@@ -269,41 +324,32 @@ impl SessionDatasetScanner {
     /// 在 datasets root 内安全定位 session；session id 只支持项目布局
     /// `<project>/<session>.dataset`，全部组件 MUST 是 Normal，canonicalize
     /// 后仍在 root 内（防逃逸）。顶层 legacy key NEVER 进入生产回读。
+    /// 只接受调用者传入的已提交成员映射，不扫描目录。
     pub fn read_step_context_under_root(
         datasets_root: &std::path::Path,
         source: &EvidenceSourceRef,
+        members: &CommittedDatasetMembers,
     ) -> Option<SessionContextExcerpt> {
-        let session_path = std::path::Path::new(&source.session_id);
-        let component_count = session_path.components().count();
-        if component_count != 2
-            || !session_path
-                .components()
-                .all(|component| matches!(component, std::path::Component::Normal(_)))
-            || !source.session_id.ends_with(".dataset")
-        {
-            return None;
-        }
-        let dataset_dir = datasets_root.join(session_path);
-        let root_canonical = datasets_root.canonicalize().ok()?;
-        let dataset_canonical = dataset_dir.canonicalize().ok()?;
-        if !dataset_canonical.starts_with(&root_canonical) {
-            return None;
-        }
-        Self::read_step_context(&dataset_canonical, source)
+        let dataset_dir = resolve_dataset_under_root(datasets_root, &source.session_id)?;
+        Self::read_step_context(&dataset_dir, source, members)
     }
 
     /// 回读来源 step 及相邻 step 的有界上下文（只读落盘，NEVER 全量载入）。
     pub fn read_step_context(
         dataset_dir: &std::path::Path,
         source: &EvidenceSourceRef,
+        members: &CommittedDatasetMembers,
     ) -> Option<SessionContextExcerpt> {
-        let entries = std::fs::read_dir(dataset_dir.join("members")).ok()?;
+        let members_dir = safe_members_dir(dataset_dir)?;
         let mut steps: Vec<(u64, String, std::path::PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !member_path_is_inside(&dataset_dir.join("members"), &path) {
+        let mut seen_digests: BTreeSet<&str> = BTreeSet::new();
+        for digest in members.values() {
+            if !seen_digests.insert(digest.as_str()) {
                 continue;
             }
+            let Some(path) = safe_member_path(&members_dir, digest) else {
+                continue;
+            };
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 continue;
             };

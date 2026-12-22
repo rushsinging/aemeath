@@ -714,7 +714,7 @@ async fn parallel_receipts_do_not_merge_distinct_phases_or_agent_dispatches() {
 
 struct PausedRead {
     writer: Arc<DatasetCanonicalSessionWriter>,
-    read: std::sync::atomic::AtomicBool,
+    read: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
 
@@ -727,7 +727,7 @@ impl CanonicalSessionWriter for PausedRead {
     ) -> Result<Option<CommittedRunStep>, String> {
         let saved = self.writer.load_persisted_step(session, cursor).await?;
         assert!(saved.is_some());
-        self.read.store(true, std::sync::atomic::Ordering::Release);
+        self.read.notify_one();
         self.resume.notified().await;
         Ok(saved)
     }
@@ -759,7 +759,7 @@ async fn receipt_race_dropping_waiter_during_history_read_skips_its_mutation() {
     let fixture = Fixture::new(&session_with_steps(1)).await;
     let writer = Arc::new(PausedRead {
         writer: fixture.writer.clone(),
-        read: std::sync::atomic::AtomicBool::new(false),
+        read: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     });
     let (repo, _) = repository(writer.clone(), session_with_steps(0));
@@ -769,9 +769,11 @@ async fn receipt_race_dropping_waiter_during_history_read_skips_its_mutation() {
         repo.advance_tool_receipt(ToolReceiptMutationData::running(parallel_identity(1)));
     assert!(futures_util::poll!(&mut leader).is_pending());
     assert!(futures_util::poll!(&mut peer).is_pending());
-    assert!(futures_util::poll!(&mut leader).is_pending());
+    tokio::select! {
+        () = writer.read.notified() => {},
+        result = &mut leader => panic!("补读暂停前提前返回：{result:?}"),
+    }
     drop(peer);
-    assert!(writer.read.load(std::sync::atomic::Ordering::Acquire));
     writer.resume.notify_one();
     let saved = leader.await.unwrap();
     let loaded = fixture.reload().await;
@@ -790,19 +792,20 @@ async fn receipt_race_missing_dataset_cannot_rebuild_from_a_pre_clear_step() {
     let cleared = holder.read().unwrap().as_ref().clone();
     let writer = Arc::new(PausedRead {
         writer: fixture.writer.clone(),
-        read: std::sync::atomic::AtomicBool::new(false),
+        read: tokio::sync::Notify::new(),
         resume: tokio::sync::Notify::new(),
     });
     let (repo, holder) = repository(writer.clone(), cleared);
     let mut late = repo.advance_tool_receipt(ToolReceiptMutationData::running(identity(0)));
-    assert!(futures_util::poll!(&mut late).is_pending());
-    assert!(futures_util::poll!(&mut late).is_pending());
+    tokio::select! {
+        () = writer.read.notified() => {},
+        result = &mut late => panic!("数据集删除前提前返回：{result:?}"),
+    }
     fixture
         .dataset
         .delete_all_generations(&fixture.key, storage::DeleteOptionsData::default())
         .await
         .unwrap();
-    assert!(writer.read.load(std::sync::atomic::Ordering::Acquire));
     writer.resume.notify_one();
     assert!(matches!(
         late.await,
@@ -817,6 +820,69 @@ async fn receipt_race_missing_dataset_cannot_rebuild_from_a_pre_clear_step() {
         .is_empty());
     assert_eq!(holder.read().unwrap().revision, 2);
     assert_eq!(holder.read().unwrap().cleared_after, Some(cursor(1)));
+}
+
+#[tokio::test]
+async fn dropped_commit_waiter_cannot_strand_an_already_persisted_receipt() {
+    struct PausedAfterWrite {
+        writer: Arc<DatasetCanonicalSessionWriter>,
+        persisted: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl CanonicalSessionWriter for PausedAfterWrite {
+        async fn commit(
+            &self,
+            id: &str,
+            revision: u64,
+            plan: SessionCommitPlan,
+        ) -> Result<(), String> {
+            self.writer.commit(id, revision, plan).await
+        }
+        async fn commit_step_advance(
+            &self,
+            before: &CanonicalSession,
+            after: &CanonicalSession,
+            steps: &[RunStepCursor],
+        ) -> Result<(), String> {
+            self.writer
+                .commit_step_advance(before, after, steps)
+                .await?;
+            if before.revision == 1 {
+                self.persisted.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(())
+        }
+    }
+    let session = session_with_steps(1);
+    let fixture = Fixture::new(&session).await;
+    let writer = Arc::new(PausedAfterWrite {
+        writer: fixture.writer.clone(),
+        persisted: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let (repo, holder) = repository(writer.clone(), session);
+    let mut first =
+        repo.advance_tool_receipt(ToolReceiptMutationData::running(parallel_identity(0)));
+    tokio::select! {
+        () = writer.persisted.notified() => {},
+        result = &mut first => panic!("落盘后未暂停：{result:?}"),
+    }
+    drop(first);
+    assert_eq!(fixture.reload().await.revision, 2);
+    let mut second =
+        repo.advance_tool_receipt(ToolReceiptMutationData::running(parallel_identity(1)));
+    assert!(futures_util::poll!(&mut second).is_pending());
+    writer.resume.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    let reloaded = fixture.reload().await;
+    assert_eq!(reloaded.revision, 3);
+    assert_eq!(reloaded.run_slices[0].steps[0].tool_receipts.len(), 2);
+    assert_eq!(holder.read().unwrap().revision, reloaded.revision);
 }
 
 #[tokio::test]

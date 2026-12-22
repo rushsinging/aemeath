@@ -9,7 +9,7 @@ use storage::{
 
 use crate::domain::session::{
     session_project_dir, CanonicalSession, RunStepCursor, SessionCommitPlan,
-    SessionGenerationCodec, SessionGenerationManifest, SessionHistory,
+    SessionGenerationCodec, SessionGenerationManifest, SessionGenerationWireError, SessionHistory,
 };
 
 pub struct DatasetCanonicalSessionWriter {
@@ -24,6 +24,26 @@ struct AdvanceBase {
     index: SessionGenerationManifest,
 }
 
+/// 会话写入失败的内部类型化分类：只有明确确认空数据集且需要重建的边界
+/// 才允许调用方执行全量重建；磁盘故障、权限问题与版本冲突一律 fail-closed。
+#[derive(Debug)]
+enum SessionWriteError {
+    EmptyDatasetNeedsRebuild(String),
+    Fatal(String),
+}
+
+impl SessionWriteError {
+    fn fatal(error: impl std::fmt::Display) -> Self {
+        Self::Fatal(error.to_string())
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::EmptyDatasetNeedsRebuild(message) | Self::Fatal(message) => message,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
     async fn commit(
@@ -33,6 +53,28 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
         plan: SessionCommitPlan,
     ) -> Result<(), String> {
         self.commit_plan(session_id, expected_revision, plan).await
+    }
+
+    async fn commit_with_empty_rebuild(
+        &self,
+        session_id: &str,
+        expected_revision: u64,
+        plan: SessionCommitPlan,
+        after: &CanonicalSession,
+    ) -> Result<(), String> {
+        match self
+            .commit_plan_typed(session_id, expected_revision, plan)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(SessionWriteError::EmptyDatasetNeedsRebuild(commit_error)) => {
+                match self.rebuild_empty_dataset_typed(&after.id, after).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(commit_error),
+                }
+            }
+            Err(SessionWriteError::Fatal(message)) => Err(message),
+        }
     }
 
     async fn load_persisted_step(
@@ -101,7 +143,97 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
         after: &CanonicalSession,
         advanced_steps: &[RunStepCursor],
     ) -> Result<(), String> {
-        let preferred = dataset_key_for_session(after).map_err(|error| error.to_string())?;
+        self.commit_step_advance_typed(before, after, advanced_steps)
+            .await
+            .map_err(SessionWriteError::into_message)
+    }
+
+    async fn commit_step_advance_with_empty_rebuild(
+        &self,
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+        advanced_steps: &[RunStepCursor],
+    ) -> Result<(), String> {
+        match self
+            .commit_step_advance_typed(before, after, advanced_steps)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(SessionWriteError::EmptyDatasetNeedsRebuild(commit_error)) => {
+                match self.rebuild_empty_dataset_typed(&after.id, after).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(commit_error),
+                }
+            }
+            Err(SessionWriteError::Fatal(message)) => Err(message),
+        }
+    }
+
+    /// `/clear` 逻辑断点提交：以磁盘 persisted manifest 的最后一个 step
+    /// 作为 clear 边界写入 state，走 preserving 增量路径——磁盘全部
+    /// step 成员 reused 保留、零删除，供后期排查。
+    async fn commit_clearing_history(
+        &self,
+        before: &CanonicalSession,
+        after: CanonicalSession,
+    ) -> Result<CanonicalSession, String> {
+        self.commit_clearing_history_with_empty_rebuild(before, after)
+            .await
+    }
+
+    async fn commit_clearing_history_with_empty_rebuild(
+        &self,
+        before: &CanonicalSession,
+        after: CanonicalSession,
+    ) -> Result<CanonicalSession, String> {
+        let fallback = after.clone();
+        match self.commit_clearing_history_typed(before, after).await {
+            Ok(cleared) => Ok(cleared),
+            Err(SessionWriteError::EmptyDatasetNeedsRebuild(commit_error)) => {
+                let mut fallback = fallback;
+                fallback.cleared_after = None;
+                match self
+                    .rebuild_empty_dataset_typed(&before.id, &fallback)
+                    .await
+                {
+                    Ok(()) => Ok(fallback),
+                    Err(_) => Err(commit_error),
+                }
+            }
+            Err(SessionWriteError::Fatal(message)) => Err(message),
+        }
+    }
+
+    /// 数据集为空集时以内存全量快照重建：磁盘是空集、内存是唯一真相源，
+    /// 全量重建不丢任何数据。数据集非空时 fail-closed（防覆盖并发写者）。
+    ///
+    /// 重建后磁盘 manifest 修订号 = session.revision，后续增量提交自然对齐。
+    async fn rebuild_empty_dataset(
+        &self,
+        session_id: &str,
+        session: &CanonicalSession,
+    ) -> Result<(), String> {
+        self.rebuild_empty_dataset_typed(session_id, session)
+            .await
+            .map_err(SessionWriteError::into_message)
+    }
+}
+
+impl DatasetCanonicalSessionWriter {
+    pub fn new(dataset: Arc<dyn AtomicDatasetPort>) -> Self {
+        Self {
+            dataset,
+            last_advance: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn commit_step_advance_typed(
+        &self,
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+        advanced_steps: &[RunStepCursor],
+    ) -> Result<(), SessionWriteError> {
+        let preferred = dataset_key_for_session(after).map_err(SessionWriteError::fatal)?;
         let cached = self
             .last_advance
             .lock()
@@ -122,18 +254,19 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
                     after.metadata.origin,
                     preferred,
                 )
-                .await?;
+                .await
+                .map_err(SessionWriteError::fatal)?;
             if manifest.members().is_empty() {
-                let plan = SessionCommitPlan::initial(after).map_err(|error| error.to_string())?;
-                plan.validate_initial_commit_boundary(after.id.as_str(), before.revision)
-                    .map_err(|error| error.to_string())?;
+                let plan = SessionCommitPlan::initial(after).map_err(SessionWriteError::fatal)?;
+                classify_empty_initial_boundary(&plan, after.id.as_str(), before.revision)?;
                 return self
-                    .commit_with_manifest(after.id.as_str(), &key, &manifest, plan)
+                    .commit_with_manifest_typed(after.id.as_str(), &key, &manifest, plan)
                     .await;
             }
             let index = self
                 .read_persisted_generation_manifest(&key, manifest.revision())
-                .await?;
+                .await
+                .map_err(SessionWriteError::fatal)?;
             (
                 AdvanceBase {
                     key,
@@ -156,17 +289,18 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
                 })
             },
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(SessionWriteError::fatal)?;
         let members = changed
             .into_iter()
             .map(|entry| {
-                let name =
-                    SafePathSegmentData::from_str(entry.name()).map_err(|err| err.to_string())?;
-                Ok::<_, String>(DatasetMemberData::new(name, entry.into_bytes()))
+                let name = SafePathSegmentData::from_str(entry.name())
+                    .map_err(SessionWriteError::fatal)?;
+                Ok::<_, SessionWriteError>(DatasetMemberData::new(name, entry.into_bytes()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(manifest) = cold {
-            validate_patch_members(&manifest, &index, &members)?;
+            validate_patch_members(&manifest, &index, &members)
+                .map_err(SessionWriteError::fatal)?;
         }
         let receipt = self
             .dataset
@@ -177,7 +311,7 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
                 WriteOptionsData::new(DurabilityData::ProcessCrashSafe),
             )
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(SessionWriteError::fatal)?;
         *self
             .last_advance
             .lock()
@@ -189,15 +323,12 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
         Ok(())
     }
 
-    /// `/clear` 逻辑断点提交：以磁盘 persisted manifest 的最后一个 step
-    /// 作为 clear 边界写入 state，走 preserving 增量路径——磁盘全部
-    /// step 成员 reused 保留、零删除，供后期排查。
-    async fn commit_clearing_history(
+    async fn commit_clearing_history_typed(
         &self,
         before: &CanonicalSession,
         mut after: CanonicalSession,
-    ) -> Result<CanonicalSession, String> {
-        let preferred_key = dataset_key_for_session(&after).map_err(|error| error.to_string())?;
+    ) -> Result<CanonicalSession, SessionWriteError> {
+        let preferred_key = dataset_key_for_session(&after).map_err(SessionWriteError::fatal)?;
         let project_dir = session_project_dir(&after);
         let (dataset_key, manifest) = self
             .resolve_write_target(
@@ -206,30 +337,28 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
                 after.metadata.origin,
                 preferred_key,
             )
-            .await?;
+            .await
+            .map_err(SessionWriteError::fatal)?;
         if !manifest.members().is_empty() {
             let persisted_manifest = self
                 .read_persisted_generation_manifest(&dataset_key, manifest.revision())
-                .await?;
+                .await
+                .map_err(SessionWriteError::fatal)?;
             after.cleared_after = persisted_manifest
                 .steps()
                 .last()
                 .map(|reference| reference.cursor().clone());
         }
-        self.save_incremental(before, &after).await?;
+        self.save_incremental_typed(before, &after).await?;
         Ok(after)
     }
 
-    /// 数据集为空集时以内存全量快照重建：磁盘是空集、内存是唯一真相源，
-    /// 全量重建不丢任何数据。数据集非空时 fail-closed（防覆盖并发写者）。
-    ///
-    /// 重建后磁盘 manifest 修订号 = session.revision，后续增量提交自然对齐。
-    async fn rebuild_empty_dataset(
+    async fn rebuild_empty_dataset_typed(
         &self,
         session_id: &str,
         session: &CanonicalSession,
-    ) -> Result<(), String> {
-        let preferred_key = dataset_key_for_session(session).map_err(|error| error.to_string())?;
+    ) -> Result<(), SessionWriteError> {
+        let preferred_key = dataset_key_for_session(session).map_err(SessionWriteError::fatal)?;
         let project_dir = session_project_dir(session);
         let (dataset_key, manifest) = self
             .resolve_write_target(
@@ -238,29 +367,144 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
                 session.metadata.origin,
                 preferred_key,
             )
-            .await?;
+            .await
+            .map_err(SessionWriteError::fatal)?;
         if !manifest.members().is_empty() {
-            return Err("Session 数据集非空，拒绝全量重建".to_string());
+            return Err(SessionWriteError::Fatal(
+                "Session 数据集非空，拒绝全量重建".to_string(),
+            ));
         }
         if session.revision == 0 {
-            return Err("Session 修订号为 0，无需全量重建".to_string());
+            return Err(SessionWriteError::Fatal(
+                "Session 修订号为 0，无需全量重建".to_string(),
+            ));
         }
         let plan =
-            SessionCommitPlan::complete_snapshot(session).map_err(|error| error.to_string())?;
+            SessionCommitPlan::complete_snapshot(session).map_err(SessionWriteError::fatal)?;
         plan.validate_rebuild_boundary(session_id, session.revision - 1)
-            .map_err(|error| error.to_string())?;
+            .map_err(SessionWriteError::fatal)?;
         // 沿用通过空集检查的修订号，防止重建时覆盖刚提交的另一代数据。
-        self.commit_with_manifest(session_id, &dataset_key, &manifest, plan)
+        self.commit_with_manifest_typed(session_id, &dataset_key, &manifest, plan)
             .await
     }
-}
 
-impl DatasetCanonicalSessionWriter {
-    pub fn new(dataset: Arc<dyn AtomicDatasetPort>) -> Self {
-        Self {
-            dataset,
-            last_advance: std::sync::Mutex::new(None),
+    async fn save_incremental_typed(
+        &self,
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+    ) -> Result<(), SessionWriteError> {
+        let preferred_key = dataset_key_for_session(after).map_err(SessionWriteError::fatal)?;
+        let project_dir = session_project_dir(after);
+        let (dataset_key, manifest) = self
+            .resolve_write_target(
+                &after.id,
+                project_dir.as_ref(),
+                after.metadata.origin,
+                preferred_key,
+            )
+            .await
+            .map_err(SessionWriteError::fatal)?;
+        if manifest.members().is_empty() {
+            if before.revision > 0 {
+                return Err(SessionWriteError::EmptyDatasetNeedsRebuild(
+                    "Session 数据集为空且内存修订号大于 0，需要确认后全量重建".to_string(),
+                ));
+            }
+            return self.save_initial_typed(after).await;
         }
+        let persisted_manifest = self
+            .read_persisted_generation_manifest(&dataset_key, manifest.revision())
+            .await
+            .map_err(SessionWriteError::fatal)?;
+        let mut changes = SessionCommitPlan::between_preserving_unloaded_steps(
+            before,
+            after,
+            &persisted_manifest,
+        )
+        .map_err(SessionWriteError::fatal)?;
+        changes
+            .validate_commit_boundary(after.id.as_str(), before.revision, &persisted_manifest)
+            .map_err(SessionWriteError::fatal)?;
+        promote_missing_reuse_evidence(&manifest, &mut changes)
+            .map_err(SessionWriteError::fatal)?;
+        self.commit_with_manifest_typed(after.id.as_str(), &dataset_key, &manifest, changes)
+            .await
+    }
+
+    async fn save_initial_typed(
+        &self,
+        session: &CanonicalSession,
+    ) -> Result<(), SessionWriteError> {
+        let changes = SessionCommitPlan::initial(session).map_err(SessionWriteError::fatal)?;
+        self.commit_typed(session.id.as_str(), changes).await
+    }
+
+    async fn commit_typed(
+        &self,
+        session_id: &str,
+        changes: SessionCommitPlan,
+    ) -> Result<(), SessionWriteError> {
+        let preferred_key = dataset_key_for_plan(
+            session_id,
+            changes.project_dir(),
+            changes.origin(),
+            changes.subrun_parent_session_id(),
+        )
+        .map_err(SessionWriteError::fatal)?;
+        let project_dir = changes.project_dir().cloned();
+        let origin = changes.origin();
+        let (dataset_key, manifest) = self
+            .resolve_write_target(session_id, project_dir.as_ref(), origin, preferred_key)
+            .await
+            .map_err(SessionWriteError::fatal)?;
+        self.commit_with_manifest_typed(session_id, &dataset_key, &manifest, changes)
+            .await
+    }
+
+    async fn commit_plan_typed(
+        &self,
+        session_id: &str,
+        expected_revision: u64,
+        mut plan: SessionCommitPlan,
+    ) -> Result<(), SessionWriteError> {
+        let preferred_key = dataset_key_for_plan(
+            session_id,
+            plan.project_dir(),
+            plan.origin(),
+            plan.subrun_parent_session_id(),
+        )
+        .map_err(SessionWriteError::fatal)?;
+        let project_dir = plan.project_dir().cloned();
+        let origin = plan.origin();
+        let (dataset_key, manifest) = self
+            .resolve_write_target(session_id, project_dir.as_ref(), origin, preferred_key)
+            .await
+            .map_err(SessionWriteError::fatal)?;
+        if manifest.members().is_empty() {
+            classify_empty_initial_boundary(&plan, session_id, expected_revision)?;
+            promote_missing_reuse_evidence(&manifest, &mut plan)
+                .map_err(SessionWriteError::fatal)?;
+            return self
+                .commit_with_manifest_typed(session_id, &dataset_key, &manifest, plan)
+                .await;
+        }
+        let persisted_manifest = self
+            .read_persisted_generation_manifest(&dataset_key, manifest.revision())
+            .await
+            .map_err(SessionWriteError::fatal)?;
+        let persisted_revision = persisted_manifest.revision();
+        if persisted_revision != expected_revision {
+            return Err(SessionWriteError::Fatal(format!(
+                "Session 数据集修订号已变更: expected={expected_revision}, actual={persisted_revision}"
+            )));
+        }
+        plan.validate_commit_boundary(session_id, expected_revision, &persisted_manifest)
+            .map_err(SessionWriteError::fatal)?;
+        plan.reconcile_persisted_steps(&persisted_manifest)
+            .map_err(SessionWriteError::fatal)?;
+        promote_missing_reuse_evidence(&manifest, &mut plan).map_err(SessionWriteError::fatal)?;
+        self.commit_with_manifest_typed(session_id, &dataset_key, &manifest, plan)
+            .await
     }
 
     /// 读取磁盘 primary generation 的 manifest member（解码后的持久化
@@ -295,8 +539,9 @@ impl DatasetCanonicalSessionWriter {
     }
 
     pub async fn save_initial(&self, session: &CanonicalSession) -> Result<(), String> {
-        let changes = SessionCommitPlan::initial(session).map_err(|error| error.to_string())?;
-        self.commit(session.id.as_str(), changes).await
+        self.save_initial_typed(session)
+            .await
+            .map_err(SessionWriteError::into_message)
     }
 
     /// 解析真实写入位置：首选 project 分目录 key 为空时，若旧平铺 key 已
@@ -368,107 +613,39 @@ impl DatasetCanonicalSessionWriter {
         before: &CanonicalSession,
         after: &CanonicalSession,
     ) -> Result<(), String> {
-        let preferred_key = dataset_key_for_session(after).map_err(|error| error.to_string())?;
-        let project_dir = session_project_dir(after);
-        let (dataset_key, manifest) = self
-            .resolve_write_target(
-                &after.id,
-                project_dir.as_ref(),
-                after.metadata.origin,
-                preferred_key,
-            )
-            .await?;
-        if manifest.members().is_empty() {
-            return self.save_initial(after).await;
+        match self.save_incremental_typed(before, after).await {
+            Ok(()) => Ok(()),
+            // 直接调用方（会话管理）沿用旧的外部清空恢复语义：空集且内存
+            // 修订号大于 0 时以完整快照重建，不吞非空/磁盘错误。
+            Err(SessionWriteError::EmptyDatasetNeedsRebuild(_)) => self
+                .rebuild_empty_dataset_typed(&after.id, after)
+                .await
+                .map_err(SessionWriteError::into_message),
+            Err(error) => Err(error.into_message()),
         }
-        let persisted_manifest = self
-            .read_persisted_generation_manifest(&dataset_key, manifest.revision())
-            .await?;
-        let mut changes = SessionCommitPlan::between_preserving_unloaded_steps(
-            before,
-            after,
-            &persisted_manifest,
-        )
-        .map_err(|error| error.to_string())?;
-        changes
-            .validate_commit_boundary(after.id.as_str(), before.revision, &persisted_manifest)
-            .map_err(|error| error.to_string())?;
-        promote_missing_reuse_evidence(&manifest, &mut changes)?;
-        self.commit_with_manifest(after.id.as_str(), &dataset_key, &manifest, changes)
-            .await
     }
 
     pub async fn commit_plan(
         &self,
         session_id: &str,
         expected_revision: u64,
-        mut plan: SessionCommitPlan,
+        plan: SessionCommitPlan,
     ) -> Result<(), String> {
-        let preferred_key = dataset_key_for_plan(
-            session_id,
-            plan.project_dir(),
-            plan.origin(),
-            plan.subrun_parent_session_id(),
-        )
-        .map_err(|error| error.to_string())?;
-        let project_dir = plan.project_dir().cloned();
-        let origin = plan.origin();
-        let (dataset_key, manifest) = self
-            .resolve_write_target(session_id, project_dir.as_ref(), origin, preferred_key)
-            .await?;
-        if manifest.members().is_empty() {
-            plan.validate_initial_commit_boundary(session_id, expected_revision)
-                .map_err(|error| error.to_string())?;
-            promote_missing_reuse_evidence(&manifest, &mut plan)?;
-            return self
-                .commit_with_manifest(session_id, &dataset_key, &manifest, plan)
-                .await;
-        }
-        let persisted_manifest = self
-            .read_persisted_generation_manifest(&dataset_key, manifest.revision())
-            .await?;
-        let persisted_revision = persisted_manifest.revision();
-        if persisted_revision != expected_revision {
-            return Err(format!(
-                "Session 数据集修订号已变更: expected={expected_revision}, actual={persisted_revision}"
-            ));
-        }
-        plan.validate_commit_boundary(session_id, expected_revision, &persisted_manifest)
-            .map_err(|error| error.to_string())?;
-        plan.reconcile_persisted_steps(&persisted_manifest)
-            .map_err(|error| error.to_string())?;
-        promote_missing_reuse_evidence(&manifest, &mut plan)?;
-        self.commit_with_manifest(session_id, &dataset_key, &manifest, plan)
+        self.commit_plan_typed(session_id, expected_revision, plan)
             .await
+            .map_err(SessionWriteError::into_message)
     }
 
-    async fn commit(&self, session_id: &str, changes: SessionCommitPlan) -> Result<(), String> {
-        let preferred_key = dataset_key_for_plan(
-            session_id,
-            changes.project_dir(),
-            changes.origin(),
-            changes.subrun_parent_session_id(),
-        )
-        .map_err(|error| error.to_string())?;
-        let project_dir = changes.project_dir().cloned();
-        let origin = changes.origin();
-        let (dataset_key, manifest) = self
-            .resolve_write_target(session_id, project_dir.as_ref(), origin, preferred_key)
-            .await?;
-        self.commit_with_manifest(session_id, &dataset_key, &manifest, changes)
-            .await
-    }
-
-    async fn commit_with_manifest(
+    async fn commit_with_manifest_typed(
         &self,
         session_id: &str,
         dataset_key: &DatasetKeyData,
         manifest: &storage::DatasetManifestData,
         mut changes: SessionCommitPlan,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionWriteError> {
         if changes
             .reconcile_cleared_after_with_manifest()
-            .map_err(|error| error.to_string())?
+            .map_err(SessionWriteError::fatal)?
         {
             log::warn!(
                 target: crate::LOG_TARGET,
@@ -476,7 +653,7 @@ impl DatasetCanonicalSessionWriter {
             );
         }
         let dataset_changes =
-            map_session_changes(manifest, changes).map_err(|error| error.to_string())?;
+            map_session_changes(manifest, changes).map_err(SessionWriteError::fatal)?;
         self.dataset
             .commit_incremental(
                 dataset_key,
@@ -484,8 +661,32 @@ impl DatasetCanonicalSessionWriter {
                 WriteOptionsData::new(DurabilityData::ProcessCrashSafe),
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(SessionWriteError::fatal)?;
         Ok(())
+    }
+}
+
+/// 空数据集上的初始提交边界分类：只有 `expected_revision > 0`、磁盘明确为
+/// 修订号 0 的空集（外部清空）且计划目标本身是合法递增快照时，才是安全
+/// 重建信号；其余校验失败保持致命错误。
+fn classify_empty_initial_boundary(
+    plan: &SessionCommitPlan,
+    session_id: &str,
+    expected_revision: u64,
+) -> Result<(), SessionWriteError> {
+    match plan.validate_initial_commit_boundary(session_id, expected_revision) {
+        Ok(()) => Ok(()),
+        Err(SessionGenerationWireError::StaleSessionGeneration {
+            expected_revision,
+            actual_revision,
+        }) if expected_revision > 0 && actual_revision == 0 => {
+            plan.validate_rebuild_boundary(session_id, expected_revision)
+                .map_err(SessionWriteError::fatal)?;
+            Err(SessionWriteError::EmptyDatasetNeedsRebuild(format!(
+                "Session 数据集修订号已变更: expected={expected_revision}, actual={actual_revision}"
+            )))
+        }
+        Err(error) => Err(SessionWriteError::fatal(error)),
     }
 }
 

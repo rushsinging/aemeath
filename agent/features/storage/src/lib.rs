@@ -29,7 +29,7 @@ mod adapters;
 mod domain;
 mod ports;
 
-use adapters::{FileSystemBlobAdapter, FileSystemDatasetAdapter};
+use adapters::{FileSystemBlobAdapter, FileSystemDatasetAdapter, SessionIoAdapter};
 use std::sync::Arc;
 
 /// Composition wiring 唯一 blob 构造入口：concrete adapter 不进入稳定公开面。
@@ -56,8 +56,9 @@ pub fn wire_file_system_dataset(
     log::debug!(target: crate::LOG_TARGET, "wire_file_system_dataset init enter");
     match FileSystemDatasetAdapter::new(root) {
         Ok(adapter) => {
+            let port = SessionIoAdapter::new(Arc::new(adapter));
             log::info!(target: crate::LOG_TARGET, "wire_file_system_dataset init ok");
-            Ok(Arc::new(adapter))
+            Ok(Arc::new(port))
         }
         Err(error) => {
             log::error!(target: crate::LOG_TARGET, "wire_file_system_dataset init failed");
