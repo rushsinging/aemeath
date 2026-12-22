@@ -122,11 +122,9 @@ fn conflicting_prepared_evidence_is_quarantined_with_typed_error() {
         .unwrap_err();
     // #1865 C：跨界只承诺语义三档（损坏细节载荷已 pub(crate) 收窄）。
     assert_eq!(error.category(), share::error::ErrorCategory::Storage);
-    assert!(
-        error.message().contains("损坏") || error.message().contains("不一致"),
-        "损坏错误需带可诊断文案：{}",
-        error.message()
-    );
+    assert_eq!(error.domain(), "storage");
+    assert_eq!(error.message(), "Storage 事务证据矛盾，已 fail-closed");
+    assert!(!root.join("session/session-1").exists());
     assert!(std::fs::read_dir(root.join("session"))
         .unwrap()
         .any(|entry| {
@@ -157,9 +155,7 @@ fn helper_process_reports_fault_outcome() {
     let label = match outcome {
         Ok(receipt) if receipt.warning().is_some() => "warning",
         Ok(_) => "committed",
-        Err(error) if error.kind() == &storage::StorageErrorKind::UnsupportedDurability => {
-            "unsupported"
-        }
+        Err(error) if error.category() == share::error::ErrorCategory::Unavailable => "unsupported",
         Err(_) => "error",
     };
     std::fs::write(result, label).unwrap();
@@ -467,7 +463,9 @@ async fn protocol_symlinks_fail_closed_without_touching_outside_file() {
         .read(&key(), GenerationData::Primary)
         .await
         .unwrap_err();
-    assert_eq!(error.kind(), &storage::StorageErrorKind::InvalidKey);
+    assert_eq!(error.domain(), "storage");
+    assert_eq!(error.category(), share::error::ErrorCategory::Invalid);
+    assert_eq!(error.message(), "事务锁文件是符号链接");
     assert_eq!(std::fs::read(outside).unwrap(), b"safe");
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -8,12 +8,20 @@ use storage::{
 };
 
 use crate::domain::session::{
-    session_project_dir, CanonicalSession, SessionCommitPlan, SessionGenerationCodec,
-    SessionGenerationManifest, SessionHistory,
+    session_project_dir, CanonicalSession, RunStepCursor, SessionCommitPlan,
+    SessionGenerationCodec, SessionGenerationManifest, SessionHistory,
 };
 
 pub struct DatasetCanonicalSessionWriter {
     dataset: Arc<dyn AtomicDatasetPort>,
+    // 只缓存最近一次成功提交的索引。取出后不跨 await 持锁，写入仍走磁盘 CAS。
+    last_advance: std::sync::Mutex<Option<AdvanceBase>>,
+}
+
+struct AdvanceBase {
+    key: DatasetKeyData,
+    revision: storage::DatasetRevisionData,
+    index: SessionGenerationManifest,
 }
 
 #[async_trait::async_trait]
@@ -25,6 +33,160 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
         plan: SessionCommitPlan,
     ) -> Result<(), String> {
         self.commit_plan(session_id, expected_revision, plan).await
+    }
+
+    async fn load_persisted_step(
+        &self,
+        session: &CanonicalSession,
+        cursor: &RunStepCursor,
+    ) -> Result<Option<crate::domain::session::CommittedRunStep>, String> {
+        let preferred = dataset_key_for_session(session).map_err(|err| err.to_string())?;
+        let (key, dataset) = self
+            .resolve_write_target(
+                &session.id,
+                session_project_dir(session).as_ref(),
+                session.metadata.origin,
+                preferred,
+            )
+            .await?;
+        let name =
+            SafePathSegmentData::from_str(&SessionGenerationManifest::step_member_name(cursor))
+                .map_err(|err| err.to_string())?;
+        if dataset.members().is_empty() {
+            return Ok(None);
+        }
+        let manifest = self
+            .read_persisted_generation_manifest(&key, dataset.revision())
+            .await?;
+        if manifest.session_id() != session.id || manifest.revision() != session.revision {
+            return Err("读取历史步骤时会话或修订号已变化".to_owned());
+        }
+        let indexed = manifest
+            .steps()
+            .iter()
+            .any(|entry| entry.cursor() == cursor);
+        if indexed != dataset.member_evidence(&name).is_some() {
+            return Err("持久化步骤与会话清单不一致".to_owned());
+        }
+        if !indexed {
+            return Ok(None);
+        }
+        let storage::DatasetReadOutcomeData::Found(read) = self
+            .dataset
+            .read_consistent(&key, &[name])
+            .await
+            .map_err(|err| err.to_string())?
+        else {
+            return Err("持久化步骤不存在".to_owned());
+        };
+        if read.revision() != dataset.revision() {
+            return Err("读取历史步骤期间数据集已变化".to_owned());
+        }
+        let member = read.members().first().ok_or("持久化步骤不存在")?;
+        let step =
+            SessionGenerationCodec::decode_step(member.bytes()).map_err(|err| err.to_string())?;
+        if step.cursor() != cursor {
+            return Err("持久化步骤与目标游标不匹配".to_owned());
+        }
+        Ok(Some(step.step().clone()))
+    }
+
+    /// 高频 step 推进（工具回执等）：基于已读持久化 generation manifest
+    /// 只编码被推进的 step、未落盘的新 step 与 state / metadata / manifest；
+    /// 已落盘且未推进的历史 step 成员直接复用，不重新编码。数据集为空
+    /// （首次写）时仍走全量快照方案。
+    async fn commit_step_advance(
+        &self,
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+        advanced_steps: &[RunStepCursor],
+    ) -> Result<(), String> {
+        let preferred = dataset_key_for_session(after).map_err(|error| error.to_string())?;
+        let cached = self
+            .last_advance
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+            .filter(|base| {
+                base.key == preferred
+                    && base.index.session_id() == before.id
+                    && base.index.revision() == before.revision
+            });
+        let (base, cold) = if let Some(base) = cached {
+            (base, None)
+        } else {
+            let (key, manifest) = self
+                .resolve_write_target(
+                    &after.id,
+                    session_project_dir(after).as_ref(),
+                    after.metadata.origin,
+                    preferred,
+                )
+                .await?;
+            if manifest.members().is_empty() {
+                let plan = SessionCommitPlan::initial(after).map_err(|error| error.to_string())?;
+                plan.validate_initial_commit_boundary(after.id.as_str(), before.revision)
+                    .map_err(|error| error.to_string())?;
+                return self
+                    .commit_with_manifest(after.id.as_str(), &key, &manifest, plan)
+                    .await;
+            }
+            let index = self
+                .read_persisted_generation_manifest(&key, manifest.revision())
+                .await?;
+            (
+                AdvanceBase {
+                    key,
+                    revision: manifest.revision().clone(),
+                    index,
+                },
+                Some(manifest),
+            )
+        };
+        let (changed, index) = SessionCommitPlan::advancing_persisted_steps(
+            before,
+            after,
+            base.index,
+            advanced_steps,
+            |name| {
+                cold.as_ref().is_none_or(|manifest| {
+                    SafePathSegmentData::from_str(name)
+                        .ok()
+                        .is_some_and(|safe| manifest.member_evidence(&safe).is_some())
+                })
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let members = changed
+            .into_iter()
+            .map(|entry| {
+                let name =
+                    SafePathSegmentData::from_str(entry.name()).map_err(|err| err.to_string())?;
+                Ok::<_, String>(DatasetMemberData::new(name, entry.into_bytes()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(manifest) = cold {
+            validate_patch_members(&manifest, &index, &members)?;
+        }
+        let receipt = self
+            .dataset
+            .commit_patch(
+                &base.key,
+                &base.revision,
+                &members,
+                WriteOptionsData::new(DurabilityData::ProcessCrashSafe),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        *self
+            .last_advance
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(AdvanceBase {
+            key: base.key,
+            revision: receipt.revision().clone(),
+            index,
+        });
+        Ok(())
     }
 
     /// `/clear` 逻辑断点提交：以磁盘 persisted manifest 的最后一个 step
@@ -47,7 +209,7 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
             .await?;
         if !manifest.members().is_empty() {
             let persisted_manifest = self
-                .read_persisted_generation_manifest(&dataset_key)
+                .read_persisted_generation_manifest(&dataset_key, manifest.revision())
                 .await?;
             after.cleared_after = persisted_manifest
                 .steps()
@@ -69,7 +231,7 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
     ) -> Result<(), String> {
         let preferred_key = dataset_key_for_session(session).map_err(|error| error.to_string())?;
         let project_dir = session_project_dir(session);
-        let (_, manifest) = self
+        let (dataset_key, manifest) = self
             .resolve_write_target(
                 &session.id,
                 project_dir.as_ref(),
@@ -87,13 +249,18 @@ impl crate::adapters::CanonicalSessionWriter for DatasetCanonicalSessionWriter {
             SessionCommitPlan::complete_snapshot(session).map_err(|error| error.to_string())?;
         plan.validate_rebuild_boundary(session_id, session.revision - 1)
             .map_err(|error| error.to_string())?;
-        self.commit(session_id, plan).await
+        // 沿用通过空集检查的修订号，防止重建时覆盖刚提交的另一代数据。
+        self.commit_with_manifest(session_id, &dataset_key, &manifest, plan)
+            .await
     }
 }
 
 impl DatasetCanonicalSessionWriter {
     pub fn new(dataset: Arc<dyn AtomicDatasetPort>) -> Self {
-        Self { dataset }
+        Self {
+            dataset,
+            last_advance: std::sync::Mutex::new(None),
+        }
     }
 
     /// 读取磁盘 primary generation 的 manifest member（解码后的持久化
@@ -101,6 +268,7 @@ impl DatasetCanonicalSessionWriter {
     async fn read_persisted_generation_manifest(
         &self,
         dataset_key: &DatasetKeyData,
+        expected: &storage::DatasetRevisionData,
     ) -> Result<SessionGenerationManifest, String> {
         let manifest_member_name =
             SafePathSegmentData::from_str(SessionGenerationManifest::manifest_member_name())
@@ -113,6 +281,9 @@ impl DatasetCanonicalSessionWriter {
         let storage::DatasetReadOutcomeData::Found(persisted_manifest) = persisted_manifest else {
             return Err("Session generation manifest 不存在".to_string());
         };
+        if persisted_manifest.revision() != expected {
+            return Err("读取会话索引期间数据集已变化".to_string());
+        }
         SessionGenerationCodec::decode_manifest(
             persisted_manifest
                 .members()
@@ -158,7 +329,9 @@ impl DatasetCanonicalSessionWriter {
         if flat_manifest.members().is_empty() {
             return Ok((preferred_key, preferred_manifest));
         }
-        let owner = self.flat_dataset_project_dir(&flat_key, session_id).await?;
+        let owner = self
+            .flat_dataset_project_dir(&flat_key, session_id, flat_manifest.revision())
+            .await?;
         if owner.as_ref() == project_dir {
             return Ok((flat_key, flat_manifest));
         }
@@ -171,14 +344,18 @@ impl DatasetCanonicalSessionWriter {
         &self,
         flat_key: &DatasetKeyData,
         session_id: &str,
+        expected: &storage::DatasetRevisionData,
     ) -> Result<Option<SafePathSegmentData>, String> {
-        let manifest = self.read_persisted_generation_manifest(flat_key).await?;
+        let manifest = self
+            .read_persisted_generation_manifest(flat_key, expected)
+            .await?;
         if manifest.session_id() != session_id {
             return Ok(None);
         }
         dataset_project_dir(
             &self.dataset,
             flat_key,
+            expected,
             session_id,
             manifest.state_member_name(),
             manifest.metadata_member_name(),
@@ -205,7 +382,7 @@ impl DatasetCanonicalSessionWriter {
             return self.save_initial(after).await;
         }
         let persisted_manifest = self
-            .read_persisted_generation_manifest(&dataset_key)
+            .read_persisted_generation_manifest(&dataset_key, manifest.revision())
             .await?;
         let mut changes = SessionCommitPlan::between_preserving_unloaded_steps(
             before,
@@ -248,7 +425,7 @@ impl DatasetCanonicalSessionWriter {
                 .await;
         }
         let persisted_manifest = self
-            .read_persisted_generation_manifest(&dataset_key)
+            .read_persisted_generation_manifest(&dataset_key, manifest.revision())
             .await?;
         let persisted_revision = persisted_manifest.revision();
         if persisted_revision != expected_revision {
@@ -317,6 +494,7 @@ impl DatasetCanonicalSessionWriter {
 pub(super) async fn dataset_project_dir(
     dataset: &Arc<dyn AtomicDatasetPort>,
     dataset_key: &DatasetKeyData,
+    expected: &storage::DatasetRevisionData,
     session_id: &str,
     state_member_name: &str,
     metadata_member_name: &str,
@@ -332,6 +510,9 @@ pub(super) async fn dataset_project_dir(
     let storage::DatasetReadOutcomeData::Found(read) = outcome else {
         return Err("Session 数据集 state 或 metadata member 缺失".to_string());
     };
+    if read.revision() != expected {
+        return Err("读取会话所属项目期间数据集已变化".to_string());
+    }
     let by_name = read
         .members()
         .iter()
@@ -459,6 +640,38 @@ fn dataset_key_for_plan(
         Some(project_dir) => session_dataset_key_scoped(project_dir, session_id),
         None => session_dataset_key(session_id),
     }
+}
+
+/// 冷加载时核对完整集合。后续同一 CAS 链只可插入或替换本次推进的成员。
+fn validate_patch_members(
+    current: &storage::DatasetManifestData,
+    index: &SessionGenerationManifest,
+    changed: &[DatasetMemberData],
+) -> Result<(), String> {
+    let mut names = current
+        .members()
+        .iter()
+        .map(|name| name.as_str())
+        .chain(changed.iter().map(|member| member.name().as_str()))
+        .collect::<std::collections::HashSet<_>>();
+    for name in index
+        .steps()
+        .iter()
+        .map(|entry| entry.member_name())
+        .chain([
+            SessionGenerationManifest::manifest_member_name(),
+            index.metadata_member_name(),
+            index.state_member_name(),
+        ])
+    {
+        if !names.remove(name) {
+            return Err(missing_reuse_evidence(name).to_string());
+        }
+    }
+    if !names.is_empty() {
+        return Err("Session 数据集包含清单外成员，拒绝局部更新".to_string());
+    }
+    Ok(())
 }
 
 fn promote_missing_reuse_evidence(

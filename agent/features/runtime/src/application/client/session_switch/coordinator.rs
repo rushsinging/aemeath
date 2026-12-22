@@ -70,7 +70,7 @@ pub struct SessionSwitchCoordinator {
     pub(super) pending_session_restart_revision:
         Arc<StdRwLock<Option<share::config::domain::snapshot::ConfigRevision>>>,
     pub(super) context: context::ContextPorts,
-    pub(super) mutation_gate: Arc<tokio::sync::Mutex<()>>,
+    pub(super) mutation_gate: Arc<context::session::SessionMutationGate>,
 }
 
 impl SessionSwitchCoordinator {
@@ -78,7 +78,7 @@ impl SessionSwitchCoordinator {
     pub fn assemble(builder: SessionSwitchCoordinatorBuilder) -> Self {
         let committed_session = Arc::new(StdRwLock::new(Arc::new(builder.initial_session)));
         let committed_memory = Arc::new(StdRwLock::new(builder.initial_memory));
-        let mutation_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let mutation_gate = Arc::new(context::session::SessionMutationGate::default());
         let context = builder.context_factory.build(
             Arc::clone(&committed_session),
             Arc::clone(&committed_memory),
@@ -110,7 +110,7 @@ impl SessionSwitchCoordinator {
     ) -> Self {
         let committed_session = Arc::new(StdRwLock::new(Arc::new(builder.initial_session)));
         let committed_memory = Arc::new(StdRwLock::new(builder.initial_memory));
-        let mutation_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let mutation_gate = Arc::new(context::session::SessionMutationGate::default());
         let pending_session_restart_revision = Arc::new(StdRwLock::new(None));
         Self {
             gate: SessionSwitchGate::new(),
@@ -243,7 +243,7 @@ impl SessionSwitchCoordinator {
         &self,
         update: context::session::SessionMetadata,
     ) -> Result<(), SessionManagementError> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
         let before = self.committed_session();
         let session_id = before.id.clone();
         let project = self.project_identity();

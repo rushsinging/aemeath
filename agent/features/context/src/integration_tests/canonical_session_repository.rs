@@ -304,7 +304,7 @@ fn repository_with_session(
             Arc::new(EmptyTask),
             Arc::new(testkit::project::FixedWorkspaceWriter(workspace())),
             writer,
-            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::default(),
         ),
         holder,
     )

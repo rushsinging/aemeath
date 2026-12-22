@@ -709,9 +709,10 @@ where
             tokio::select! {
                 response = &mut invocation => break response,
                 event = self.input.input_events.recv_next_input() => {
-                    if let Some(event) = event {
-                        self.queue_busy_event(event).await;
-                    }
+                    // EOF 后不能继续轮询已关闭的输入端口。一次性输入仍需等模型完成，
+                    // TUI 退出由控制面显式取消正在进行的调用。
+                    let Some(event) = event else { break invocation.await };
+                    self.queue_busy_event(event).await;
                 }
             }
         }

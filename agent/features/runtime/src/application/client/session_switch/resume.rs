@@ -87,7 +87,7 @@ impl SessionSwitchCoordinator {
             .acquire_owned_exclusive()
             .await
             .map_err(|_| MainSessionError::GateClosed)?;
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
 
         // ── 1. Project prepare ──
         // workspace 快照经提取方法取得；缺失（Missing/CapturedEmpty）无安全

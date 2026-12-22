@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{SafePathSegmentData, StorageError, StorageErrorKind};
 
-/// 事务阶段：跨越「已提交」即为逻辑提交点。
+/// 事务日志发布「已准备」即为逻辑提交点，后续故障按日志前滚。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum JournalPhase {
     #[serde(rename = "已准备")]
@@ -96,6 +96,17 @@ pub(super) struct DatasetManifestMemberRecord {
     pub 内容摘要: String,
 }
 
+impl From<&DatasetManifestMemberRecord> for JournalMember {
+    fn from(member: &DatasetManifestMemberRecord) -> Self {
+        Self {
+            名称: member.名称.clone(),
+            摘要: member.内容摘要.clone(),
+            字节数: member.字节数,
+            修订摘要: member.修订摘要.clone(),
+        }
+    }
+}
+
 /// manifest 的私有持久化 schema（字段为中文）。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct DatasetManifestRecord {
@@ -105,23 +116,44 @@ pub(super) struct DatasetManifestRecord {
     pub 成员集合: Vec<String>,
     #[serde(default, rename = "成员证据")]
     pub 成员证据: Vec<DatasetManifestMemberRecord>,
+    // 旧清单没有这个字段。逻辑修订号只覆盖成员名称、长度和修订摘要，
+    // 新清单另将每个内容地址与相应成员绑定，局部更新无需读取历史正文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub 地址校验: Option<String>,
+}
+
+impl DatasetManifestRecord {
+    pub(super) fn address_checksum(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"aemeath.storage.dataset.addresses.v1\0");
+        digest.update(self.修订号.as_bytes());
+        for entry in &self.成员证据 {
+            digest.update((entry.名称.len() as u64).to_le_bytes());
+            digest.update(entry.名称.as_bytes());
+            digest.update(entry.字节数.to_le_bytes());
+            digest.update(entry.修订摘要.as_bytes());
+            digest.update(entry.内容摘要.as_bytes());
+        }
+        encode_revision(&digest.finalize().into())
+    }
 }
 
 /// 将 32 字节修订号编码为十六进制字符串。
 pub(super) fn encode_revision(bytes: &[u8; 32]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in bytes {
-        hex.push_str(&format!("{byte:02x}"));
+        use std::fmt::Write;
+        write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
     }
     hex
 }
 
 /// 将十六进制字符串复原为 32 字节修订号。
 pub(super) fn decode_revision(hex: &str) -> Result<[u8; 32], StorageError> {
-    if hex.len() != 64 {
+    if !is_hex64(hex) {
         return Err(StorageError::new(
             StorageErrorKind::Io,
-            "manifest 修订号长度非法",
+            "manifest 修订号格式非法",
         ));
     }
     let mut bytes = [0u8; 32];
@@ -136,6 +168,11 @@ pub(super) fn decode_revision(hex: &str) -> Result<[u8; 32], StorageError> {
 /// 是否为恰好 64 位十六进制字符（大小写皆可）。
 pub(super) fn is_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// 内容文件名只有小写规范形式。大小写不敏感的卷上别名不能作为回收依据。
+pub(super) fn is_content_address(value: &str) -> bool {
+    is_hex64(value) && !value.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 
 /// 在任何路径拼接之前，对已解码的 journal 做纯结构语义校验。
@@ -157,7 +194,7 @@ pub(super) fn validate_journal_structure(journal: &DatasetJournal) -> Result<(),
         if SafePathSegmentData::from_str(&member.名称).is_err() {
             return Err(());
         }
-        if !is_hex64(&member.摘要) || !is_hex64(&member.修订摘要) {
+        if !is_content_address(&member.摘要) || !is_hex64(&member.修订摘要) {
             return Err(());
         }
         if let Some(prev) = previous {
@@ -186,26 +223,99 @@ pub(super) fn exists(dir: &Dir, path: &Path) -> Result<bool, StorageError> {
 
 /// 以 create_new 写入一个全新文件（拒绝符号链接）。
 pub(super) fn write_new_file(dir: &Dir, path: &Path, bytes: &[u8]) -> Result<(), StorageError> {
-    reject_symlink(dir, path)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    let mut file = dir.open_with(path, &options).map_err(map_io)?;
-    file.write_all(bytes).map_err(map_io)?;
-    file.sync_all().map_err(map_sync)?;
-    Ok(())
+    SyncMode::Full.write_new_file(dir, path, bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SyncMode {
+    Full,
+    ProcessCrashSafe,
+}
+
+impl SyncMode {
+    fn sync(self, handle: &cap_std::fs::File) -> Result<(), StorageError> {
+        // Darwin 的 sync_all 还会刷新设备写缓存。热更新使用 POSIX fsync，
+        // 同步文件和目录项，满足进程崩溃恢复契约；不声称提供断电保证。
+        #[cfg(target_os = "macos")]
+        if matches!(self, Self::ProcessCrashSafe) {
+            return rustix::fs::fsync(handle).map_err(|error| map_sync(error.into()));
+        }
+        handle.sync_all().map_err(map_sync)
+    }
+
+    pub(super) fn write_new_file(
+        self,
+        dir: &Dir,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        reject_symlink(dir, path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = dir.open_with(path, &options).map_err(map_io)?;
+        file.write_all(bytes).map_err(map_io)?;
+        self.sync(&file)
+    }
+
+    pub(super) fn sync_dir(self, dir: &Dir) -> Result<(), StorageError> {
+        self.sync(&dir.open(".").map_err(map_io)?)
+    }
+
+    pub(super) fn sync_subdir(self, dir: &Dir, path: &Path) -> Result<(), StorageError> {
+        reject_symlink(dir, path)?;
+        self.sync(&dir.open(path).map_err(map_io)?)
+    }
+
+    pub(super) fn write_journal(
+        self,
+        dir: &Dir,
+        journal: &DatasetJournal,
+    ) -> Result<(), StorageError> {
+        let bytes = serde_json::to_vec(journal).map_err(|error| {
+            StorageError::new(StorageErrorKind::Io, format!("事务日志编码失败：{error}"))
+        })?;
+        let stage = PathBuf::from(format!(".journal-{}", journal.随机数));
+        let target = Path::new(JOURNAL_FILE);
+        let _ = dir.remove_file(&stage);
+        self.write_new_file(dir, &stage, &bytes)?;
+        reject_symlink(dir, target)?;
+        dir.rename(&stage, dir, target).map_err(map_io)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static MEMBER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// 读取整个文件字节（拒绝符号链接）。
 pub(super) fn read_file(dir: &Dir, path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
     reject_symlink(dir, path)?;
-    let mut file = match dir.open(path) {
+    let file = match dir.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(map_io(error)),
     };
+    read_open_file(&file, path).map(Some)
+}
+
+pub(super) fn read_open_file(
+    mut file: &cap_std::fs::File,
+    _path: &Path,
+) -> Result<Vec<u8>, StorageError> {
+    #[cfg(test)]
+    if _path.starts_with(MEMBERS_DIR) || _path.to_str().is_some_and(is_hex64) {
+        MEMBER_READS.set(MEMBER_READS.get() + 1);
+    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(map_io)?;
-    Ok(Some(bytes))
+    Ok(bytes)
+}
+
+pub(super) fn encode_manifest(record: &DatasetManifestRecord) -> Result<Vec<u8>, StorageError> {
+    serde_json::to_vec(record).map_err(|error| {
+        StorageError::new(StorageErrorKind::Io, format!("manifest 编码失败：{error}"))
+    })
 }
 
 /// 原子写入 manifest：暂存文件 + rename。
@@ -215,9 +325,7 @@ pub(super) fn write_manifest(
     record: &DatasetManifestRecord,
     nonce: &str,
 ) -> Result<(), StorageError> {
-    let bytes = serde_json::to_vec(record).map_err(|error| {
-        StorageError::new(StorageErrorKind::Io, format!("manifest 编码失败：{error}"))
-    })?;
+    let bytes = encode_manifest(record)?;
     let stage = gen_dir.join(format!(".manifest-{nonce}"));
     let target = gen_dir.join(MANIFEST_FILE);
     let _ = dir.remove_file(&stage);
@@ -236,23 +344,32 @@ pub(super) fn read_manifest(
     let Some(bytes) = read_file(dir, &path)? else {
         return Ok(None);
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| StorageError::new(StorageErrorKind::Io, "manifest 损坏且无法解码"))
+    decode_manifest(&bytes).map(Some)
+}
+
+pub(super) fn decode_manifest(bytes: &[u8]) -> Result<DatasetManifestRecord, StorageError> {
+    let record: DatasetManifestRecord = serde_json::from_slice(bytes)
+        .map_err(|_| StorageError::new(StorageErrorKind::Io, "manifest 损坏且无法解码"))?;
+    if record
+        .成员证据
+        .iter()
+        .any(|entry| !entry.内容摘要.is_empty() && !is_content_address(&entry.内容摘要))
+        || record
+            .地址校验
+            .as_ref()
+            .is_some_and(|expected| expected != &record.address_checksum())
+    {
+        return Err(StorageError::new(
+            StorageErrorKind::Io,
+            "manifest 成员内容地址与清单不符",
+        ));
+    }
+    Ok(record)
 }
 
 /// 写入事务 journal：暂存文件 + rename。
 pub(super) fn write_journal(dir: &Dir, journal: &DatasetJournal) -> Result<(), StorageError> {
-    let bytes = serde_json::to_vec(journal).map_err(|error| {
-        StorageError::new(StorageErrorKind::Io, format!("事务日志编码失败：{error}"))
-    })?;
-    let stage = PathBuf::from(format!(".journal-{}", journal.随机数));
-    let target = PathBuf::from(JOURNAL_FILE);
-    let _ = dir.remove_file(&stage);
-    write_new_file(dir, &stage, &bytes)?;
-    reject_symlink(dir, &target)?;
-    dir.rename(&stage, dir, &target).map_err(map_io)?;
-    Ok(())
+    SyncMode::Full.write_journal(dir, journal)
 }
 
 /// 读取事务 journal（若存在）。
@@ -291,11 +408,7 @@ pub(super) fn digest_bytes(bytes: &[u8]) -> String {
     hasher.update(b"aemeath.storage.dataset.member.digest.v1\0");
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    encode_revision(&hasher.finalize().into())
 }
 
 /// 读取文件并计算摘要；文件缺失返回 `Ok(None)`。

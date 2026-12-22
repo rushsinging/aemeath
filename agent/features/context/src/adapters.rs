@@ -29,7 +29,8 @@ pub use atomic_blob_session_management::AtomicBlobSessionManagement;
 pub(crate) use canonical_session::CanonicalSessionRepository;
 pub(crate) use canonical_session::CanonicalSessionWriter;
 pub use canonical_session::{
-    MainContextFactory, NoOpCanonicalSessionWriter, SubRunContextFactory, SubRunOriginData,
+    MainContextFactory, NoOpCanonicalSessionWriter, SessionMutationGate, SubRunContextFactory,
+    SubRunOriginData,
 };
 pub use dataset_session_management::DatasetSessionManagement;
 pub(crate) use dataset_session_reader::DatasetSessionReader;

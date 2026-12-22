@@ -35,16 +35,25 @@ impl ConversationModel {
     }
 
     pub(super) fn append_system_message(&mut self, text: String) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::System { text: existing, .. }) =
-            self.timeline.items_mut().last_mut()
-        {
-            if existing == "✻ Cancelled" && text.starts_with("✻ Cancelled, ran ") {
-                *existing = text;
-                return vec![ConversationChange::OutputDirty];
+        let replace_cancelled = match self.timeline.items().last() {
+            Some(OutputTimelineItem::System { text: existing, .. }) => {
+                if existing == "✻ Cancelled" && text.starts_with("✻ Cancelled, ran ") {
+                    true
+                } else if existing == &text {
+                    return Vec::new();
+                } else {
+                    false
+                }
             }
-            if existing == &text {
-                return Vec::new();
-            }
+            _ => false,
+        };
+        if replace_cancelled {
+            let _ = self.timeline.update_last(|item| {
+                if let OutputTimelineItem::System { text: existing, .. } = item {
+                    *existing = text;
+                }
+            });
+            return vec![ConversationChange::OutputDirty];
         }
         self.clear_active_text_blocks();
         let block_id = self.next_block_id("system");

@@ -24,6 +24,32 @@ pub trait CanonicalSessionWriter: Send + Sync {
         plan: SessionCommitPlan,
     ) -> Result<(), String>;
 
+    /// 内存未装入时按游标补读已有步骤。仅保留内存快照的 writer 没有额外历史。
+    async fn load_persisted_step(
+        &self,
+        _session: &CanonicalSession,
+        _cursor: &crate::domain::session::RunStepCursor,
+    ) -> Result<Option<crate::domain::session::CommittedRunStep>, String> {
+        Ok(None)
+    }
+
+    /// 高频 step 推进（工具回执等）的提交入口：`after` 相对 `before` 仅推进了
+    /// `advanced_steps` 指向的 step，并可能刷新 state / metadata。
+    ///
+    /// 默认以内存已装载步骤构建 preserving 完整提交计划后委托 [`Self::commit`]；
+    /// 能读取持久化 generation manifest 的 writer 可覆写为增量提交，避免重复
+    /// 编码未变化的历史 step 成员。
+    async fn commit_step_advance(
+        &self,
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+        _advanced_steps: &[crate::domain::session::RunStepCursor],
+    ) -> Result<(), String> {
+        let plan = SessionCommitPlan::between_loaded_steps(before, after)
+            .map_err(|error| error.to_string())?;
+        self.commit(&after.id, before.revision, plan).await
+    }
+
     /// `/clear` 逻辑断点提交：磁盘 step 成员全部保留，state 记录 clear
     /// 边界（clear 时刻磁盘 generation 的最后一个 step）。
     ///
@@ -145,7 +171,7 @@ impl MainContextFactory {
         &self,
         session: Arc<RwLock<Arc<CanonicalSession>>>,
         memory: Arc<RwLock<Arc<dyn memory::api::MemoryPort>>>,
-        mutation_gate: Arc<tokio::sync::Mutex<()>>,
+        mutation_gate: Arc<SessionMutationGate>,
     ) -> ContextPorts {
         let task_persist = self
             .task_persist
@@ -319,12 +345,35 @@ fn sanitized_compact_reason(error: &crate::domain::compact::CheckpointError) -> 
     }
 }
 
+mod receipt_batch;
+
+/// 同一活跃会话的所有写者共享。回执可以同时登记，但每次只有一个批次能读改写。
+#[derive(Default)]
+pub struct SessionMutationGate {
+    admission: tokio::sync::RwLock<()>,
+    receipt_commit: tokio::sync::Mutex<()>,
+}
+
+impl SessionMutationGate {
+    /// 非回执变更独占会话，阻止后来登记的回执越过已排队的写者。
+    pub async fn write(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.admission.write().await
+    }
+}
+
+struct StepAdvance {
+    candidate: CanonicalSession,
+    cursor: crate::domain::session::RunStepCursor,
+    disk_only: bool,
+}
+
 pub(crate) struct CanonicalSessionRepository {
+    receipt_batch: receipt_batch::ReceiptBatch,
     session: Arc<RwLock<Arc<CanonicalSession>>>,
     task_persist: Arc<dyn task::TaskPersist>,
     workspace_persist: Arc<dyn project::WorkspaceWriter>,
     writer: Arc<dyn CanonicalSessionWriter>,
-    mutation_gate: Arc<tokio::sync::Mutex<()>>,
+    mutation_gate: Arc<SessionMutationGate>,
     /// 可选注入的 LLM 摘要生成器（#1486）。Some 时 compact 走 LLM 语义压缩，
     /// 失败自动 fallback 本地；None 时直接走本地文本压缩。
     auto_compact_state: Arc<std::sync::Mutex<crate::domain::compact::AutoCompactState>>,
@@ -336,7 +385,7 @@ impl CanonicalSessionRepository {
         task_persist: Arc<dyn task::TaskPersist>,
         workspace_persist: Arc<dyn project::WorkspaceWriter>,
         writer: Arc<dyn CanonicalSessionWriter>,
-        mutation_gate: Arc<tokio::sync::Mutex<()>>,
+        mutation_gate: Arc<SessionMutationGate>,
     ) -> Self {
         Self {
             session,
@@ -344,6 +393,7 @@ impl CanonicalSessionRepository {
             workspace_persist,
             writer,
             mutation_gate,
+            receipt_batch: receipt_batch::ReceiptBatch::default(),
             auto_compact_state: Arc::new(std::sync::Mutex::new(
                 crate::domain::compact::AutoCompactState::default(),
             )),
@@ -458,7 +508,7 @@ impl CanonicalSessionRepository {
         expected_revision: Option<SessionRevision>,
         context_size: usize,
     ) -> Result<CompactSource, ContextPortError> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
         let current = self
             .session
             .read()
@@ -593,7 +643,7 @@ impl CanonicalSessionRepository {
         source: &CompactSource,
         generated: GeneratedCompact,
     ) -> Result<CompactOutcome, ContextPortError> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
         let current = self
             .session
             .read()
@@ -729,26 +779,7 @@ impl CanonicalSessionRepository {
         before: &CanonicalSession,
         after: &CanonicalSession,
     ) -> Result<SessionCommitPlan, String> {
-        let manifest = crate::domain::session::SessionGenerationManifest::new(
-            before.id.clone(),
-            before.revision,
-            before
-                .run_slices
-                .iter()
-                .flat_map(|slice| {
-                    slice
-                        .steps
-                        .iter()
-                        .map(|step| crate::domain::session::RunStepCursor {
-                            run_id: slice.run_id.clone(),
-                            step_id: step.step_id.clone(),
-                        })
-                })
-                .collect(),
-        )
-        .map_err(|error| error.to_string())?;
-        SessionCommitPlan::between_preserving_unloaded_steps(before, after, &manifest)
-            .map_err(|error| error.to_string())
+        SessionCommitPlan::between_loaded_steps(before, after).map_err(|error| error.to_string())
     }
 
     async fn persist_candidate(
@@ -757,7 +788,83 @@ impl CanonicalSessionRepository {
         after: &CanonicalSession,
     ) -> Result<(), String> {
         let plan = Self::build_commit_plan(before, after)?;
-        match self.writer.commit(&after.id, before.revision, plan).await {
+        let result = self.writer.commit(&after.id, before.revision, plan).await;
+        self.persist_with_rebuild_fallback(after, result).await
+    }
+
+    /// 分页窗口外或 clear 前的步骤只临时装入本次变更，避免丢失同一步的其它字段。
+    async fn prepare_step_advance(
+        &self,
+        current: &CanonicalSession,
+        run_id: &str,
+        step_id: &str,
+    ) -> Result<StepAdvance, String> {
+        let cursor = crate::domain::session::RunStepCursor {
+            run_id: run_id.to_owned(),
+            step_id: step_id.to_owned(),
+        };
+        let mut candidate = current.clone();
+        let prior = if current.run_slices.step(run_id, step_id).is_none() {
+            self.writer.load_persisted_step(current, &cursor).await?
+        } else {
+            None
+        };
+        let disk_only = prior.is_some();
+        if let Some(step) = prior {
+            candidate.run_slices = candidate.run_slices.with_persisted_step(run_id, step);
+        }
+        candidate.revision = current
+            .revision
+            .checked_add(1)
+            .ok_or("Session revision overflow")?;
+        Ok(StepAdvance {
+            candidate,
+            cursor,
+            disk_only,
+        })
+    }
+
+    async fn commit_step_advance(
+        &self,
+        current: &Arc<CanonicalSession>,
+        advance: StepAdvance,
+    ) -> Result<SessionRevision, String> {
+        let StepAdvance {
+            mut candidate,
+            cursor,
+            disk_only,
+        } = advance;
+        let revision = SessionRevision::new(candidate.revision);
+        candidate.updated_at = share::time::now_iso();
+        candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
+        candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
+        if disk_only {
+            // 迟到提交不移动活动窗口的压缩起点，也不重新填充清空过的完成账本。
+            candidate.compact = current.compact.clone();
+            candidate.committed_steps = current.committed_steps.clone();
+        }
+        let result = self
+            .writer
+            .commit_step_advance(current, &candidate, &[cursor])
+            .await;
+        if disk_only {
+            // 临时装入的步骤不能充当全量快照。若原代消失，拒绝重建和发布。
+            result?;
+            candidate.run_slices = current.run_slices.clone();
+        } else {
+            self.persist_with_rebuild_fallback(&candidate, result)
+                .await?;
+        }
+        self.publish_generation(current, candidate)?;
+        Ok(revision)
+    }
+
+    async fn persist_with_rebuild_fallback(
+        &self,
+        after: &CanonicalSession,
+        result: Result<(), String>,
+    ) -> Result<(), String> {
+        match result {
             Ok(()) => Ok(()),
             Err(commit_error) => {
                 // 数据集可能被外部清空（空集 + 内存修订号 N > 0）：磁盘是空集、
@@ -830,7 +937,7 @@ impl SessionRepository for CanonicalSessionRepository {
         &self,
         append: &AcceptedInputAppendData,
     ) -> Result<SessionAppendReceiptData, AcceptedInputError> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
         let current = self
             .session
             .read()
@@ -842,7 +949,13 @@ impl SessionRepository for CanonicalSessionRepository {
             ));
         }
         let fingerprint = append.fingerprint()?;
-        if let Some(input) = current.accepted_input(append.run_id.as_ref(), append.step_id.as_str())
+        let mut advance = self
+            .prepare_step_advance(&current, append.run_id.as_ref(), append.step_id.as_str())
+            .await
+            .map_err(AcceptedInputError::Storage)?;
+        let candidate = &mut advance.candidate;
+        if let Some(input) =
+            candidate.accepted_input(append.run_id.as_ref(), append.step_id.as_str())
         {
             if input.fingerprint == fingerprint.as_str() {
                 return Ok(Self::accepted_receipt(
@@ -855,11 +968,6 @@ impl SessionRepository for CanonicalSessionRepository {
                 step_id: append.step_id.clone(),
             });
         }
-        let mut candidate = (*current).clone();
-        candidate.revision += 1;
-        candidate.updated_at = share::time::now_iso();
-        candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
-        candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
         candidate.append_accepted_input(
             append.run_id.as_ref(),
             append.step_id.as_str(),
@@ -870,11 +978,9 @@ impl SessionRepository for CanonicalSessionRepository {
             ),
         );
         // C 阶段：sidecar 退役——accepted input 随 Session member 一次原子提交。
-        self.persist_candidate(&current, &candidate)
+        let revision = self
+            .commit_step_advance(&current, advance)
             .await
-            .map_err(AcceptedInputError::Storage)?;
-        let revision = SessionRevision::new(candidate.revision);
-        self.publish_generation(&current, candidate)
             .map_err(AcceptedInputError::Storage)?;
         Ok(Self::accepted_receipt(append, revision))
     }
@@ -883,54 +989,7 @@ impl SessionRepository for CanonicalSessionRepository {
         &self,
         mutation: ToolReceiptMutationData,
     ) -> Result<ToolReceiptMutationReceiptData, ToolReceiptMutationError> {
-        let _mutation_guard = self.mutation_gate.lock().await;
-        let current = self
-            .session
-            .read()
-            .map_err(|error| ToolReceiptMutationError::Storage(error.to_string()))?
-            .clone();
-        if current.id != mutation.identity.session_id.as_str() {
-            return Err(ToolReceiptMutationError::SessionNotFound(
-                mutation.identity.session_id.clone(),
-            ));
-        }
-        if let Some(receipt) = current.tool_receipt(&mutation) {
-            let advanced = receipt.clone().advance(mutation.clone())?;
-            if !advanced.changed {
-                return Ok(advanced);
-            }
-        }
-        let mut candidate = (*current).clone();
-        let changed = candidate.advance_tool_receipt(mutation.clone())?;
-        if !changed {
-            let receipt = candidate
-                .tool_receipt(&mutation)
-                .expect("unchanged receipt must exist")
-                .clone();
-            return Ok(ToolReceiptMutationReceiptData {
-                receipt,
-                changed: false,
-            });
-        }
-        candidate.revision += 1;
-        candidate.updated_at = share::time::now_iso();
-        candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
-        candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
-        let receipt = candidate
-            .tool_receipt(&mutation)
-            .expect("advanced receipt must exist")
-            .clone();
-        // C 阶段：sidecar 退役——receipt 变更随 Session member 一次原子提交，
-        // durable 语义与普通 Session 写入一致（提交失败不发布内存态并报错）。
-        self.persist_candidate(&current, &candidate)
-            .await
-            .map_err(ToolReceiptMutationError::Storage)?;
-        self.publish_generation(&current, candidate)
-            .map_err(ToolReceiptMutationError::Storage)?;
-        return Ok(ToolReceiptMutationReceiptData {
-            receipt,
-            changed: true,
-        });
+        self.advance_receipts(mutation).await
     }
 
     async fn step_receipts(
@@ -959,7 +1018,7 @@ impl SessionRepository for CanonicalSessionRepository {
         tools::published::skill::SkillLoadDecision,
         tools::published::skill::SkillLoadStateError,
     > {
-        let _mutation_guard = self.mutation_gate.lock().await;
+        let _mutation_guard = self.mutation_gate.write().await;
         let current = self
             .session
             .read()
@@ -999,7 +1058,7 @@ impl SessionRepository for CanonicalSessionRepository {
         &self,
         append: &ContextAppendData,
     ) -> Result<SessionAppendReceiptData, ContextAppendError> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
         let current = self
             .session
             .read()
@@ -1024,32 +1083,33 @@ impl SessionRepository for CanonicalSessionRepository {
                 step_id: append.step_id.clone(),
             });
         }
-        let actual = SessionRevision::new(current.revision);
-        if actual != append.expected_revision {
-            let receipt_only_advances = current
-                .run_slices
-                .iter()
-                .find(|slice| slice.run_id == append.run_id.as_ref())
-                .and_then(|slice| {
-                    slice
-                        .steps
-                        .iter()
-                        .find(|step| step.step_id == append.step_id.as_str())
-                })
-                .is_some_and(|step| step.outcome.is_none());
-            if !receipt_only_advances {
-                return Err(ContextAppendError::RevisionConflict {
-                    expected: append.expected_revision,
-                    actual,
-                });
+        let mut advance = self
+            .prepare_step_advance(&current, append.run_id.as_ref(), append.step_id.as_str())
+            .await
+            .map_err(ContextAppendError::Storage)?;
+        let candidate = &mut advance.candidate;
+        let step = candidate
+            .run_slices
+            .step(append.run_id.as_ref(), append.step_id.as_str());
+        if let Some(outcome) = step.and_then(|step| step.outcome.as_ref()) {
+            if outcome.fingerprint == fingerprint.as_str() {
+                return Ok(Self::receipt(
+                    append,
+                    SessionRevision::new(outcome.committed_revision),
+                ));
             }
+            return Err(ContextAppendError::ContentConflict {
+                run_id: append.run_id.clone(),
+                step_id: append.step_id.clone(),
+            });
         }
-
-        let mut candidate = (*current).clone();
-        candidate.revision += 1;
-        candidate.updated_at = share::time::now_iso();
-        candidate.tasks = SessionSnapshotState::Captured(self.task_persist.collect_snapshot());
-        candidate.workspace = SessionSnapshotState::Captured(self.workspace_persist.snapshot());
+        let actual = SessionRevision::new(current.revision);
+        if actual != append.expected_revision && (advance.disk_only || step.is_none()) {
+            return Err(ContextAppendError::RevisionConflict {
+                expected: append.expected_revision,
+                actual,
+            });
+        }
         candidate.append_finalized_outcome(
             append.run_id.as_ref(),
             append.step_id.as_str(),
@@ -1070,11 +1130,9 @@ impl SessionRepository for CanonicalSessionRepository {
             committed_revision: candidate.revision,
         });
 
-        self.persist_candidate(&current, &candidate)
+        let revision = self
+            .commit_step_advance(&current, advance)
             .await
-            .map_err(ContextAppendError::Storage)?;
-        let revision = SessionRevision::new(candidate.revision);
-        self.publish_generation(&current, candidate)
             .map_err(ContextAppendError::Storage)?;
         Ok(Self::receipt(append, revision))
     }
@@ -1121,7 +1179,7 @@ impl SessionRepository for CanonicalSessionRepository {
     }
 
     async fn clear(&self, session_id: &SessionId) -> Result<(), ContextPortError> {
-        let _mutation = self.mutation_gate.lock().await;
+        let _mutation = self.mutation_gate.write().await;
         let current = self
             .session
             .read()
@@ -1255,7 +1313,7 @@ impl SubRunContextFactory {
             Arc::new(RwLock::new(Arc::new(session))),
             // sub 不读写 Memory：与 #1385 的 NoOpMemory 口径一致。
             Arc::new(RwLock::new(Arc::new(memory::api::NoOpMemory))),
-            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::default(),
         )
     }
 }

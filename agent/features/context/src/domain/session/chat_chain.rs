@@ -27,7 +27,7 @@ pub enum SegmentKind {
 }
 
 /// Session 内的一个 chat 段
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatSegment {
     /// 段 ID（UUIDv7）
     pub id: String,

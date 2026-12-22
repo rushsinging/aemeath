@@ -6,7 +6,10 @@ use crate::tui::adapter::event_mapping::sdk_event_to_tui_event;
 use crate::tui::adapter::tui_runtime_event::TuiRuntimeEvent;
 use std::sync::Arc;
 
-pub(crate) use handle::{shutdown_and_save, ProcessingHandle, SpawnContext, SpawnContextRefs};
+pub(crate) use handle::{
+    shutdown_and_save, ProcessingHandle, ShutdownActivity, ShutdownBudget, ShutdownOutcome,
+    SpawnContext, SpawnContextRefs,
+};
 pub(crate) use input_port::TuiInputEventPort;
 pub(crate) use logging::{log_sdk_event, log_tui_runtime_delivery};
 

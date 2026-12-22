@@ -21,6 +21,18 @@ fn slot_starts_in_chat_input(slot: Option<&AskUserSlot>) -> bool {
     slot.is_some_and(|slot| slot.options.is_empty())
 }
 
+enum AskUserAnswerOutcome {
+    Updated,
+    RestoreSlot(usize),
+    Unchanged,
+}
+
+enum AskUserNavigateOutcome {
+    NotEditing,
+    Rejected,
+    Applied,
+}
+
 /// AskUserBatch 块的可变交互状态快照，供控制器在提交/导航时读取。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AskUserSnapshot {
@@ -199,29 +211,32 @@ impl ConversationModel {
 
     /// 回答当前激活问题，自动前进到下一题或进入确认页。
     pub(super) fn answer_current_ask_user(&mut self, answer: String) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            active_index,
-            phase,
-            cursor,
-            selected,
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            confirm_cursor,
-            completion,
-            selections,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        let Some(outcome) = self.update_active_ask_user_batch(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                active_index,
+                phase,
+                cursor,
+                selected,
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                confirm_cursor,
+                completion,
+                selections,
+                ..
+            } = item
+            else {
+                return AskUserAnswerOutcome::Unchanged;
+            };
             // 单题直接提交。收到回执前保留编辑状态，拒绝后可在原位置继续作答。
             if let [only] = slots.as_mut_slice() {
                 only.answer = Some(answer);
                 *completion = AskUserCompletion::ReplyPending;
-                return self.ask_user_updated();
+                return AskUserAnswerOutcome::Updated;
             }
             let Some(slot) = slots.get_mut(*active_index) else {
-                return Vec::new();
+                return AskUserAnswerOutcome::Unchanged;
             };
             selections[*active_index] = Some(super::block::AskUserSelection {
                 cursor: *cursor,
@@ -240,32 +255,41 @@ impl ConversationModel {
             *chat_input_cursor = 0;
             // 改答可直接返回确认页，Esc 留下的草稿仍需逐题确认。
             if let Some(next) = slots.iter().position(|slot| slot.answer.is_none()) {
-                return self.restore_ask_user_slot(next);
+                return AskUserAnswerOutcome::RestoreSlot(next);
             }
             *phase = AskUserPhase::Confirming;
             *confirm_cursor = slots.len(); // 默认停在「全部确认提交」
-            return self.ask_user_updated();
+            AskUserAnswerOutcome::Updated
+        }) else {
+            return Vec::new();
+        };
+        match outcome {
+            AskUserAnswerOutcome::Updated => self.ask_user_updated(),
+            AskUserAnswerOutcome::RestoreSlot(next) => self.restore_ask_user_slot(next),
+            AskUserAnswerOutcome::Unchanged => Vec::new(),
         }
-        Vec::new()
     }
 
     /// 从确认页改答，或把正在编辑的题目留作草稿后退一步。
     pub(super) fn navigate_ask_user_to(&mut self, index: usize) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            active_index,
-            phase: AskUserPhase::Answering,
-            cursor,
-            selected,
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            selections,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        let outcome = self.update_active_ask_user_batch(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                active_index,
+                phase: AskUserPhase::Answering,
+                cursor,
+                selected,
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                selections,
+                ..
+            } = item
+            else {
+                return AskUserNavigateOutcome::NotEditing;
+            };
             if active_index.checked_sub(1) != Some(index) {
-                return Vec::new();
+                return AskUserNavigateOutcome::Rejected;
             }
             // 即使从确认页改答过，退回时也不能让旧答案跳过本次编辑。
             slots[*active_index].answer = None;
@@ -276,26 +300,33 @@ impl ConversationModel {
                 draft: Some(std::mem::take(chat_input_text)),
                 text_cursor: *chat_input_cursor,
             });
+            AskUserNavigateOutcome::Applied
+        });
+        if matches!(outcome, Some(AskUserNavigateOutcome::Rejected)) {
+            return Vec::new();
         }
         self.restore_ask_user_slot(index)
     }
 
     fn restore_ask_user_slot(&mut self, index: usize) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            active_index,
-            phase,
-            cursor,
-            selected,
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            selections,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                active_index,
+                phase,
+                cursor,
+                selected,
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                selections,
+                ..
+            } = item
+            else {
+                return false;
+            };
             let Some(slot) = slots.get_mut(index) else {
-                return Vec::new();
+                return false;
             };
             *active_index = index;
             *phase = AskUserPhase::Answering;
@@ -316,98 +347,107 @@ impl ConversationModel {
                 chat_input_text.clear();
                 *chat_input_cursor = 0;
             }
-            return self.ask_user_updated();
-        }
-        Vec::new()
+            true
+        })
     }
 
     /// 更新当前激活问题的选项光标（越界自动夹取）。
     pub(super) fn set_ask_user_cursor(&mut self, cursor: usize) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            active_index,
-            cursor: current,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                active_index,
+                cursor: current,
+                ..
+            } = item
+            else {
+                return false;
+            };
             let total = slots
                 .get(*active_index)
-                .map(|s| s.options.len())
+                .map(|slot| slot.options.len())
                 .unwrap_or(0);
             if total == 0 {
-                return Vec::new();
+                return false;
             }
             *current = cursor.min(total - 1);
-            return self.ask_user_updated();
-        }
-        Vec::new()
+            true
+        })
     }
 
     /// 切换当前激活问题中某选项的勾选状态。内建选项不可勾选。
     pub(super) fn toggle_ask_user_selected(&mut self, index: usize) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            active_index,
-            selected,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                active_index,
+                selected,
+                ..
+            } = item
+            else {
+                return false;
+            };
             let llm_count = slots
                 .get(*active_index)
-                .map(|s| s.llm_option_count)
+                .map(|slot| slot.llm_option_count)
                 .unwrap_or(0);
             if index >= llm_count {
-                return Vec::new();
+                return false;
             }
             if let Some(flag) = selected.get_mut(index) {
                 *flag = !*flag;
-                return self.ask_user_updated();
+                return true;
             }
-        }
-        Vec::new()
+            false
+        })
     }
 
     /// 设置当前激活问题是否处于 Type something 子态。
     pub(super) fn set_ask_user_chat_input(&mut self, active: bool) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            active_index,
-            chat_input_active,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                active_index,
+                chat_input_active,
+                ..
+            } = item
+            else {
+                return false;
+            };
             let Some(slot) = slots.get(*active_index) else {
-                return Vec::new();
+                return false;
             };
             if slot.options.is_empty() || slot.options.len() == slot.llm_option_count {
-                return Vec::new();
+                return false;
             }
             // 返回选项仅切换焦点，保留自由输入和字节光标。
             *chat_input_active = active;
-            return self.ask_user_updated();
-        }
-        Vec::new()
+            true
+        })
     }
 
     /// 在 Type something 输入框当前光标位置插入字符。
     pub(super) fn append_ask_user_chat_char(&mut self, ch: char) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             if *chat_input_active {
                 let pos = *chat_input_cursor;
                 if pos <= chat_input_text.len() {
                     chat_input_text.insert(pos, ch);
                     *chat_input_cursor = pos + ch.len_utf8();
-                    return self.ask_user_updated();
+                    return true;
                 }
             }
-        }
-        Vec::new()
+            false
+        })
     }
 
     /// 在 Type something 输入框当前光标位置插入整段粘贴文本。
@@ -415,15 +455,18 @@ impl ConversationModel {
     /// 自由输入框按单行渲染，任何换行都会破坏显示，因此与主输入区的
     /// ">3 行才折叠" 规则不同：含换行即折叠为单空格。
     pub(super) fn insert_ask_user_chat_text(&mut self, text: String) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             if !*chat_input_active {
-                return Vec::new();
+                return false;
             }
             let normalized = if text.contains(['\n', '\r']) {
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -431,25 +474,27 @@ impl ConversationModel {
                 text
             };
             if normalized.is_empty() {
-                return Vec::new();
+                return false;
             }
             let position = (*chat_input_cursor).min(chat_input_text.len());
             chat_input_text.insert_str(position, &normalized);
             *chat_input_cursor = position + normalized.len();
-            return self.ask_user_updated();
-        }
-        Vec::new()
+            true
+        })
     }
 
     /// 删除 Type something 输入框光标前一个字符。
     pub(super) fn delete_ask_user_chat_char(&mut self) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             if *chat_input_active && *chat_input_cursor > 0 {
                 let pos = *chat_input_cursor;
                 // 找到光标前一个 char 的起始 byte 位置
@@ -462,21 +507,24 @@ impl ConversationModel {
                     .unwrap_or(0);
                 chat_input_text.replace_range(prev_start..pos, "");
                 *chat_input_cursor = prev_start;
-                return self.ask_user_updated();
+                return true;
             }
-        }
-        Vec::new()
+            false
+        })
     }
 
     /// 移动 Type something 输入框光标，delta 为 char 数偏移（负数向左、正数向右）。
     pub(super) fn move_ask_user_chat_cursor(&mut self, delta: isize) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             if *chat_input_active {
                 let pos = *chat_input_cursor;
                 let text_len = chat_input_text.len();
@@ -505,11 +553,11 @@ impl ConversationModel {
                 };
                 if target != *chat_input_cursor {
                     *chat_input_cursor = target;
-                    return self.ask_user_updated();
+                    return true;
                 }
             }
-        }
-        Vec::new()
+            false
+        })
     }
 
     /// 将光标移到当前逻辑行的行首或行尾（以 `\n` 分界，不跨行）。
@@ -517,13 +565,16 @@ impl ConversationModel {
         &mut self,
         to_end: bool,
     ) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             if *chat_input_active {
                 let cursor = (*chat_input_cursor).min(chat_input_text.len());
                 let target = if to_end {
@@ -539,22 +590,25 @@ impl ConversationModel {
                 };
                 if target != *chat_input_cursor {
                     *chat_input_cursor = target;
-                    return self.ask_user_updated();
+                    return true;
                 }
             }
-        }
-        Vec::new()
+            false
+        })
     }
 
     /// 删除光标前一个单词（按 char 边界 + 空白）。
     pub(super) fn delete_ask_user_chat_word(&mut self) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            chat_input_active,
-            chat_input_text,
-            chat_input_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                chat_input_active,
+                chat_input_text,
+                chat_input_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             if *chat_input_active && *chat_input_cursor > 0 {
                 let pos = *chat_input_cursor;
                 let bytes = chat_input_text.as_bytes();
@@ -570,11 +624,11 @@ impl ConversationModel {
                 if start < pos {
                     chat_input_text.replace_range(start..pos, "");
                     *chat_input_cursor = start;
-                    return self.ask_user_updated();
+                    return true;
                 }
             }
-        }
-        Vec::new()
+            false
+        })
     }
 
     /// 获取 Type something 输入框文本。
@@ -596,17 +650,19 @@ impl ConversationModel {
 
     /// 更新确认页导航光标（范围 0..=N+1）。
     pub(super) fn set_ask_user_confirm_cursor(&mut self, cursor: usize) -> Vec<ConversationChange> {
-        if let Some(OutputTimelineItem::AskUserBatch {
-            slots,
-            confirm_cursor,
-            ..
-        }) = self.ask_user_timeline_item_mut()
-        {
+        self.apply_ask_user_batch_update(|item| {
+            let OutputTimelineItem::AskUserBatch {
+                slots,
+                confirm_cursor,
+                ..
+            } = item
+            else {
+                return false;
+            };
             let max = slots.len() + 1; // N 个问题项 + 提交 + 取消
             *confirm_cursor = cursor.min(max);
-            return self.ask_user_updated();
-        }
-        Vec::new()
+            true
+        })
     }
 
     /// 标记 Ask 回答正在等待 Runtime 接受。
@@ -621,21 +677,31 @@ impl ConversationModel {
     ) -> Vec<ConversationChange> {
         let id = self
             .timeline
-            .items_mut()
-            .iter_mut()
-            .find_map(|item| match item {
-                OutputTimelineItem::AskUserBatch {
-                    id,
-                    request_id: Some(batch_request_id),
-                    completion: current,
-                    slots,
-                    selections,
-                    selected,
-                    chat_input_active,
-                    chat_input_text,
-                    chat_input_cursor,
-                    ..
-                } if batch_request_id == request_id => {
+            .update_first_matching(
+                |item| {
+                    matches!(
+                        item,
+                        OutputTimelineItem::AskUserBatch {
+                            request_id: Some(batch_request_id),
+                            ..
+                        } if batch_request_id == request_id
+                    )
+                },
+                |item| {
+                    let OutputTimelineItem::AskUserBatch {
+                        id,
+                        completion: current,
+                        slots,
+                        selections,
+                        selected,
+                        chat_input_active,
+                        chat_input_text,
+                        chat_input_cursor,
+                        ..
+                    } = item
+                    else {
+                        return None;
+                    };
                     if matches!(
                         completion,
                         AskUserCompletion::Answered | AskUserCompletion::Cancelled
@@ -659,9 +725,9 @@ impl ConversationModel {
                     }
                     *current = completion;
                     Some(id.clone())
-                }
-                _ => None,
-            });
+                },
+            )
+            .flatten();
         id.map_or_else(Vec::new, |id| {
             vec![
                 ConversationChange::AskUserUpdated { id },
@@ -676,19 +742,30 @@ impl ConversationModel {
     ) -> Vec<ConversationChange> {
         let id = self
             .timeline
-            .items_mut()
-            .iter_mut()
-            .find_map(|item| match item {
-                OutputTimelineItem::AskUserBatch {
-                    id,
-                    completion: current,
-                    ..
-                } if current.is_interactive() => {
+            .update_first_matching(
+                |item| {
+                    matches!(
+                        item,
+                        OutputTimelineItem::AskUserBatch {
+                            completion: current,
+                            ..
+                        } if current.is_interactive()
+                    )
+                },
+                |item| {
+                    let OutputTimelineItem::AskUserBatch {
+                        id,
+                        completion: current,
+                        ..
+                    } = item
+                    else {
+                        return None;
+                    };
                     *current = completion;
                     Some(id.clone())
-                }
-                _ => None,
-            });
+                },
+            )
+            .flatten();
         id.map_or_else(Vec::new, |id| {
             vec![
                 ConversationChange::AskUserUpdated { id },
@@ -722,9 +799,15 @@ impl ConversationModel {
 
     fn ask_user_updated(&mut self) -> Vec<ConversationChange> {
         let id = self
-            .ask_user_timeline_item_mut()
-            .and_then(|item| match item {
-                OutputTimelineItem::AskUserBatch { id, .. } => Some(id.clone()),
+            .timeline
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                OutputTimelineItem::AskUserBatch {
+                    id,
+                    completion: AskUserCompletion::Active,
+                    ..
+                } => Some(id.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| "ask-user-empty".to_string());
@@ -734,16 +817,33 @@ impl ConversationModel {
         ]
     }
 
-    fn ask_user_timeline_item_mut(&mut self) -> Option<&mut OutputTimelineItem> {
-        self.timeline.items_mut().iter_mut().find(|item| {
-            matches!(
-                item,
-                OutputTimelineItem::AskUserBatch {
-                    completion: AskUserCompletion::Active,
-                    ..
-                }
-            )
-        })
+    fn update_active_ask_user_batch<R>(
+        &mut self,
+        update: impl FnOnce(&mut OutputTimelineItem) -> R,
+    ) -> Option<R> {
+        self.timeline.update_first_matching(
+            |item| {
+                matches!(
+                    item,
+                    OutputTimelineItem::AskUserBatch {
+                        completion: AskUserCompletion::Active,
+                        ..
+                    }
+                )
+            },
+            update,
+        )
+    }
+
+    fn apply_ask_user_batch_update(
+        &mut self,
+        update: impl FnOnce(&mut OutputTimelineItem) -> bool,
+    ) -> Vec<ConversationChange> {
+        if self.update_active_ask_user_batch(update) == Some(true) {
+            self.ask_user_updated()
+        } else {
+            Vec::new()
+        }
     }
 
     /// 移除当前未完成的 AskUserBatch 块，返回是否实际移除。

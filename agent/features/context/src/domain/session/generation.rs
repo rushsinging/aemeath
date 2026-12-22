@@ -311,6 +311,32 @@ pub struct SessionStepReference {
 }
 
 impl SessionStepReference {
+    fn from_step_member(member: &SessionStepMember) -> Self {
+        let cursor = member.cursor().clone();
+        let mut reference = Self {
+            member_name: SessionGenerationManifest::step_member_name(&cursor),
+            cursor,
+            estimated_lines: default_estimated_lines(),
+            user_input_history: Vec::new(),
+            last_agent: None,
+            finalize_cause: None,
+            duration_ms: None,
+        };
+        reference.refresh_step_metadata(member.step());
+        reference
+    }
+
+    fn refresh_step_metadata(&mut self, step: &CommittedRunStep) {
+        self.estimated_lines = estimated_step_lines(step);
+        self.user_input_history = step_user_input_history(step);
+        self.last_agent = step_last_agent(step);
+        self.finalize_cause = step.outcome.as_ref().map(|outcome| outcome.finalize_cause);
+        self.duration_ms = step
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.duration_ms);
+    }
+
     pub fn cursor(&self) -> &RunStepCursor {
         &self.cursor
     }
@@ -411,14 +437,7 @@ impl SessionGenerationManifest {
                         "Session generation 缺少 Step metadata 来源".to_string(),
                     )
                 })?;
-            reference.estimated_lines = estimated_step_lines(step);
-            reference.user_input_history = step_user_input_history(step);
-            reference.last_agent = step_last_agent(step);
-            reference.finalize_cause = step.outcome.as_ref().map(|outcome| outcome.finalize_cause);
-            reference.duration_ms = step
-                .outcome
-                .as_ref()
-                .and_then(|outcome| outcome.duration_ms);
+            reference.refresh_step_metadata(step);
         }
         Ok(self)
     }
@@ -509,7 +528,7 @@ impl SessionGenerationManifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMetadataMember {
     id: String,
     created_at: String,
@@ -538,7 +557,7 @@ impl SessionMetadataMember {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStateMember {
     id: String,
     #[serde(default)]
@@ -641,6 +660,10 @@ impl SessionMemberBytes {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,19 +760,7 @@ impl SessionCommitPlan {
                 reference.cursor.run_id.as_str(),
                 reference.cursor.step_id.as_str(),
             )) {
-                reference.estimated_lines = estimated_step_lines(step.step());
-                reference.user_input_history = step_user_input_history(step.step());
-                reference.last_agent = step_last_agent(step.step());
-                reference.finalize_cause = step
-                    .step()
-                    .outcome
-                    .as_ref()
-                    .map(|outcome| outcome.finalize_cause);
-                reference.duration_ms = step
-                    .step()
-                    .outcome
-                    .as_ref()
-                    .and_then(|outcome| outcome.duration_ms);
+                reference.refresh_step_metadata(step.step());
             }
         }
         let persisted_identities = merged_references
@@ -767,23 +778,7 @@ impl SessionCommitPlan {
             {
                 continue;
             }
-            merged_references.push(SessionStepReference {
-                cursor: step.cursor.clone(),
-                member_name: SessionGenerationManifest::step_member_name(&step.cursor),
-                estimated_lines: estimated_step_lines(step.step()),
-                user_input_history: step_user_input_history(step.step()),
-                last_agent: step_last_agent(step.step()),
-                finalize_cause: step
-                    .step()
-                    .outcome
-                    .as_ref()
-                    .map(|outcome| outcome.finalize_cause),
-                duration_ms: step
-                    .step()
-                    .outcome
-                    .as_ref()
-                    .and_then(|outcome| outcome.duration_ms),
-            });
+            merged_references.push(SessionStepReference::from_step_member(step));
         }
         let merged_manifest = SessionGenerationManifest {
             generation_schema_version: CURRENT_SESSION_GENERATION_SCHEMA_VERSION,
@@ -814,20 +809,22 @@ impl SessionCommitPlan {
             .map(|member| member.name.as_str())
             .collect::<HashSet<_>>();
         // 已持久化的旧会话也可能是 revision 0。清单中的未变成员仍须显式复用。
+        let mut reused_names = changes
+            .reused_members
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>();
         for name in [
             &persisted_manifest.state_member_name,
             &persisted_manifest.metadata_member_name,
         ] {
-            if !changed_names.contains(name.as_str()) && !changes.reused_members.contains(name) {
+            if !changed_names.contains(name.as_str()) && reused_names.insert(name.clone()) {
                 changes.reused_members.push(name.clone());
             }
         }
         for reference in persisted_manifest.steps() {
             if !changed_names.contains(reference.member_name())
-                && !changes
-                    .reused_members
-                    .iter()
-                    .any(|name| name == reference.member_name())
+                && reused_names.insert(reference.member_name.clone())
             {
                 changes.reused_members.push(reference.member_name.clone());
             }
@@ -885,6 +882,189 @@ impl SessionCommitPlan {
         changes.reused_members.sort();
         changes.reused_members.dedup();
         Ok(changes)
+    }
+
+    /// 以内存已装载的 step 生成 preserving 提交计划；磁盘上未加载的成员由
+    /// 持久化 writer 依据 manifest 对齐保留。
+    pub fn between_loaded_steps(
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+    ) -> Result<Self, SessionGenerationWireError> {
+        let loaded_manifest = SessionGenerationManifest::new(
+            before.id.clone(),
+            before.revision,
+            before
+                .run_slices
+                .iter()
+                .flat_map(|slice| {
+                    slice.steps.iter().map(move |step| RunStepCursor {
+                        run_id: slice.run_id.clone(),
+                        step_id: step.step_id.clone(),
+                    })
+                })
+                .collect(),
+        )?;
+        Self::between_preserving_unloaded_steps(before, after, &loaded_manifest)
+    }
+
+    /// 高频 step 推进（工具回执等）的增量提交计划：以磁盘已持久化 generation
+    /// manifest 为基线，保留全部已持久化 step 引用与成员（未加载历史不重写），
+    /// 仅编码 `advanced_steps` 指向的 step、内存中尚未落盘的新 step，以及
+    /// state / metadata / generation manifest。
+    ///
+    /// `has_persisted_member_evidence` 由持久化层提供：当已持久化引用缺失成员
+    /// 证据且该 step 仍在内存中时，按当前内容补齐成员并刷新对应引用（旧档缺
+    /// 成员补齐）。清单顺序保持磁盘既有顺序，未落盘的新 step 按内存顺序追加。
+    pub fn advancing_persisted_steps(
+        before: &CanonicalSession,
+        after: &CanonicalSession,
+        persisted_manifest: SessionGenerationManifest,
+        advanced_steps: &[RunStepCursor],
+        has_persisted_member_evidence: impl Fn(&str) -> bool,
+    ) -> Result<(Vec<SessionMemberBytes>, SessionGenerationManifest), SessionGenerationWireError>
+    {
+        if before.id != after.id {
+            return Err(SessionGenerationWireError::SessionIdentityMismatch {
+                before: before.id.clone(),
+                after: after.id.clone(),
+            });
+        }
+        if persisted_manifest.session_id() != after.id {
+            return Err(SessionGenerationWireError::SessionIdentityMismatch {
+                before: after.id.clone(),
+                after: persisted_manifest.session_id().to_string(),
+            });
+        }
+        if before.revision != persisted_manifest.revision() {
+            return Err(SessionGenerationWireError::StaleSessionGeneration {
+                expected_revision: before.revision,
+                actual_revision: persisted_manifest.revision(),
+            });
+        }
+        let target_revision = before.revision.checked_add(1).ok_or_else(|| {
+            SessionGenerationWireError::InvalidManifest(
+                "Session commit expected revision 已溢出".to_string(),
+            )
+        })?;
+        if after.revision != target_revision {
+            return Err(SessionGenerationWireError::InvalidManifest(format!(
+                "Session commit target revision 必须递增一次: expected={target_revision}, actual={}",
+                after.revision
+            )));
+        }
+
+        let mut updated = Vec::with_capacity(advanced_steps.len());
+        let mut appended = Vec::new();
+        let reference_index_by_identity = persisted_manifest
+            .steps()
+            .iter()
+            .enumerate()
+            .map(|(index, reference)| {
+                (
+                    (
+                        reference.cursor().run_id.as_str(),
+                        reference.cursor().step_id.as_str(),
+                    ),
+                    index,
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let advanced_identities = advanced_steps
+            .iter()
+            .map(|cursor| (cursor.run_id.as_str(), cursor.step_id.as_str()))
+            .collect::<HashSet<_>>();
+        let mut seen_after_identities: HashSet<(&str, &str)> = HashSet::new();
+        let mut advanced_identities_seen: HashSet<(&str, &str)> = HashSet::new();
+        let mut changed_members: Vec<SessionMemberBytes> = Vec::new();
+        for slice in after.run_slices.iter() {
+            for step in &slice.steps {
+                let identity = (slice.run_id.as_str(), step.step_id.as_str());
+                if !seen_after_identities.insert(identity) {
+                    return Err(SessionGenerationWireError::DuplicateStepIdentity {
+                        run_id: slice.run_id.clone(),
+                        step_id: step.step_id.clone(),
+                    });
+                }
+                let cursor = RunStepCursor {
+                    run_id: slice.run_id.clone(),
+                    step_id: step.step_id.clone(),
+                };
+                let advanced = advanced_identities.contains(&identity);
+                if advanced {
+                    advanced_identities_seen.insert(identity);
+                }
+                if let Some(&reference_index) = reference_index_by_identity.get(&identity) {
+                    let reference = &persisted_manifest.steps()[reference_index];
+                    if advanced || !has_persisted_member_evidence(reference.member_name()) {
+                        let member = SessionStepMember::new(cursor, step.clone())?;
+                        updated.push((reference_index, step));
+                        changed_members.push(SessionMemberBytes::new(
+                            reference.member_name().to_string(),
+                            SessionGenerationCodec::encode_step(&member)?,
+                        ));
+                    }
+                } else {
+                    let member = SessionStepMember::new(cursor, step.clone())?;
+                    let reference = SessionStepReference::from_step_member(&member);
+                    let member_name = reference.member_name().to_string();
+                    changed_members.push(SessionMemberBytes::new(
+                        member_name,
+                        SessionGenerationCodec::encode_step(&member)?,
+                    ));
+                    appended.push(reference);
+                }
+            }
+        }
+        if advanced_steps.iter().any(|cursor| {
+            !advanced_identities_seen.contains(&(cursor.run_id.as_str(), cursor.step_id.as_str()))
+        }) {
+            return Err(SessionGenerationWireError::InvalidManifest(
+                "Session commit 待推进 Step 不在目标会话内".to_string(),
+            ));
+        }
+
+        let before_state = SessionStateMember::from_session(before);
+        let mut after_state = SessionStateMember::from_session(after);
+        let state_changed = before_state != after_state;
+        if state_changed {
+            let cleared_present = after_state.cleared_after().is_none_or(|cleared| {
+                let identity = (cleared.run_id.as_str(), cleared.step_id.as_str());
+                reference_index_by_identity.contains_key(&identity)
+                    || seen_after_identities.contains(&identity)
+            });
+            if !cleared_present {
+                after_state.reset_cleared_after();
+            }
+        }
+        let before_metadata = SessionMetadataMember::from_session(before);
+        let after_metadata = SessionMetadataMember::from_session(after);
+        let metadata_changed = before_metadata != after_metadata;
+
+        let mut merged_manifest = persisted_manifest;
+        merged_manifest.revision = after.revision;
+        for (position, step) in updated {
+            merged_manifest.steps[position].refresh_step_metadata(step);
+        }
+        merged_manifest.steps.extend(appended);
+        changed_members.push(SessionMemberBytes::new(
+            SessionGenerationManifest::manifest_member_name(),
+            // 现存条目由 decode_manifest 核过身份。新增条目只从唯一游标构造，
+            // 刷新元数据不会改变身份，避免重复生成历史文件名。
+            SessionGenerationCodec::encode_validated_manifest(&merged_manifest)?,
+        ));
+        if state_changed {
+            changed_members.push(SessionMemberBytes::new(
+                SESSION_STATE_MEMBER_NAME,
+                SessionGenerationCodec::encode_state(&after_state)?,
+            ));
+        }
+        if metadata_changed {
+            changed_members.push(SessionMemberBytes::new(
+                SESSION_METADATA_MEMBER_NAME,
+                SessionGenerationCodec::encode_metadata(&after_metadata)?,
+            ));
+        }
+        Ok((changed_members, merged_manifest))
     }
 
     pub fn between(
@@ -1182,12 +1362,10 @@ impl SessionCommitPlan {
             .iter()
             .map(|member| member.name())
             .collect::<HashSet<_>>();
+        let mut reused_names = self.reused_members.iter().cloned().collect::<HashSet<_>>();
         for reference in persisted_manifest.steps() {
             if !changed_names.contains(reference.member_name())
-                && !self
-                    .reused_members
-                    .iter()
-                    .any(|name| name == reference.member_name())
+                && reused_names.insert(reference.member_name.clone())
             {
                 self.reused_members.push(reference.member_name.clone());
             }
@@ -1203,6 +1381,18 @@ impl SessionCommitPlan {
     pub fn reconcile_cleared_after_with_manifest(
         &mut self,
     ) -> Result<bool, SessionGenerationWireError> {
+        let Some(state_index) = self
+            .changed_members
+            .iter()
+            .position(|member| member.name() == SESSION_STATE_MEMBER_NAME)
+        else {
+            return Ok(false);
+        };
+        let mut state =
+            SessionGenerationCodec::decode_state(self.changed_members[state_index].bytes())?;
+        let Some(cleared_after) = state.cleared_after().cloned() else {
+            return Ok(false);
+        };
         let Some(manifest_member) = self
             .changed_members
             .iter()
@@ -1211,17 +1401,6 @@ impl SessionCommitPlan {
             return Ok(false);
         };
         let target_manifest = SessionGenerationCodec::decode_manifest(manifest_member.bytes())?;
-        let Some(state_member) = self
-            .changed_members
-            .iter_mut()
-            .find(|member| member.name() == SESSION_STATE_MEMBER_NAME)
-        else {
-            return Ok(false);
-        };
-        let mut state = SessionGenerationCodec::decode_state(state_member.bytes())?;
-        let Some(cleared_after) = state.cleared_after().cloned() else {
-            return Ok(false);
-        };
         if target_manifest
             .steps()
             .iter()
@@ -1230,7 +1409,7 @@ impl SessionCommitPlan {
             return Ok(false);
         }
         state.reset_cleared_after();
-        state_member.bytes = SessionGenerationCodec::encode_state(&state)?;
+        self.changed_members[state_index].bytes = SessionGenerationCodec::encode_state(&state)?;
         Ok(true)
     }
 
@@ -1244,15 +1423,21 @@ impl SessionCommitPlan {
             .filter(|name| !has_evidence(name))
             .cloned()
             .collect::<HashSet<_>>();
+        // 仅有可写回正文的成员才能退出复用列表。其余缺失项留给调用方拒绝提交。
+        let available = self
+            .reuse_fallbacks
+            .iter()
+            .map(|member| member.name())
+            .collect::<HashSet<_>>();
         self.reused_members
-            .retain(|name| !missing_names.contains(name));
+            .retain(|name| !missing_names.contains(name) || !available.contains(name.as_str()));
+        let changed_names = self
+            .changed_members
+            .iter()
+            .map(|member| member.name().to_string())
+            .collect::<HashSet<_>>();
         for fallback in &self.reuse_fallbacks {
-            if missing_names.contains(fallback.name())
-                && !self
-                    .changed_members
-                    .iter()
-                    .any(|member| member.name() == fallback.name())
-            {
+            if missing_names.contains(fallback.name()) && !changed_names.contains(fallback.name()) {
                 self.changed_members.push(fallback.clone());
             }
         }
@@ -1355,7 +1540,15 @@ impl SessionGenerationCodec {
         manifest: &SessionGenerationManifest,
     ) -> Result<Vec<u8>, SessionGenerationWireError> {
         manifest.validate()?;
-        serde_json::to_vec_pretty(manifest)
+        Self::encode_validated_manifest(manifest)
+    }
+
+    fn encode_validated_manifest(
+        manifest: &SessionGenerationManifest,
+    ) -> Result<Vec<u8>, SessionGenerationWireError> {
+        #[cfg(test)]
+        wire_encoding_observation::record_manifest();
+        serde_json::to_vec(manifest)
             .map_err(|error| SessionGenerationWireError::Encode(error.to_string()))
     }
 
@@ -1411,6 +1604,8 @@ impl SessionGenerationCodec {
     }
 
     pub fn encode_step(member: &SessionStepMember) -> Result<Vec<u8>, SessionGenerationWireError> {
+        #[cfg(test)]
+        wire_encoding_observation::record_step();
         member.validate()?;
         serde_json::to_vec(member)
             .map_err(|error| SessionGenerationWireError::Encode(error.to_string()))
@@ -1456,6 +1651,52 @@ fn encode_identity_component(identity: &str) -> String {
         write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
     }
     encoded
+}
+
+#[cfg(test)]
+mod wire_encoding_observation {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENCODED_STEPS: Cell<usize> = const { Cell::new(0) };
+        static ENCODED_MANIFESTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record_step() {
+        ENCODED_STEPS.with(|calls| calls.set(calls.get() + 1));
+    }
+
+    pub(crate) fn record_manifest() {
+        ENCODED_MANIFESTS.with(|calls| calls.set(calls.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        ENCODED_STEPS.with(|calls| calls.set(0));
+        ENCODED_MANIFESTS.with(|calls| calls.set(0));
+    }
+
+    pub(crate) fn encoded_steps() -> usize {
+        ENCODED_STEPS.with(Cell::get)
+    }
+
+    pub(crate) fn encoded_manifests() -> usize {
+        ENCODED_MANIFESTS.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_wire_encoding_observation() {
+    wire_encoding_observation::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn observed_encoded_steps() -> usize {
+    wire_encoding_observation::encoded_steps()
+}
+
+#[cfg(test)]
+pub(crate) fn observed_encoded_manifests() -> usize {
+    wire_encoding_observation::encoded_manifests()
 }
 
 #[cfg(test)]

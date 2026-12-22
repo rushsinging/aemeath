@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
+use share::error::{DomainError, ErrorCategory};
 use storage::{
-    AtomicDatasetPort, CommitWarningData, DatasetCommitVisibilityData, DatasetKeyData,
-    DatasetMemberData, DatasetReadOutcomeData, DurabilityData, QuarantineDisposition,
-    SafePathSegmentData, StorageError, StorageErrorKind, StorageNamespaceData,
-    TransactionScopeData, WriteOptionsData,
+    AtomicDatasetPort, DatasetCommitVisibilityData, DatasetKeyData, DatasetMemberData,
+    DatasetReadOutcomeData, DurabilityData, SafePathSegmentData, StorageNamespaceData,
+    WriteOptionsData,
 };
 use uuid::Uuid;
 
@@ -264,16 +264,18 @@ fn staged_content_path(root: &Path, member_name: &str) -> PathBuf {
     stage_dir(root).join("members").join(content_digest)
 }
 
-fn assert_corrupt_and_quarantined(error: StorageError, root: &Path) {
-    let StorageErrorKind::CorruptTransaction(corruption) = error.kind() else {
-        panic!("recovery contradiction must outrank ordinary I/O/CAS errors: {error:?}");
-    };
-    assert_eq!(corruption.scope(), TransactionScopeData::Dataset);
-    assert_eq!(
-        corruption.quarantine_disposition(),
-        QuarantineDisposition::EvidenceQuarantined,
-        "typed corruption must report that transaction evidence was quarantined"
-    );
+// 端口公开 DomainError。除错误类别外，还要核对实际隔离、屏障及代内容。
+fn assert_storage_failure(error: &DomainError, message: &str) {
+    assert_eq!(error.domain(), "storage");
+    assert_eq!(error.category(), ErrorCategory::Storage);
+    assert_eq!(error.message(), message);
+}
+
+fn assert_corrupt_and_quarantined(error: DomainError, root: &Path) {
+    assert_storage_failure(&error, "数据集事务证据矛盾，已 fail-closed");
+    let dataset = dataset_dir(root, "conversation-1");
+    assert!(!dataset.join("journal.json").exists());
+    assert!(!dataset.join("corruption.marker").exists());
     assert!(
         std::fs::read_dir(dataset_dir(root, "conversation-1"))
             .expect("dataset directory")
@@ -291,7 +293,7 @@ fn dataset_child_runs_transaction() {
     let Some(mode) = std::env::var_os(HELPER_MODE) else {
         return;
     };
-    if mode != std::ffi::OsStr::new("commit") && mode != std::ffi::OsStr::new("promote") {
+    if !matches!(mode.to_str(), Some("commit" | "patch" | "promote")) {
         return;
     }
     let root = PathBuf::from(std::env::var_os(HELPER_ROOT).expect("child root"));
@@ -305,7 +307,16 @@ fn dataset_child_runs_transaction() {
             .expect("child manifest read")
             .revision()
             .clone();
-        runtime.block_on(adapter.commit_atomic(&key(), &expected, &new_members(), options()))
+        if mode == std::ffi::OsStr::new("patch") {
+            runtime.block_on(adapter.commit_patch(
+                &key(),
+                &expected,
+                &[member("active", b"new-active")],
+                options(),
+            ))
+        } else {
+            runtime.block_on(adapter.commit_atomic(&key(), &expected, &new_members(), options()))
+        }
     };
 
     if let Some(result) = std::env::var_os(HELPER_RESULT) {
@@ -461,6 +472,44 @@ fn abort_after_one_member_publish_never_exposes_a_mixed_generation() {
 }
 
 #[test]
+fn patch_recovers_new_active_and_unchanged_archive_after_process_abort() {
+    for point in ["after_prepared", "after_member_publish:active"] {
+        let root = unique_root("patch-abort");
+        seed(&root, &key(), &old_members());
+        let status = spawn_fault_child_mode(&root, "patch", point, true);
+        assert!(!status.success());
+        assert!(dataset_dir(&root, "conversation-1")
+            .join("journal.json")
+            .exists());
+        assert_eq!(
+            read_pair(&root),
+            (b"new-active".to_vec(), b"old-archive".to_vec())
+        );
+        assert_eq!(
+            read_generation_pair(&root, true),
+            (b"old-active".to_vec(), b"old-archive".to_vec())
+        );
+        assert!(transaction_artifacts(&root, "conversation-1").is_empty());
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
+fn patch_recovery_rejects_corrupt_archived_body_before_publication() {
+    let root = unique_root("patch-corrupt-archive");
+    seed(&root, &key(), &old_members());
+    let history = content_path_for_member(&root, "primary", "archive");
+    let status = spawn_fault_child_mode(&root, "patch", "after_prepared", true);
+    assert!(!status.success());
+    std::fs::write(history, b"bad-archive").unwrap();
+    let error = runtime()
+        .block_on(adapter(&root).read_manifest(&key()))
+        .unwrap_err();
+    assert_corrupt_and_quarantined(error, &root);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn stale_cas_creates_no_transaction_artifacts() {
     let root = unique_root("stale-cas");
     let adapter = adapter(&root);
@@ -474,7 +523,7 @@ fn stale_cas_creates_no_transaction_artifacts() {
     let error = runtime
         .block_on(adapter.commit_atomic(&key(), &stale, &new_members(), options()))
         .expect_err("stale CAS must fail before transaction preparation");
-    assert_eq!(error.kind(), &StorageErrorKind::ConcurrentWrite);
+    assert_storage_failure(&error, "数据集修订号已变更，提交被拒绝");
     assert!(
         transaction_artifacts(&root, "conversation-1").is_empty(),
         "CAS rejection must happen before stage/journal/previous.next creation"
@@ -571,13 +620,6 @@ fn assert_invalid_journal(root: &Path) {
     let error = runtime()
         .block_on(adapter(root).read_manifest(&key()))
         .expect_err("parseable but semantically invalid journal must fail closed");
-    let StorageErrorKind::CorruptTransaction(corruption) = error.kind() else {
-        panic!("invalid journal must be typed transaction corruption: {error:?}");
-    };
-    assert_eq!(
-        corruption.reason(),
-        storage::CorruptionReason::InvalidJournal
-    );
     assert_corrupt_and_quarantined(error, root);
 }
 
@@ -731,13 +773,6 @@ fn malformed_journal_is_typed_corruption_and_evidence_is_quarantined() {
     let error = runtime()
         .block_on(adapter(&root).read_manifest(&key()))
         .expect_err("invalid journal must fail closed");
-    let StorageErrorKind::CorruptTransaction(corruption) = error.kind() else {
-        panic!("malformed journal must be typed transaction corruption");
-    };
-    assert_eq!(
-        corruption.reason(),
-        storage::CorruptionReason::InvalidJournal
-    );
     assert_corrupt_and_quarantined(error, &root);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
@@ -837,13 +872,13 @@ fn quarantined_journal_without_marker_keeps_contradictory_primary_fail_closed() 
     assert!(dataset.join("primary").exists());
     assert!(!dataset.join("corruption.marker").exists());
 
-    for attempt in 1..=2 {
+    for _ in 1..=2 {
         let error = runtime()
             .block_on(adapter(&root).read_consistent(&key(), &[name("active")]))
             .expect_err("orphaned quarantine evidence must remain a durable fail-closed barrier");
-        assert!(
-            matches!(error.kind(), StorageErrorKind::CorruptTransaction(_)),
-            "reopen attempt {attempt} must report typed persistent corruption: {error:?}"
+        assert_storage_failure(
+            &error,
+            "数据集存在已隔离但未显式处置的事务日志，fail-closed",
         );
         assert!(
             dataset.join("primary").exists(),
@@ -911,13 +946,8 @@ fn quarantine_partial_failure_keeps_the_journal_as_a_persistent_fail_closed_barr
         blocker.join().expect("quarantine blocker thread"),
         "test must observe journal quarantine and inject the correlated primary collision"
     );
-    let StorageErrorKind::CorruptTransaction(corruption) = first.kind() else {
-        panic!("quarantine failure must remain typed corruption: {first:?}");
-    };
-    assert_eq!(
-        corruption.quarantine_disposition(),
-        QuarantineDisposition::QuarantineFailed
-    );
+    assert_storage_failure(&first, "数据集事务证据矛盾，已 fail-closed");
+    assert!(dataset.join("corruption.marker").exists());
     assert!(
         dataset.join("primary").exists(),
         "primary rename was forced to fail"
@@ -930,10 +960,7 @@ fn quarantine_partial_failure_keeps_the_journal_as_a_persistent_fail_closed_barr
     let second = runtime()
         .block_on(adapter(&root).read_consistent(&key(), &[name("active")]))
         .expect_err("a later read must retry recovery, not open the still-published primary");
-    assert!(matches!(
-        second.kind(),
-        StorageErrorKind::CorruptTransaction(_)
-    ));
+    assert_storage_failure(&second, "数据集存在持久损坏标记，fail-closed");
     assert!(
         journal.exists(),
         "repeated failed quarantine must retain the barrier"
@@ -963,10 +990,7 @@ fn corruption_has_priority_over_stale_cas_and_not_found() {
     let error = runtime()
         .block_on(adapter.commit_atomic(&key(), &stale, &new_members(), options()))
         .expect_err("recovery runs before CAS comparison");
-    assert!(matches!(
-        error.kind(),
-        StorageErrorKind::CorruptTransaction(_)
-    ));
+    assert_corrupt_and_quarantined(error, &root);
 
     // The first operation quarantines the evidence. Re-inject malformed evidence
     // to pin the same priority at the read boundary.
@@ -978,10 +1002,7 @@ fn corruption_has_priority_over_stale_cas_and_not_found() {
     let error = runtime()
         .block_on(adapter.read_consistent(&key(), &[name("absent")]))
         .expect_err("corruption outranks a requested-member NotFound outcome");
-    assert!(matches!(
-        error.kind(),
-        StorageErrorKind::CorruptTransaction(_)
-    ));
+    assert_corrupt_and_quarantined(error, &root);
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
@@ -1057,13 +1078,7 @@ fn promote_recovery_rejects_tampered_prepared_previous_before_publishing_it() {
     let error = runtime()
         .block_on(adapter(&root).read_manifest(&key()))
         .expect_err("reopen promotion recovery must authenticate Previous before publishing it");
-    let StorageErrorKind::CorruptTransaction(corruption) = error.kind() else {
-        panic!("a tampered prepared Previous must be typed transaction corruption: {error:?}");
-    };
-    assert_eq!(
-        corruption.reason(),
-        storage::CorruptionReason::DatasetMemberDigestMismatch
-    );
+    assert_corrupt_and_quarantined(error, &root);
     assert_eq!(
         std::fs::read(content_path_for_member(&root, "primary", "archive"))
             .expect("the original Primary must remain published"),
@@ -1116,10 +1131,7 @@ fn promote_rejects_missing_previous_member_before_prepared_without_journal() {
     let error = runtime()
         .block_on(adapter(&root).promote_previous(&key()))
         .expect_err("an incomplete previous generation must not cross Prepared");
-    assert!(
-        matches!(error.kind(), StorageErrorKind::CorruptTransaction(_)),
-        "frozen semantics prefer typed CorruptTransaction for incomplete Previous: {error:?}"
-    );
+    assert_storage_failure(&error, "上一代不完整或与持久化记录矛盾");
     assert!(
         !dataset_dir(&root, "conversation-1")
             .join("journal.json")

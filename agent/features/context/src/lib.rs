@@ -154,6 +154,7 @@ pub mod guidance {
 }
 
 pub mod session {
+    pub use crate::adapters::SessionMutationGate;
     pub use crate::domain::session::{
         new_session_id, CanonicalSession, SessionMetadata, SessionRestore, SessionResumeLoad,
     };
@@ -169,6 +170,7 @@ mod integration_tests {
     mod dataset_session_writer;
     mod guidance_contract;
     mod in_memory_session_backing;
+    mod incremental_receipt_persistence;
     mod injection_freeze;
     mod isolated_context_with_skill;
     mod session_envelope_codec;

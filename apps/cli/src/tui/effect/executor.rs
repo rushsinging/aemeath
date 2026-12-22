@@ -318,12 +318,7 @@ impl App {
     /// Run 不产生 RunStep、Main Run 存在 step 间隙，这两条路径没有可寻址 step，
     /// 由 Runtime 控制面裁决当前活跃 Main Run；TUI 只映射 outcome，不推断状态机。
     pub(crate) fn cancel_current_run_effect(&mut self) {
-        let deadline = sdk::ControlDeadline::from_unix_millis(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64 + 10_000)
-                .unwrap_or(0),
-        );
+        let deadline = super::session::session_lifecycle::cancel_deadline();
         let outcome = self
             .agent_client
             .as_ref()
