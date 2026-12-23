@@ -151,6 +151,7 @@ pub struct InitialProviderAssemblyData {
     resolved_model: ResolvedModel,
     runtime_settings: ModelRuntimeSettingsData,
     compact_model_slot: crate::application::client::SessionModelSlotData,
+    pub(super) restore: Option<context::session::SessionRestore>,
 }
 
 impl InitialProviderAssemblyData {
@@ -165,6 +166,7 @@ impl InitialProviderAssemblyData {
             resolved_model,
             runtime_settings,
             compact_model_slot,
+            restore: None,
         }
     }
 
@@ -296,7 +298,7 @@ impl RuntimeBootstrapDependenciesData {
 /// `task_access` 由 Composition 层注入；Runtime 不得自行创建
 /// TaskData BC 的 backing 或持久化封套（跨域越权，#890）。
 pub async fn wire_agent_client_from_args(
-    _args: ChatBootstrapArgs,
+    args: ChatBootstrapArgs,
     dependencies: RuntimeBootstrapDependenciesData,
 ) -> Result<AgentClientImpl, SdkError> {
     let RuntimeBootstrapDependenciesData {
@@ -347,35 +349,33 @@ pub async fn wire_agent_client_from_args(
     } = session_bootstrap;
 
     // 6. 初始模型绑定由 Composition 解析并构造；Runtime 只消费 typed assembly。
-    // 必须在 startup resume 固化 display-history generation 之前完成
-    // metadata.model 回写（同值跳过），否则 TUI pin 旧 revision 会加载失败。
+    // 新建会话与恢复会话都通过活动会话的提交协议保存初始模型。
     let InitialProviderAssemblyData {
         binding,
         resolved_model,
         runtime_settings: _,
         compact_model_slot,
+        restore,
     } = initial_provider;
-    let model_state = crate::application::client::SessionModelState::new(
+    let mut model_state = crate::application::client::SessionModelState::new(
         resolved_model.clone(),
         Arc::new(binding.clone()),
     );
+    model_state.overrides = super::trait_model::MainModelOverrides {
+        base_url: args.base_url,
+        max_tokens: args.max_tokens,
+        context_size: args.context_size,
+    };
     compact_model_slot.bind(model_state.clone());
-    let persist_session_id = resume
-        .clone()
-        .unwrap_or_else(|| coordinator.committed_session().id.clone());
-    super::session_model_persist::persist_resolved_model_for_session(
-        &coordinator,
-        session_management.as_ref(),
-        &persist_session_id,
-        &resolved_model,
-    )
-    .await;
 
-    // 3. Session — startup resume is scoped to the current project identity.
-    // A rejected cross-project id leaves the committed snapshot unchanged.
-    // 职责 1（resume 解析与 SDK backing 映射）由 startup_resume 模块承担。
-    let (session_id, startup_resume) =
-        super::startup_resume::resolve_startup_session(resume.as_deref(), &coordinator).await?;
+    // 恢复准备失败时不得覆盖目标会话。返回 SDK 前再提交模型并固定展示版本。
+    let (session_id, startup_resume) = super::startup_resume::resolve_startup_session(
+        resume.as_deref(),
+        &coordinator,
+        &resolved_model,
+        restore,
+    )
+    .await?;
     // Session id determined above; committed_config remains bound to the
     // current project because cross-project resume is rejected.
 

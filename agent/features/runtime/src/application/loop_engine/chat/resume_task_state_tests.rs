@@ -19,6 +19,9 @@ impl ChatEventSink for ResumeRecordingSink {
             RuntimeStreamEvent::SessionResumed { .. }
                 | RuntimeStreamEvent::TaskStateChanged { .. }
                 | RuntimeStreamEvent::SessionResumeFailed { .. }
+                | RuntimeStreamEvent::ModelSwitched { .. }
+                | RuntimeStreamEvent::ThinkingChanged { .. }
+                | RuntimeStreamEvent::CommandResultText { is_error: true, .. }
         ) {
             self.events.lock().unwrap().push(event);
         }
@@ -70,7 +73,7 @@ fn restored_session(
     session
 }
 
-fn resumed_shell(
+async fn resumed_shell(
     task_store: Arc<task::TaskStore>,
     session_management: Arc<dyn context::SessionManagementPort>,
     hooks: Arc<dyn hook::HookDispatcher>,
@@ -86,6 +89,36 @@ fn resumed_shell(
             .initial_cwd()
             .join("nonexistent-isolated-config.json"),
     ));
+    use share::config::domain::merge::{ConfigPatch, ModelsConfigPatch};
+    use share::config::models::{ModelEntryConfig, ProviderModelsConfig};
+    config
+        .set_cli_patch(ConfigPatch {
+            models: Some(ModelsConfigPatch {
+                default: Some("local/default".into()),
+                providers: Some(std::collections::HashMap::from([(
+                    "local".into(),
+                    ProviderModelsConfig {
+                        driver: "openai".into(),
+                        api_key: "test-key".into(),
+                        models: ["default", "restored"]
+                            .into_iter()
+                            .map(|id| ModelEntryConfig {
+                                id: id.into(),
+                                name: id.into(),
+                                context_window: 8192,
+                                max_tokens: 1024,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                )])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
+    shell.provider_factory = crate::application::client::trait_model::test_factory();
     shell.session_switch = Arc::new(crate::SessionSwitchCoordinator::assemble(
         crate::SessionSwitchCoordinatorBuilder {
             workspace_read: workspace.read(),
@@ -161,20 +194,113 @@ fn shell_workspace_snapshot() -> share::session_types::PersistedWorkspaceContext
 }
 
 #[tokio::test]
+async fn failed_thinking_commit_does_not_announce_success() {
+    let mut shell = test_shell();
+    let mut builder = test_wiring_builder();
+    builder.initial_session.revision = 8;
+    shell.session_switch = Arc::new(crate::SessionSwitchCoordinator::assemble(builder));
+    let sink = ResumeRecordingSink::default();
+    run_session_command_driver(SessionCommandDriverInput {
+        background_wakeup: None,
+        sink: sink.clone(),
+        input_events: ResumeInputEvents {
+            events: Arc::new(Mutex::new(VecDeque::from([
+                sdk::ChatInputEvent::SetThinking {
+                    request: sdk::ThinkingRequest::Level(share::reasoning::ReasoningLevel::High),
+                },
+            ]))),
+        },
+        session: shell.clone(),
+        read_files: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        session_queries: test_session_query_port(),
+    })
+    .await;
+    assert!(shell
+        .session_switch
+        .committed_session()
+        .metadata
+        .reasoning_effort
+        .is_none());
+    let events = sink.events.lock().unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [RuntimeStreamEvent::CommandResultText { is_error: true, .. }]
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_rejects_unavailable_target_model_before_replacing_active_session() {
+    let shell = resumed_shell(
+        Arc::new(task::TaskStore::new()),
+        Arc::new(testkit::context::ScriptedSessionManagement::new(|_| {
+            let mut target = restored_session(
+                "session-missing-model",
+                shell_workspace_snapshot(),
+                snapshot_with_one_task(),
+            );
+            target.metadata.model = Some("missing-provider/missing-model".into());
+            target
+        })),
+        noop_hook_port(),
+    )
+    .await;
+    let active = shell.session_switch.committed_session();
+    let binding = shell.model_state.binding();
+    let sink = run_resume("session-missing-model", shell.clone()).await;
+    assert_eq!(shell.session_switch.committed_session().id, active.id);
+    assert!(Arc::ptr_eq(&shell.model_state.binding(), &binding));
+    assert!(matches!(
+        sink.events.lock().unwrap().as_slice(),
+        [RuntimeStreamEvent::SessionResumeFailed { .. }]
+    ));
+}
+
+#[tokio::test]
+async fn resume_without_saved_model_persists_the_selected_default_before_publishing() {
+    let port = Arc::new(testkit::context::ScriptedSessionManagement::new(|id| {
+        restored_session(id, shell_workspace_snapshot(), snapshot_with_one_task())
+    }));
+    let shell = resumed_shell(
+        Arc::new(task::TaskStore::new()),
+        port.clone(),
+        noop_hook_port(),
+    )
+    .await;
+    let sink = run_resume("legacy", shell.clone()).await;
+    let updates = port.updates();
+    assert_eq!(updates.len(), 1, "{:?}", sink.events.lock().unwrap());
+    let session = shell.session_switch.committed_session();
+    assert_eq!(session.revision, 10);
+    assert_eq!(
+        session.metadata.model.as_deref(),
+        Some(shell.session_snapshot().model_key())
+    );
+    assert_eq!(updates[0].model, session.metadata.model);
+    assert_eq!(updates[0].reasoning_effort, None);
+}
+
+#[tokio::test]
 async fn successful_resume_emits_session_then_same_complete_task_state_contract() {
     let session_id = "session-resumed";
     let task_store = Arc::new(task::TaskStore::new());
     let shell = resumed_shell(
         task_store,
         Arc::new(testkit::context::ScriptedSessionManagement::new(|_| {
-            restored_session(
+            let mut session = restored_session(
                 session_id,
                 shell_workspace_snapshot(),
                 snapshot_with_one_task(),
-            )
+            );
+            session.metadata.model = Some("local/restored".into());
+            session.metadata.reasoning_effort = Some("off".into());
+            session
         })),
         noop_hook_port(),
-    );
+    )
+    .await;
 
     let sink = run_resume(session_id, shell.clone()).await;
     let effective = shell.workspace.persist().snapshot();
@@ -183,7 +309,16 @@ async fn successful_resume_emits_session_then_same_complete_task_state_contract(
         std::path::Path::new(&effective.workspace_root)
     );
     let events = sink.events.lock().unwrap();
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(shell.session_snapshot().model_key(), "local/restored");
+    assert_eq!(shell.model_state.resolved().model.id, "restored");
+    assert_eq!(shell.model_state.binding().model.model, "restored");
+    assert!(
+        matches!(&events[2], RuntimeStreamEvent::ModelSwitched { result }
+        if result.display_name == "local/restored" && result.context_window == 8192
+            && result.reasoning_level == Some(share::reasoning::ReasoningLevel::Off)
+            && result.reasoning_active == Some(false))
+    );
     assert!(matches!(
         &events[0],
         RuntimeStreamEvent::SessionResumed { session_id: restored_id, workspace, .. }
@@ -214,7 +349,8 @@ async fn successful_resume_without_active_batch_emits_empty_state_to_clear_old_s
             )
         })),
         noop_hook_port(),
-    );
+    )
+    .await;
 
     let sink = run_resume(session_id, shell).await;
     let events = sink.events.lock().unwrap();
@@ -287,7 +423,8 @@ async fn successful_resume_emits_session_start_hook_with_resumed_session_id() {
             )
         })),
         Arc::new(recording_hook.clone()),
-    );
+    )
+    .await;
 
     let sink = run_resume(session_id, shell).await;
     assert!(

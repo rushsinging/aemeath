@@ -29,6 +29,9 @@ pub enum MainSessionError {
     #[error("config prepare failed: {0:?}")]
     ConfigPrepare(DomainError),
 
+    #[error("无法恢复会话模型：{0}")]
+    SessionModel(String),
+
     /// 推导 project memory key 失败。
     #[error("memory key derivation failed: {0}")]
     MemoryKey(#[from] MemoryOpenError),

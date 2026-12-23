@@ -23,7 +23,7 @@ pub(in crate::adapters::dataset_filesystem) fn lock_session(
             {
                 if start.elapsed() >= SESSION_LOCK_WAIT {
                     return Err(StorageError::new(
-                        StorageErrorKind::Io,
+                        StorageErrorKind::LockTimeout,
                         "等待会话存储锁超时，当前操作未提交，请稍后重试",
                     ));
                 }

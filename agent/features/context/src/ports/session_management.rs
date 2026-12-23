@@ -80,12 +80,16 @@ pub trait SessionManagementPort: Send + Sync {
 
     /// Updates metadata only for a session belonging to the supplied stable
     /// project identity.
+    ///
+    /// `expected_revision` 必须等于最新读取的 `before.revision`；不匹配时返回
+    /// `Storage` 且不落盘。成功时直接返回已经提交的完整快照，禁止回读。
     async fn update_metadata_for_project(
         &self,
         id: &str,
         project: &ProjectIdentityData,
+        expected_revision: u64,
         update: SessionMetadata,
-    ) -> Result<sdk::SessionItemList, SessionManagementError>;
+    ) -> Result<CanonicalSession, SessionManagementError>;
 
     /// Deletes only a session belonging to the supplied stable project identity.
     async fn delete_for_project(

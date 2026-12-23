@@ -101,11 +101,12 @@ impl StorageKeyData {
     }
 }
 
-/// 语义映射（#1865 C）：InvalidKey→Invalid（调用方可修正）、UnsupportedDurability
-/// →Unavailable（能力不可用）、其余→Storage（底层存储失败）。
+/// 语义映射（#1865 C）：非法键归入 Invalid，能力不可用或锁超时归入
+/// Unavailable，其余底层存储失败归入 Storage。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StorageErrorKind {
     InvalidKey,
+    LockTimeout,
     Io,
     PermissionDenied,
     UnsupportedDurability,
@@ -138,7 +139,9 @@ impl StorageError {
         use share::error::ErrorCategory;
         match self.kind {
             StorageErrorKind::InvalidKey => ErrorCategory::Invalid,
-            StorageErrorKind::UnsupportedDurability => ErrorCategory::Unavailable,
+            StorageErrorKind::UnsupportedDurability | StorageErrorKind::LockTimeout => {
+                ErrorCategory::Unavailable
+            }
             StorageErrorKind::Io
             | StorageErrorKind::PermissionDenied
             | StorageErrorKind::ConcurrentWrite

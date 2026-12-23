@@ -162,11 +162,13 @@ Build info:
                 let home = dirs::home_dir();
                 let info = format!(
                     "🔧 Doctor\n\n                     \
-                     Model: {}\n                     \
+                     Session Model: {}\n                     \
+                     Configured Model: {}\n                     \
                      API Key: {}\n                     \
                      Permission: {}\n                     \
                      Home dir: {}\n                     \
                      Architecture: {}",
+                    self.session.current_model_display,
                     view.model_name,
                     if view.has_api_key {
                         "✅ set"
@@ -185,7 +187,8 @@ Build info:
                 // #567: QueryConfig 变体已删除，改为本地从 config_view 渲染。
                 let view = &self.config_view;
                 self.append_system_notice(format!(
-                    "Model: {}\nProvider: {}\nAPI Key: {}\nPermission: {}\nContext size: {}\nMarkdown: {}\nVerbose: {}\nLogging: {}",
+                    "Session Model: {}\nConfigured Model: {}\nConfigured Provider: {}\nAPI Key: {}\nPermission: {}\nContext size: {}\nMarkdown: {}\nVerbose: {}\nLogging: {}",
+                    self.session.current_model_display,
                     view.model_name,
                     view.provider.as_deref().unwrap_or("auto"),
                     if view.has_api_key { "✅ set" } else { "❌ not set" },

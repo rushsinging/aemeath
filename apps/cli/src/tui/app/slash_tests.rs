@@ -313,6 +313,25 @@ fn local_slash_commands_render_notices_without_side_effects() {
     assert!(app.layout.should_exit, "/exit 应设置退出标志");
 }
 
+#[test]
+fn config_and_doctor_show_session_model_separately_from_configured_model() {
+    for command in ["/config", "/doctor"] {
+        let mut app = app_with_builtin_router();
+        app.config_view.model_name = "default/model-a".into();
+        app.session.current_model_display = "local/Model B".into();
+        assert!(app.handle_slash_command(command).effects.is_empty());
+        let rendered = system_texts(&app).join("\n");
+        assert!(
+            rendered.contains("Session Model: local/Model B"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Configured Model: default/model-a"),
+            "{rendered}"
+        );
+    }
+}
+
 // === #740：/model 对话框与 /resume 补全的事件流数据源 ===
 
 fn model_summary(provider: &str, id: &str, name: &str) -> sdk::ModelSummary {
@@ -410,8 +429,8 @@ fn model_list_event_fills_cache_and_opens_pending_dialog() {
     );
     assert_eq!(
         app.layout.dialog_model_keys,
-        vec!["anthropic/Claude 3".to_string()],
-        "dialog 选择 key 应为 provider/name"
+        vec!["anthropic/claude-3-id".to_string()],
+        "dialog 选择 key 应为 provider/id"
     );
 }
 
@@ -507,12 +526,64 @@ fn cached_models_wait_for_fresh_list_before_opening_dialog() {
     assert_eq!(
         app.layout.dialog_model_keys,
         vec![
-            "anthropic/Claude 3".to_string(),
-            "openai/GPT-5".to_string(),
-            "kimi/K3.1 Pro".to_string()
+            "anthropic/claude-3-id".to_string(),
+            "openai/gpt-5-id".to_string(),
+            "kimi/k3-1-pro".to_string()
         ],
-        "dialog 必须渲染 fresh 列表（含配置新增的模型）"
+        "dialog 选择 key 应为 fresh 列表中的 provider/id，且必须渲染 fresh 列表"
     );
+}
+
+/// #2300：同一来源的模型显示名重复时，选项用 ID 区分、提交稳定的
+/// `provider/id`，当前标志只落在已绑定的稳定身份上。
+#[test]
+fn model_dialog_duplicate_display_names_submit_bound_id() {
+    let mut app = app_with_builtin_router();
+    app.session.current_model_display = "local/Shared".into();
+    app.session.bound_model = Some(("local".into(), "model-b".into()));
+    let _ = app.handle_slash_command("/model");
+
+    apply_sdk_event(
+        &mut app,
+        sdk::ChatEvent::ModelList {
+            models: vec![
+                model_summary("local", "model-a", "Shared"),
+                model_summary("local", "model-b", "Shared"),
+            ],
+        },
+    );
+
+    assert_eq!(
+        app.layout.dialog_model_keys,
+        vec!["local/model-a".to_string(), "local/model-b".to_string()]
+    );
+    let options = app.layout.active_dialog().unwrap().options();
+    assert!(
+        options[0].contains("local/Shared (id: model-a)"),
+        "{options:?}"
+    );
+    assert!(
+        options[1].contains("local/Shared (id: model-b)") && options[1].contains('←'),
+        "{options:?}"
+    );
+    assert!(!options[0].contains('←'), "{options:?}");
+
+    app.layout.active_dialog_mut().unwrap().select_next();
+    let selected = app.layout.selected_model_key().expect("应有选中项");
+    assert_eq!(selected, "local/model-b");
+    let prefix = app
+        .layout
+        .dialog_command_prefix
+        .clone()
+        .expect("应记录命令前缀");
+    let command = format!("{prefix} {selected}");
+    let result = app.handle_slash_command(&command);
+    match sent_chat_event(&result) {
+        Some(sdk::ChatInputEvent::SwitchModel { selection }) => {
+            assert_eq!(selection, "local/model-b")
+        }
+        other => panic!("确认应提交 provider/id 的 SwitchModel，实际: {other:?}"),
+    }
 }
 
 /// #740：`SessionList` 事件必须回填 /resume 补全数据源，

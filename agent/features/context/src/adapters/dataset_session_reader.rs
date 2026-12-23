@@ -202,9 +202,11 @@ impl DatasetSessionReader {
             .await
         {
             Ok(session) => Ok(session),
-            Err(primary_error @ SessionGenerationWireError::UnsupportedFutureVersion { .. }) => {
-                Err(primary_error)
-            }
+            // 锁超时无法说明当前版本损坏，不可借此读回上一代的旧配置。
+            Err(
+                primary_error @ (SessionGenerationWireError::UnsupportedFutureVersion { .. }
+                | SessionGenerationWireError::Unavailable(_)),
+            ) => Err(primary_error),
             // 当前代的清空边界无法验证时，历史回查不能退到清空前的旧代。
             Err(primary_error) if self.parent_run.is_some() => Err(primary_error),
             Err(primary_error) => {
@@ -295,8 +297,7 @@ impl DatasetSessionReader {
                 manifest.state_member_name(),
                 manifest.metadata_member_name(),
             )
-            .await
-            .map_err(SessionGenerationWireError::InvalidManifest)?;
+            .await?;
             if owner.as_ref() != Some(project_dir) {
                 return Err(SessionGenerationWireError::NotFound);
             }
@@ -488,7 +489,7 @@ impl DatasetSessionReader {
             DatasetCanonicalSessionWriter::new(Arc::clone(&self.dataset))
                 .save_initial(&session)
                 .await
-                .map_err(SessionGenerationWireError::InvalidManifest)?;
+                .map_err(SessionGenerationWireError::Unavailable)?;
         }
         let manifest = SessionGenerationManifest::new(
             session.id.clone(),
@@ -838,6 +839,9 @@ fn safe_member_name(name: &str) -> Result<SafePathSegmentData, SessionGeneration
     SafePathSegmentData::from_str(name).map_err(storage_error)
 }
 
-fn storage_error(error: share::error::DomainError) -> SessionGenerationWireError {
+pub(super) fn storage_error(error: share::error::DomainError) -> SessionGenerationWireError {
+    if error.category() == share::error::ErrorCategory::Unavailable {
+        return SessionGenerationWireError::Unavailable(error.to_string());
+    }
     SessionGenerationWireError::InvalidManifest(error.to_string())
 }

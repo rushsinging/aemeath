@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::{
@@ -5,11 +6,15 @@ use crate::{
     SessionGenerationCodec, SessionGenerationManifest,
 };
 use crate::{DatasetCanonicalSessionWriter, DatasetSessionReader};
+use async_trait::async_trait;
+use share::error::DomainError;
 use share::message::Message;
 use storage::{
-    DatasetChangeSetData, DatasetKeyData, DatasetMemberChangeData, DatasetMemberData,
-    DatasetReadOutcomeData, DurabilityData, SafePathSegmentData, StorageNamespaceData,
-    WriteOptionsData,
+    AtomicDatasetPort, DatasetChangeSetData, DatasetCommitReceiptData, DatasetKeyData,
+    DatasetManifestData, DatasetMemberChangeData, DatasetMemberData, DatasetReadOutcomeData,
+    DatasetRevisionData, DeleteOptionsData, DeleteOutcomeData, DurabilityData, GenerationData,
+    QuarantineOutcomeData, QuarantineReason, SafePathSegmentData, StorageNamespaceData,
+    TransactionScopeData, WriteOptionsData,
 };
 
 fn session_with_step(id: &str, revision: u64, text: &str) -> CanonicalSession {
@@ -1185,4 +1190,267 @@ async fn dataset_reader_rejects_stale_display_history_after_clear_compact_and_ap
         .await
         .expect("同代 append display 窗口仍可加载");
     assert_eq!(fresh_append.generation_revision(), 8);
+}
+
+struct FaultInjectingDataset {
+    inner: Arc<dyn AtomicDatasetPort>,
+    read_consistent_calls: AtomicUsize,
+    read_previous_calls: AtomicUsize,
+    fail_read_call: AtomicUsize,
+    fail_incremental_writes: AtomicBool,
+}
+
+impl FaultInjectingDataset {
+    fn new(inner: Arc<dyn AtomicDatasetPort>) -> Self {
+        Self {
+            inner,
+            read_consistent_calls: AtomicUsize::new(0),
+            read_previous_calls: AtomicUsize::new(0),
+            fail_read_call: AtomicUsize::new(0),
+            fail_incremental_writes: AtomicBool::new(false),
+        }
+    }
+
+    fn fail_read_consistent_on_call(&self, call: usize) {
+        self.fail_read_call.store(call, Ordering::SeqCst);
+    }
+
+    fn fail_writes_with_unavailable(&self) {
+        self.fail_incremental_writes.store(true, Ordering::SeqCst);
+    }
+
+    fn read_consistent_calls(&self) -> usize {
+        self.read_consistent_calls.load(Ordering::SeqCst)
+    }
+
+    fn read_previous_calls(&self) -> usize {
+        self.read_previous_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AtomicDatasetPort for FaultInjectingDataset {
+    async fn read_manifest(
+        &self,
+        dataset: &DatasetKeyData,
+    ) -> Result<DatasetManifestData, DomainError> {
+        self.inner.read_manifest(dataset).await
+    }
+
+    async fn list_datasets(
+        &self,
+        namespace: StorageNamespaceData,
+    ) -> Result<Vec<DatasetKeyData>, DomainError> {
+        self.inner.list_datasets(namespace).await
+    }
+
+    async fn delete_all_generations(
+        &self,
+        dataset: &DatasetKeyData,
+        options: DeleteOptionsData,
+    ) -> Result<DeleteOutcomeData, DomainError> {
+        self.inner.delete_all_generations(dataset, options).await
+    }
+
+    async fn read_consistent(
+        &self,
+        dataset: &DatasetKeyData,
+        members: &[SafePathSegmentData],
+    ) -> Result<DatasetReadOutcomeData, DomainError> {
+        let call = self.read_consistent_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_read_call.load(Ordering::SeqCst) == call {
+            return Err(DomainError::unavailable("storage", "lock timeout"));
+        }
+        self.inner.read_consistent(dataset, members).await
+    }
+
+    async fn read_previous(
+        &self,
+        dataset: &DatasetKeyData,
+        members: &[SafePathSegmentData],
+    ) -> Result<DatasetReadOutcomeData, DomainError> {
+        self.read_previous_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_previous(dataset, members).await
+    }
+
+    async fn commit_atomic(
+        &self,
+        dataset: &DatasetKeyData,
+        expected: &DatasetRevisionData,
+        members: &[DatasetMemberData],
+        options: WriteOptionsData,
+    ) -> Result<DatasetCommitReceiptData, DomainError> {
+        self.inner
+            .commit_atomic(dataset, expected, members, options)
+            .await
+    }
+
+    async fn commit_incremental(
+        &self,
+        dataset: &DatasetKeyData,
+        changes: &DatasetChangeSetData,
+        options: WriteOptionsData,
+    ) -> Result<DatasetCommitReceiptData, DomainError> {
+        if self.fail_incremental_writes.load(Ordering::SeqCst) {
+            return Err(DomainError::unavailable("storage", "lock timeout"));
+        }
+        self.inner
+            .commit_incremental(dataset, changes, options)
+            .await
+    }
+
+    async fn commit_patch(
+        &self,
+        dataset: &DatasetKeyData,
+        expected: &DatasetRevisionData,
+        replacements: &[DatasetMemberData],
+        options: WriteOptionsData,
+    ) -> Result<DatasetCommitReceiptData, DomainError> {
+        self.inner
+            .commit_patch(dataset, expected, replacements, options)
+            .await
+    }
+
+    async fn promote_previous(
+        &self,
+        dataset: &DatasetKeyData,
+    ) -> Result<DatasetCommitReceiptData, DomainError> {
+        self.inner.promote_previous(dataset).await
+    }
+
+    async fn quarantine(
+        &self,
+        dataset: &DatasetKeyData,
+        generation: GenerationData,
+        scope: TransactionScopeData,
+        reason: QuarantineReason,
+    ) -> Result<QuarantineOutcomeData, DomainError> {
+        self.inner
+            .quarantine(dataset, generation, scope, reason)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn dataset_reader_display_history_owner_lookup_maps_unavailable_to_storage_error() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let real = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
+    let faulting = Arc::new(FaultInjectingDataset::new(real));
+    let dataset: Arc<dyn AtomicDatasetPort> = faulting.clone();
+    let project = project_identity("/owner-unavailable-project");
+    let project_dir = crate::project_dir_segment(&project);
+    let mut session = session_with_step("owned", 3, "owned history");
+    session.workspace =
+        session_with_project("owned", 3, &project, "/owner-unavailable-project").workspace;
+    commit_session_at_key(&dataset, &dataset_key("owned"), &session).await;
+
+    let reader = DatasetSessionReader::new(dataset, None);
+    let prepared = reader
+        .load_for_resume(Some(&project_dir), "owned")
+        .await
+        .expect("owner project loads flat archive");
+    let generation_revision = prepared.active_session.revision;
+    let display_member = prepared.display_history.steps()[0]
+        .member_name()
+        .to_string();
+    // 候选 scoped manifest、flat manifest 各读一次，第三次读取即归属校验。
+    faulting.fail_read_consistent_on_call(faulting.read_consistent_calls() + 3);
+    let error = reader
+        .load_display_history_steps(
+            Some(&project_dir),
+            "owned",
+            generation_revision,
+            &[display_member],
+        )
+        .await
+        .expect_err("owner lookup lock timeout must fail");
+
+    assert!(
+        matches!(
+            error,
+            crate::SessionGenerationWireError::Unavailable(ref message)
+                if message.contains("lock timeout")
+        ),
+        "归属读取锁超时必须保持 Unavailable，实际 {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn dataset_reader_legacy_migration_write_timeout_is_unavailable_not_corrupt() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let real = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
+    let faulting = Arc::new(FaultInjectingDataset::new(real));
+    let dataset: Arc<dyn AtomicDatasetPort> = faulting.clone();
+    let blob: Arc<dyn storage::AtomicBlobPort> =
+        storage::wire_file_system_blob(root.path()).expect("blob adapter");
+    let project = project_identity("/legacy-write-timeout");
+    let project_dir = crate::project_dir_segment(&project);
+    let mut expected = session_with_project("legacy-timeout", 4, &project, "/legacy-write-timeout");
+    expected.run_slices = session_with_step("legacy-timeout", 4, "legacy history").run_slices;
+    let legacy_management = crate::adapters::AtomicBlobSessionManagement::new(blob.clone());
+    crate::SessionManagementPort::import_for_project(
+        &legacy_management,
+        &crate::SessionCodec::encode(&expected).expect("encode legacy"),
+        &project,
+    )
+    .await
+    .expect("save legacy blob");
+
+    faulting.fail_writes_with_unavailable();
+    let reader = DatasetSessionReader::new(dataset, Some(blob));
+    let error = reader
+        .load(Some(&project_dir), "legacy-timeout")
+        .await
+        .expect_err("migration write timeout must fail");
+
+    assert!(
+        matches!(
+            error,
+            crate::SessionGenerationWireError::Unavailable(ref message)
+                if message.contains("lock timeout")
+        ),
+        "旧档迁移写入锁超时必须报 Unavailable，实际 {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn dataset_reader_does_not_revert_to_previous_generation_when_primary_read_is_unavailable() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let real = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
+    let faulting = Arc::new(FaultInjectingDataset::new(real));
+    let dataset: Arc<dyn AtomicDatasetPort> = faulting.clone();
+    let writer = DatasetCanonicalSessionWriter::new(dataset.clone());
+    let previous = session_with_step("recover-unavailable", 1, "previous history");
+    writer
+        .save_initial(&previous)
+        .await
+        .expect("save previous generation");
+    let current = session_with_step("recover-unavailable", 2, "current history");
+    writer
+        .save_incremental(&previous, &current)
+        .await
+        .expect("save current generation");
+
+    let read_previous_before = faulting.read_previous_calls();
+    // 候选 manifest 读取一次，第二次读取为 primary 的 state/metadata。
+    faulting.fail_read_consistent_on_call(faulting.read_consistent_calls() + 2);
+    let reader = DatasetSessionReader::new(dataset, None);
+    let error = reader
+        .load(None, "recover-unavailable")
+        .await
+        .expect_err("primary read timeout must not recover previous generation");
+
+    assert!(
+        matches!(
+            error,
+            crate::SessionGenerationWireError::Unavailable(ref message)
+                if message.contains("lock timeout")
+        ),
+        "primary 读取锁超时必须原样上抛 Unavailable，实际 {error:?}"
+    );
+    assert_eq!(
+        faulting.read_previous_calls(),
+        read_previous_before,
+        "不可用不得触发 previous generation 回退"
+    );
 }

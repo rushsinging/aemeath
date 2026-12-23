@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn session_display_preserves_identity_when_names_collide() {
+    use share::config::models::{ModelEntryConfig, ProviderModelsConfig, ResolvedModel};
+    let entry = |id: &str, name: &str| ModelEntryConfig {
+        id: id.into(),
+        name: name.into(),
+        ..Default::default()
+    };
+    let mut model = ResolvedModel {
+        source_key: "local".into(),
+        driver: "openai".into(),
+        source_config: ProviderModelsConfig {
+            models: vec![entry("a", "Shared"), entry("b", "Shared"), entry("c", "b")],
+            ..Default::default()
+        },
+        model: entry("b", "Shared"),
+    };
+    assert_eq!(model_display(&model), "local/b");
+    model.model = entry("c", "b");
+    assert_eq!(model_display(&model), "local/c");
+    model.model = entry("d", "Distinct");
+    assert_eq!(model_display(&model), "local/Distinct");
+}
+
+#[test]
 fn message_mapping_preserves_hook_notice() {
     let message = share::message::Message::hook_notice(
         "<system-reminder>blocked</system-reminder>",

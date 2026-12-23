@@ -67,13 +67,11 @@ fn apply_toggle_flips_between_off_and_last_enabled_level() {
 
 #[test]
 fn model_switch_keeps_user_selection_and_resets_default_when_not_selected() {
-    let mut user_selected = SessionReasoningControl::from_user_selection(ReasoningLevel::Max);
-    user_selected.on_model_switched(ReasoningLevel::Medium);
+    let user_selected = SessionReasoningControl::restore(Some("max"), ReasoningLevel::Medium);
     assert_eq!(user_selected.requested(), ReasoningLevel::Max);
     assert!(user_selected.user_selected());
 
-    let mut model_default = SessionReasoningControl::from_model_default(ReasoningLevel::High);
-    model_default.on_model_switched(ReasoningLevel::Low);
+    let model_default = SessionReasoningControl::restore(None, ReasoningLevel::Low);
     assert_eq!(model_default.requested(), ReasoningLevel::Low);
     assert!(!model_default.user_selected());
 }

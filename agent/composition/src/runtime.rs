@@ -218,90 +218,7 @@ pub(crate) async fn from_args_with_gateways(
     {}
 
     let snapshot = config.reader().committed_snapshot();
-    let session_model = load_resume_session_model(
-        session_management.as_ref(),
-        &identity,
-        args.resume.as_deref(),
-    )
-    .await;
-    let model_override = startup_model_override(args.model.as_deref(), session_model.as_deref());
-    let runtime_model = match snapshot.resolve_runtime_model(model_override, args.max_tokens) {
-        Ok(runtime_model) => runtime_model,
-        Err(error)
-            if args
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .is_none()
-                && session_model.is_some() =>
-        {
-            log::warn!(
-                target: crate::LOG_TARGET,
-                "resume session model 无效，回退 models.default: override={} error={error}",
-                session_model.as_deref().unwrap_or("")
-            );
-            snapshot
-                .resolve_runtime_model(None, args.max_tokens)
-                .map_err(|error| sdk::SdkError::Init(error.to_string()))?
-        }
-        Err(error) => {
-            return Err(sdk::SdkError::Init(error.to_string()));
-        }
-    };
-    let resolved_model = runtime_model.resolved_model().clone();
-    let runtime_settings =
-        runtime::resolve_model_runtime_settings(runtime_model.max_tokens(), &resolved_model.model);
-    let api_key = (!resolved_model.source_config.api_key.is_empty())
-        .then(|| resolved_model.source_config.api_key.clone())
-        .ok_or_else(|| {
-            sdk::SdkError::Init(
-                "API key not set. Use --api-key, set provider-specific env var, set LLM_API_KEY, or configure in ~/.aemeath/config.json".to_string(),
-            )
-        })?;
-    let provider_spec = runtime::ProviderBuildSpecData {
-        driver: resolved_model.driver.clone(),
-        source_key: resolved_model.source_key.clone(),
-        api_style: resolved_model.model.api_style.clone(),
-        api_key,
-        base_url: args.base_url.clone().or_else(|| {
-            (!resolved_model.source_config.base_url.is_empty())
-                .then(|| resolved_model.source_config.base_url.clone())
-        }),
-        model: resolved_model.model.id.clone(),
-        max_tokens: runtime_model.max_tokens(),
-        requested_reasoning: runtime_settings
-            .reasoning_effort
-            .as_deref()
-            .and_then(share::reasoning::ReasoningLevel::parse)
-            .unwrap_or(if runtime_settings.reasoning {
-                share::reasoning::ReasoningLevel::Medium
-            } else {
-                share::reasoning::ReasoningLevel::Off
-            }),
-        context_window: (resolved_model.model.context_window > 0)
-            .then_some(resolved_model.model.context_window),
-        timeout: std::time::Duration::from_secs(snapshot.api_timeout_secs()),
-        user_agent: snapshot.user_agent().to_string(),
-    };
-    let initial_binding = gateways
-        .provider
-        .build(provider_spec)
-        .map_err(|error| sdk::SdkError::Init(error.to_string()))?;
-    let compact_model_slot = runtime::SessionModelSlotData::new();
-    // #2142：同一 slot 的共享句柄留给 compact resolver——未配置
-    // `context.compact_model` 时 compact 跟随会话模型（`/model` 切换可见）。
-    let compact_model_slot_for_resolver = compact_model_slot.clone();
-    let initial_provider = runtime::InitialProviderAssemblyData::new(
-        initial_binding,
-        resolved_model,
-        runtime_settings,
-        compact_model_slot,
-    );
 
-    // #1486/#1621：compact 走 LLM 语义压缩，并按 `context.compact_model`
-    // 动态解析调用模型（未配置时跟随当前会话模型）。context_factory 依赖
-    // initial_binding，因此 MainSession 装配延后到 provider 构建之后。
     // System One 评分端口：全场景开关关闭时零成本（不读模型、不解析 manifest、
     // 不启动 worker）；开启时经 embedded 链装配并取 typed startup outcome——
     // 本 runtime 只消费该 outcome（日志），启动提醒透传由后续任务接手。
@@ -372,6 +289,38 @@ pub(crate) async fn from_args_with_gateways(
         .await
         .map_err(|error| sdk::SdkError::Init(error.to_string()))?;
 
+    // 恢复时在目标项目配置内选型，避免按启动目录的同名 provider 发请求。
+    let initial_provider = runtime::InitialProviderAssemblyData::prepare(
+        &wiring,
+        &args,
+        gateways.provider.as_ref(),
+        |saved, snapshot| {
+            let selection = startup_model_override(args.model.as_deref(), saved);
+            if args
+                .model
+                .as_deref()
+                .is_none_or(|model| model.trim().is_empty())
+            {
+                snapshot
+                    .resolve_session_model(selection, args.max_tokens)
+                    .map_err(|error| {
+                        if selection.is_some() {
+                            format!("无法恢复会话模型，请用 --model 指定可用模型：{error}")
+                        } else {
+                            error.to_string()
+                        }
+                    })
+            } else {
+                snapshot
+                    .resolve_runtime_model(selection, args.max_tokens)
+                    .map_err(|error| error.to_string())
+            }
+        },
+    )
+    .await?;
+    let compact_model_slot_for_resolver = initial_provider.compact_model_slot();
+    let snapshot = config.reader().committed_snapshot();
+    let identity = workspace.read().project_identity();
     // context window 需先于 tool assembly 解析：tool_result 截断阈值
     // 按窗口比例收紧，依赖此处解析出的最终 context_size。
     let context_size = snapshot.resolve_context_size(
@@ -573,31 +522,6 @@ pub(crate) fn startup_model_override<'a>(
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
         })
-}
-
-async fn load_resume_session_model(
-    session_management: &dyn context::SessionManagementPort,
-    project: &share::session_types::ProjectIdentityData,
-    resume_id: Option<&str>,
-) -> Option<String> {
-    let resume_id = resume_id.map(str::trim).filter(|id| !id.is_empty())?;
-    match session_management
-        .load_for_project(resume_id, project)
-        .await
-    {
-        Ok(session) => session
-            .metadata
-            .model
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty()),
-        Err(error) => {
-            log::debug!(
-                target: crate::LOG_TARGET,
-                "resume session model peek skipped: session={resume_id} error={error}"
-            );
-            None
-        }
-    }
 }
 
 #[cfg(test)]

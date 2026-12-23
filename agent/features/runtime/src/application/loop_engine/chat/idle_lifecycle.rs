@@ -11,25 +11,23 @@ use crate::application::run::session_reasoning::SessionReasoningControl;
 use crate::ports::ProviderBindingData;
 use share::reasoning::ReasoningLevel;
 
-/// 执行 `/think` 档位调节（#2032）：
-/// 1. `SessionReasoningControl::apply_thinking_request` 解析请求档位；
-/// 2. `ModelInfo::resolve_reasoning` clamp 到当前模型能力上限得映射档位；
-/// 3. `ThinkingChanged { requested, effective }` 回传 TUI（状态栏显示映射档位）。
-///
-/// 返回请求档位（canonical 字符串落盘由调用方负责）。
-pub(crate) async fn execute_set_thinking<S>(
+/// `/think` 先计算候选档位。保存成功后才更新控制器和发送映射后的回执。
+pub(crate) async fn execute_set_thinking<S, F, Fut>(
     reasoning: &std::sync::Mutex<SessionReasoningControl>,
     sink: &S,
     request: sdk::ThinkingRequest,
     binding: &ProviderBindingData,
-) -> ReasoningLevel
+    commit: F,
+) -> Result<ReasoningLevel, context::SessionManagementError>
 where
     S: ChatEventSink,
+    F: FnOnce(ReasoningLevel) -> Fut,
+    Fut: std::future::Future<Output = Result<(), context::SessionManagementError>>,
 {
-    let requested = reasoning
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .apply_thinking_request(request);
+    let mut candidate = *reasoning.lock().unwrap_or_else(|error| error.into_inner());
+    let requested = candidate.apply_thinking_request(request);
+    commit(requested).await?;
+    *reasoning.lock().unwrap_or_else(|error| error.into_inner()) = candidate;
     let effective = binding.model.resolve_reasoning(requested);
     let enabled = !matches!(effective, ReasoningLevel::Off);
     sink.send_event(RuntimeStreamEvent::ThinkingChanged {
@@ -49,7 +47,7 @@ where
     };
     sink.send_event(RuntimeStreamEvent::SystemMessage(receipt))
         .await;
-    requested
+    Ok(requested)
 }
 
 #[derive(Debug)]

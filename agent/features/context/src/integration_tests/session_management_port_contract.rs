@@ -151,6 +151,7 @@ async fn session_management_filters_and_loads_only_matching_project_identity() {
         port.update_metadata_for_project(
             "project-b",
             &same_git_other_worktree,
+            0,
             // 覆盖式更新：载荷为整份 metadata（此处仅构造最小形态）。
             crate::session::SessionMetadata {
                 title: Some("forbidden".to_string()),
@@ -250,10 +251,38 @@ async fn session_management_imports_exports_updates_and_deletes_through_injected
         "session-lifecycle"
     );
 
-    let updated = port
+    let imported_session = port
+        .load_for_project("session-lifecycle", &project)
+        .await
+        .expect("load imported session");
+    assert_eq!(imported_session.revision, 0);
+
+    // stale revision 不得覆盖已提交版本。
+    assert!(matches!(
+        port.update_metadata_for_project(
+            "session-lifecycle",
+            &project,
+            1,
+            crate::session::SessionMetadata {
+                title: Some("stale".to_string()),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(crate::SessionManagementError::Storage(_))
+    ));
+    let untouched = port
+        .load_for_project("session-lifecycle", &project)
+        .await
+        .expect("reload session after stale update");
+    assert_eq!(untouched.revision, 0);
+    assert_eq!(untouched.metadata, imported_session.metadata);
+
+    let committed = port
         .update_metadata_for_project(
             "session-lifecycle",
             &project,
+            0,
             crate::session::SessionMetadata {
                 title: Some("renamed".to_string()),
                 model: Some("Zhipu Coding Plan/glm-5.3".to_string()),
@@ -262,16 +291,38 @@ async fn session_management_imports_exports_updates_and_deletes_through_injected
         )
         .await
         .expect("update session metadata");
-    assert_eq!(updated.title.as_deref(), Some("renamed"));
-    assert_eq!(updated.model.as_deref(), Some("Zhipu Coding Plan/glm-5.3"));
+    assert_eq!(committed.revision, 1);
+    assert_eq!(committed.metadata.title.as_deref(), Some("renamed"));
+    assert_eq!(
+        committed.metadata.model.as_deref(),
+        Some("Zhipu Coding Plan/glm-5.3")
+    );
     let reloaded = port
         .load_for_project("session-lifecycle", &project)
         .await
         .expect("reload session after metadata update");
-    assert_eq!(
-        reloaded.metadata.model.as_deref(),
-        Some("Zhipu Coding Plan/glm-5.3")
-    );
+    // 返回值本身就是已提交版本：与重新加载出的完整快照逐字段一致。
+    assert_eq!(reloaded, committed);
+
+    // 基于旧修订的再次更新同样被拒绝，且不回退已提交快照。
+    assert!(matches!(
+        port.update_metadata_for_project(
+            "session-lifecycle",
+            &project,
+            0,
+            crate::session::SessionMetadata {
+                title: Some("stale-overwrite".to_string()),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(crate::SessionManagementError::Storage(_))
+    ));
+    let still_committed = port
+        .load_for_project("session-lifecycle", &project)
+        .await
+        .expect("reload session after rejected stale overwrite");
+    assert_eq!(still_committed, committed);
 
     port.delete_for_project("session-lifecycle", &project)
         .await

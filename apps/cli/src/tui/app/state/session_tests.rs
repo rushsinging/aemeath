@@ -50,6 +50,24 @@ fn remember_and_sync_rewrites_display_after_name_change() {
 }
 
 #[test]
+fn list_refresh_preserves_ambiguous_models_by_id() {
+    let model = |id: &str, name: &str| sdk::ModelSummary {
+        provider: "local".into(),
+        id: id.into(),
+        name: name.into(),
+        context_window: 8192,
+        max_tokens: 1024,
+    };
+    let models = [model("a", "b"), model("b", "Shared"), model("c", "Shared")];
+    for id in ["a", "b", "c"] {
+        let mut state = empty_state();
+        state.current_model_display = format!("local/{id}");
+        assert_eq!(state.sync_current_model_display_from_list(&models), None);
+        assert_eq!(state.bound_model, Some(("local".into(), id.into())));
+    }
+}
+
+#[test]
 fn invalidate_cached_models_returns_to_unloaded_state() {
     let mut state = SessionState {
         current_model_display: String::new(),

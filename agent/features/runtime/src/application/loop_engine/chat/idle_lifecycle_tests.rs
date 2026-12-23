@@ -327,8 +327,10 @@ async fn set_thinking_level_emits_requested_and_clamped_effective() {
         &sink,
         sdk::ThinkingRequest::Level(share::reasoning::ReasoningLevel::Max),
         &binding,
+        |_| std::future::ready(Ok(())),
     )
-    .await;
+    .await
+    .unwrap();
 
     assert_eq!(requested, share::reasoning::ReasoningLevel::Max);
     assert_eq!(
@@ -371,8 +373,10 @@ async fn set_thinking_level_within_capability_has_plain_receipt() {
         &sink,
         sdk::ThinkingRequest::Level(share::reasoning::ReasoningLevel::High),
         &binding,
+        |_| std::future::ready(Ok(())),
     )
-    .await;
+    .await
+    .unwrap();
 
     assert_eq!(requested, share::reasoning::ReasoningLevel::High);
     let receipts = sink
@@ -394,8 +398,17 @@ async fn set_thinking_toggle_off_then_on_roundtrips() {
     let sink = ThinkingRecorderSink::default();
     let binding = thinking_binding(share::reasoning::ReasoningLevel::Max);
 
-    execute_set_thinking(&control, &sink, sdk::ThinkingRequest::Toggle, &binding).await;
-    execute_set_thinking(&control, &sink, sdk::ThinkingRequest::Toggle, &binding).await;
+    for _ in 0..2 {
+        execute_set_thinking(
+            &control,
+            &sink,
+            sdk::ThinkingRequest::Toggle,
+            &binding,
+            |_| std::future::ready(Ok(())),
+        )
+        .await
+        .unwrap();
+    }
 
     let changed = sink
         .changed

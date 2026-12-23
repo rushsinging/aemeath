@@ -86,8 +86,13 @@ pub(crate) type EventSinkFactory =
 
 #[derive(Clone)]
 pub struct SessionModelState {
-    resolved: Arc<std::sync::RwLock<ResolvedModel>>,
-    binding: Arc<std::sync::RwLock<Arc<crate::ports::ProviderBindingData>>>,
+    current: Arc<std::sync::RwLock<BoundSessionModel>>,
+    pub(crate) overrides: super::trait_model::MainModelOverrides,
+}
+
+struct BoundSessionModel {
+    resolved: ResolvedModel,
+    binding: Arc<crate::ports::ProviderBindingData>,
 }
 
 impl SessionModelState {
@@ -96,21 +101,28 @@ impl SessionModelState {
         binding: Arc<crate::ports::ProviderBindingData>,
     ) -> Self {
         Self {
-            resolved: Arc::new(std::sync::RwLock::new(resolved)),
-            binding: Arc::new(std::sync::RwLock::new(binding)),
+            current: Arc::new(std::sync::RwLock::new(BoundSessionModel {
+                resolved,
+                binding,
+            })),
+            overrides: Default::default(),
         }
     }
 
     pub(crate) fn resolved(&self) -> ResolvedModel {
-        self.resolved.read().unwrap().clone()
+        self.current.read().unwrap().resolved.clone()
     }
 
     pub(crate) fn binding(&self) -> Arc<crate::ports::ProviderBindingData> {
-        self.binding.read().unwrap().clone()
+        self.current.read().unwrap().binding.clone()
     }
 
-    pub(crate) fn update_binding(&self, binding: Arc<crate::ports::ProviderBindingData>) {
-        *self.binding.write().unwrap() = binding;
+    pub(crate) fn publish(
+        &self,
+        resolved: ResolvedModel,
+        binding: Arc<crate::ports::ProviderBindingData>,
+    ) {
+        *self.current.write().unwrap() = BoundSessionModel { resolved, binding };
     }
 }
 
@@ -408,11 +420,7 @@ impl AgentClientImpl {
             session_id: self.session_id(),
             cwd: workspace.workspace_root.clone(),
             workspace,
-            model_display: super::mapping::model_display(
-                &resolved_model.source_key,
-                &resolved_model.model.name,
-                &resolved_model.model.id,
-            ),
+            model_display: super::mapping::model_display(&resolved_model),
             memory_config: super::mapping::memory_config_to_sdk(shell.memory_config.clone()),
             skill_snapshot: super::mapping::skill_snapshot_to_sdk(
                 shell.initial_skill_snapshot.clone(),
@@ -461,5 +469,13 @@ impl AgentClientImpl {
             .binding()
             .model
             .reasoning_effort_map()
+    }
+}
+
+#[cfg(test)]
+impl SessionModelState {
+    // 测试可独立替换脚本化调用端，生产切换总是同时发布解析值和绑定。
+    pub(crate) fn update_binding(&self, binding: Arc<crate::ports::ProviderBindingData>) {
+        self.current.write().unwrap().binding = binding;
     }
 }

@@ -635,6 +635,25 @@ impl ConfigSnapshot {
         self.inner.models.resolve_model_selection(selection)
     }
 
+    /// 恢复会话保存的模型。仅缺失或空值使用配置默认值。
+    pub fn resolve_session_model(
+        &self,
+        saved: Option<&str>,
+        cli_max_tokens: Option<u32>,
+    ) -> Result<ResolvedRuntimeModel, RuntimeModelResolutionError> {
+        let Some(key) = saved.map(str::trim).filter(|key| !key.is_empty()) else {
+            return self.resolve_runtime_model(None, cli_max_tokens);
+        };
+        RuntimeModelResolver::from_resolved_model(
+            self.inner.models.resolve_session_key(key)?,
+            RuntimeModelRequest {
+                model_override: Some(key),
+                cli_max_tokens,
+                config_max_tokens: Some(self.inner.model.max_tokens),
+            },
+        )
+    }
+
     /// 解析本次运行使用的模型与运行参数。
     pub fn resolve_runtime_model(
         &self,

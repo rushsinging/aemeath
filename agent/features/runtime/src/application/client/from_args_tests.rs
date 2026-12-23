@@ -763,11 +763,8 @@ async fn startup_snapshot_reads_current_model_state() {
         inner: Arc::new(handle),
     };
 
-    let expected_display = crate::application::client::mapping::model_display(
-        &shell.model_state.resolved().source_key,
-        &shell.model_state.resolved().model.name,
-        &shell.model_state.resolved().model.id,
-    );
+    let expected_display =
+        crate::application::client::mapping::model_display(&shell.model_state.resolved());
     let launch = client.startup_snapshot();
     assert_eq!(launch.model_display, expected_display);
 }
@@ -844,9 +841,6 @@ async fn interaction_bridge_is_single_source_on_shell() {
 #[test]
 fn startup_resume_precedes_current_project_config_read() {
     let source = include_str!("from_args.rs");
-    let resume_pos = source
-        .find("startup resume")
-        .expect("source should contain 'startup resume'");
     let resume_call_pos = source
         .find("resolve_startup_session")
         .expect("source should contain resolve_startup_session");
@@ -854,10 +848,6 @@ fn startup_resume_precedes_current_project_config_read() {
         .rfind("let snapshot = coordinator.committed_config_snapshot()")
         .expect("source should contain committed_config read");
 
-    assert!(
-        resume_pos < resume_call_pos,
-        "startup resume comment should precede resolve_startup_session call"
-    );
     assert!(
         resume_call_pos < snapshot_pos,
         "resolve_startup_session must precede the committed_config snapshot read — \
@@ -881,18 +871,46 @@ fn startup_emits_session_start_after_session_resolution() {
     );
 }
 
-#[test]
-fn startup_persists_session_model_before_resolve_startup_session() {
-    let source = include_str!("from_args.rs");
-    let production = source.split("#[cfg(test)]").next().unwrap_or(source);
-    let persist_pos = production
-        .find("persist_resolved_model_for_session")
-        .expect("startup 必须回写 session.metadata.model");
-    let resume_pos = production
-        .find("resolve_startup_session")
-        .expect("startup 必须解析 session");
-    assert!(
-        persist_pos < resume_pos,
-        "persist_session_model 必须在 resolve_startup_session 之前，避免 display-history pin 旧 generation"
+#[tokio::test]
+async fn startup_override_pins_display_history_to_the_committed_revision() {
+    use crate::application::client::session_metadata_commit_test_support::{
+        build_coordinator, existing_session, DiskSessionManagement,
+    };
+    let port = DiskSessionManagement::new();
+    let coordinator = build_coordinator(Arc::new(port.clone()), existing_session("active", 2));
+    let mut target = existing_session("target", 7);
+    target.capture_workspace(
+        coordinator
+            .committed_session()
+            .workspace_snapshot()
+            .unwrap()
+            .clone(),
     );
+    target.metadata.model = Some("unavailable/previous".into());
+    port.insert(target);
+    let restore = coordinator.resume_session("target").await.unwrap();
+    let model = ResolvedModel {
+        source_key: "local".into(),
+        source_config: Default::default(),
+        model: share::config::models::ModelEntryConfig {
+            id: "override".into(),
+            ..Default::default()
+        },
+        driver: "openai".into(),
+    };
+    let (id, backing) = crate::application::client::startup_resume::resolve_startup_session(
+        Some("target"),
+        &coordinator,
+        &model,
+        Some(restore),
+    )
+    .await
+    .unwrap();
+    let index = backing.unwrap().display_history.unwrap();
+    let saved = port.stored(&id).unwrap();
+    assert_eq!(saved.metadata.model.as_deref(), Some("local/override"));
+    assert_eq!(saved.revision, 8);
+    assert_eq!(index.generation_revision, saved.revision);
+    assert_eq!(index.steps.len(), 1);
+    assert_eq!(port.loads(), ["target"]);
 }

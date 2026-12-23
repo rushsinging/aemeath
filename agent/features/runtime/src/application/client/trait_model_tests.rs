@@ -72,17 +72,34 @@ fn query() -> CountingQuery {
 async fn model_switch_reads_injected_snapshot_once() {
     let query = query();
     let factory = test_factory();
-    let (_, result) =
-        build_provider_binding_for_switch("local/test-model", &query, factory.as_ref())
+    let overrides = MainModelOverrides {
+        max_tokens: Some(512),
+        context_size: 4096,
+        base_url: Some("http://127.0.0.1:4321".into()),
+    };
+    let prepared =
+        build_provider_binding_for_switch("local/test-model", &query, factory.as_ref(), &overrides)
             .await
             .unwrap();
-    assert_eq!(result.display_name, "local/Test Model");
+    assert_eq!(prepared.result.display_name, "local/Test Model");
+    assert_eq!(prepared.binding.max_tokens, 512);
+    assert_eq!(prepared.result.context_window, 4096);
+    let restored = overrides
+        .restore(Some("local/test-model"), &query.snapshot, factory.as_ref())
+        .unwrap();
+    assert_eq!(restored.binding.max_tokens, 512);
+    assert_eq!(restored.result.context_window, 4096);
+    assert_eq!(prepared.resolved.model.id, prepared.binding.model.model);
+    assert_eq!(
+        prepared.resolved.source_key,
+        prepared.binding.model.provider
+    );
     assert_eq!(query.reads.load(Ordering::SeqCst), 1);
 }
 
 // Test factory — builds a ProviderBindingData wrapping a pure Fake ProviderPort.
 // Does NOT construct a provider client; uses the runtime port's FakeProvider contract.
-fn test_factory() -> Arc<dyn ProviderFactory> {
+pub(crate) fn test_factory() -> Arc<dyn ProviderFactory> {
     use crate::ports::provider_port::{ProviderError, ProviderErrorKind, ReasoningLevel};
     use crate::ports::LlmInvokePort as ProviderPortTrait;
 
