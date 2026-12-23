@@ -127,6 +127,9 @@ fn map_reader_error(
         crate::domain::session::SessionGenerationWireError::NotFound => {
             SessionManagementError::NotFound(id.to_string())
         }
+        crate::domain::session::SessionGenerationWireError::Unavailable(message) => {
+            SessionManagementError::Storage(message)
+        }
         other => SessionManagementError::Corrupt(other.to_string()),
     }
 }
@@ -276,18 +279,16 @@ impl SessionManagementPort for DatasetSessionManagement {
         &self,
         id: &str,
         project: &share::session_types::ProjectIdentityData,
+        expected_revision: u64,
         update: SessionMetadata,
-    ) -> Result<sdk::SessionItemList, SessionManagementError> {
+    ) -> Result<CanonicalSession, SessionManagementError> {
         let before = self.load_for_project(id, project).await?;
-        let mut after = before.clone();
-        after.metadata = update;
-        after.updated_at = share::time::now_iso();
-        after.revision += 1;
+        let after = before.with_metadata_update(id, expected_revision, update)?;
         self.writer
             .save_incremental(&before, &after)
             .await
             .map_err(SessionManagementError::Storage)?;
-        Ok(project_list_item(&after))
+        Ok(after)
     }
 
     async fn delete_for_project(

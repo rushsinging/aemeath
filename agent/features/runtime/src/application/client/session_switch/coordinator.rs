@@ -71,6 +71,9 @@ pub struct SessionSwitchCoordinator {
         Arc<StdRwLock<Option<share::config::domain::snapshot::ConfigRevision>>>,
     pub(super) context: context::ContextPorts,
     pub(super) mutation_gate: Arc<context::session::SessionMutationGate>,
+    // 本次恢复后，连续且仅修改 metadata 的已提交版本。None 表示尚未恢复过会话。
+    // 读历史与修改元数据互斥，避免读窗口过程中连续提交使其版本过期。
+    pub(super) history_revisions: Arc<tokio::sync::RwLock<Option<std::ops::RangeInclusive<u64>>>>,
 }
 
 impl SessionSwitchCoordinator {
@@ -99,6 +102,7 @@ impl SessionSwitchCoordinator {
             pending_session_restart_revision,
             context,
             mutation_gate,
+            history_revisions: Arc::default(),
         }
     }
 
@@ -126,6 +130,7 @@ impl SessionSwitchCoordinator {
             pending_session_restart_revision,
             context,
             mutation_gate,
+            history_revisions: Arc::default(),
         }
     }
 
@@ -143,22 +148,13 @@ impl SessionSwitchCoordinator {
         &self,
         model_default: share::reasoning::ReasoningLevel,
     ) -> crate::application::run::session_reasoning::SessionReasoningControl {
-        match self
-            .committed_session()
-            .metadata
-            .reasoning_effort
-            .as_deref()
-            .and_then(share::reasoning::ReasoningLevel::parse)
-        {
-            Some(level) => {
-                crate::application::run::session_reasoning::SessionReasoningControl::from_user_selection(level)
-            }
-            None => {
-                crate::application::run::session_reasoning::SessionReasoningControl::from_model_default(
-                    model_default,
-                )
-            }
-        }
+        crate::application::run::session_reasoning::SessionReasoningControl::restore(
+            self.committed_session()
+                .metadata
+                .reasoning_effort
+                .as_deref(),
+            model_default,
+        )
     }
 
     /// 当前 committed config snapshot（四元组读取，语义同 context 侧直读）。
@@ -235,42 +231,127 @@ impl SessionSwitchCoordinator {
         ))
     }
 
+    pub(crate) async fn load_display_history(
+        &self,
+        request: &sdk::DisplayHistoryWindowRequest,
+    ) -> Result<context::DisplayHistoryStepWindowData, SessionManagementError> {
+        self.with_shared(async {
+            let revisions = self.history_revisions.read().await;
+            let current = self.committed_session();
+            let revision = revisions
+                .as_ref()
+                .filter(|range| {
+                    request.session_id == current.id
+                        && *range.end() == current.revision
+                        && range.contains(&request.generation_revision)
+                })
+                .map_or(request.generation_revision, |_| current.revision);
+            self.session_management
+                .load_display_history_steps(
+                    &request.session_id,
+                    &self.project_identity(),
+                    revision,
+                    &request.member_names,
+                )
+                .await
+        })
+        .await
+        .map_err(|error| SessionManagementError::Resume(error.to_string()))?
+    }
+
     // ── metadata 协议（mutation_gate 串行化）──
 
-    /// 原子更新活跃会话 metadata（覆盖式：调用方读现值-改字段-回传整份），
-    /// 先落盘再回读合并 revision/updated_at，保留内存里其它 committed 内容。
+    /// 原子更新活跃会话 metadata（覆盖式：调用方读现值-改字段-回传整份）。
+    ///
+    /// `model` / `reasoning_effort` 由单字段提交路径维护。通用更新在
+    /// `mutation_gate` 内以最新 committed 快照为准保留这两个字段，避免并发
+    /// 改名使用旧快照覆盖会话级模型/档位选择。
     pub async fn update_active_session_metadata(
         &self,
         update: context::session::SessionMetadata,
     ) -> Result<(), SessionManagementError> {
+        self.update_active_session_metadata_with(None, move |latest| {
+            let mut merged = update;
+            merged.model = latest.model.clone();
+            merged.reasoning_effort = latest.reasoning_effort.clone();
+            merged
+        })
+        .await
+    }
+
+    /// 原子更新活跃会话的单个 metadata 字段。
+    ///
+    /// `expected_session_id` 在 `mutation_gate` 内与当前 committed 会话比对，
+    /// 防止切换竞态下跨会话更新。已有会话按门内最新 committed 快照只应用目标
+    /// 字段变化，再落盘并同步 revision；未落盘的全新空会话只更新内存快照。
+    pub(crate) async fn update_active_session_metadata_field(
+        &self,
+        expected_session_id: &str,
+        apply: impl FnOnce(&mut context::session::SessionMetadata),
+    ) -> Result<(), SessionManagementError> {
+        let expected_session_id = expected_session_id.to_owned();
+        self.update_active_session_metadata_with(Some(expected_session_id), move |latest| {
+            let mut merged = latest.clone();
+            apply(&mut merged);
+            merged
+        })
+        .await
+    }
+
+    async fn update_active_session_metadata_with<F>(
+        &self,
+        expected_session_id: Option<String>,
+        derive_metadata: F,
+    ) -> Result<(), SessionManagementError>
+    where
+        F: FnOnce(&context::session::SessionMetadata) -> context::session::SessionMetadata,
+    {
         let _mutation = self.mutation_gate.write().await;
         let before = self.committed_session();
-        let session_id = before.id.clone();
-        let project = self.project_identity();
-
-        if update == before.metadata {
+        if let Some(expected_session_id) = expected_session_id.as_deref() {
+            if before.id != expected_session_id {
+                return Err(SessionManagementError::Storage(format!(
+                    "目标会话不是当前活跃会话，拒绝 metadata 更新: target={expected_session_id}, active={}",
+                    before.id
+                )));
+            }
+        }
+        let metadata = derive_metadata(&before.metadata);
+        if metadata == before.metadata {
             return Ok(());
         }
 
-        // 一旦提交开始，取消调用方也必须完成回读、发布后才能让其它写者进入。
+        // 首次未落盘的全新空会话：只在 mutation_gate 内合并到 committed 内存，
+        // 不创建空盘档、不增加 revision；首条输入提交时随会话一起持久化。
+        let mut revisions = self.history_revisions.clone().write_owned().await;
+        if revisions.is_none() && Self::is_empty_initial_session(&before) {
+            let mut updated = (*before).clone();
+            updated.metadata = metadata;
+            *self
+                .committed_session
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(updated);
+            return Ok(());
+        }
+
+        let project = self.project_identity();
+
+        // 提交任务持有许可直至发布。成功回执直接携带已提交版本，避免二次读取失败或跨代。
         let management = Arc::clone(&self.session_management);
         let committed = Arc::clone(&self.committed_session);
         tokio::spawn(async move {
             let _permit = _mutation;
-            management
-                .update_metadata_for_project(&session_id, &project, update)
-                .await?;
-            let disk = management.load_for_project(&session_id, &project).await?;
-            if disk.id != before.id {
-                return Err(SessionManagementError::Storage(format!(
-                    "active session id 在 metadata 更新后不一致: before={}, disk={}",
-                    before.id, disk.id
-                )));
-            }
             let mut merged = (*before).clone();
-            merged.revision = disk.revision;
-            merged.updated_at = disk.updated_at;
-            merged.metadata = disk.metadata;
+            Self::commit_metadata(management.as_ref(), &project, &mut merged, metadata).await?;
+            if let Some(range) = revisions.as_mut() {
+                // 中间出现过其他写入时，不跨越追加、压缩或清空形成的版本边界。
+                let start = if *range.end() == before.revision {
+                    *range.start()
+                } else {
+                    before.revision
+                };
+                *range = start..=merged.revision;
+            }
             *committed
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(merged);
@@ -280,5 +361,36 @@ impl SessionSwitchCoordinator {
         .map_err(|error| {
             SessionManagementError::Storage(format!("会话元数据提交任务中断：{error}"))
         })?
+    }
+
+    /// 从写入回执更新活动快照，避免提交后的第二次读取引入跨代数据。
+    pub(super) async fn commit_metadata(
+        management: &dyn SessionManagementPort,
+        project: &share::session_types::ProjectIdentityData,
+        session: &mut CanonicalSession,
+        metadata: context::session::SessionMetadata,
+    ) -> Result<(), SessionManagementError> {
+        let disk = management
+            .update_metadata_for_project(&session.id, project, session.revision, metadata)
+            .await?;
+        if disk.id != session.id || Some(disk.revision) != session.revision.checked_add(1) {
+            return Err(SessionManagementError::Storage(format!(
+                "元数据提交回执不匹配：期望会话 {} 的版本 {} 后继，收到 {} 版本 {}",
+                session.id, session.revision, disk.id, disk.revision
+            )));
+        }
+        session.revision = disk.revision;
+        session.updated_at = disk.updated_at;
+        session.metadata = disk.metadata;
+        Ok(())
+    }
+
+    fn is_empty_initial_session(session: &CanonicalSession) -> bool {
+        session.revision == 0
+            && session.chats.is_empty()
+            && session.run_slices.is_empty()
+            && session.committed_steps.is_empty()
+            && session.compact.is_none()
+            && session.skill_load_records.is_empty()
     }
 }

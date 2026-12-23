@@ -228,6 +228,13 @@ impl DisplayHistoryStepIndexData {
         self.generation_revision
     }
 
+    /// 同一会话仅提交元数据时，历史成员不变，展示窗口应读取新版本。
+    pub fn after_metadata_commit(mut self, session: &CanonicalSession) -> Self {
+        debug_assert_eq!(self.session_id, session.id);
+        self.generation_revision = session.revision;
+        self
+    }
+
     pub fn steps(&self) -> &[DisplayHistoryStepReference] {
         &self.steps
     }
@@ -1525,6 +1532,8 @@ pub enum SessionGenerationWireError {
         expected_revision: u64,
         actual_revision: u64,
     },
+    #[error("{0}")]
+    Unavailable(String),
     #[error("Session generation manifest 无效: {0}")]
     InvalidManifest(String),
     #[error("Session generation JSON 解码失败: {0}")]

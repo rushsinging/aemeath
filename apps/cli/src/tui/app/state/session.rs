@@ -71,7 +71,12 @@ impl SessionState {
         let model = models
             .iter()
             .find(|model| model.provider == provider && model.id == id)?;
-        let label = if model.name.is_empty() {
+        let ambiguous = models.iter().any(|other| {
+            other.provider == provider
+                && other.id != id
+                && (other.name == model.name || other.id == model.name)
+        });
+        let label = if model.name.is_empty() || ambiguous {
             model.id.as_str()
         } else {
             model.name.as_str()
@@ -104,16 +109,12 @@ fn resolve_bound_model(
     if provider.is_empty() || rest.is_empty() {
         return None;
     }
-    models.iter().find_map(|model| {
-        if model.provider != provider {
-            return None;
-        }
-        if model.id == rest || model.name == rest {
-            Some((model.provider.clone(), model.id.clone()))
-        } else {
-            None
-        }
-    })
+    let mut candidates = models.iter().filter(|model| model.provider == provider);
+    candidates
+        .clone()
+        .find(|model| model.id == rest)
+        .or_else(|| candidates.find(|model| model.name == rest))
+        .map(|model| (model.provider.clone(), model.id.clone()))
 }
 
 #[cfg(test)]

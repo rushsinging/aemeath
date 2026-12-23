@@ -104,9 +104,10 @@ where
                     &selection,
                     config_query_for_switch.as_ref(),
                     provider_factory.as_ref(),
+                    &Default::default(),
                 )
                 .await
-                .map(|(binding, _switch_result)| std::sync::Arc::new(binding));
+                .map(|prepared| Arc::new(prepared.binding));
                 crate::application::loop_engine::chat::reflection::cache_resolved_reflection_binding(
                     &mut reflection_tasks,
                     &selection,
@@ -127,23 +128,6 @@ where
             let mut config_snapshot =
                 crate::application::loop_engine::chat::config_reload::init_snapshot_registry(&cwd);
 
-            // Model switching is assembled from session-owned config and provider factories.
-            let build_switched_client: crate::application::loop_engine::chat::loop_context::SwitchClientFn = {
-                let config_query = config_query_for_switch.clone();
-                std::sync::Arc::new(move |selection: &str| {
-                    let selection = selection.to_string();
-                    let config_query = config_query.clone();
-                    let provider_factory = provider_factory.clone();
-                    Box::pin(async move {
-                        crate::application::client::trait_model::build_provider_binding_for_switch(
-                            &selection,
-                            config_query.as_ref(),
-                            provider_factory.as_ref(),
-                        )
-                        .await
-                    })
-                })
-            };
             macro_rules! handle_pending_command {
         ($cmd:expr) => {
             match $cmd {
@@ -156,34 +140,9 @@ where
                         continue;
                     }
                 PendingCommand::SwitchModel { selection } => {
-                    match (build_switched_client)(&selection).await {
-                        Ok((new_binding, mut result)) => {
-                            // #2032：模型切换仅当用户未 /think 显式选择时跟随新模型默认档。
-                            let session_requested = {
-                                let mut control = reasoning
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
-                                control.on_model_switched(new_binding.requested_reasoning);
-                                control.requested()
-                            };
-                            // 回执与状态栏显示会话档位 clamp 后的映射档位。
-                            result.reasoning_level =
-                                Some(new_binding.model.resolve_reasoning(session_requested));
-                            let committed_config = shell.session_switch.committed_config_snapshot();
-                            shell
-                                .session_state
-                                .write()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .update_provider_binding(&new_binding, committed_config);
-                            shell.model_state.update_binding(Arc::new(new_binding));
+                    match shell.switch_session_model(&session_id, &selection, &reasoning).await {
+                        Ok(result) => {
                             context_size = result.context_window;
-                            crate::application::client::session_model_persist::persist_session_model_on_wiring(
-                                &shell.session_switch,
-                                shell.session_management.as_ref(),
-                                &session_id,
-                                &selection,
-                            )
-                            .await;
                             let _ = sink
                                 .send_event(RuntimeStreamEvent::ModelSwitched { result })
                                 .await;
@@ -200,21 +159,22 @@ where
                     continue;
                 }
                 PendingCommand::SetThinking { request } => {
-                    // #2032：档位调节 + 映射档位回执；请求档位落 session metadata。
-                    let requested = execute_set_thinking(
+                    if let Err(error) = execute_set_thinking(
                         reasoning.as_ref(),
                         &sink,
                         request,
                         shell.model_state.binding().as_ref(),
-                    )
-                    .await;
-                    crate::application::client::session_reasoning_persist::persist_session_reasoning_on_wiring(
-                        &shell.session_switch,
-                        shell.session_management.as_ref(),
-                        &session_id,
-                        requested,
-                    )
-                    .await;
+                        |requested| crate::application::client::session_reasoning_persist::persist_session_reasoning_on_wiring(
+                            &shell.session_switch,
+                            &session_id,
+                            requested,
+                        ),
+                    ).await {
+                        sink.send_event(RuntimeStreamEvent::CommandResultText {
+                            text: format!("保存会话推理档位失败：{error}"),
+                            is_error: true,
+                        }).await;
+                    }
                     continue;
                 }
                 PendingCommand::InitProject { force } => {
@@ -292,20 +252,17 @@ where
                     continue;
                 }
                 PendingCommand::ResumeSession { id } => {
-                    match crate::application::client::resume_helper::resume_session_to_backing(
-                        &id,
-                        &wiring,
-                    )
-                    .await
-                    {
-                        Ok(resume_view) => {
+                    match wiring.resume_with_model(&id, |selection, snapshot| {
+                        let prepared = shell.model_state.overrides.restore(
+                            selection, snapshot, provider_factory.as_ref(),
+                        )?;
+                        let key = crate::application::client::session_model_persist::session_model_key(&prepared.resolved);
+                        Ok((prepared, Some(key)))
+                    }).await {
+                        Ok((resume_view, prepared)) => {
                             session_id = resume_view.session_id.clone();
-                            // #2032：会话切换后 reasoning 档位跟随新会话 metadata
-                            // 的 `reasoning_effort`（无则跟随当前模型默认档）。
-                            *reasoning.lock().unwrap_or_else(|error| error.into_inner()) =
-                                wiring.committed_reasoning_control(
-                                    shell.model_state.binding().requested_reasoning,
-                                );
+                            let result = shell.publish_session_model(prepared, &reasoning);
+                            context_size = result.context_window;
                             // 会话身份已切换：emit SessionStart 让外部集成重新捕获
                             // 恢复后的会话 id（生命周期点，失败不阻断恢复流程）。
                             let restored_workspace = workspace.persist().snapshot();
@@ -318,14 +275,6 @@ where
                             // Run 计数器（Reflection interval 频控）per-session：
                             // resume 切换 session 后从 0 重数，NEVER 延续旧 session 计数。
                             run_count = 0;
-                            shell
-                                .session_state
-                                .write()
-                                .unwrap()
-                                .update_session(
-                                    session_id.clone(),
-                                    wiring.committed_config_snapshot(),
-                                );
                             messages = resume_view.active_messages.clone();
                             let _ = sink
                                 .send_event(RuntimeStreamEvent::SessionResumed {
@@ -359,7 +308,9 @@ where
                             sink.send_event(RuntimeStreamEvent::TaskStateChanged {
                                 state: Box::new(task_state),
                             })
-                            .await;                        }
+                            .await;
+                            sink.send_event(RuntimeStreamEvent::ModelSwitched { result }).await;
+                        }
                         Err(error) => {
                             use sdk::SessionResumeFailureKind;
                             let kind = match error {

@@ -185,3 +185,71 @@ fn test_select_for_run_treats_empty_as_none() {
     assert_eq!(resolved.source_key, "Zhipu");
     assert_eq!(resolved.model.id, "glm-5.1");
 }
+
+fn config_with_zhipu_models(models: Vec<ModelEntryConfig>) -> ModelsConfig {
+    let mut config = resolver_config();
+    config.providers.get_mut("Zhipu").unwrap().models = models;
+    config
+}
+
+fn model_entry(id: &str, name: &str) -> ModelEntryConfig {
+    ModelEntryConfig {
+        id: id.to_string(),
+        name: name.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn test_resolve_model_selection_exact_id_precedes_another_models_display_name() {
+    let config = config_with_zhipu_models(vec![
+        model_entry("shared", "Display A"),
+        model_entry("model-b", "shared"),
+    ]);
+
+    let resolved = config.resolve_model_selection("Zhipu/shared").unwrap();
+    assert_eq!(resolved.model.id, "shared");
+    assert_eq!(resolved.model.name, "Display A");
+    assert_eq!(
+        config.find_model("Zhipu/shared").unwrap().2.id,
+        "shared",
+        "find_model 与 resolve_model_selection 必须保持同一精确 ID 优先语义"
+    );
+
+    let manual = config.resolve_model_selection("Zhipu/Display A").unwrap();
+    assert_eq!(manual.model.id, "shared", "手输显示名仍应兼容");
+}
+
+#[test]
+fn test_resolve_model_selection_duplicate_display_names_resolve_by_id() {
+    let config = config_with_zhipu_models(vec![
+        model_entry("model-a", "Shared"),
+        model_entry("model-b", "Shared"),
+    ]);
+
+    assert_eq!(
+        config
+            .resolve_model_selection("Zhipu/model-a")
+            .unwrap()
+            .model
+            .id,
+        "model-a"
+    );
+    assert_eq!(
+        config
+            .resolve_model_selection("Zhipu/model-b")
+            .unwrap()
+            .model
+            .id,
+        "model-b"
+    );
+    assert_eq!(
+        config
+            .resolve_model_selection("Zhipu/Shared")
+            .unwrap()
+            .model
+            .id,
+        "model-a",
+        "无 ID 碰撞时手输显示名仍按原有语义匹配"
+    );
+}

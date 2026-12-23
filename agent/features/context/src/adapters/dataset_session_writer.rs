@@ -7,6 +7,7 @@ use storage::{
     StorageNamespaceData, WriteOptionsData,
 };
 
+use super::dataset_session_reader::storage_error;
 use crate::domain::session::{
     session_project_dir, CanonicalSession, RunStepCursor, SessionCommitPlan,
     SessionGenerationCodec, SessionGenerationManifest, SessionGenerationWireError, SessionHistory,
@@ -606,6 +607,7 @@ impl DatasetCanonicalSessionWriter {
             manifest.metadata_member_name(),
         )
         .await
+        .map_err(|error| error.to_string())
     }
 
     pub async fn save_incremental(
@@ -699,36 +701,39 @@ pub(super) async fn dataset_project_dir(
     session_id: &str,
     state_member_name: &str,
     metadata_member_name: &str,
-) -> Result<Option<SafePathSegmentData>, String> {
-    let state_name =
-        SafePathSegmentData::from_str(state_member_name).map_err(|error| error.to_string())?;
+) -> Result<Option<SafePathSegmentData>, SessionGenerationWireError> {
+    let state_name = SafePathSegmentData::from_str(state_member_name).map_err(storage_error)?;
     let metadata_name =
-        SafePathSegmentData::from_str(metadata_member_name).map_err(|error| error.to_string())?;
+        SafePathSegmentData::from_str(metadata_member_name).map_err(storage_error)?;
     let outcome = dataset
         .read_consistent(dataset_key, &[state_name, metadata_name])
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(storage_error)?;
     let storage::DatasetReadOutcomeData::Found(read) = outcome else {
-        return Err("Session 数据集 state 或 metadata member 缺失".to_string());
+        return Err(SessionGenerationWireError::InvalidManifest(
+            "Session 数据集 state 或 metadata member 缺失".to_string(),
+        ));
     };
     if read.revision() != expected {
-        return Err("读取会话所属项目期间数据集已变化".to_string());
+        return Err(SessionGenerationWireError::InvalidManifest(
+            "读取会话所属项目期间数据集已变化".to_string(),
+        ));
     }
     let by_name = read
         .members()
         .iter()
         .map(|member| (member.name().as_str(), member.bytes()))
         .collect::<std::collections::HashMap<_, _>>();
-    let state_bytes = by_name
-        .get(state_member_name)
-        .ok_or_else(|| "Session 数据集 state member 缺失".to_string())?;
-    let metadata_bytes = by_name
-        .get(metadata_member_name)
-        .ok_or_else(|| "Session 数据集 metadata member 缺失".to_string())?;
-    let state =
-        SessionGenerationCodec::decode_state(state_bytes).map_err(|error| error.to_string())?;
-    let metadata = SessionGenerationCodec::decode_metadata(metadata_bytes)
-        .map_err(|error| error.to_string())?;
+    let state_bytes = by_name.get(state_member_name).ok_or_else(|| {
+        SessionGenerationWireError::InvalidManifest("Session 数据集 state member 缺失".to_string())
+    })?;
+    let metadata_bytes = by_name.get(metadata_member_name).ok_or_else(|| {
+        SessionGenerationWireError::InvalidManifest(
+            "Session 数据集 metadata member 缺失".to_string(),
+        )
+    })?;
+    let state = SessionGenerationCodec::decode_state(state_bytes)?;
+    let metadata = SessionGenerationCodec::decode_metadata(metadata_bytes)?;
     if state.session_id() != session_id || metadata.session_id() != session_id {
         return Ok(None);
     }

@@ -193,15 +193,11 @@ impl SessionManagementPort for AtomicBlobSessionManagement {
         &self,
         id: &str,
         project: &share::session_types::ProjectIdentityData,
+        expected_revision: u64,
         update: SessionMetadata,
-    ) -> Result<sdk::SessionItemList, SessionManagementError> {
+    ) -> Result<CanonicalSession, SessionManagementError> {
         let before = self.load_for_project(id, project).await?;
-        let mut after = before.clone();
-        after.metadata = update;
-        after.updated_at = share::time::now_iso();
-        // 与 DatasetSessionManagement 对齐：metadata 更新 MUST bump revision，
-        // 否则 CAS 调用方无法感知旁路写；同值 skip 由上层 wiring 负责。
-        after.revision += 1;
+        let after = before.with_metadata_update(id, expected_revision, update)?;
         // 元数据更新顺带把 session 升格到 project 目录段布局。
         let store = match crate::domain::session::session_project_dir(&after) {
             Some(project_dir) => self.store_scoped(&project_dir, id)?,
@@ -211,7 +207,7 @@ impl SessionManagementPort for AtomicBlobSessionManagement {
             .save(&after)
             .await
             .map_err(|error| SessionManagementError::Storage(error.to_string()))?;
-        Ok(project_list_item(&after))
+        Ok(after)
     }
 
     async fn delete_for_project(

@@ -250,6 +250,50 @@ fn test_snapshot_max_tokens_zero_uses_default() {
 }
 
 #[test]
+fn resume_uses_exact_model_id_even_when_another_display_name_matches() {
+    let mut config = Config::default();
+    config.models.providers.insert(
+        "local".into(),
+        ProviderModelsConfig {
+            models: vec![
+                ModelEntryConfig {
+                    id: "other".into(),
+                    name: "group/model-b".into(),
+                    ..Default::default()
+                },
+                ModelEntryConfig {
+                    id: "group/model-b".into(),
+                    name: "B".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    let snapshot = ConfigSnapshot::new(config);
+    let restored = snapshot
+        .resolve_session_model(Some("local/group/model-b"), Some(1024))
+        .unwrap();
+    assert_eq!(restored.resolved_model().model.id, "group/model-b");
+    assert_eq!(restored.max_tokens(), 1024);
+    assert!(snapshot
+        .resolve_session_model(Some("local/group/model-B"), None)
+        .is_err());
+    assert!(snapshot
+        .resolve_session_model(Some("local/B"), None)
+        .is_err());
+    assert_eq!(
+        snapshot
+            .resolve_runtime_model(Some("local/B"), None)
+            .unwrap()
+            .resolved_model()
+            .model
+            .id,
+        "group/model-b"
+    );
+}
+
+#[test]
 fn test_snapshot_resolve_runtime_model_model_wins_over_config() {
     let mut config = Config::default();
     config.model.max_tokens = 200_000;

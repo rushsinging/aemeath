@@ -58,12 +58,12 @@ impl SessionReasoningControl {
         self.requested
     }
 
-    /// `/model` 切换模型：用户显式选择保留原档位；否则跟随新模型默认档。
-    pub(crate) fn on_model_switched(&mut self, model_default: ReasoningLevel) {
-        if self.user_selected {
-            return;
+    /// 启动、切换模型和切换会话均从已提交的显式档位恢复，缺省跟随目标模型。
+    pub(crate) fn restore(saved: Option<&str>, model_default: ReasoningLevel) -> Self {
+        match saved.and_then(ReasoningLevel::parse) {
+            Some(level) => Self::from_user_selection(level),
+            None => Self::from_model_default(model_default),
         }
-        self.requested = model_default;
     }
 }
 

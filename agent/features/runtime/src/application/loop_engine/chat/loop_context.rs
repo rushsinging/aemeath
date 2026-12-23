@@ -7,24 +7,6 @@ use crate::application::loop_engine::chat::events::ChatEventSink;
 use crate::application::loop_engine::input_strategy::SessionInputPort;
 use std::sync::Arc;
 
-/// 模型切换构建器类型（#567）：接受 selection 字符串，async 返回
-/// `(ProviderBindingData, ModelSwitchResult)` 或 `String` 错误。
-pub type SwitchClientFn = Arc<
-    dyn Fn(
-            &str,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = std::result::Result<
-                            (crate::ports::ProviderBindingData, sdk::ModelSwitchResult),
-                            String,
-                        >,
-                    > + Send,
-            >,
-        > + Send
-        + Sync,
->;
-
 /// Main session command driver 的一次启动输入。
 ///
 /// Session actor 跨多个 Run 存活；每次真实用户输入都由它创建全新的

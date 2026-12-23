@@ -8,6 +8,24 @@ impl ModelsConfig {
         &self,
         selection: &str,
     ) -> Result<ResolvedModel, ModelResolveError> {
+        self.resolve_selection_with(selection, find_model_in_provider)
+    }
+
+    /// 持久化的是完整模型 ID。显示名相同或近似的条目不能接替已删除的模型。
+    pub(crate) fn resolve_session_key(
+        &self,
+        selection: &str,
+    ) -> Result<ResolvedModel, ModelResolveError> {
+        self.resolve_selection_with(selection, |source, id| {
+            source.models.iter().find(|model| model.id == id)
+        })
+    }
+
+    fn resolve_selection_with(
+        &self,
+        selection: &str,
+        lookup: impl for<'a> FnOnce(&'a ProviderModelsConfig, &str) -> Option<&'a ModelEntryConfig>,
+    ) -> Result<ResolvedModel, ModelResolveError> {
         let (source_query, model_query) =
             selection
                 .split_once('/')
@@ -28,13 +46,13 @@ impl ModelsConfig {
                     available_sources: available_sources.clone(),
                 })?;
 
-        let model = find_model_in_provider(source_config, model_query)
-            .cloned()
-            .ok_or_else(|| ModelResolveError::UnknownModel {
+        let model = lookup(source_config, model_query).cloned().ok_or_else(|| {
+            ModelResolveError::UnknownModel {
                 source: source_key.clone(),
                 query: model_query.to_string(),
                 available_models: available_model_labels(source_config),
-            })?;
+            }
+        })?;
 
         let driver = source_config.driver.clone();
 
@@ -97,11 +115,15 @@ impl ModelsConfig {
     }
 
     /// Find a model by "<source>/<model>" selection string. Matches in order:
-    ///  1. exact `name`
-    ///  2. exact `id`
+    ///  1. exact `id`
+    ///  2. exact `name`
     ///  3. normalized `name` (case-insensitive, decorative chars stripped —
     ///     e.g. `DeepSeek-V4-Pro` matches `DeepSeek-V4-Pro ⚡`)
     ///  4. normalized `id`
+    ///
+    /// Exact `id` wins over another entry's display `name`: dialog keys and
+    /// persisted selections carry IDs, while manually typed display names remain
+    /// supported as the next fallback when no ID matches.
     ///
     /// Normalization keeps only alphanumerics, `-`, `_`, `.` and lowercases,
     /// so trailing ⚡/emoji decoration in display names doesn't require the
@@ -149,7 +171,9 @@ impl ModelsConfig {
 
 // === 共享辅助函数 ===
 
-/// 在指定 provider 中按名称/ID 查找模型（含模糊匹配）
+/// 在指定 provider 中按 ID/名称查找模型（含模糊匹配）。
+/// 精确 ID 优先于精确显示名：选择框提交稳定 ID，若某个 ID 恰好也是另一
+/// 模型的显示名，解析结果必须指向该 ID，不能被先声明的显示名抢占。
 fn find_model_in_provider<'a>(
     source_config: &'a ProviderModelsConfig,
     model_query: &str,
@@ -157,8 +181,8 @@ fn find_model_in_provider<'a>(
     source_config
         .models
         .iter()
-        .find(|m| m.name == model_query)
-        .or_else(|| source_config.models.iter().find(|m| m.id == model_query))
+        .find(|m| m.id == model_query)
+        .or_else(|| source_config.models.iter().find(|m| m.name == model_query))
         .or_else(|| {
             let norm = normalize_model_key(model_query);
             source_config

@@ -99,8 +99,9 @@ impl SessionManagementPort for UnavailableSessionManagement {
         &self,
         id: &str,
         _project: &share::session_types::ProjectIdentityData,
+        _expected_revision: u64,
         _update: SessionMetadata,
-    ) -> Result<sdk::SessionItemList, SessionManagementError> {
+    ) -> Result<CanonicalSession, SessionManagementError> {
         Err(SessionManagementError::NotFound(id.to_string()))
     }
 
@@ -114,10 +115,9 @@ impl SessionManagementPort for UnavailableSessionManagement {
 }
 
 /// 会话管理替身（#2146 实现权归 context crate）：load 按脚本产出，
-/// update_metadata 记录并按脚本回执；其余通道恒 Err(unused)。
+/// update_metadata 记录并按 load 闭包与 expected_revision 构造提交后快照；其余通道恒 Err(unused)。
 pub struct ScriptedSessionManagement {
     load: Box<dyn Fn(&str) -> CanonicalSession + Send + Sync>,
-    update_result: Box<dyn Fn() -> sdk::SessionItemList + Send + Sync>,
     updates: std::sync::Mutex<Vec<SessionMetadata>>,
 }
 
@@ -125,17 +125,6 @@ impl ScriptedSessionManagement {
     pub fn new(load: impl Fn(&str) -> CanonicalSession + Send + Sync + 'static) -> Self {
         Self {
             load: Box::new(load),
-            update_result: Box::new(|| sdk::SessionItemList {
-                id: "session-1".to_string(),
-                title: None,
-                project: None,
-                model: None,
-                created_at: "2026-01-01T00:00:00Z".into(),
-                updated_at: "2026-01-01T00:00:00Z".into(),
-                message_count: 0,
-                preview: None,
-                summary: String::new(),
-            }),
             updates: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -175,12 +164,19 @@ impl SessionManagementPort for ScriptedSessionManagement {
     }
     async fn update_metadata_for_project(
         &self,
-        _id: &str,
+        id: &str,
         _project: &share::session_types::ProjectIdentityData,
+        expected_revision: u64,
         update: SessionMetadata,
-    ) -> Result<sdk::SessionItemList, SessionManagementError> {
-        self.updates.lock().unwrap().push(update);
-        Ok((self.update_result)())
+    ) -> Result<CanonicalSession, SessionManagementError> {
+        let revision = expected_revision.checked_add(1).ok_or_else(|| {
+            SessionManagementError::Storage("session revision overflow".to_string())
+        })?;
+        self.updates.lock().unwrap().push(update.clone());
+        let mut updated = (self.load)(id);
+        updated.revision = revision;
+        updated.metadata = update;
+        Ok(updated)
     }
     async fn delete_for_project(
         &self,

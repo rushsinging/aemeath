@@ -111,6 +111,17 @@ impl SessionState {
         self.revision = self.revision.saturating_add(1);
     }
 
+    /// 会话切换时用同一次快照修订发布目标身份与模型。
+    pub(crate) fn update_session_binding(
+        &mut self,
+        session_id: String,
+        binding: &crate::ports::ProviderBindingData,
+        config: ConfigSnapshot,
+    ) {
+        self.session_id = session_id;
+        self.update_provider_binding(binding, config);
+    }
+
     pub fn update_provider_binding(
         &mut self,
         binding: &crate::ports::ProviderBindingData,

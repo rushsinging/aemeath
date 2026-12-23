@@ -7,26 +7,132 @@ use config::resolve_provider_runtime;
 
 type Result<T> = std::result::Result<T, SdkError>;
 
-/// 由 selection 字符串解析配置并通过 ProviderFactory 构建新 `ProviderBindingData`
-/// + `ModelSwitchResult`（#567 / #907）。
-///
-/// 在 loop_runner idle 分支收到 `SwitchModel` 事件时调用。
-/// 从 `ConfigReader` 加载配置（gate-aware），经 `resolve_model_selection` 解析
-/// `Provider/Model`，再构建 `ProviderBuildSpecData` 交由 factory 构建 binding。
+/// 一次解析的结果。只有会话变更成功后才发布给运行时和 TUI。
+pub(crate) struct PreparedSessionModel {
+    pub resolved: share::config::models::ResolvedModel,
+    pub binding: crate::ports::ProviderBindingData,
+    pub result: sdk::ModelSwitchResult,
+}
+
+/// 启动参数只作用于主会话，不传给反思等辅助调用。
+#[derive(Clone, Default)]
+pub(crate) struct MainModelOverrides {
+    pub base_url: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub context_size: usize,
+}
+
+impl MainModelOverrides {
+    fn prepare(
+        &self,
+        model: share::config::models::ResolvedRuntimeModel,
+        snapshot: &share::config::domain::snapshot::ConfigSnapshot,
+        factory: &dyn ProviderFactory,
+    ) -> std::result::Result<PreparedSessionModel, String> {
+        let resolved = model.resolved_model().clone();
+        let (binding, mut result) = build_provider_binding_from_runtime_model(
+            model,
+            snapshot,
+            self.base_url.as_deref(),
+            factory,
+        )?;
+        result.context_window =
+            snapshot.resolve_context_size(Some(self.context_size), resolved.model.context_window);
+        Ok(PreparedSessionModel {
+            resolved,
+            binding,
+            result,
+        })
+    }
+
+    pub(crate) fn restore(
+        &self,
+        saved: Option<&str>,
+        snapshot: &share::config::domain::snapshot::ConfigSnapshot,
+        factory: &dyn ProviderFactory,
+    ) -> std::result::Result<PreparedSessionModel, String> {
+        let model = snapshot
+            .resolve_session_model(saved, self.max_tokens)
+            .map_err(|e| e.to_string())?;
+        self.prepare(model, snapshot, factory)
+    }
+}
+
 pub(crate) async fn build_provider_binding_for_switch(
     selection: &str,
     query: &dyn ConfigReader,
     factory: &dyn ProviderFactory,
-) -> std::result::Result<(crate::ports::ProviderBindingData, sdk::ModelSwitchResult), String> {
+    overrides: &MainModelOverrides,
+) -> std::result::Result<PreparedSessionModel, String> {
     let snapshot = query
         .snapshot()
         .await
         .map_err(|_| "config query unavailable (session switch in progress)".to_string())?;
-
-    let runtime_model = snapshot
-        .resolve_runtime_model((!selection.trim().is_empty()).then_some(selection), None)
+    let model = snapshot
+        .resolve_runtime_model(Some(selection), overrides.max_tokens)
         .map_err(|e| e.to_string())?;
-    build_provider_binding_from_runtime_model(runtime_model, &snapshot, None, factory)
+    overrides.prepare(model, &snapshot, factory)
+}
+
+impl super::SessionRuntime {
+    pub(crate) async fn switch_session_model(
+        &self,
+        session_id: &str,
+        selection: &str,
+        reasoning: &std::sync::Mutex<
+            crate::application::run::session_reasoning::SessionReasoningControl,
+        >,
+    ) -> std::result::Result<sdk::ModelSwitchResult, String> {
+        let prepared = build_provider_binding_for_switch(
+            selection,
+            self.config_query.as_ref(),
+            self.provider_factory.as_ref(),
+            &self.model_state.overrides,
+        )
+        .await?;
+        super::session_model_persist::persist_resolved_model_for_session(
+            &self.session_switch,
+            session_id,
+            &prepared.resolved,
+        )
+        .await
+        .map_err(|e| format!("保存会话模型失败：{e}"))?;
+        Ok(self.publish_session_model(prepared, reasoning))
+    }
+
+    pub(crate) fn publish_session_model(
+        &self,
+        prepared: PreparedSessionModel,
+        reasoning: &std::sync::Mutex<
+            crate::application::run::session_reasoning::SessionReasoningControl,
+        >,
+    ) -> sdk::ModelSwitchResult {
+        let PreparedSessionModel {
+            resolved,
+            binding,
+            mut result,
+        } = prepared;
+        let control = self
+            .session_switch
+            .committed_reasoning_control(binding.requested_reasoning);
+        let effective = binding.model.resolve_reasoning(control.requested());
+        result.reasoning_level = Some(effective);
+        result.reasoning_active = Some(effective != share::reasoning::ReasoningLevel::Off);
+        *reasoning.lock().unwrap_or_else(|e| e.into_inner()) = control;
+        let config = self.session_switch.committed_config_snapshot();
+        let mut state = self
+            .session_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        state.update_session_binding(
+            self.session_switch.committed_session().id.clone(),
+            &binding,
+            config,
+        );
+        self.model_state
+            .publish(resolved, std::sync::Arc::new(binding));
+        result
+    }
 }
 
 pub(crate) fn build_provider_binding_from_runtime_model(
@@ -80,15 +186,8 @@ pub(crate) fn build_provider_binding_from_runtime_model(
 
     let binding = factory.build(spec).map_err(|e| e.to_string())?;
 
-    let display_name = if resolved_model.model.name.is_empty() {
-        &resolved_model.model.id
-    } else {
-        &resolved_model.model.name
-    };
-    let display = format!("{}/{}", resolved_model.source_key, display_name);
-
     let result = sdk::ModelSwitchResult {
-        display_name: display,
+        display_name: super::mapping::model_display(&resolved_model),
         context_window: resolved_model.model.context_window,
         reasoning_active: Some(requested_reasoning != share::reasoning::ReasoningLevel::Off),
         reasoning_level: Some(binding.model.resolve_reasoning(requested_reasoning)),
@@ -136,6 +235,9 @@ fn non_empty_string(value: &str) -> Option<String> {
         Some(value.to_string())
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_factory;
 
 #[cfg(test)]
 #[path = "trait_model_tests.rs"]

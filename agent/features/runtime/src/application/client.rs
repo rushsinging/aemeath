@@ -4,6 +4,8 @@ pub(crate) mod compact_model;
 mod from_args;
 mod mapping;
 pub mod resume_helper;
+#[cfg(test)]
+mod session_metadata_commit_test_support;
 mod session_metadata_field;
 pub(crate) mod session_model_persist;
 pub(crate) mod session_query;

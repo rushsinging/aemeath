@@ -13,6 +13,14 @@ fn reader_errors_are_mapped_to_distinct_session_management_errors() {
     assert!(matches!(
         map_reader_error(
             "sess-1",
+            SessionGenerationWireError::Unavailable("锁超时".to_string())
+        ),
+        SessionManagementError::Storage(message) if message == "锁超时"
+    ));
+
+    assert!(matches!(
+        map_reader_error(
+            "sess-1",
             SessionGenerationWireError::InvalidManifest("筛选失败".to_string())
         ),
         SessionManagementError::Corrupt(message) if message.contains("筛选失败")

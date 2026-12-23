@@ -221,13 +221,19 @@ pub(crate) fn display_history_window_to_sdk(
     }
 }
 
-pub(crate) fn model_display(source_key: &str, model_name: &str, model_id: &str) -> String {
-    let display_name = if model_name.is_empty() {
-        model_id
+/// 启动与切换共用显示串。名称无法唯一指向模型时保留 ID，保证列表刷新后仍指向原项。
+pub(crate) fn model_display(resolved: &share::config::models::ResolvedModel) -> String {
+    let model = &resolved.model;
+    let ambiguous =
+        resolved.source_config.models.iter().any(|other| {
+            other.id != model.id && (other.name == model.name || other.id == model.name)
+        });
+    let label = if model.name.is_empty() || ambiguous {
+        &model.id
     } else {
-        model_name
+        &model.name
     };
-    format!("{}/{}", source_key, display_name)
+    format!("{}/{label}", resolved.source_key)
 }
 
 #[cfg(test)]

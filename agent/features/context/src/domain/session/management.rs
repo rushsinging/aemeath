@@ -5,6 +5,38 @@ use super::{
     extract_project_name, CanonicalSession, DisplayHistoryStepIndexData, SessionSnapshotState,
 };
 
+impl CanonicalSession {
+    /// 校验调用方读到的身份和版本，并只产生一次元数据修订。
+    pub(crate) fn with_metadata_update(
+        &self,
+        id: &str,
+        expected_revision: u64,
+        metadata: super::SessionMetadata,
+    ) -> Result<Self, SessionManagementError> {
+        if self.id != id {
+            return Err(SessionManagementError::Storage(format!(
+                "session update target mismatch: requested {id}, loaded {}",
+                self.id
+            )));
+        }
+        if self.revision != expected_revision {
+            return Err(SessionManagementError::Storage(format!(
+                "session revision conflict: {id} expected {expected_revision}, actual {}",
+                self.revision
+            )));
+        }
+        let revision = self.revision.checked_add(1).ok_or_else(|| {
+            SessionManagementError::Storage(format!("session revision overflow: {id}"))
+        })?;
+        Ok(Self {
+            metadata,
+            revision,
+            updated_at: share::time::now_iso(),
+            ..self.clone()
+        })
+    }
+}
+
 /// 会话列表行（发布语言形态，sdk 同型统一）。
 /// 会话列表行投影：canonical → sdk 发布语言（唯一视图模型）。
 pub(crate) fn project_list_item(session: &CanonicalSession) -> sdk::SessionItemList {

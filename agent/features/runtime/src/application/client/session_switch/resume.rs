@@ -24,7 +24,25 @@ impl SessionSwitchCoordinator {
         &self,
         session_id: &str,
     ) -> Result<context::session::SessionRestore, SessionManagementError> {
+        self.resume_with_model(session_id, |_, _| Ok(((), None)))
+            .await
+            .map(|(view, ())| view)
+    }
+
+    /// 在目标会话和项目配置均已加载、尚未替换当前会话时准备模型。
+    pub(crate) async fn resume_with_model<T>(
+        &self,
+        session_id: &str,
+        prepare: impl FnOnce(
+            Option<&str>,
+            &share::config::domain::snapshot::ConfigSnapshot,
+        ) -> Result<(T, Option<String>), String>,
+    ) -> Result<(SessionRestore, T), SessionManagementError> {
         let started = Instant::now();
+        let _exclusive = self.gate.acquire_owned_exclusive().await.map_err(|_| {
+            SessionManagementError::Resume(MainSessionError::GateClosed.to_string())
+        })?;
+        let _mutation = self.mutation_gate.write().await;
         let project = self.project_identity();
         log::debug!(
             target: LOG_TARGET,
@@ -37,6 +55,15 @@ impl SessionSwitchCoordinator {
             .await?;
         let display_history = loaded.display_history;
         let session = loaded.active_session;
+        if session.id != session_id
+            || display_history.as_ref().is_some_and(|index| {
+                index.session_id() != session_id || index.generation_revision() != session.revision
+            })
+        {
+            return Err(SessionManagementError::Resume(
+                "恢复会话身份或历史版本不匹配".into(),
+            ));
+        }
         log::debug!(
             target: LOG_TARGET,
             "resume_lifecycle boundary=runtime_session_switch stage=session_load_completed session_id={} committed_steps={} elapsed_ms={}",
@@ -44,7 +71,8 @@ impl SessionSwitchCoordinator {
             session.committed_steps.len(),
             started.elapsed().as_secs_f64() * 1000.0
         );
-        self.resume_prepared(session)
+        let model = self
+            .resume_prepared(session, prepare)
             .await
             .map_err(|error| SessionManagementError::Resume(error.to_string()))?;
         let restore_started = Instant::now();
@@ -66,29 +94,26 @@ impl SessionSwitchCoordinator {
         );
         // 回执 = SessionRestore（恢复结果领域形态；对外视图由消费边界映射）。
         let restore = match display_history {
-            Some(index) => restore.with_display_history(index),
+            Some(index) => restore.with_display_history(index.after_metadata_commit(&committed)),
             None => restore,
         };
-        Ok(restore)
+        Ok((restore, model))
     }
 
-    /// 独占区切换协议：先 prepare 全部参与方（Project → Config → Memory →
+    /// 独占区切换协议：先 prepare 全部参与方（Project → Config → Model → Memory →
     /// TaskData），全部成功后同步 commit；任一 prepare 失败保持旧状态。
     ///
     /// **禁止跨项目 resume**：持久化的 workspace 身份必须先匹配当前活跃
     /// 工作区身份。Git worktree 按 common-dir 匹配，非 git 项目按 canonical
     /// root 匹配。
-    pub(super) async fn resume_prepared(
+    async fn resume_prepared<T>(
         &self,
-        session: CanonicalSession,
-    ) -> Result<(), MainSessionError> {
-        let _exclusive = self
-            .gate
-            .acquire_owned_exclusive()
-            .await
-            .map_err(|_| MainSessionError::GateClosed)?;
-        let _mutation = self.mutation_gate.write().await;
-
+        mut session: CanonicalSession,
+        prepare: impl FnOnce(
+            Option<&str>,
+            &share::config::domain::snapshot::ConfigSnapshot,
+        ) -> Result<(T, Option<String>), String>,
+    ) -> Result<T, MainSessionError> {
         // ── 1. Project prepare ──
         // workspace 快照经提取方法取得；缺失（Missing/CapturedEmpty）无安全
         // 默认值，直接拒绝。worktree 根失效由 domain 侧降级到 initial_cwd
@@ -123,6 +148,12 @@ impl SessionSwitchCoordinator {
             .await
             .map_err(MainSessionError::ConfigPrepare)?;
 
+        let (model, model_key) = prepare(
+            session.metadata.model.as_deref(),
+            prepared_config.snapshot(),
+        )
+        .map_err(MainSessionError::SessionModel)?;
+
         // ── 3. Memory eager open ──
         let memory_key = ProjectMemoryKey::derive(
             &prepared_identity.initial_cwd,
@@ -141,7 +172,24 @@ impl SessionSwitchCoordinator {
             .prepare_session_restore(session.task_snapshot())
             .map_err(MainSessionError::TaskRestore)?;
 
-        // ════════ 全部 prepare 成功 — commit 阶段（同步、无 await）════════
+        // 旧会话首次确定模型时，在全部参与方准备成功后保存。写入失败仍可保留原会话。
+        if let Some(key) = model_key.filter(|key| session.metadata.model.as_ref() != Some(key)) {
+            let mut metadata = session.metadata.clone();
+            metadata.model = Some(key);
+            Self::commit_metadata(
+                self.session_management.as_ref(),
+                &prepared_identity,
+                &mut session,
+                metadata,
+            )
+            .await
+            .map_err(|error| MainSessionError::SessionModel(error.to_string()))?;
+        }
+
+        // 独占切换和 mutation 许可已阻止读历史和元数据提交，发布时重置旧版本范围。
+        *self.history_revisions.write().await = Some(session.revision..=session.revision);
+
+        // 所有可失败步骤已完成，发布准备好的工作区、任务、会话、记忆和配置。
 
         self.workspace_persist.commit_restore(prepared_workspace);
         self.task_restore.commit_session_restore(prepared_task);
@@ -159,7 +207,7 @@ impl SessionSwitchCoordinator {
             .await;
         *self.pending_session_restart_revision.write().unwrap() = None;
 
-        Ok(())
+        Ok(model)
     }
 
     /// 从 prepared identity 推导 canonical project-config 位置。

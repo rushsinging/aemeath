@@ -51,6 +51,20 @@ fn unlock_dataset(file: &std::fs::File) {
     fs2::FileExt::unlock(file).expect("release real OS dataset lock");
 }
 
+#[tokio::test]
+async fn session_lock_timeout_reports_unavailable_and_allows_retry() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let port = crate::wire_file_system_dataset(dir.path()).expect("dataset port");
+    let key = session_key("busy");
+    let initial = port.read_manifest(&key).await.unwrap();
+    let file = lock_dataset(dir.path(), &key);
+    let error = port.read_manifest(&key).await.expect_err("lock timeout");
+    unlock_dataset(&file);
+    assert_eq!(error.category(), share::error::ErrorCategory::Unavailable);
+    let retry = port.read_manifest(&key).await.unwrap();
+    assert_eq!(retry.revision(), initial.revision());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn session_io_does_not_block_single_thread_runtime_on_real_os_lock() {
     let dir = tempfile::tempdir().expect("temp dir");

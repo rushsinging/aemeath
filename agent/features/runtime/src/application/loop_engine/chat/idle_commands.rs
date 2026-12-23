@@ -148,7 +148,12 @@ pub async fn execute_session(
                         let mut updated = session.metadata.clone();
                         updated.title = Some(title.clone());
                         session_management
-                            .update_metadata_for_project(rename_id, &project, updated)
+                            .update_metadata_for_project(
+                                rename_id,
+                                &project,
+                                session.revision,
+                                updated,
+                            )
                             .await
                             .map(|_| ())
                     }
