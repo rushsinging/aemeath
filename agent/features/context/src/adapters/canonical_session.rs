@@ -377,8 +377,12 @@ impl CanonicalSessionRepository {
         };
         let actual_revision = SessionRevision::new(current.revision);
         if actual_revision != source.revision {
+            // 生成期间允许尾部追加。前缀内登记工具可能只改回执、不改消息，需复核同一切点的证据。
             let current_steps = current.flattened_steps_from_marker();
-            if !Self::is_append_only_prefix(&source.visible_steps, &current_steps) {
+            if !Self::is_append_only_prefix(&source.visible_steps, &current_steps)
+                || crate::domain::compact::ToolHistory::freeze(&current, &cut.start_at).as_ref()
+                    != Some(&cut.tool_history)
+            {
                 log::info!(target: crate::LOG_TARGET,
                     "[compact] stage=source_verification outcome=neutral reason=revision_conflict expected={} actual={}",
                     source.revision.get(), actual_revision.get());
@@ -396,6 +400,7 @@ impl CanonicalSessionRepository {
             summary: generated.summary.clone(),
             start_at: Some(cut.start_at.clone()),
             source_revision: source.revision.get(),
+            tool_history: cut.tool_history.clone(),
         });
         // compact 以 summary 替代窗口后，skill 注入内容不再可见，去重前提
         // （内容仍在窗口）失效：必须随窗口一起失效记录，否则同 revision 的

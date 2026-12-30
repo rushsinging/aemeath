@@ -10,7 +10,9 @@ use share::ids::SessionId;
 use share::message::Message;
 
 use super::compact_generation::{compact_frozen_window, CompactModel, CompactWindow};
-use crate::domain::compact::{AutoCompactAttemptIdentity, AutoCompactState, CompactMetricsData};
+use crate::domain::compact::{
+    AutoCompactAttemptIdentity, AutoCompactState, CompactMetricsData, ToolHistory,
+};
 use crate::domain::session::RunStepCursor;
 use crate::domain::{
     CompactLlmBinding, CompactOutcome, CompactProgressFn, CompactRequestData, CompactSkipReason,
@@ -47,7 +49,12 @@ impl CompactSource {
                 .iter()
                 .rposition(|offset| *offset <= first_kept)?;
             let start_at = visible_steps[index].0.clone();
-            Some(FrozenCompactCut { window, start_at })
+            let tool_history = ToolHistory::freeze(current, &start_at)?;
+            Some(FrozenCompactCut {
+                window,
+                start_at,
+                tool_history,
+            })
         });
         Self {
             revision: SessionRevision::new(current.revision),
@@ -66,6 +73,7 @@ impl CompactSource {
 pub(crate) struct FrozenCompactCut {
     pub(crate) window: CompactWindow,
     pub(crate) start_at: RunStepCursor,
+    pub(crate) tool_history: ToolHistory,
 }
 
 /// 一次生成得到的候选摘要及其质量与计数。
@@ -224,7 +232,12 @@ impl<Model: CompactModel> CompactSessionUseCase<Model> {
         llm: Option<&CompactLlmBinding>,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<Option<GeneratedCompact>, CompactSkipReason> {
-        let Some(FrozenCompactCut { window, .. }) = source.cut.as_ref() else {
+        let Some(FrozenCompactCut {
+            window,
+            tool_history,
+            ..
+        }) = source.cut.as_ref()
+        else {
             return Ok(None);
         };
         let compacted = compact_frozen_window::<Model>(
@@ -263,7 +276,7 @@ impl<Model: CompactModel> CompactSessionUseCase<Model> {
                         compact_generation_skip_reason(&error)
                     })
                 })
-                .map(|checkpoint| checkpoint.render())?;
+                .map(|checkpoint| checkpoint.with_tool_history(tool_history).render())?;
         // 提交前也预留请求侧历史标识的开销，避免新快照刚提交就无法加载。
         let stored_tokens = crate::domain::token_budget::estimate_tokens(&reconciled_summary);
         let history_tokens = crate::domain::token_budget::estimate_tokens(

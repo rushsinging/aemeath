@@ -694,6 +694,7 @@ dependencies = [
  "memory",
  "project",
  "provider",
+ "pulldown-cmark",
  "regex",
  "sdk",
  "serde",

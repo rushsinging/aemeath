@@ -229,11 +229,39 @@ impl RunStepCursor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredCompactMarker")]
 pub struct ActiveCompactMarker {
     pub summary: String,
     /// First visible complete Step; `None` means compacted history has no visible tail yet.
     pub start_at: Option<RunStepCursor>,
     pub source_revision: u64,
+    #[serde(skip_serializing_if = "crate::domain::compact::ToolHistory::is_empty")]
+    pub(crate) tool_history: crate::domain::compact::ToolHistory,
+}
+
+// 只有归并器能写入独立的回执字段。读取旧档时不把模型写在摘要中的同名文字当作证据。
+#[derive(Deserialize)]
+struct StoredCompactMarker {
+    summary: String,
+    start_at: Option<RunStepCursor>,
+    source_revision: u64,
+    #[serde(default)]
+    tool_history: crate::domain::compact::ToolHistory,
+}
+
+impl From<StoredCompactMarker> for ActiveCompactMarker {
+    fn from(stored: StoredCompactMarker) -> Self {
+        let mut summary = stored.summary;
+        let tool_history = stored
+            .tool_history
+            .verify(&mut summary, stored.source_revision);
+        Self {
+            summary,
+            start_at: stored.start_at,
+            source_revision: stored.source_revision,
+            tool_history,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,12 +567,24 @@ impl SessionHistory {
     }
 
     pub(crate) fn step(&self, run_id: &str, step_id: &str) -> Option<&CommittedRunStep> {
+        let (slice, step) = self.step_location(run_id, step_id)?;
+        Some(&self.slices[slice].steps[step])
+    }
+
+    // 清单按首次写入排序，交错运行时同一个 Run 可以有多个不连续的片段。
+    fn step_location(&self, run_id: &str, step_id: &str) -> Option<(usize, usize)> {
         self.slices
             .iter()
-            .find(|slice| slice.run_id == run_id)?
-            .steps
-            .iter()
-            .find(|step| step.step_id == step_id)
+            .enumerate()
+            .rev()
+            .filter(|(_, slice)| slice.run_id == run_id)
+            .find_map(|(index, slice)| {
+                slice
+                    .steps
+                    .iter()
+                    .rposition(|step| step.step_id == step_id)
+                    .map(|step| (index, step))
+            })
     }
 
     pub(crate) fn with_persisted_step(&self, run_id: &str, step: CommittedRunStep) -> Self {
@@ -559,21 +599,8 @@ impl SessionHistory {
         update: impl FnOnce(&mut CommittedRunStep),
     ) -> Self {
         let mut slices = self.slices.to_vec();
-        if let Some(slice_index) = slices.iter().position(|slice| slice.run_id == run_id) {
-            let mut slice = (*slices[slice_index]).clone();
-            if let Some(step) = slice.steps.iter_mut().find(|step| step.step_id == step_id) {
-                update(step);
-            } else {
-                let mut step = CommittedRunStep {
-                    step_id: step_id.to_string(),
-                    accepted_input: None,
-                    outcome: None,
-                    tool_receipts: Vec::new(),
-                };
-                update(&mut step);
-                slice.steps.push(step);
-            }
-            slices[slice_index] = Arc::new(slice);
+        if let Some((slice, step)) = self.step_location(run_id, step_id) {
+            update(&mut Arc::make_mut(&mut slices[slice]).steps[step]);
         } else {
             let mut step = CommittedRunStep {
                 step_id: step_id.to_string(),
@@ -582,7 +609,11 @@ impl SessionHistory {
                 tool_receipts: Vec::new(),
             };
             update(&mut step);
-            slices.push(Arc::new(CommittedRunSlice::new(run_id, vec![step])));
+            if let Some(last) = slices.last_mut().filter(|slice| slice.run_id == run_id) {
+                Arc::make_mut(last).steps.push(step);
+            } else {
+                slices.push(Arc::new(CommittedRunSlice::new(run_id, vec![step])));
+            }
         }
         Self {
             slices: slices.into(),
@@ -693,6 +724,41 @@ impl CanonicalSession {
         &mut self,
         mutation: ToolReceiptMutationData,
     ) -> Result<bool, crate::domain::ToolReceiptMutationError> {
+        self.advance_loaded_receipt(mutation, false)
+    }
+
+    pub(crate) fn advance_loaded_receipt(
+        &mut self,
+        mutation: ToolReceiptMutationData,
+        disk_only: bool,
+    ) -> Result<bool, crate::domain::ToolReceiptMutationError> {
+        // 最近四条只控制展示。冷恢复临时补载的历史步骤不在原活动窗口中，
+        // 不能用它补载后的内存位置推断切点，也不能按交错运行的收口修订排序。
+        if let Some(marker) = &self.compact {
+            let id = &mutation.identity;
+            if self.tool_receipt(&mutation).is_none() {
+                let mut prefix = self
+                    .run_slices
+                    .iter()
+                    .flat_map(|run| {
+                        run.steps
+                            .iter()
+                            .map(|step| (run.run_id.as_str(), step.step_id.as_str()))
+                    })
+                    .take_while(|&(run, step)| {
+                        marker
+                            .start_at
+                            .as_ref()
+                            .is_none_or(|c| c.run_id != run || c.step_id != step)
+                    });
+                if disk_only
+                    || prefix
+                        .any(|(run, step)| run == id.run_id.as_ref() && step == id.step_id.as_str())
+                {
+                    return Err(crate::domain::ToolReceiptMutationError::InvalidTransition);
+                }
+            }
+        }
         let (history, advanced) = self.run_slices.advance_tool_receipt(mutation)?;
         if advanced.changed {
             self.run_slices = history;
@@ -1318,11 +1384,15 @@ impl SessionCodec {
                 run_id: format!("legacy:{}", compact.id),
                 step_id: step.step_id.clone(),
             });
-        Some(ActiveCompactMarker {
-            summary: compact.summary.clone().unwrap_or_default(),
-            start_at,
-            source_revision,
-        })
+        Some(
+            StoredCompactMarker {
+                summary: compact.summary.clone().unwrap_or_default(),
+                start_at,
+                source_revision,
+                tool_history: Default::default(),
+            }
+            .into(),
+        )
     }
 
     fn decode_legacy<F>(

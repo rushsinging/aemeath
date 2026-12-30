@@ -303,6 +303,7 @@ async fn active_resume_append_reuses_compact_history_members() {
         ],
     );
     complete.compact = Some(ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: "summary".to_string(),
         start_at: Some(RunStepCursor {
             run_id: "run-active".to_string(),
@@ -377,6 +378,7 @@ async fn active_resume_finalize_reuses_compact_history_members() {
         ],
     );
     complete.compact = Some(ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: "summary".to_string(),
         start_at: Some(RunStepCursor {
             run_id: "run-active".to_string(),

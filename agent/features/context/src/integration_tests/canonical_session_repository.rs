@@ -3063,6 +3063,7 @@ async fn oversized_protected_objective_does_not_replace_previous_marker() {
         .collect();
     let mut session = sized_step_session(&session_id, steps);
     session.compact = Some(crate::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: crate::adapters::compact_summary::build_summary_text(
             &[Message::user("last valid objective")],
             None,
@@ -3091,6 +3092,58 @@ async fn oversized_protected_objective_does_not_replace_previous_marker() {
             .consecutive_failures,
         1
     );
+}
+
+#[path = "compact_tool_history_tests.rs"]
+mod compact_tool_history_tests;
+
+#[tokio::test]
+async fn compact_preserves_paired_tool_error_in_checkpoint_and_history() {
+    let (repository, holder) = repository(Arc::new(RecordingWriter::default()));
+    let mut request = append();
+    let call = Message {
+        role: share::message::Role::Assistant,
+        content: vec![share::message::ContentBlock::ToolUse {
+            id: "private-call".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command":"private-argument"}),
+        }],
+        metadata: None,
+    };
+    let result = Message::tool_results(vec![("private-call".into(), "opaque".into(), true)]);
+    let steps = [vec![Message::user("Check build")], vec![call, result]];
+    for (index, messages) in steps
+        .into_iter()
+        .chain((0..4).map(|_| vec![Message::user("continue")]))
+        .enumerate()
+    {
+        request.step_id = RunStepId::new(format!("step-{index}"));
+        request.messages = messages;
+        request.expected_revision = repository
+            .append_finalized(&request)
+            .await
+            .unwrap()
+            .committed_revision;
+    }
+    compact(
+        &repository,
+        request.session_id,
+        request.expected_revision.get(),
+    )
+    .await;
+    let state = holder.read().unwrap();
+    let summary = &state.compact.as_ref().unwrap().summary;
+    assert!(
+        summary.contains("tool-receipt-v1 "),
+        "checkpoint lost the paired result"
+    );
+    let history = crate::domain::compact::historical_context(summary);
+    let line = history
+        .lines()
+        .find(|line| line.contains("is_error=true"))
+        .expect("visible error flag");
+    assert!(line.contains("Bash"));
+    assert!(!line.contains("private-") && !line.contains("opaque"));
 }
 
 #[tokio::test]

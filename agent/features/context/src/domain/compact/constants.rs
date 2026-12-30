@@ -19,6 +19,21 @@ pub(super) const PROHIBITION_PREFIXES: &[&str] = &[
     "don't ",
     "must not ",
 ];
+pub(super) const REVALIDATE_OBJECTIVE: &str =
+    "Revalidate the latest user objective before continuing.";
+pub(super) const TOOL_RECEIPT_PREFIX: &str = "tool-receipt-v1 ";
+pub(super) const TOOL_RECEIPT_DISPLAY_PREFIX: &str = "Tool receipt: ";
+pub(super) static TOOL_RECEIPT_LINE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?ix)^\s*(?:[a-z0-9_.:/-]+[\s,，、;；]*)?",
+            r"(?:(?:call\s*=\s*[0-9.]+|is_error\s*=\s*(?:true|false|unknown)|",
+            r"未?报错|状态未知|\((?:ok|error|unknown)\))[\s,，、;；]*)+[?？。.!！]*$",
+        ))
+        .expect("valid tool receipt display grammar")
+    });
+pub(super) const TOOL_RECEIPT_LIMIT: usize = 4;
+pub(super) const TOOL_RECEIPT_NAME_BYTES: usize = 128;
 pub(super) const ONE_USE_PREFIX: &str = "one-use-v1 ";
 pub(super) const CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
 pub(super) const LATEST_INPUT_PREFIX: &str = "Latest user input: ";
