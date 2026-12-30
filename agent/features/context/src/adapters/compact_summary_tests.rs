@@ -3958,4 +3958,8 @@ fn compact_prompt_stays_concise_and_preserves_technical_identifiers() {
         COMPACT_PROMPT.contains("rejected/superseded"),
         "COMPACT_PROMPT 应要求单行记录已放弃或被取代的方案"
     );
+    assert!(
+        COMPACT_PROMPT.contains("\"task\" (") && COMPACT_PROMPT.contains("\"follow_up\" ("),
+        "COMPACT_PROMPT 必须显式给出 task 与 follow_up 枚举语义边界，避免新动作或故障排查被误标为 follow_up"
+    );
 }

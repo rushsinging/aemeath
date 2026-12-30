@@ -905,3 +905,292 @@ fn compound_affirmative_with_objectless_action_keeps_objective_and_records_actio
         );
     }
 }
+
+fn f08_history(observe_turn: &str, diagnostic_turn: &str) -> Vec<Message> {
+    vec![
+        Message::user("admin 合入吧"),
+        assistant_text("收到。"),
+        Message::user(observe_turn),
+        assistant_text("收到。"),
+        Message::user(diagnostic_turn),
+        invoke("Bash", "call_f08"),
+        Message::tool_results(vec![("call_f08".into(), "回执状态：未报错".into(), false)]),
+    ]
+}
+
+fn reduced_and_invariant_checked(
+    messages: &[Message],
+    previous: Option<ContinuationCheckpoint>,
+    model: &str,
+) -> ContinuationCheckpoint {
+    let direct = from_messages(messages, previous, model);
+    let checked = crate::domain::compact::apply_summary_invariants(direct);
+    ContinuationCheckpoint::parse(&checked.render()).unwrap()
+}
+
+#[test]
+fn stale_write_action_does_not_reclaim_next_action_after_diagnostic_turn() {
+    let turns = f08_history("观察buid deploy", "2.6.1 的build 为什么失败了");
+    let model_cases = [
+        ("missing_hint", empty().to_string()),
+        (
+            "both_follow_up",
+            serde_json::json!({"facts":[
+                {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":"admin 合入吧"},
+                {"sequence":3,"source":"main_user","kind":"objective","intent":"follow_up","text":"观察buid deploy"},
+                {"sequence":5,"source":"main_user","kind":"objective","intent":"follow_up","text":"2.6.1 的build 为什么失败了"}
+            ]})
+            .to_string(),
+        ),
+        (
+            "observe_task_diagnostic_follow_up",
+            serde_json::json!({"facts":[
+                {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":"admin 合入吧"},
+                {"sequence":3,"source":"main_user","kind":"objective","intent":"task","text":"观察buid deploy"},
+                {"sequence":5,"source":"main_user","kind":"objective","intent":"follow_up","text":"2.6.1 的build 为什么失败了"}
+            ]})
+            .to_string(),
+        ),
+        (
+            "all_task",
+            serde_json::json!({"facts":[
+                {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":"admin 合入吧"},
+                {"sequence":3,"source":"main_user","kind":"objective","intent":"task","text":"观察buid deploy"},
+                {"sequence":5,"source":"main_user","kind":"objective","intent":"task","text":"2.6.1 的build 为什么失败了"}
+            ]})
+            .to_string(),
+        ),
+    ];
+
+    for (case_name, model) in model_cases {
+        let state = reduced_and_invariant_checked(&turns, None, &model);
+        let wire = state.to_wire();
+        let persisted = state.render();
+        let displayed = crate::domain::compact::historical_context(&persisted);
+        let cold = ContinuationCheckpoint::parse(&persisted).unwrap();
+
+        assert_eq!(
+            wire.current_objective, "2.6.1 的build 为什么失败了",
+            "[{case_name}] 当前目标应指向构建失败排查，实际：{persisted}"
+        );
+        assert_eq!(
+            wire.resume_cursor.next_action, "2.6.1 的build 为什么失败了",
+            "[{case_name}] 下一步应指向排查构建失败且不带双连字符，实际：{persisted}"
+        );
+        assert!(
+            !persisted.contains("- Next action: - "),
+            "[{case_name}] 不得生成双连字符 Next action：{persisted}"
+        );
+        assert!(
+            !wire.current_objective.contains("合入")
+                && !wire.resume_cursor.next_action.contains("合入"),
+            "[{case_name}] 过时合入动作不得占据目标或下一步：{persisted}"
+        );
+        assert_eq!(
+            displayed,
+            crate::domain::compact::historical_context(&cold.render()),
+            "[{case_name}] 冷热展示应完全一致"
+        );
+
+        let after_continue =
+            reduced_and_invariant_checked(&[Message::user("继续")], Some(cold), empty());
+        assert_eq!(
+            after_continue.to_wire().current_objective,
+            "2.6.1 的build 为什么失败了",
+            "[{case_name}] 冷恢复后纯继续不得回流旧合入动作"
+        );
+        assert_eq!(
+            after_continue.to_wire().resume_cursor.next_action,
+            "2.6.1 的build 为什么失败了",
+            "[{case_name}] 冷恢复后纯继续的下一步仍应指向排查"
+        );
+    }
+
+    let fallback = ContinuationCheckpoint::parse(&build_summary_text(&turns, None)).unwrap();
+    assert_eq!(
+        fallback.to_wire().current_objective,
+        "2.6.1 的build 为什么失败了"
+    );
+}
+
+#[test]
+fn double_compaction_and_cold_resume_advance_from_observation_to_diagnostic() {
+    let first_cut_messages = vec![
+        Message::user("admin 合入吧"),
+        assistant_text("收到。"),
+        Message::user("观察buid deploy"),
+        assistant_text("收到。"),
+    ];
+    let first_cut_model = serde_json::json!({"facts":[
+        {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":"admin 合入吧"},
+        {"sequence":3,"source":"main_user","kind":"objective","intent":"follow_up","text":"观察buid deploy"}
+    ]})
+    .to_string();
+    let first_cut = reduced_and_invariant_checked(&first_cut_messages, None, &first_cut_model);
+    assert_eq!(
+        first_cut.to_wire().current_objective,
+        "观察buid deploy",
+        "首次压缩应推进到独立观察动作，不得锁死在旧合入动作"
+    );
+    assert_eq!(
+        first_cut.to_wire().resume_cursor.next_action,
+        "观察buid deploy"
+    );
+
+    let cold_first = ContinuationCheckpoint::parse(&first_cut.render()).unwrap();
+    let second_cut_messages = vec![
+        Message::user("2.6.1 的build 为什么失败了"),
+        invoke("Bash", "call_f08_cut2"),
+        Message::tool_results(vec![(
+            "call_f08_cut2".into(),
+            "回执状态：未报错".into(),
+            false,
+        )]),
+    ];
+    let second_cut_model = serde_json::json!({"facts":[
+        {"sequence":1,"source":"main_user","kind":"objective","intent":"follow_up","text":"2.6.1 的build 为什么失败了"}
+    ]})
+    .to_string();
+    let second_cut =
+        reduced_and_invariant_checked(&second_cut_messages, Some(cold_first), &second_cut_model);
+    assert_eq!(
+        second_cut.to_wire().current_objective,
+        "2.6.1 的build 为什么失败了"
+    );
+    assert_eq!(
+        second_cut.to_wire().resume_cursor.next_action,
+        "2.6.1 的build 为什么失败了"
+    );
+    assert!(
+        !second_cut.render().contains("admin 合入吧"),
+        "二次压缩后旧合入动作不得回流到检查点：{}",
+        second_cut.render()
+    );
+
+    let cold_second = ContinuationCheckpoint::parse(&second_cut.render()).unwrap();
+    let continued =
+        reduced_and_invariant_checked(&[Message::user("继续")], Some(cold_second), empty());
+    assert_eq!(
+        continued.to_wire().current_objective,
+        "2.6.1 的build 为什么失败了"
+    );
+    assert_eq!(
+        continued.to_wire().resume_cursor.next_action,
+        "2.6.1 的build 为什么失败了"
+    );
+}
+
+#[test]
+fn diagnostic_variants_advance_focus_while_side_questions_and_resumes_preserve_task() {
+    for (observe, diagnostic) in [
+        ("观察build deploy", "2.6.1 的build 为什么失败了"),
+        ("观察buid deploy", "2.6.1 的build 为什么失败了？"),
+        ("观察build deploy", "2.6.1 的build 为什么失败了?"),
+        ("观察build deploy", "排查 2.6.1 构建失败原因"),
+        ("观察build deploy", "查一下 2.6.1 为什么挂了"),
+        ("观察build deploy", "2.6.1 发布怎么报错了？"),
+        ("观察build deploy", "why did 2.6.1 build fail?"),
+        (
+            "观察build deploy",
+            "为什么用户停止了，服务端还在继续，这不合理",
+        ),
+        ("先补dev 的", "触发部署"),
+    ] {
+        let turns = f08_history(observe, diagnostic);
+        let follow_up_model = serde_json::json!({"facts":[
+            {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":"admin 合入吧"},
+            {"sequence":3,"source":"main_user","kind":"objective","intent":"follow_up","text":observe},
+            {"sequence":5,"source":"main_user","kind":"objective","intent":"follow_up","text":diagnostic}
+        ]})
+        .to_string();
+        let state = reduced_and_invariant_checked(&turns, None, &follow_up_model);
+        assert_eq!(
+            state.to_wire().current_objective,
+            diagnostic,
+            "正向排查/独立操作变体应推进目标：{diagnostic}"
+        );
+        assert_eq!(
+            state.to_wire().resume_cursor.next_action,
+            diagnostic,
+            "正向排查/独立操作变体应推进下一步：{diagnostic}"
+        );
+    }
+
+    // 无独立新对象的排错追问应保留原任务对象，同时把排错动作写入当前动作与下一步。
+    let anaphoric_model = serde_json::json!({"facts":[
+        {"sequence":2,"source":"main_user","kind":"objective","intent":"follow_up","text":"为什么还是报错？"}
+    ]})
+    .to_string();
+    let anaphoric = reduced_and_invariant_checked(
+        &[
+            Message::user("修复归档索引"),
+            Message::user("为什么还是报错？"),
+        ],
+        None,
+        &anaphoric_model,
+    );
+    assert_eq!(anaphoric.to_wire().current_objective, "修复归档索引");
+    assert!(
+        context_lines(&anaphoric).contains("User action for current task: 为什么还是报错？"),
+        "无独立对象的排错追问应记为当前任务动作：{}",
+        anaphoric.render()
+    );
+    assert!(
+        anaphoric
+            .to_wire()
+            .resume_cursor
+            .next_action
+            .contains("为什么还是报错？")
+            && anaphoric
+                .to_wire()
+                .resume_cursor
+                .next_action
+                .contains("修复归档索引"),
+        "下一步应同时携带排错动作与任务对象：{}",
+        anaphoric.to_wire().resume_cursor.next_action
+    );
+
+    // 反向保护：纯继续、进度查询与旁支插问必须维持原任务，不得误判为改派。
+    for side in [
+        "继续",
+        "同意，继续",
+        "好，按这个来。",
+        "进度如何？",
+        "查看进度",
+        "How far along are we?",
+        "为什么选这个方案？",
+        "有移动app 修改吗？",
+    ] {
+        let state = reduced_and_invariant_checked(
+            &[Message::user("修复归档索引"), Message::user(side)],
+            None,
+            empty(),
+        );
+        assert_eq!(
+            state.to_wire().current_objective,
+            "修复归档索引",
+            "纯确认/进度/旁支插问不应覆写原任务：{side}"
+        );
+        assert_eq!(
+            state.to_wire().resume_cursor.next_action,
+            "修复归档索引",
+            "纯确认/进度/旁支插问不应替换下一步：{side}"
+        );
+    }
+
+    // 临时切换排查后可明确恢复原任务。
+    let initial = reduced_and_invariant_checked(&[Message::user("修复归档索引")], None, empty());
+    let paused = reduced_and_invariant_checked(
+        &[Message::user("临时切换到排查 2.6.1 构建失败？")],
+        Some(initial),
+        empty(),
+    );
+    assert!(paused.to_wire().current_objective.contains("2.6.1"));
+    let resumed = reduced_and_invariant_checked(
+        &[Message::user("回到刚才的工作。"), Message::user("继续")],
+        Some(paused),
+        empty(),
+    );
+    assert_eq!(resumed.to_wire().current_objective, "修复归档索引");
+    assert_eq!(resumed.to_wire().resume_cursor.next_action, "修复归档索引");
+}

@@ -594,18 +594,20 @@ pub fn reduce_compact_facts_with_objective_fallback(
     task_snapshot: Option<&CompactTaskSnapshotData>,
     objective_fallback: Option<&str>,
 ) -> Result<ContinuationCheckpoint, CheckpointError> {
-    reduce_compact_facts_with_objective_fallback_with_stats(
+    reduce_compact_facts_with_intent_fallback_with_stats(
         batch,
         task_snapshot,
         objective_fallback,
+        None,
     )
     .map(|(checkpoint, _)| checkpoint)
 }
 
-pub(crate) fn reduce_compact_facts_with_objective_fallback_with_stats(
+pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
     batch: CompactFactBatch,
     task_snapshot: Option<&CompactTaskSnapshotData>,
     objective_fallback: Option<&str>,
+    next_action_fallback: Option<&str>,
 ) -> Result<(ContinuationCheckpoint, CompactReduceStats), CheckpointError> {
     let mut indexed_facts = batch
         .into_facts()
@@ -809,26 +811,34 @@ pub(crate) fn reduce_compact_facts_with_objective_fallback_with_stats(
         }
     }
 
-    // #1623：facts 未提供 main-user objective 时，用原始主用户消息派生的目标兜底；
+    // facts 未提供 main-user objective 时，用原始主用户消息派生的目标兜底；
     // 只有 facts 与兜底都拿不到目标时，才允许退化为占位符与 Waiting for User。
-    let recovered_objective = if current_objective.is_none() {
+    let recovered_objective_text = if current_objective.is_none() {
         objective_fallback
             .map(str::trim)
             .filter(|objective| !objective.is_empty())
-            .map(as_fact_bullet)
     } else {
         None
     };
-    let objective_recovered_from_messages = recovered_objective.is_some();
-    if let Some(recovered) = recovered_objective {
-        current_objective = Some(recovered);
+    let objective_recovered_from_messages = recovered_objective_text.is_some();
+    if let Some(recovered) = recovered_objective_text {
+        current_objective = Some(as_fact_bullet(recovered));
     }
     let objective_missing = current_objective.is_none();
     let current_objective = current_objective
         .unwrap_or_else(|| "- Revalidate the latest user objective before continuing.".to_string());
-    // 兜底恢复目标时，唯一 Next action 就是继续该目标；仍然 NEVER 依赖占位符文本判定状态。
-    let next_action = next_action
-        .or_else(|| objective_recovered_from_messages.then(|| current_objective.clone()));
+    // 优先采用状态机裁决出的下一步，避免把带列表符的旧目标机械抄入 Next action。
+    let fallback_next_action = next_action_fallback
+        .map(str::trim)
+        .map(|line| line.strip_prefix("- ").unwrap_or(line).trim())
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            objective_recovered_from_messages
+                .then(|| recovered_objective_text.map(str::to_owned))
+                .flatten()
+        });
+    let next_action = next_action.or(fallback_next_action);
     let next_action = next_action
         .unwrap_or_else(|| "Revalidate the latest user objective before continuing.".to_string());
     let status = if objective_missing {
