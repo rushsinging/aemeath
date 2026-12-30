@@ -409,6 +409,7 @@ fn restore_reads_only_steps_from_active_marker() {
         workspace: SessionSnapshotState::Missing,
         revision: 0,
         compact: Some(ActiveCompactMarker {
+            tool_history: Default::default(),
             summary: "summary".to_string(),
             start_at: Some(RunStepCursor {
                 run_id: "run-2".to_string(),

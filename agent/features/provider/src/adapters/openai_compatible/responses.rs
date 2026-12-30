@@ -45,6 +45,10 @@ impl OpenAICompatibleProvider {
             body["reasoning"] = serde_json::json!({
                 "effort": self.driver.resolve_effort(&resolved.model, resolved.effective_reasoning)
             });
+        } else if self.reasoning_supported {
+            if let Some(effort) = self.driver.explicit_off_effort(&resolved.model) {
+                body["reasoning"] = serde_json::json!({ "effort": effort });
+            }
         }
 
         // tools（Responses API 扁平格式：{type:"function", name, description, parameters}）

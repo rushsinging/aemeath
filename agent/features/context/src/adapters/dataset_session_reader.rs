@@ -629,8 +629,14 @@ impl DatasetSessionReader {
         if self.parent_run.is_some() {
             visible_steps.clear();
         }
+        let sources = if self.parent_run.is_none() {
+            state.compact_sources(&manifest)
+        } else {
+            Vec::new()
+        };
         let active_names = visible_steps
             .iter()
+            .chain(&sources)
             .map(|step| safe_member_name(step.member_name()))
             .collect::<Result<Vec<_>, _>>()?;
         let active_outcome = match generation {
@@ -649,9 +655,8 @@ impl DatasetSessionReader {
                 "Session active step member 缺失".to_string(),
             ));
         };
-        if self.parent_run.is_some()
-            && (manifest_read.revision() != base_read.revision()
-                || base_read.revision() != active_read.revision())
+        if manifest_read.revision() != base_read.revision()
+            || base_read.revision() != active_read.revision()
         {
             return Err(SessionGenerationWireError::InvalidManifest(
                 "回查期间会话已更新，请重新读取".to_owned(),
@@ -672,6 +677,16 @@ impl DatasetSessionReader {
         let parent_run_cleared =
             parent_run_cleared(&manifest, cleared_after, self.parent_run.as_deref());
         let mut active_session = state.into_session(metadata, history);
+        if let Some(marker) = active_session
+            .compact
+            .as_mut()
+            .filter(|m| !m.tool_history.is_empty())
+        {
+            let evidence = assemble_history(sources, active_read.members())?;
+            marker
+                .tool_history
+                .verify_sources(&mut marker.summary, &evidence);
+        }
         if placement == ClearBoundaryPlacement::TrimmedAway {
             // 全量重写已裁剪旧边界，下一次正常提交将移除失效的游标。
             log::warn!(target: crate::LOG_TARGET, "session_resume_clear_boundary_trimmed session_id={}", active_session.id);

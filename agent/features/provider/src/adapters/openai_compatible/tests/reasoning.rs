@@ -337,6 +337,30 @@ fn openai_provider_thinking_budget_does_not_generate_reasoning_or_effort() {
 }
 
 #[test]
+fn openai_provider_thinking_budget_off_still_omits_reasoning_effort() {
+    let config = OpenAIProviderConfig::from_driver(ProviderDriverKind::OpenAI, "openai");
+    let provider = OpenAICompatibleProvider::new(
+        config,
+        "test-key".to_string(),
+        Some("https://api.openai.com".to_string()),
+        Some("test-model".to_string()),
+        8192,
+        true,
+        Some(ReasoningConfig::ThinkingBudget(4096)),
+        30,
+    );
+    let scope = scope_with_effective_reasoning(ReasoningLevel::Off);
+    let mut body = base_body();
+
+    provider.apply_reasoning_fields(&mut body, &scope);
+
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "ThinkingBudget 与 effort 正交：即使 reasoning=true 且 Off，也不得由 budget 配置生成 reasoning_effort，got {body}"
+    );
+}
+
+#[test]
 fn litellm_provider_thinking_budget_does_not_generate_reasoning_effort() {
     let provider = openai_provider_with_reasoning_config(
         ProviderDriverKind::LiteLLM,

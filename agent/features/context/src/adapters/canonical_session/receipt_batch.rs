@@ -110,7 +110,8 @@ impl CanonicalSessionRepository {
             .iter()
             .map(|entry| {
                 let mutation = &entry.mutation;
-                let changed = candidate.advance_tool_receipt(mutation.clone())?;
+                let changed =
+                    candidate.advance_loaded_receipt(mutation.clone(), advance.disk_only)?;
                 let receipt = candidate
                     .tool_receipt(mutation)
                     .expect("advanced receipt must exist")

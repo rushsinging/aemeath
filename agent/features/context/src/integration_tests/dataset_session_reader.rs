@@ -571,6 +571,7 @@ async fn dataset_reader_loads_only_steps_after_compact_marker_for_runtime_resume
     .into();
     let checkpoint = "## Immutable Constraints\n- review only\n\n## Current Objective\n- inspect resume\n\n## Committed Facts\n- persisted\n\n## Uncommitted Working Set\n- none\n\n## Open Decisions / Risks\n- dynamic state\n\n## Resume Cursor\n- Next action: revalidate once\n\n## Required Revalidation\n- revalidate git\n\n## Archived Milestones\n- baseline\n\n## Continuation Status\nContinue\n\n## Current TaskData State\n■ current task";
     session.compact = Some(crate::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: checkpoint.to_string(),
         start_at: Some(crate::RunStepCursor {
             run_id: "run-2".to_string(),
@@ -777,6 +778,7 @@ async fn continuation_checkpoint_control_lines_survive_dataset_resume() {
         .unwrap()
         .render();
     session.compact = Some(crate::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: checkpoint.clone(),
         start_at: None,
         source_revision: 2,
@@ -876,6 +878,7 @@ async fn dataset_writer_updates_existing_flat_key_and_preserves_compacted_histor
     ]
     .into();
     session.compact = Some(crate::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: "compact summary".to_string(),
         start_at: Some(crate::RunStepCursor {
             run_id: "run-2".to_string(),
@@ -1105,6 +1108,7 @@ async fn dataset_reader_rejects_stale_display_history_after_clear_compact_and_ap
     let mut compacted = compact_base.clone();
     compacted.revision = 8;
     compacted.compact = Some(crate::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: "compact summary".to_string(),
         start_at: Some(crate::RunStepCursor {
             run_id: "run".to_string(),

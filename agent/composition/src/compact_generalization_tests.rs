@@ -351,7 +351,10 @@ async fn independent_live_cases() {
         .resolve_explicit_binding(&std::env::var("COMPACT_REPLAY_MODEL").unwrap())
         .unwrap();
     let mut compact = resolver.to_llm_binding().unwrap();
-    compact.reasoning = share::reasoning::ReasoningLevel::Low;
+    compact.reasoning = std::env::var("COMPACT_EVAL_REASONING")
+        .ok()
+        .and_then(|value| share::reasoning::ReasoningLevel::parse(&value))
+        .unwrap_or(share::reasoning::ReasoningLevel::Low);
     let parallel =
         std::env::var("COMPACT_EVAL_PARALLEL").map_or(2, |value| value.parse::<usize>().unwrap());
     assert!((1..=4).contains(&parallel));

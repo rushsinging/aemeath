@@ -607,6 +607,58 @@ impl SessionStateMember {
             .and_then(|marker| marker.start_at.as_ref())
     }
 
+    /// 用收口账本反查回执原文，按清单顺序定点读取。清空前和尾部步骤均不能作为证据。
+    pub(crate) fn compact_sources<'a>(
+        &self,
+        manifest: &'a SessionGenerationManifest,
+    ) -> Vec<&'a SessionStepReference> {
+        let Some(marker) = self
+            .compact
+            .as_ref()
+            .filter(|marker| !marker.tool_history.is_empty())
+        else {
+            return Vec::new();
+        };
+        let steps = manifest.steps();
+        let begin = self
+            .cleared_after
+            .as_ref()
+            .and_then(|cut| steps.iter().position(|step| step.cursor() == cut))
+            .map_or(0, |index| index + 1);
+        let end = match marker.start_at.as_ref() {
+            Some(cut) => steps
+                .iter()
+                .position(|step| step.cursor() == cut)
+                .unwrap_or(0),
+            None => steps.len(),
+        };
+        let mut revisions = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        for entry in self
+            .committed_steps
+            .iter()
+            .filter(|entry| marker.tool_history.contains_step(entry.committed_revision))
+        {
+            let key = (entry.run_id.as_str(), entry.step_id.as_str());
+            if !revisions.insert(entry.committed_revision) || !keys.insert(key) {
+                return Vec::new();
+            }
+        }
+        // 从首条保留回执所在步骤一直核对到切点。仅回查自报坐标会漏掉被整步移除的后续调用。
+        let mut replay_receipts = false;
+        steps
+            .get(begin..end)
+            .unwrap_or_default()
+            .iter()
+            .filter(|step| {
+                let cursor = step.cursor();
+                replay_receipts |=
+                    keys.contains(&(cursor.run_id.as_str(), cursor.step_id.as_str()));
+                replay_receipts
+            })
+            .collect()
+    }
+
     /// compact 摘要读访问器（仅测试断言使用；生产经 marker 序列化读）。
     #[cfg(test)]
     pub fn compact_summary(&self) -> Option<&str> {

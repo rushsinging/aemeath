@@ -334,7 +334,8 @@ impl ContinuationCheckpoint {
                 next_action: next_action.to_string(),
             },
             status: parts.status,
-        })
+        }
+        .normalize_objective())
     }
 
     pub fn from_legacy_summary(source: &str) -> Self {
@@ -499,7 +500,43 @@ impl ContinuationCheckpoint {
             sections,
             resume_cursor,
             status,
-        })
+        }
+        .normalize_objective())
+    }
+
+    // 恢复意图与刷新都会在 render 之前读取目标。仅剩伪造状态时清除关联的下一步，
+    // 按缺少目标处理，避免模型从旧游标中继续执行。
+    fn normalize_objective(mut self) -> Self {
+        let objective = &mut self.sections[1];
+        let original_len = objective.len();
+        let single =
+            super::constraint_history::single_objective(objective.iter().map(String::as_str))
+                .is_some();
+        objective.retain(|line| !super::constraint_history::is_display_line(line, single));
+        if original_len != objective.len() {
+            while objective.first().is_some_and(|line| line.trim().is_empty()) {
+                objective.remove(0);
+            }
+            while objective.last().is_some_and(|line| line.trim().is_empty()) {
+                objective.pop();
+            }
+            if objective.is_empty() {
+                let prompt = super::constants::REVALIDATE_OBJECTIVE;
+                objective.push(as_bullet(prompt));
+                self.resume_cursor.next_action = prompt.to_owned();
+                for line in &mut self.sections[5] {
+                    if line.trim_start().starts_with("- Next action:") {
+                        *line = format!("- Next action: {prompt}");
+                    }
+                }
+                self.status = ContinuationStatus::WaitingForUser;
+                self.sections[9] = vec![
+                    "Waiting for User — no active main-user objective could be established."
+                        .to_owned(),
+                ];
+            }
+        }
+        self
     }
 
     pub fn apply_compression_patch(
@@ -518,13 +555,13 @@ impl ContinuationCheckpoint {
                     .resume_cursor
                     .context
                     .into_iter()
-                    .filter(|line| super::TaskIntent::is_state_line(line))
+                    .filter(|line| protected_context(line))
                     .chain(
                         patch
                             .resume_context
                             .into_iter()
                             .map(|line| normalize_control_text(&line))
-                            .filter(|line| !super::TaskIntent::is_state_line(line)),
+                            .filter(|line| !protected_context(line)),
                     )
                     .collect(),
                 next_action: protected_wire.resume_cursor.next_action,
@@ -548,6 +585,20 @@ impl ContinuationCheckpoint {
     #[cfg(test)]
     pub fn resume_cursor(&self) -> &ResumeCursor {
         &self.resume_cursor
+    }
+
+    pub(super) fn tool_records(&self) -> impl Iterator<Item = &str> {
+        self.sections[5]
+            .iter()
+            .map(String::as_str)
+            .filter(|line| super::tool_history::is_record(line))
+    }
+
+    pub(crate) fn with_tool_history(mut self, history: &super::ToolHistory) -> Self {
+        // 模型生成的同名行不能成为下一次压缩的证据。
+        self.sections[5].retain(|line| !super::tool_history::is_record(line));
+        self.sections[5].extend(history.lines());
+        self
     }
 
     pub(crate) fn with_user_context(mut self, context: Vec<String>) -> Self {
@@ -665,10 +716,15 @@ impl ContinuationCheckpoint {
 
     fn remove_duplicate_lines(&mut self) {
         let mut seen = std::collections::HashSet::new();
-        for section in &mut self.sections {
+        for (index, section) in self.sections.iter_mut().enumerate() {
             section.retain(|line| {
+                // 受保护的回执与正文分开去重，避免用户引用同一行时挤掉真实记录。
+                let record = super::tool_history::is_record(line);
+                if record && matches!(index, 2 | 3 | 4 | 7 | 8) {
+                    return false;
+                }
                 let normalized = line.trim();
-                normalized.is_empty() || seen.insert(normalized.to_string())
+                normalized.is_empty() || seen.insert((index == 5 && record, normalized.to_string()))
             });
         }
     }
@@ -687,6 +743,7 @@ impl ContinuationCheckpoint {
         let protected_sections_match = self.sections[0] == previous.sections[0]
             && self.sections[1] == previous.sections[1]
             && self.sections[4] == previous.sections[4]
+            && self.tool_records().eq(previous.tool_records())
             && prohibited_lines(&self.sections[5]) == prohibited_lines(&previous.sections[5])
             && self.resume_cursor == previous.resume_cursor
             && self.status == previous.status
@@ -706,7 +763,13 @@ impl ContinuationCheckpoint {
             .map(|(index, heading)| {
                 let content = self.sections[index]
                     .iter()
-                    .filter(|line| !is_compact_protocol_text(line))
+                    .filter(|line| {
+                        // 目标已在构造时清洗。按行过滤任务范围会让位置指向另一条用户输入。
+                        (index == 5 && protected_context(line))
+                            || (!is_compact_protocol_text(line)
+                                && (index == 1
+                                    || !super::constraint_history::is_display_line(line, false)))
+                    })
                     .map(|line| encode_content_line(line))
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -741,6 +804,10 @@ fn section_without_bullets(lines: &[String]) -> Vec<String> {
 
 fn without_bullet(line: &str) -> &str {
     line.trim().strip_prefix("- ").unwrap_or(line.trim())
+}
+
+fn protected_context(line: &str) -> bool {
+    super::TaskIntent::is_state_line(line) || super::tool_history::is_record(line)
 }
 
 fn prohibited_lines(lines: &[String]) -> Vec<&str> {

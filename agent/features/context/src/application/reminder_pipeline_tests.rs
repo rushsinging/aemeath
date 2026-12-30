@@ -561,3 +561,103 @@ fn fact_validity_requires_rollback_key_for_oneshot() {
     assert!(oneshot_fact(kind.clone(), Some("bgp_1")).is_valid());
     assert!(!oneshot_fact(kind, None).is_valid(), "OneShot 必须带回滚键");
 }
+
+// ---------- 预览快照 / 发布边界：未送达 OneShot 仍须送达一次 ----------
+
+fn oneshot_fact_with_compact(kind: ReminderKind, compact: CompactBehavior) -> ReminderFactData {
+    let mut policy = event_policy(kind.as_str());
+    policy.compact = compact;
+    ReminderFactData {
+        kind,
+        policy,
+        enqueue: ReminderEnqueue::Event,
+        lifetime: ReminderFactLifetime::OneShot,
+        rollback_keys: vec!["oneshot_1".to_string()],
+        data: serde_json::to_string(
+            &crate::domain::InvocationReminderData::GuidanceSourcesChanged {
+                paths: vec!["oneshot-payload".to_string()],
+            },
+        )
+        .expect("载荷序列化"),
+    }
+}
+
+#[test]
+fn preview_reminder_clone_then_compact_committed_keeps_uninjected_drop_oneshot_for_final_request() {
+    let kind = ReminderKind::stuck_guard();
+    let mut harness = Harness::new(vec![kind.clone()]);
+    harness.push(oneshot_fact_with_compact(
+        kind.clone(),
+        CompactBehavior::Drop,
+    ));
+
+    // 预览：克隆本 Run 管线注入，只生成候选视图，不消费原管线。
+    let mut preview = harness.pipeline.clone();
+    let preview_injection = preview.inject_into_window(&harness.store, LANGUAGE_ZH, AT, 10_000);
+    assert!(
+        preview_injection
+            .tail_user_message
+            .as_deref()
+            .is_some_and(|message| message.contains("kind=\"stuck-guard\"")),
+        "预览窗口含本轮未送达提醒"
+    );
+    assert_eq!(
+        preview.take_pending_persist_messages().len(),
+        1,
+        "预览候选自己持有落盘消息（随克隆丢弃）"
+    );
+    assert!(
+        harness.pipeline.take_pending_persist_messages().is_empty(),
+        "预览不得向原管线 pending_persist 写入"
+    );
+
+    // 发布边界：compact committed（Drop 策略）不得丢弃本轮尚未送出的 OneShot。
+    harness.compact_committed();
+
+    let final_injection = harness.inject(10_000);
+    let final_tail = final_injection
+        .tail_user_message
+        .expect("最终请求仍含本轮未送达提醒");
+    assert!(final_tail.contains("kind=\"stuck-guard\""));
+    let persisted = harness.pipeline.take_pending_persist_messages();
+    assert_eq!(persisted.len(), 1, "最终请求仅持久化一次");
+    assert!(persisted[0].is_reminder_message());
+    assert!(
+        harness.pipeline.take_pending_persist_messages().is_empty(),
+        "落盘消息取走后清空，不重复持久化"
+    );
+
+    // 送达一次后不再重复；Drop 封锁同 kind 的后续入队。
+    assert!(
+        harness.inject(10_000).tail_user_message.is_none(),
+        "已送达的 OneShot 不重复注入"
+    );
+    harness.push(oneshot_fact_with_compact(kind, CompactBehavior::Drop));
+    assert!(
+        harness.inject(10_000).tail_user_message.is_none(),
+        "Drop 后同 kind 后续入队被封锁"
+    );
+}
+
+#[test]
+fn compact_committed_keeps_uninjected_rebuild_reminder_oneshot_for_final_request() {
+    let kind = ReminderKind::background_process();
+    let mut harness = Harness::new(vec![kind.clone()]);
+    harness.push(oneshot_fact_with_compact(kind, CompactBehavior::Rebuild));
+
+    harness.compact_committed();
+
+    let final_injection = harness.inject(10_000);
+    assert!(
+        final_injection
+            .tail_user_message
+            .as_deref()
+            .is_some_and(|message| message.contains("kind=\"background-process\"")),
+        "Rebuild 不得吞掉未送达的 OneShot（其不入 store，无法重建）"
+    );
+    assert_eq!(
+        harness.pipeline.take_pending_persist_messages().len(),
+        1,
+        "最终请求仅持久化一次"
+    );
+}

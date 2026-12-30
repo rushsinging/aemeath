@@ -595,6 +595,26 @@ async fn deleting_live_session_only_allows_fresh_creation_and_keeps_quarantine()
         .exists());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn committed_session_unlocks_even_if_a_descriptor_was_inherited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, base) = seed(tmp.path()).await;
+    store
+        .commit_patch(&session(), &base, &[member("active", b"one")], options())
+        .await
+        .unwrap();
+    let dir = store.open_dataset_dir(&session()).unwrap();
+    let guard = store.lock_for(&session(), &dir).unwrap();
+    // 模拟并发启动的子进程在 exec 前仍持有同一打开文件的描述符。
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(session_wal::committed_session_members(&dir).is_err());
+    drop(guard);
+    let members = session_wal::committed_session_members(&dir).unwrap();
+    assert_eq!(members["active"], proto::digest_bytes(b"one"));
+    drop(inherited);
+}
+
 #[tokio::test]
 async fn deleting_session_preserves_the_lock_for_other_instances() {
     let tmp = tempfile::tempdir().unwrap();

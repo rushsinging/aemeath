@@ -214,15 +214,6 @@ impl SessionRepository for FakeSession {
         })
     }
 
-    async fn commit_compaction(
-        &self,
-        _request: &crate::CompactRequestData,
-    ) -> Result<crate::CompactOutcome, crate::ContextPortError> {
-        Ok(crate::CompactOutcome::Skipped(
-            crate::domain::CompactSkipReason::ResumeProtection,
-        ))
-    }
-
     async fn clear(&self, _session_id: &SessionId) -> Result<(), crate::ContextPortError> {
         Ok(())
     }
@@ -289,7 +280,9 @@ pub(super) fn request() -> ContextRequestData {
     }
 }
 
-fn service_with_session(session: FakeSession) -> ContextApplicationService {
+pub(super) fn service_with_session(
+    session: impl SessionRepository + 'static,
+) -> ContextApplicationService {
     ContextApplicationService::new(
         Arc::new(session),
         Arc::new(FakePrompt),

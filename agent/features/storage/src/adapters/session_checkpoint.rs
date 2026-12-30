@@ -126,6 +126,7 @@ pub(in crate::adapters) fn cleanup_expired_session(
         }
         return Err(map_lock_io(error));
     }
+    let _guard = super::super::DatasetLock(lock);
     for entry in dir.entries().map_err(map_io)? {
         let entry = entry.map_err(map_io)?;
         let name = entry.file_name();
@@ -160,6 +161,7 @@ pub(in crate::adapters) fn cleanup_expired_session(
 fn compact_if_due(dir: &Dir) -> Result<(), StorageError> {
     let lock = existing_lock(dir)?;
     lock_session(&lock)?;
+    let _guard = super::super::DatasetLock(lock);
     let adapter = FileSystemDatasetAdapter::from_dir(dir.try_clone().map_err(map_io)?);
     adapter.recover(dir)?;
     if let Some(index) = read_index(dir, None)? {

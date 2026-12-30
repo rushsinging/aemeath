@@ -232,6 +232,7 @@ fn compact_mutation_changes_state_member_without_reencoding_steps() {
     let mut after = before.clone();
     after.revision = 4;
     after.compact = Some(crate::domain::session::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: "summary".to_string(),
         start_at: Some(RunStepCursor {
             run_id: "run-b".to_string(),

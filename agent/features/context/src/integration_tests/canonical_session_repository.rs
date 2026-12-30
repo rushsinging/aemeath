@@ -1,7 +1,10 @@
 use share::ids::{InteractionRequestId, RunStepId, SessionId};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crate::adapters::compact_summary::ProviderCompactModel;
+use crate::application::compact_session::CompactSessionUseCase;
 use crate::domain::session::SessionSnapshotState;
+use crate::ports::SessionCompaction;
 use crate::SessionRepository;
 use crate::{
     AcceptedInputAppendData, AcceptedInputError, CompactRequestData, CompactTrigger,
@@ -12,7 +15,43 @@ use crate::{
     AcceptedInputRecord, CanonicalSession, ChatSegment, CommittedRunSlice, CommittedRunStep,
     SessionCommitPlan,
 };
-use crate::{CanonicalSessionRepository, CanonicalSessionWriter};
+use crate::{CanonicalSessionRepository as Storage, CanonicalSessionWriter};
+
+/// 与生产装配保持相同的仓储和压缩用例生命周期。
+#[derive(Clone)]
+struct SessionFixture {
+    storage: Arc<Storage>,
+    compaction: Arc<CompactSessionUseCase<ProviderCompactModel>>,
+}
+
+impl std::ops::Deref for SessionFixture {
+    type Target = Storage;
+
+    fn deref(&self) -> &Storage {
+        &self.storage
+    }
+}
+
+impl SessionFixture {
+    fn new(storage: Storage) -> Self {
+        let storage = Arc::new(storage);
+        Self {
+            compaction: Arc::new(CompactSessionUseCase::new(storage.clone())),
+            storage,
+        }
+    }
+
+    async fn commit_compaction(
+        &self,
+        request: &CompactRequestData,
+    ) -> Result<crate::CompactOutcome, crate::ContextPortError> {
+        self.compaction.commit_compaction(request).await
+    }
+
+    fn auto_compact_state_snapshot(&self) -> crate::domain::compact::AutoCompactStateSnapshot {
+        self.compaction.auto_compact_state_snapshot()
+    }
+}
 use async_trait::async_trait;
 use sdk::RunId;
 use share::config::domain::snapshot::ConfigSnapshot;
@@ -293,29 +332,23 @@ fn compact_request(session_id: SessionId) -> ContextRequestData {
 fn repository_with_session(
     writer: Arc<dyn CanonicalSessionWriter>,
     session: CanonicalSession,
-) -> (
-    CanonicalSessionRepository,
-    Arc<RwLock<Arc<CanonicalSession>>>,
-) {
+) -> (SessionFixture, Arc<RwLock<Arc<CanonicalSession>>>) {
     let holder = Arc::new(RwLock::new(Arc::new(session)));
     (
-        CanonicalSessionRepository::new(
+        SessionFixture::new(Storage::new(
             holder.clone(),
             Arc::new(EmptyTask),
             Arc::new(testkit::project::FixedWorkspaceWriter(workspace())),
             writer,
             Arc::default(),
-        ),
+        )),
         holder,
     )
 }
 
 fn repository(
     writer: Arc<RecordingWriter>,
-) -> (
-    CanonicalSessionRepository,
-    Arc<RwLock<Arc<CanonicalSession>>>,
-) {
+) -> (SessionFixture, Arc<RwLock<Arc<CanonicalSession>>>) {
     let session_id = SessionId::new("session");
     repository_with_session(
         writer,
@@ -373,7 +406,7 @@ fn ten_step_session(
     }
 }
 
-async fn compact(repository: &CanonicalSessionRepository, session_id: SessionId, revision: u64) {
+async fn compact(repository: &SessionFixture, session_id: SessionId, revision: u64) {
     let mut request = compact_request(session_id);
     request.context_size = 100_000;
     let outcome = repository
@@ -1655,6 +1688,12 @@ async fn compact_generation_does_not_hold_session_mutation_gate() {
 
 #[tokio::test]
 async fn cancelled_compaction_does_not_commit_local_fallback() {
+    for trigger in [CompactTrigger::Automatic, CompactTrigger::Manual] {
+        check_pre_cancelled_compaction(trigger).await;
+    }
+}
+
+async fn check_pre_cancelled_compaction(trigger: CompactTrigger) {
     use tokio_util::sync::CancellationToken;
 
     let writer = Arc::new(RecordingWriter::default());
@@ -1679,7 +1718,7 @@ async fn cancelled_compaction_does_not_commit_local_fallback() {
             run_id: request.run_id.clone(),
             source_revision: SessionRevision::new(0),
             source: request,
-            trigger: CompactTrigger::Automatic,
+            trigger,
             progress: None,
             task_snapshot: None,
             llm,
@@ -1695,6 +1734,382 @@ async fn cancelled_compaction_does_not_commit_local_fallback() {
     let session = holder.read().unwrap();
     assert_eq!(session.revision, 0);
     assert!(session.compact.is_none());
+}
+
+#[tokio::test]
+async fn cancelling_during_finalizing_progress_skips_commit() {
+    for trigger in [CompactTrigger::Automatic, CompactTrigger::Manual] {
+        check_cancel_during_finalizing(trigger).await;
+    }
+}
+
+async fn check_cancel_during_finalizing(trigger: CompactTrigger) {
+    use crate::domain::compact::{CompactStageData, CompactWorkData};
+    use tokio_util::sync::CancellationToken;
+
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("cancel-during-finalizing");
+    let (repository, holder) =
+        repository_with_session(writer.clone(), ten_step_session(&session_id, vec![], 0));
+    let cancellation = CancellationToken::new();
+    let progress_cancel = cancellation.clone();
+    let progress: Arc<dyn crate::domain::CompactProgressFn> =
+        Arc::new(move |stage: CompactStageData, _work: CompactWorkData| {
+            if stage == CompactStageData::Finalizing {
+                progress_cancel.cancel();
+            }
+        });
+    let mut request = compact_request(session_id);
+    request.context_size = 100_000;
+
+    let outcome = repository
+        .commit_compaction(&CompactRequestData {
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request,
+            trigger,
+            progress: Some(progress),
+            task_snapshot: None,
+            llm: None,
+            cancellation,
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        outcome,
+        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::Cancelled)
+    ));
+    let session = holder.read().unwrap();
+    assert_eq!(session.revision, 0);
+    assert!(session.compact.is_none());
+    assert!(writer.saved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_while_waiting_for_snapshot_lock_releases_attempt_before_unlock() {
+    for trigger in [CompactTrigger::Automatic, CompactTrigger::Manual] {
+        let writer = Arc::new(RecordingWriter::default());
+        let session_id = SessionId::new("cancel-waiting-for-snapshot");
+        let holder = Arc::new(RwLock::new(Arc::new(ten_step_session(
+            &session_id,
+            vec![],
+            0,
+        ))));
+        let gate = Arc::new(crate::session::SessionMutationGate::default());
+        let repository = SessionFixture::new(Storage::new(
+            holder.clone(),
+            Arc::new(EmptyTask),
+            Arc::new(testkit::project::FixedWorkspaceWriter(workspace())),
+            writer.clone(),
+            gate.clone(),
+        ));
+        let source = compact_request(session_id);
+        let request = CompactRequestData {
+            run_id: source.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source,
+            trigger,
+            progress: None,
+            task_snapshot: None,
+            llm: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        };
+        let held = gate.write().await;
+        let mut attempt = std::pin::pin!(repository.commit_compaction(&request));
+        assert!(futures_util::poll!(&mut attempt).is_pending());
+        request.cancellation.cancel();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), attempt)
+            .await
+            .expect("cancellation must interrupt waiting for the snapshot lock")
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::Cancelled)
+        ));
+        assert_eq!(
+            repository
+                .auto_compact_state_snapshot()
+                .consecutive_failures,
+            0
+        );
+        assert_eq!(holder.read().unwrap().revision, 0);
+        assert!(writer.saved.lock().unwrap().is_empty());
+        drop(held);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_while_waiting_for_commit_lock_skips_commit() {
+    for trigger in [CompactTrigger::Automatic, CompactTrigger::Manual] {
+        check_cancel_waiting_for_commit_lock(trigger).await;
+    }
+}
+
+async fn check_cancel_waiting_for_commit_lock(trigger: CompactTrigger) {
+    use crate::domain::compact::{CompactStageData, CompactWorkData};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_util::sync::CancellationToken;
+
+    let writer = Arc::new(RecordingWriter::default());
+    let writer_for_repo: Arc<dyn CanonicalSessionWriter> = writer.clone();
+    let session_id = SessionId::new("cancel-waiting-for-write-lock");
+    let holder = Arc::new(RwLock::new(Arc::new(ten_step_session(
+        &session_id,
+        vec![],
+        0,
+    ))));
+    let mutation_gate = Arc::new(crate::session::SessionMutationGate::default());
+    let repository = Arc::new(SessionFixture::new(Storage::new(
+        holder.clone(),
+        Arc::new(EmptyTask),
+        Arc::new(testkit::project::FixedWorkspaceWriter(workspace())),
+        writer_for_repo,
+        mutation_gate.clone(),
+    )));
+    let (started_sender, started_receiver) = oneshot::channel();
+    let (release_sender, release_receiver) = mpsc::channel(1);
+    let llm = test_llm_binding(
+        FixedTextInvoker {
+            text: valid_fact_batch("generated"),
+            started: Arc::new(Mutex::new(Some(started_sender))),
+            release: Arc::new(tokio::sync::Mutex::new(release_receiver)),
+            fail_with_cancel: false,
+        }
+        .port(),
+    );
+    let cancellation = CancellationToken::new();
+    let (finalizing_sender, finalizing_receiver) = oneshot::channel();
+    let finalizing_sender = Arc::new(Mutex::new(Some(finalizing_sender)));
+    let progress: Arc<dyn crate::domain::CompactProgressFn> =
+        Arc::new(move |stage: CompactStageData, _work: CompactWorkData| {
+            if stage == CompactStageData::Finalizing {
+                if let Some(sender) = finalizing_sender.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+            }
+        });
+    let mut request = compact_request(session_id);
+    request.context_size = 100_000;
+    let compact_task = {
+        let repository = Arc::clone(&repository);
+        let cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            repository
+                .commit_compaction(&CompactRequestData {
+                    run_id: request.run_id.clone(),
+                    source_revision: SessionRevision::new(0),
+                    source: request,
+                    trigger,
+                    progress: Some(progress),
+                    task_snapshot: None,
+                    llm,
+                    cancellation,
+                })
+                .await
+        })
+    };
+
+    started_receiver
+        .await
+        .expect("compact generator should begin before taking the write lock");
+    // 生成期间持有 mutation gate，让生成完成后的条件提交阻塞在写锁上。
+    let held = mutation_gate.write().await;
+    release_sender.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), finalizing_receiver)
+        .await
+        .expect("generation should reach finalizing")
+        .expect("finalizing signal channel should stay open");
+    assert!(
+        !compact_task.is_finished(),
+        "compact should wait for the session write lock before committing"
+    );
+    cancellation.cancel();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), compact_task)
+        .await
+        .expect("cancellation must interrupt waiting for the commit lock")
+        .unwrap()
+        .unwrap();
+    drop(held);
+    assert!(matches!(
+        outcome,
+        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::Cancelled)
+    ));
+    let session = holder.read().unwrap();
+    assert_eq!(session.revision, 0);
+    assert!(session.compact.is_none());
+    assert!(writer.saved.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dropped_compact_waiter_keeps_the_admitted_commit_and_breaker_in_sync() {
+    use crate::ContextCompactPort;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct HeldCommit {
+        entered: Notify,
+        release: Notify,
+        recording: RecordingWriter,
+    }
+    #[async_trait]
+    impl CanonicalSessionWriter for HeldCommit {
+        async fn commit(
+            &self,
+            id: &str,
+            revision: u64,
+            plan: SessionCommitPlan,
+        ) -> Result<(), String> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.recording.commit(id, revision, plan).await
+        }
+    }
+    for trigger in [CompactTrigger::Automatic, CompactTrigger::Manual] {
+        for fail in [false, true] {
+            let writer = Arc::new(HeldCommit {
+                recording: RecordingWriter {
+                    fail,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let id = SessionId::new("drop-admitted-commit");
+            let (repository, holder) =
+                repository_with_session(writer.clone(), ten_step_session(&id, vec![], 0));
+            let service = super::application_service_contract::service_with_session(
+                (*repository.storage).clone(),
+            )
+            .with_compaction(repository.compaction.clone());
+            let mut source = compact_request(id);
+            source.context_size = 100_000;
+            let request = CompactRequestData {
+                run_id: source.run_id.clone(),
+                source_revision: SessionRevision::new(0),
+                source,
+                trigger,
+                progress: None,
+                task_snapshot: None,
+                llm: None,
+                cancellation: tokio_util::sync::CancellationToken::new(),
+            };
+            let parent = request.cancellation.clone();
+            let waiter = tokio::spawn(async move { service.compact(&request).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), writer.entered.notified())
+                .await
+                .unwrap();
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            assert!(!parent.is_cancelled());
+            writer.release.notify_one();
+            // 等待提交任务和应用层收尾均释放自己的引用，避免只等写入端的通知。
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while Arc::strong_count(&repository.compaction) > 1
+                    || Arc::strong_count(&writer) > 2
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let state = repository.auto_compact_state_snapshot();
+            assert_eq!(holder.read().unwrap().revision, u64::from(!fail));
+            assert_eq!(
+                writer.recording.saved.lock().unwrap().len(),
+                usize::from(!fail)
+            );
+            assert_eq!(state.compaction_count, u32::from(!fail));
+            assert_eq!(
+                state.consecutive_failures,
+                u8::from(fail && matches!(trigger, CompactTrigger::Automatic))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_after_write_admission_keeps_the_actual_commit_or_error() {
+    use tokio_util::sync::CancellationToken;
+
+    struct CancelOnWrite {
+        cancellation: CancellationToken,
+        writer: RecordingWriter,
+    }
+    #[async_trait]
+    impl CanonicalSessionWriter for CancelOnWrite {
+        async fn commit(
+            &self,
+            id: &str,
+            revision: u64,
+            plan: SessionCommitPlan,
+        ) -> Result<(), String> {
+            self.cancellation.cancel();
+            tokio::task::yield_now().await;
+            self.writer.commit(id, revision, plan).await
+        }
+    }
+
+    for trigger in [CompactTrigger::Automatic, CompactTrigger::Manual] {
+        for fail in [false, true] {
+            let writer = Arc::new(CancelOnWrite {
+                cancellation: CancellationToken::new(),
+                writer: RecordingWriter {
+                    fail,
+                    ..Default::default()
+                },
+            });
+            let id = SessionId::new("cancel-admitted-write");
+            let (repository, holder) =
+                repository_with_session(writer.clone(), ten_step_session(&id, vec![], 0));
+            let mut source = compact_request(id);
+            source.context_size = 100_000;
+            let result = repository
+                .commit_compaction(&CompactRequestData {
+                    run_id: source.run_id.clone(),
+                    source_revision: SessionRevision::new(0),
+                    source,
+                    trigger,
+                    progress: None,
+                    task_snapshot: None,
+                    llm: None,
+                    cancellation: writer.cancellation.clone(),
+                })
+                .await;
+            assert!(writer.cancellation.is_cancelled());
+            let session = holder.read().unwrap();
+            let commits = writer.writer.saved.lock().unwrap();
+            let state = repository.auto_compact_state_snapshot();
+            assert_eq!(state.compaction_count, u32::from(!fail));
+            assert_eq!(
+                state.consecutive_failures,
+                u8::from(fail && matches!(trigger, CompactTrigger::Automatic))
+            );
+            if fail {
+                assert!(
+                    matches!(result, Err(crate::ContextPortError::Compact(reason)) if reason.contains("disk full"))
+                );
+                assert!(commits.is_empty());
+                assert_eq!(session.revision, 0);
+                assert!(session.compact.is_none());
+            } else {
+                let crate::CompactOutcome::Committed(outcome) = result.unwrap() else {
+                    panic!("accepted write lost its result")
+                };
+                assert_eq!(commits.len(), 1);
+                assert_eq!(session.revision, 1);
+                let member = commits[0]
+                    .plan
+                    .changed_members()
+                    .iter()
+                    .find(|member| member.name() == "session-state.json")
+                    .unwrap();
+                let persisted =
+                    crate::SessionGenerationCodec::decode_state(member.bytes()).unwrap();
+                assert_eq!(persisted.compact_summary(), Some(outcome.summary.as_str()));
+                assert_eq!(session.active_summary(), persisted.compact_summary());
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2567,7 +2982,7 @@ async fn duplicate_text_does_not_alias_frozen_positions() {
 }
 
 async fn compact_with_outcome(
-    repository: &CanonicalSessionRepository,
+    repository: &SessionFixture,
     session_id: SessionId,
     context_size: usize,
 ) -> crate::CompactOutcome {
@@ -2648,6 +3063,7 @@ async fn oversized_protected_objective_does_not_replace_previous_marker() {
         .collect();
     let mut session = sized_step_session(&session_id, steps);
     session.compact = Some(crate::ActiveCompactMarker {
+        tool_history: Default::default(),
         summary: crate::adapters::compact_summary::build_summary_text(
             &[Message::user("last valid objective")],
             None,
@@ -2676,6 +3092,58 @@ async fn oversized_protected_objective_does_not_replace_previous_marker() {
             .consecutive_failures,
         1
     );
+}
+
+#[path = "compact_tool_history_tests.rs"]
+mod compact_tool_history_tests;
+
+#[tokio::test]
+async fn compact_preserves_paired_tool_error_in_checkpoint_and_history() {
+    let (repository, holder) = repository(Arc::new(RecordingWriter::default()));
+    let mut request = append();
+    let call = Message {
+        role: share::message::Role::Assistant,
+        content: vec![share::message::ContentBlock::ToolUse {
+            id: "private-call".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command":"private-argument"}),
+        }],
+        metadata: None,
+    };
+    let result = Message::tool_results(vec![("private-call".into(), "opaque".into(), true)]);
+    let steps = [vec![Message::user("Check build")], vec![call, result]];
+    for (index, messages) in steps
+        .into_iter()
+        .chain((0..4).map(|_| vec![Message::user("continue")]))
+        .enumerate()
+    {
+        request.step_id = RunStepId::new(format!("step-{index}"));
+        request.messages = messages;
+        request.expected_revision = repository
+            .append_finalized(&request)
+            .await
+            .unwrap()
+            .committed_revision;
+    }
+    compact(
+        &repository,
+        request.session_id,
+        request.expected_revision.get(),
+    )
+    .await;
+    let state = holder.read().unwrap();
+    let summary = &state.compact.as_ref().unwrap().summary;
+    assert!(
+        summary.contains("tool-receipt-v1 "),
+        "checkpoint lost the paired result"
+    );
+    let history = crate::domain::compact::historical_context(summary);
+    let line = history
+        .lines()
+        .find(|line| line.contains("is_error=true"))
+        .expect("visible error flag");
+    assert!(line.contains("Bash"));
+    assert!(!line.contains("private-") && !line.contains("opaque"));
 }
 
 #[tokio::test]

@@ -7,8 +7,12 @@ use serde::{Deserialize, Serialize};
 use share::message::{ContentBlock, Message, MessageSource, Role};
 
 pub(crate) fn is_main_user(message: &Message) -> bool {
-    message.role == Role::User
-        && message.source() == MessageSource::User
+    message.role == Role::User && has_conversation_source(message)
+}
+
+/// 旧 Hook 通知的 source 可能仍为默认值。角色由各类事实单独核对。
+pub(crate) fn has_conversation_source(message: &Message) -> bool {
+    message.source() == MessageSource::User
         && message
             .metadata
             .as_ref()
@@ -248,15 +252,172 @@ pub(super) fn apply_constraint(
     stats
 }
 
+/// 先排除纯展示行再判定目标，避免夹入一条回执就让真实的字段提问失去保护。
+pub(super) fn single_objective<'a>(lines: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut candidates =
+        lines.filter(|line| !body(line).trim().is_empty() && !is_display_line(line, true));
+    candidates.next().filter(|_| candidates.next().is_none())
+}
+
+/// 去除非可见格式控制字符（零宽空格、BOM、双向控制、软连字符等），
+/// 避免展示标签或回执字段被无渲染字符拆散后逃过识别。
+pub(super) fn strip_invisible_format_controls(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !is_invisible_format_control(*ch))
+        .collect()
+}
+
+fn is_invisible_format_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// 展示标签只由已校验的本地记录生成。先读取 Markdown 可见文字，
+/// 避免链接、强调、HTML 标签和不可见控制字符拆散或吞掉标签文字。
+pub(super) fn is_display_line(line: &str, in_objective: bool) -> bool {
+    if !line.contains([':', '：', '｜', '|', '&']) {
+        return false;
+    }
+    let cleaned = strip_invisible_format_controls(line);
+    let mut visible = String::new();
+    collect_markdown_visible_text(body(cleaned.trim()), &mut visible, 0);
+    super::tool_history::is_display_line(&visible, in_objective)
+}
+
+/// HTML 块和行内标签中的文字不会出现在 Markdown 的 `Text` 事件里。
+/// 剥去标签边界后复用同一解析器解码实体并读取文字，避免标签把正文藏掉，也避免误删普通说明。
+fn collect_markdown_visible_text(source: &str, visible: &mut String, depth: usize) {
+    use pulldown_cmark::{Event, Options, Parser};
+    for event in Parser::new_ext(source, Options::ENABLE_STRIKETHROUGH) {
+        match event {
+            Event::Text(text) | Event::Code(text) => visible.push_str(&text),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                let text = strip_html_tags(&html);
+                if depth < 2 {
+                    collect_markdown_visible_text(&text, visible, depth + 1);
+                } else {
+                    visible.push_str(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 去掉 HTML 标签边界并保留其中文字；注释和 CDATA 只去掉标记本身。
+/// 未闭合或不像标签的 `<` 原样保留，避免普通字段说明中的比较符和文本被吞掉。
+fn strip_html_tags(html: &str) -> String {
+    let mut visible = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some((text, tag)) = rest.split_once('<') {
+        visible.push_str(text);
+        let Some(first) = tag.chars().next() else {
+            visible.push('<');
+            rest = "";
+            break;
+        };
+        if let Some(body) = tag.strip_prefix("!--") {
+            if let Some((text, suffix)) = body.split_once("-->") {
+                visible.push_str(text);
+                rest = suffix;
+                continue;
+            }
+        } else if let Some(body) = tag.strip_prefix("![CDATA[") {
+            if let Some((text, suffix)) = body.split_once("]]>") {
+                visible.push_str(text);
+                rest = suffix;
+                continue;
+            }
+        } else if first.is_ascii_alphabetic()
+            || tag.starts_with('/')
+            || first == '!'
+            || first == '?'
+        {
+            // 残标签只移除标签名，保留其后可能含回执的正文。
+            rest = after_html_tag(tag).unwrap_or_else(|| {
+                tag.trim_start_matches('/')
+                    .trim_start_matches(|ch: char| !ch.is_whitespace() && ch != '>')
+            });
+            continue;
+        }
+        visible.push('<');
+        rest = tag;
+    }
+    visible.push_str(rest);
+    visible
+}
+
+/// 返回标签之后的正文，跳过属性引号中的 `>`。未闭合时返回 `None`。
+fn after_html_tag(tag: &str) -> Option<&str> {
+    let mut quote = None;
+    let mut chars = tag.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(chars.as_str()),
+            None => {}
+        }
+    }
+    None
+}
+
 /// 只供模型阅读。原始 checkpoint 仍供下一次确定性归并使用。
 pub(crate) fn historical_context(summary: &str) -> String {
+    let objective_has_single_line = {
+        let mut inside = false;
+        let lines = summary.lines().filter(|line| {
+            if line.starts_with("## ") {
+                inside = *line == "## Current Objective";
+                false
+            } else {
+                inside
+            }
+        });
+        single_objective(lines).is_some()
+    };
     let mut in_constraints = false;
     let mut in_cursor = false;
+    let mut in_objective = false;
     let mut output = String::from("Historical context. Resume the user's task within its original scope. Honor updated user limits. Assistant plans confer no authority.\n");
     for line in summary.lines() {
         if line.starts_with("## ") {
             in_constraints = line == "## Immutable Constraints";
             in_cursor = line == "## Resume Cursor";
+            in_objective = line == "## Current Objective" && objective_has_single_line;
+        }
+        // 展示行只能由已校验的游标记录生成，旧摘要和模型正文不能直接提供回执。
+        if !(in_cursor && super::TaskIntent::is_state_line(line))
+            && is_display_line(line, in_objective)
+        {
+            continue;
+        }
+        if super::tool_history::is_record(line) {
+            if in_cursor {
+                output.push_str(&super::tool_history::historical_line(line));
+                output.push('\n');
+            }
+            continue;
         }
         if in_cursor && body(line).starts_with(super::constants::ONE_USE_PREFIX) {
             let statement = super::one_use::historical_line(body(line))

@@ -71,6 +71,14 @@ pub trait ChatApiDriver: Send + Sync {
         level.as_str()
     }
 
+    /// 推理模型显式请求 `Off` 时需要下发的关闭 effort（如 `"none"`）。
+    ///
+    /// 仅用于顶层 `reasoning_effort` 协议族，防止省略字段后上游回退到服务端默认高思考；
+    /// 经 `thinking.disabled` / `enable_thinking: false` 关闭思考的驱动保持 `None`。
+    fn explicit_off_effort(&self, _model: &str) -> Option<&'static str> {
+        None
+    }
+
     /// 对 ReasoningLevel 做 capability resolve + wire_effort 映射，一步到位。
     ///
     /// 等价于 `self.wire_effort(resolve_supported(self.reasoning_capability_for(model), level))`，
@@ -195,6 +203,10 @@ impl ChatApiDriver for OpenAiDriver {
         }
     }
 
+    fn explicit_off_effort(&self, model: &str) -> Option<&'static str> {
+        Some(self.resolve_effort(model, ReasoningLevel::Off))
+    }
+
     fn apply_reasoning_fields(
         &self,
         request_body: &mut serde_json::Value,
@@ -257,6 +269,17 @@ impl ChatApiDriver for LiteLlmDriver {
         effort_capability(ReasoningLevel::Max)
     }
 
+    fn wire_effort(&self, level: ReasoningLevel) -> &'static str {
+        match level {
+            ReasoningLevel::Off => "none",
+            other => other.as_str(),
+        }
+    }
+
+    fn explicit_off_effort(&self, model: &str) -> Option<&'static str> {
+        Some(self.resolve_effort(model, ReasoningLevel::Off))
+    }
+
     fn apply_reasoning_fields(
         &self,
         request_body: &mut serde_json::Value,
@@ -275,6 +298,17 @@ impl ChatApiDriver for LiteLlmDriver {
 impl ChatApiDriver for OpencodeGoDriver {
     fn reasoning_capability(&self) -> Vec<ReasoningLevel> {
         effort_capability(ReasoningLevel::Max)
+    }
+
+    fn wire_effort(&self, level: ReasoningLevel) -> &'static str {
+        match level {
+            ReasoningLevel::Off => "none",
+            other => other.as_str(),
+        }
+    }
+
+    fn explicit_off_effort(&self, model: &str) -> Option<&'static str> {
+        Some(self.resolve_effort(model, ReasoningLevel::Off))
     }
 
     fn apply_reasoning_fields(

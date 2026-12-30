@@ -1,5 +1,5 @@
 //! 相邻提议与确认只作当前任务的对话证据，不转换成会话授权或下一步命令。
-use super::constants::CONFIRMATION_PREFIX;
+use super::constants::{CONFIRMATION_PREFIX, SHORT_AFFIRMATIVE_LEADS};
 use serde::{Deserialize, Serialize};
 use share::message::{Message, MessageSource, Role};
 
@@ -19,10 +19,25 @@ struct Exchange {
     user: String,
 }
 
+/// 剥离句首独立的肯定/收到短分句（如 `同意，`、`ok, `），供短确认与动作解析复用。
+pub(super) fn strip_leading_affirmative_clause(text: &str) -> Option<&str> {
+    let (lead, rest) = text.split_once(['，', ',', '、', '；', ';'])?;
+    let lead_trimmed = lead.trim();
+    let rest_trimmed = rest.trim();
+    if rest_trimmed.is_empty() {
+        return None;
+    }
+    SHORT_AFFIRMATIVE_LEADS
+        .iter()
+        .any(|prefix| lead_trimmed.eq_ignore_ascii_case(prefix))
+        .then_some(rest_trimmed)
+}
+
 pub(super) fn affirmative(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    matches!(
-        lower.trim_end_matches(['。', '!', '！', '.']),
+    let lower = text.trim().to_ascii_lowercase();
+    let normalized = lower.trim_end_matches(['。', '!', '！', '.', ' ']);
+    if matches!(
+        normalized,
         "嗯" | "好"
             | "好的"
             | "可以"
@@ -37,7 +52,27 @@ pub(super) fn affirmative(text: &str) -> bool {
             | "sure"
             | "go ahead"
             | "proceed"
-    )
+    ) {
+        return true;
+    }
+    strip_leading_affirmative_clause(normalized).is_some_and(|rest| {
+        matches!(
+            rest,
+            "继续"
+                | "继续吧"
+                | "继续推进"
+                | "继续执行"
+                | "开始"
+                | "开始吧"
+                | "做吧"
+                | "按这个来"
+                | "就按这个来"
+                | "continue"
+                | "proceed"
+                | "go ahead"
+                | "keep going"
+        )
+    })
 }
 
 fn single_proposal(text: &str) -> bool {

@@ -11,8 +11,8 @@ pub(crate) mod llm_error;
 #[cfg(test)]
 pub(crate) use constraint_history::verify_sources;
 pub(crate) use constraint_history::{
-    historical_context, is_main_user, restore_constraint, verify_sources_with_stats,
-    SourceVerificationStats,
+    has_conversation_source, historical_context, is_main_user, restore_constraint,
+    verify_sources_with_stats, SourceVerificationStats,
 };
 mod continuation_checkpoint;
 mod fact_consolidation;
@@ -22,9 +22,11 @@ mod one_use;
 mod restore;
 mod snip;
 mod structured_facts;
+mod tool_history;
 mod user_confirmation;
 mod user_intent;
 mod user_rules;
+pub(crate) use tool_history::ToolHistory;
 pub(crate) use user_intent::{main_user_text, TaskIntent};
 pub(crate) use user_rules::{apply_local_user_rules, reconcile_user_rules, standalone_prohibition};
 

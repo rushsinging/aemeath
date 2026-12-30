@@ -15,14 +15,21 @@ use crate::ports::ResolvedInvocation;
 use crate::ProviderDriverKind;
 
 fn openai_provider() -> OpenAICompatibleProvider {
-    let config = OpenAIProviderConfig::from_driver(ProviderDriverKind::OpenAI, "openai");
+    openai_provider_with_reasoning(ProviderDriverKind::OpenAI, false)
+}
+
+fn openai_provider_with_reasoning(
+    driver: ProviderDriverKind,
+    reasoning: bool,
+) -> OpenAICompatibleProvider {
+    let config = OpenAIProviderConfig::from_driver(driver, "openai");
     OpenAICompatibleProvider::new(
         config,
         "test-key".to_string(),
         Some("https://example.com".to_string()),
         Some("test-model".to_string()),
         8192,
-        false,
+        reasoning,
         None,
         60,
     )
@@ -59,7 +66,7 @@ fn responses_reasoning_effort(
 // ── Off ──────────────────────────────────────────────
 
 #[test]
-fn off_chat_omits_reasoning() {
+fn off_chat_omits_reasoning_for_non_reasoning_model() {
     let provider = openai_provider();
     let scope = scope_with_level(ReasoningLevel::Off);
     let mut body = super::common::base_body();
@@ -69,18 +76,69 @@ fn off_chat_omits_reasoning() {
         "Chat Off must omit reasoning, got {:?}",
         body.get("reasoning")
     );
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "Non-reasoning model Chat Off must omit reasoning_effort, got {:?}",
+        body.get("reasoning_effort")
+    );
 }
 
 #[test]
-fn off_responses_omits_reasoning() {
+fn off_responses_omits_reasoning_for_non_reasoning_model() {
     let provider = openai_provider();
     let scope = scope_with_level(ReasoningLevel::Off);
     let body = provider.build_responses_request_body(&scope, "", &[], &[], false);
     assert!(
         body.get("reasoning").is_none(),
-        "Responses Off must omit reasoning, got {:?}",
+        "Non-reasoning model Responses Off must omit reasoning, got {:?}",
         body.get("reasoning")
     );
+}
+
+#[test]
+fn off_chat_and_responses_send_none_effort_for_reasoning_enabled_effort_drivers() {
+    for driver in [
+        ProviderDriverKind::OpenAI,
+        ProviderDriverKind::LiteLLM,
+        ProviderDriverKind::OpencodeGo,
+    ] {
+        let provider = openai_provider_with_reasoning(driver, true);
+        assert_eq!(
+            chat_reasoning_effort(&provider, ReasoningLevel::Off).as_deref(),
+            Some("none"),
+            "driver={driver:?} 启用推理的模型在 Off 档必须显式发送 reasoning_effort=none，防止上游回退默认高思考"
+        );
+    }
+
+    let openai = openai_provider_with_reasoning(ProviderDriverKind::OpenAI, true);
+    assert_eq!(
+        responses_reasoning_effort(&openai, ReasoningLevel::Off).as_deref(),
+        Some("none"),
+        "OpenAI Responses API 启用推理的模型在 Off 档必须与 Chat 一致发送 reasoning.effort=none"
+    );
+}
+
+#[test]
+fn off_toggle_drivers_keep_disabled_thinking_without_reasoning_effort() {
+    for driver in [
+        ProviderDriverKind::DeepSeek,
+        ProviderDriverKind::Zhipu,
+        ProviderDriverKind::Volcengine,
+    ] {
+        let provider = openai_provider_with_reasoning(driver, true);
+        let scope = scope_with_level(ReasoningLevel::Off);
+        let mut body = super::common::base_body();
+        provider.apply_reasoning_fields(&mut body, &scope);
+        assert_eq!(
+            body.get("thinking"),
+            Some(&serde_json::json!({"type": "disabled"})),
+            "driver={driver:?}"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "driver={driver:?} 在 Off 档应通过 thinking.disabled 关思考，不得附带 reasoning_effort"
+        );
+    }
 }
 
 // ── 档位一致性 ──────────────────────────────────────

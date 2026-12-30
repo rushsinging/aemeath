@@ -672,6 +672,13 @@ pub(crate) fn reduce_compact_facts_with_objective_fallback_with_stats(
                         metadata,
                     );
                     reduce_stats.record(&fact, application);
+                } else if !matches!(
+                    fact.source(),
+                    CompactFactSource::MainUser | CompactFactSource::Checkpoint
+                ) && metadata.scope() == ConstraintScope::ToolCall
+                    && metadata.lifecycle() == ConstraintLifecycle::UntilToolCallEnd
+                {
+                    // 已随工具调用或子代理结束而失效的非主用户局部约束，不污染主助手的未决风险区。
                 } else {
                     risks.push(format!(
                         "- scope unverified ({:?}/{:?}): {}",

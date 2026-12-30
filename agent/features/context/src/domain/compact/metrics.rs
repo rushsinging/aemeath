@@ -9,6 +9,13 @@
 pub struct CompactProviderMetricsData {
     /// 实际进入 invoke_text 的次数，含空输出重发、格式修复和预算精简。
     pub provider_calls: u64,
+    /// 同时返回输入和输出用量的次数。小于 provider_calls 时总量只有部分覆盖。
+    pub usage_calls: u64,
+    pub usage_input_tokens: Option<u64>,
+    pub usage_output_tokens: Option<u64>,
+    pub usage_reasoning_tokens: Option<u64>,
+    pub usage_cache_read_tokens: Option<u64>,
+    pub usage_cache_write_tokens: Option<u64>,
     /// 发生可重试传输错误后实际再次发出的请求数。
     pub provider_retries: u64,
     /// 实际收到的限流错误数，含最后一次失败。
