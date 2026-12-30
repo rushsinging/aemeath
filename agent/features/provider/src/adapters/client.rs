@@ -146,11 +146,13 @@ fn build_provider_and_scope(
         ProtocolFamily::OpenAi(api_style) => {
             let config = OpenAIProviderConfig::from_driver(driver, &options.source_key)
                 .with_responses_api(api_style == ApiStyle::Responses);
+            let reasoning_supported = options.reasoning || options.reasoning_config.is_some();
             Arc::new(crate::adapters::OpenAICompatibleProvider::from_shared_http(
                 config,
                 options.api_key,
                 options.base_url,
                 Some(options.model),
+                reasoning_supported,
                 options.reasoning_config,
                 resolved_user_agent,
                 http,

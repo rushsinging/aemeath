@@ -145,23 +145,34 @@ impl OpenAICompatibleProvider {
         resolved: &crate::ports::ResolvedInvocation,
     ) {
         let reasoning_enabled = !matches!(resolved.effective_reasoning, ReasoningLevel::Off);
-        let scoped_config = self
-            .reasoning_config
-            .as_ref()
-            .map(|config| {
-                config.for_scope(
-                    resolved.effective_reasoning,
-                    self.driver.as_ref(),
-                    &resolved.model,
-                )
-            })
-            .unwrap_or_else(|| {
-                ReasoningConfig::from_scope(
-                    resolved.effective_reasoning,
-                    self.driver.as_ref(),
-                    &resolved.model,
-                )
-            });
+        let scoped_config = if !reasoning_enabled
+            && self.reasoning_supported
+            && !matches!(
+                self.reasoning_config,
+                Some(ReasoningConfig::ThinkingBudget(_))
+            ) {
+            self.driver
+                .explicit_off_effort(&resolved.model)
+                .map(|effort| ReasoningConfig::Object(serde_json::json!({ "effort": effort })))
+                .unwrap_or(ReasoningConfig::Bool(false))
+        } else {
+            self.reasoning_config
+                .as_ref()
+                .map(|config| {
+                    config.for_scope(
+                        resolved.effective_reasoning,
+                        self.driver.as_ref(),
+                        &resolved.model,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    ReasoningConfig::from_scope(
+                        resolved.effective_reasoning,
+                        self.driver.as_ref(),
+                        &resolved.model,
+                    )
+                })
+        };
         self.driver
             .apply_reasoning_fields(request_body, Some(&scoped_config), reasoning_enabled);
     }

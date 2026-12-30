@@ -10,6 +10,7 @@ pub struct OpenAICompatibleProvider {
     pub(super) model: String,
     pub(super) user_agent: String,
     pub(super) http: reqwest::Client,
+    pub(super) reasoning_supported: bool,
     pub(super) reasoning_config: Option<ReasoningConfig>,
     pub(super) driver: Box<dyn ChatApiDriver + Send + Sync>,
 }
@@ -49,7 +50,7 @@ impl OpenAICompatibleProvider {
         base_url: Option<String>,
         model: Option<String>,
         _max_tokens: u32,
-        _reasoning: bool,
+        reasoning: bool,
         reasoning_config: Option<ReasoningConfig>,
         // 历史 signature 兼容占位：timeout 不进入本 driver 的 client 构造。
         _timeout_secs: u64,
@@ -63,6 +64,7 @@ impl OpenAICompatibleProvider {
             api_key,
             base_url,
             model,
+            reasoning || reasoning_config.is_some(),
             reasoning_config,
             user_agent,
             http,
@@ -71,11 +73,13 @@ impl OpenAICompatibleProvider {
 
     /// 基于共享（pool 复用的）HTTP client 构造 driver；连接事实由
     /// `ProviderTransport` 持有，本结构只保存引用与展示字段。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_shared_http(
         config: OpenAIProviderConfig,
         api_key: String,
         base_url: Option<String>,
         model: Option<String>,
+        reasoning_supported: bool,
         reasoning_config: Option<ReasoningConfig>,
         user_agent: String,
         http: reqwest::Client,
@@ -106,6 +110,7 @@ impl OpenAICompatibleProvider {
             api_key,
             user_agent,
             http,
+            reasoning_supported,
             reasoning_config,
             driver,
         }
