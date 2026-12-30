@@ -538,6 +538,7 @@ pub(in crate::adapters) fn committed_session_members(
     reject_symlink(dir, Path::new(LOCK_FILE))?;
     let lock = dir.open(LOCK_FILE).map_err(map_io)?.into_std();
     fs2::FileExt::try_lock_shared(&lock).map_err(super::map_lock_io)?;
+    let _guard = super::DatasetLock(lock);
     if proto::exists(dir, Path::new(CORRUPTION_MARKER))?
         || proto::exists(dir, Path::new(JOURNAL_FILE))?
         || proto::has_corrupt_journal(dir)?

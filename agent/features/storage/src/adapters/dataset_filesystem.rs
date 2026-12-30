@@ -39,6 +39,18 @@ use crate::{
     TransactionScopeData, WriteOptionsData,
 };
 
+/// Unix 上并发启动的子进程可能在 exec 前短暂持有同一打开文件。
+/// 临界区结束时主动释放锁，避免后续离线扫描仍被继承的描述符挡住。
+struct DatasetLock(std::fs::File);
+
+impl Drop for DatasetLock {
+    fn drop(&mut self) {
+        if let Err(error) = FileExt::unlock(&self.0) {
+            log::warn!(target: crate::LOG_TARGET, "数据集显式解锁失败，将关闭文件：{error}");
+        }
+    }
+}
+
 /// 主清单缺失或存在未固化日志时，各入口所需的恢复与回收条件不同。
 enum GenerationAccess {
     ReadPrimary,
@@ -325,7 +337,7 @@ impl FileSystemDatasetAdapter {
         }
     }
 
-    fn lock_for(&self, key: &DatasetKeyData, dir: &Dir) -> Result<std::fs::File, StorageError> {
+    fn lock_for(&self, key: &DatasetKeyData, dir: &Dir) -> Result<DatasetLock, StorageError> {
         reject_symlink(dir, Path::new(LOCK_FILE))?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
@@ -342,14 +354,14 @@ impl FileSystemDatasetAdapter {
         } else {
             lock.lock_exclusive().map_err(map_lock_io)?;
         }
-        Ok(lock)
+        Ok(DatasetLock(lock))
     }
 
-    fn locked_read(&self, key: &DatasetKeyData) -> Result<(Dir, std::fs::File), StorageError> {
+    fn locked_read(&self, key: &DatasetKeyData) -> Result<(Dir, DatasetLock), StorageError> {
         self.lock_generation(key, GenerationAccess::ReadPrimary)
     }
 
-    fn locked(&self, key: &DatasetKeyData) -> Result<(Dir, std::fs::File), StorageError> {
+    fn locked(&self, key: &DatasetKeyData) -> Result<(Dir, DatasetLock), StorageError> {
         self.lock_generation(key, GenerationAccess::Commit)
     }
 
@@ -357,7 +369,7 @@ impl FileSystemDatasetAdapter {
         &self,
         key: &DatasetKeyData,
         access: GenerationAccess,
-    ) -> Result<(Dir, std::fs::File), StorageError> {
+    ) -> Result<(Dir, DatasetLock), StorageError> {
         let dir = self.open_dataset_dir(key)?;
         let lock = self.lock_for(key, &dir)?;
         self.recover(&dir)?;
