@@ -928,11 +928,13 @@ pub(crate) fn reduce_with_task_intent(
             CompactFactKind::Objective | CompactFactKind::ResumeCandidate
         ) || (objective_restored.is_none() && fact.source() == CompactFactSource::Checkpoint)
     });
+    let intent_next_action = intent.next_action();
     let (checkpoint, stats) =
-        crate::domain::compact::reduce_compact_facts_with_objective_fallback_with_stats(
+        crate::domain::compact::reduce_compact_facts_with_intent_fallback_with_stats(
             CompactFactBatch::new(facts),
             task_snapshot,
             intent.objective(),
+            intent_next_action.as_deref(),
         )?;
     Ok((
         intent.attach(checkpoint, &stats),

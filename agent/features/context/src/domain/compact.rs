@@ -51,7 +51,7 @@ pub(crate) use metrics::CompactProviderMetricsData;
 pub use microcompact::microcompact_exploration;
 pub use restore::*;
 pub use snip::snip_superseded_exploration;
-pub(crate) use structured_facts::reduce_compact_facts_with_objective_fallback_with_stats;
+pub(crate) use structured_facts::reduce_compact_facts_with_intent_fallback_with_stats;
 pub use structured_facts::*;
 
 /// Compact 操作阶段。

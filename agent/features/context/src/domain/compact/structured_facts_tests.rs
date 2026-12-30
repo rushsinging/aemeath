@@ -965,9 +965,13 @@ fn reduce_stats_count_unresolved_constraint_target_conflicts() {
     )
     .unwrap()]);
 
-    let (checkpoint, stats) =
-        reduce_compact_facts_with_objective_fallback_with_stats(facts, None, Some("Continue work"))
-            .expect("reduce must succeed");
+    let (checkpoint, stats) = reduce_compact_facts_with_intent_fallback_with_stats(
+        facts,
+        None,
+        Some("Continue work"),
+        None,
+    )
+    .expect("reduce must succeed");
 
     assert_eq!(stats.constraint_conflicts, 1);
     assert!(checkpoint.render().contains("missing target"));
@@ -1024,4 +1028,44 @@ fn expired_subagent_tool_call_constraint_does_not_pollute_open_risks() {
             "已结束的非主用户工具调用只读限制不应作为未决风险污染主助手({source:?})：{risks}"
         );
     }
+}
+
+#[test]
+fn objective_fallback_sets_plain_next_action_without_double_bullet() {
+    let checkpoint = reduce_compact_facts_with_objective_fallback(
+        CompactFactBatch::new(vec![]),
+        None,
+        Some("Investigate 2.6.1 build failure"),
+    )
+    .expect("reduce must succeed");
+
+    assert_eq!(
+        checkpoint.to_wire().resume_cursor.next_action,
+        "Investigate 2.6.1 build failure"
+    );
+    let rendered = checkpoint.render();
+    assert!(
+        rendered.contains("- Next action: Investigate 2.6.1 build failure"),
+        "兜底 Next action 不得重复拼接列表符：{rendered}"
+    );
+    assert!(!rendered.contains("- Next action: - "));
+}
+
+#[test]
+fn explicit_next_action_fallback_is_preferred_over_objective_copy() {
+    let (checkpoint, _) = reduce_compact_facts_with_intent_fallback_with_stats(
+        CompactFactBatch::new(vec![]),
+        None,
+        Some("为什么归档构建失败？"),
+        Some("修复 (为什么归档构建失败？)"),
+    )
+    .expect("reduce must succeed");
+
+    let wire = checkpoint.to_wire();
+    assert_eq!(wire.current_objective, "为什么归档构建失败？");
+    assert_eq!(
+        wire.resume_cursor.next_action,
+        "修复 (为什么归档构建失败？)"
+    );
+    assert!(!checkpoint.render().contains("- Next action: - "));
 }

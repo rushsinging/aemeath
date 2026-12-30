@@ -1,7 +1,9 @@
 //! 主任务只取自真实用户输入。模型可以说明本轮和现有任务的关系，不能提供替代正文。
 use super::constants::{
-    CONFIRMATION_PREFIX, LATEST_INPUT_PREFIX, SUSPENDED_ACTION_PREFIX, SUSPENDED_TASK_PREFIX,
-    TASK_ACTION_PREFIX,
+    CONFIRMATION_PREFIX, DIAGNOSTIC_FAILURE_CUES, DIAGNOSTIC_INQUIRY_CUES,
+    DIAGNOSTIC_NEGATED_SYMPTOMS, DIAGNOSTIC_SUBJECT_FILLERS, LATEST_INPUT_PREFIX,
+    REQUEST_ACTION_VERBS, STATUS_INQUIRY_OBJECTS, STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX,
+    SUSPENDED_TASK_PREFIX, TASK_ACTION_PREFIX,
 };
 use super::user_confirmation::{affirmative, Confirmation};
 use super::{
@@ -106,6 +108,17 @@ impl TaskIntent {
         self.active.as_ref().map(|task| task.objective.as_str())
     }
 
+    /// 结合当前活动任务与最近有效用户动作生成下一步，避免过时目标覆盖已推进动作。
+    pub(crate) fn next_action(&self) -> Option<String> {
+        let active = self.active.as_ref()?;
+        match active.action.as_deref().map(str::trim) {
+            Some(action) if !action.is_empty() && action != active.objective => {
+                Some(format!("{action} ({})", active.objective))
+            }
+            _ => Some(active.objective.clone()),
+        }
+    }
+
     fn active_action(&self) -> Option<&str> {
         self.active.as_ref()?.action.as_deref()
     }
@@ -196,6 +209,7 @@ impl TaskIntent {
             let task = single_line(&super::user_rules::task_text(&input));
             let sequence = index as u64 + 1;
             let request = Request::parse(&task);
+            let diagnostic = DiagnosticRequest::parse(&task);
             let direction = if self.active.is_some() && super::user_rules::rule_change_only(&text) {
                 TurnIntent::FollowUp
             } else if let (Some(active), Some(action)) = (
@@ -208,14 +222,20 @@ impl TaskIntent {
                 .then_some(sequence);
                 active.action = Some(task.clone());
                 TurnIntent::FollowUp
+            } else if let (Some(active), Some(_)) = (
+                &mut self.active,
+                diagnostic.as_ref().filter(|parsed| !parsed.has_subject),
+            ) {
+                // 无独立新对象的排错追问沿用当前任务对象，并把排查诉求提升为当前有效动作。
+                self.confirmed_action_at = None;
+                active.action = Some(task.clone());
+                TurnIntent::FollowUp
             } else {
-                classify(
-                    &text,
-                    hint,
-                    request
-                        .as_ref()
-                        .is_some_and(|request| !request.continuation),
-                )
+                let independent_request = request
+                    .as_ref()
+                    .is_some_and(|request| !request.continuation)
+                    || diagnostic.as_ref().is_some_and(|parsed| parsed.has_subject);
+                classify(&text, hint, independent_request)
             };
             self.grants
                 .user_turn(&input, sequence, direction != TurnIntent::FollowUp);
@@ -297,6 +317,7 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
     }
     if affirmative(text)
         || continues_existing_task(words)
+        || is_status_inquiry(words)
         || matches!(words, "继续" | "开始" | "continue")
         || starts(&[
             "就按",
@@ -306,22 +327,143 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
             "继续原来",
             "按这个",
             "按上面",
-            "进度如何",
-            "先看看进展",
-            "what is the status",
-            "how far ",
         ])
-        || words.ends_with(['?', '？'])
-            && !starts(&["请", "能否", "帮我", "can you ", "could you "])
+        || (!independent_request
+            && words.ends_with(['?', '？'])
+            && !starts(&["请", "能否", "帮我", "can you ", "could you "]))
     {
         return TurnIntent::FollowUp;
     }
-    // 模型可能把同一项目里的新操作标成跟进。直接命令中有独立宾语时，
-    // 后续的“继续”应当承接这条命令，而不是之前的工作。
+    // 模型可能把同一工作流中的下一步操作或故障排查标成跟进。
+    // 当输入包含独立新对象或明确故障诊断请求时，推进为当前任务，避免旧动作回流。
     if hint == Some(TurnIntent::FollowUp) && independent_request {
         return TurnIntent::Task;
     }
     hint.unwrap_or(TurnIntent::Task)
+}
+
+fn is_status_inquiry(words: &str) -> bool {
+    let trimmed = words.trim_end_matches(['?', '？']).trim();
+    STATUS_INQUIRY_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// 匹配 ASCII 词边界或中文子串，避免短英文词（如 `hang`/`why`）误命中长词内部。
+fn contains_cue(lower: &str, cue: &str) -> bool {
+    if !cue.is_ascii() {
+        return lower.contains(cue);
+    }
+    if cue.contains(' ') {
+        let mut search_from = 0;
+        while let Some(offset) = lower[search_from..].find(cue) {
+            let start = search_from + offset;
+            let end = start + cue.len();
+            let left_ok = lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            let right_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            if left_ok && right_ok {
+                return true;
+            }
+            search_from = start + 1;
+        }
+        return false;
+    }
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '\'')
+        .any(|word| word == cue)
+}
+
+/// 识别明确的故障/异常排查请求，并与无故障指向的旁支/方案追问区分开。
+struct DiagnosticRequest {
+    has_subject: bool,
+}
+
+impl DiagnosticRequest {
+    fn parse(text: &str) -> Option<Self> {
+        let lower = text.trim().to_lowercase();
+        if lower.is_empty()
+            || is_status_inquiry(&lower)
+            || ["如果", "假如", "要是", "若", "if ", "what if "]
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+            || DIAGNOSTIC_NEGATED_SYMPTOMS
+                .iter()
+                .any(|negated| contains_cue(&lower, negated))
+        {
+            return None;
+        }
+        let has_inquiry = DIAGNOSTIC_INQUIRY_CUES
+            .iter()
+            .any(|cue| contains_cue(&lower, cue));
+        let has_failure = DIAGNOSTIC_FAILURE_CUES
+            .iter()
+            .any(|cue| contains_cue(&lower, cue));
+        if !has_inquiry || !has_failure {
+            return None;
+        }
+        Some(Self {
+            has_subject: has_concrete_diagnostic_subject(&lower),
+        })
+    }
+}
+
+fn has_concrete_diagnostic_subject(lower: &str) -> bool {
+    let mut residual = lower.to_owned();
+    for phrase in DIAGNOSTIC_INQUIRY_CUES
+        .iter()
+        .chain(DIAGNOSTIC_FAILURE_CUES.iter())
+        .chain(DIAGNOSTIC_SUBJECT_FILLERS.iter())
+    {
+        if !phrase.is_ascii() || phrase.contains(' ') {
+            residual = residual.replace(phrase, " ");
+        }
+    }
+    for token in residual.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '，' | ','
+                    | '。'
+                    | '！'
+                    | '!'
+                    | '？'
+                    | '?'
+                    | '；'
+                    | ';'
+                    | '：'
+                    | ':'
+                    | '（'
+                    | '）'
+                    | '('
+                    | ')'
+                    | '"'
+                    | '“'
+                    | '”'
+                    | '`'
+            )
+    }) {
+        let cleaned = token.trim_matches('.');
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.is_ascii() {
+            let is_filler = DIAGNOSTIC_INQUIRY_CUES.contains(&cleaned)
+                || DIAGNOSTIC_FAILURE_CUES.contains(&cleaned)
+                || DIAGNOSTIC_SUBJECT_FILLERS.contains(&cleaned);
+            if !is_filler && (cleaned.len() >= 2 || cleaned.chars().any(|ch| ch.is_ascii_digit())) {
+                return true;
+            }
+        } else if cleaned.chars().count() >= 2 {
+            return true;
+        }
+    }
+    false
 }
 
 // 整句只指向已有任务时保留原动作。额外的宾语或改派分句仍交给正常分类。
@@ -387,46 +529,7 @@ impl Request {
         for prefix in ["重新", "再", "继续"] {
             body = body.strip_prefix(prefix).unwrap_or(body).trim_start();
         }
-        let (verb, object) = [
-            "open",
-            "start",
-            "run",
-            "build",
-            "create",
-            "generate",
-            "fix",
-            "implement",
-            "show",
-            "review",
-            "repair",
-            "retry",
-            "rerun",
-            "test",
-            "check",
-            "launch",
-            "打开",
-            "启动",
-            "运行",
-            "执行",
-            "创建",
-            "生成",
-            "修复",
-            "实现",
-            "展示",
-            "审查",
-            "重试",
-            "重跑",
-            "测试",
-            "检查",
-            "验证",
-            "处理",
-            "解决",
-            "修改",
-            "修正",
-            "审计",
-        ]
-        .into_iter()
-        .find_map(|verb| {
+        let (verb, object) = REQUEST_ACTION_VERBS.iter().copied().find_map(|verb| {
             let rest = body.strip_prefix(verb)?;
             if verb.is_ascii() && !rest.is_empty() && !rest.starts_with(' ') {
                 return None;
@@ -434,7 +537,20 @@ impl Request {
             Some((verb, rest.trim()))
         })?;
         let object = object.trim_end_matches('吧').trim();
-        let object = object.strip_prefix("一下").unwrap_or(object).trim();
+        let object = object
+            .strip_prefix("一下")
+            .or_else(|| object.strip_prefix('下'))
+            .unwrap_or(object)
+            .trim();
+        let status_target = object
+            .strip_prefix("the ")
+            .or_else(|| object.strip_prefix("current "))
+            .or_else(|| object.strip_prefix("当前"))
+            .unwrap_or(object)
+            .trim();
+        if STATUS_INQUIRY_OBJECTS.contains(&status_target) {
+            return None;
+        }
         let has_object = !matches!(
             object,
             "" | "it"
