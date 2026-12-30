@@ -1194,3 +1194,291 @@ fn diagnostic_variants_advance_focus_while_side_questions_and_resumes_preserve_t
     assert_eq!(resumed.to_wire().current_objective, "修复归档索引");
     assert_eq!(resumed.to_wire().resume_cursor.next_action, "修复归档索引");
 }
+
+#[test]
+fn dependent_workflow_actions_preserve_active_object_across_model_hints_and_cuts() {
+    for (object_turn, action_turn, expected_object_token) in [
+        ("调研鸿蒙生态", "落盘，详细落盘，开下个阶段", "鸿蒙生态"),
+        (
+            "为什么没触发auto compact",
+            "按根因改吧，快速修复",
+            "auto compact",
+        ),
+        (
+            "Investigate why auto compact did not fire",
+            "fix it by root cause quickly",
+            "auto compact",
+        ),
+        (
+            "Research offline packaging",
+            "persist this in detail and start next phase",
+            "offline packaging",
+        ),
+        (
+            "Determine per-host tsc concurrency limit",
+            "ok, open an issue and pr for this",
+            "tsc concurrency",
+        ),
+    ] {
+        let turns = [
+            Message::user(object_turn),
+            assistant_text("收到。"),
+            Message::user(action_turn),
+        ];
+        for (case_name, model) in [
+            ("missing_hint", empty().to_string()),
+            (
+                "model_marks_task",
+                serde_json::json!({"facts":[
+                    {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":object_turn},
+                    {"sequence":3,"source":"main_user","kind":"objective","intent":"task","text":action_turn}
+                ]})
+                .to_string(),
+            ),
+            (
+                "model_marks_follow_up",
+                serde_json::json!({"facts":[
+                    {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":object_turn},
+                    {"sequence":3,"source":"main_user","kind":"objective","intent":"follow_up","text":action_turn}
+                ]})
+                .to_string(),
+            ),
+        ] {
+            let state = reduced_and_invariant_checked(&turns, None, &model);
+            let wire = state.to_wire();
+            assert_eq!(
+                wire.current_objective, object_turn,
+                "[{case_name}] 无业务对象的流程/执行动作不得覆写原任务对象：{action_turn}"
+            );
+            assert!(
+                context_lines(&state)
+                    .contains(&format!("User action for current task: {action_turn}")),
+                "[{case_name}] 应将最新动作写入 User action：{action_turn}"
+            );
+            assert!(
+                wire.resume_cursor.next_action.contains(action_turn)
+                    && wire
+                        .resume_cursor
+                        .next_action
+                        .contains(expected_object_token),
+                "[{case_name}] Next action 应同时保留最新动作与原对象：{}",
+                wire.resume_cursor.next_action
+            );
+
+            let cold = ContinuationCheckpoint::parse(&state.render()).unwrap();
+            assert_eq!(
+                crate::domain::compact::historical_context(&state.render()),
+                crate::domain::compact::historical_context(&cold.render()),
+                "[{case_name}] 冷热展示应完全一致"
+            );
+        }
+
+        let fallback = ContinuationCheckpoint::parse(&build_summary_text(&turns, None)).unwrap();
+        assert_eq!(
+            fallback.to_wire().current_objective,
+            object_turn,
+            "本地降级路径也应保留原任务对象：{action_turn}"
+        );
+    }
+
+    // N01：多轮确立具体对象后，末轮纯交付动作（单次与双次压缩）都不得擦除 tsc 并发对象。
+    let n01_first = vec![
+        Message::user("什么是重任务"),
+        assistant_text("收到。"),
+        Message::user("也不用这么精细，根据机器配置，允许本项目的tsc 并发数量呢"),
+        assistant_text("收到。"),
+        Message::user("其他的都是等待吗，还是立刻报错"),
+        assistant_text("收到。"),
+    ];
+    for (n01_case, turn2_intent) in [("turn2_task", "task"), ("turn2_follow_up", "follow_up")] {
+        let n01_first_model = serde_json::json!({"facts":[
+            {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":"什么是重任务"},
+            {"sequence":3,"source":"main_user","kind":"objective","intent":turn2_intent,"text":"也不用这么精细，根据机器配置，允许本项目的tsc 并发数量呢"},
+            {"sequence":5,"source":"main_user","kind":"objective","intent":"follow_up","text":"其他的都是等待吗，还是立刻报错"}
+        ]})
+        .to_string();
+        let cut1 = reduced_and_invariant_checked(&n01_first, None, &n01_first_model);
+        assert!(
+            cut1.to_wire().current_objective.contains("tsc 并发数量"),
+            "[{n01_case}] 概念提问后的具体需求应推进为当前目标：{}",
+            cut1.render()
+        );
+
+        let delivery = "可以，开issue wt pr 做吧";
+        let delivery_task_hint = serde_json::json!({"facts":[
+            {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":delivery}
+        ]})
+        .to_string();
+        let cut2 = reduced_and_invariant_checked(
+            &[Message::user(delivery)],
+            Some(ContinuationCheckpoint::parse(&cut1.render()).unwrap()),
+            &delivery_task_hint,
+        );
+        assert!(
+            cut2.to_wire().current_objective.contains("tsc 并发数量"),
+            "[{n01_case}] 双次压缩末轮纯交付动作不得擦除 tsc 对象：{}",
+            cut2.render()
+        );
+        assert!(
+            cut2.to_wire().resume_cursor.next_action.contains(delivery)
+                && cut2
+                    .to_wire()
+                    .resume_cursor
+                    .next_action
+                    .contains("tsc 并发数量"),
+            "[{n01_case}] 双次压缩 Next action 应同时包含交付动作与 tsc 对象：{}",
+            cut2.to_wire().resume_cursor.next_action
+        );
+    }
+
+    // 显式生命周期改派/暂停必须优先于无业务对象动作识别。
+    let initial = reduced_and_invariant_checked(&[Message::user("调研鸿蒙生态")], None, empty());
+    let replaced = reduced_and_invariant_checked(
+        &[Message::user("改做下个阶段")],
+        Some(initial.clone()),
+        empty(),
+    );
+    assert_eq!(replaced.to_wire().current_objective, "改做下个阶段");
+    let suspended =
+        reduced_and_invariant_checked(&[Message::user("暂停，先落盘")], Some(initial), empty());
+    assert_eq!(suspended.to_wire().current_objective, "暂停，先落盘");
+    let restored = reduced_and_invariant_checked(
+        &[Message::user("回到刚才的工作。")],
+        Some(suspended),
+        empty(),
+    );
+    assert_eq!(restored.to_wire().current_objective, "调研鸿蒙生态");
+}
+
+#[test]
+fn generic_continuation_preserves_prior_dependent_action_and_object_across_cuts() {
+    let turn1 = "重新看看这个方案，另外看看eks 相关有影响吗";
+    let turn2 = "可以把方案详细落issue 里";
+    let turn3 = "继续执行吧";
+
+    // 单次压缩（即使模型把 turn2 标为 task 或 follow_up，或全缺失）。
+    let single_turns = [
+        Message::user(turn1),
+        assistant_text("收到。"),
+        Message::user(turn2),
+        assistant_text("收到。"),
+        Message::user(turn3),
+    ];
+    for (case_name, model) in [
+        ("missing_hint", empty().to_string()),
+        (
+            "turn2_task",
+            serde_json::json!({"facts":[
+                {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":turn1},
+                {"sequence":3,"source":"main_user","kind":"objective","intent":"task","text":turn2},
+                {"sequence":5,"source":"main_user","kind":"objective","intent":"follow_up","text":turn3}
+            ]})
+            .to_string(),
+        ),
+        (
+            "turn2_follow_up",
+            serde_json::json!({"facts":[
+                {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":turn1},
+                {"sequence":3,"source":"main_user","kind":"objective","intent":"follow_up","text":turn2},
+                {"sequence":5,"source":"main_user","kind":"objective","intent":"follow_up","text":turn3}
+            ]})
+            .to_string(),
+        ),
+    ] {
+        let state = reduced_and_invariant_checked(&single_turns, None, &model);
+        let wire = state.to_wire();
+        assert_eq!(wire.current_objective, turn1, "[{case_name}] 应保留首轮 EKS 对象");
+        assert!(
+            context_lines(&state).contains(&format!("User action for current task: {turn2}")),
+            "[{case_name}] 泛化续接不得覆盖具体交付动作：{}\n{}",
+            turn2,
+            state.render()
+        );
+        assert!(
+            wire.resume_cursor.next_action.contains(turn2)
+                && wire.resume_cursor.next_action.contains("eks"),
+            "[{case_name}] Next action 应同时保留落议题与 EKS：{}",
+            wire.resume_cursor.next_action
+        );
+        assert!(
+            context_lines(&state).contains(&format!("Latest user input: {turn3}")),
+            "[{case_name}] 应保留最新续接原句"
+        );
+    }
+
+    // 连续二次压缩 + 冷恢复。
+    let cut1 = reduced_and_invariant_checked(
+        &[
+            Message::user(turn1),
+            assistant_text("收到。"),
+            Message::user(turn2),
+        ],
+        None,
+        empty(),
+    );
+    let cold1 = ContinuationCheckpoint::parse(&cut1.render()).unwrap();
+    let cut2 = reduced_and_invariant_checked(&[Message::user(turn3)], Some(cold1), empty());
+    assert_eq!(cut2.to_wire().current_objective, turn1);
+    assert!(context_lines(&cut2).contains(&format!("User action for current task: {turn2}")));
+    assert!(
+        cut2.to_wire().resume_cursor.next_action.contains(turn2)
+            && cut2.to_wire().resume_cursor.next_action.contains("eks")
+    );
+}
+
+#[test]
+fn anaphoric_scope_refinement_preserves_original_subject_across_double_compaction() {
+    let turn1 = "清理合入的worktree";
+    let turn2 = "剩下有哪些，也看看";
+    let turn3 = "可以清理的清理\n除了有pr 的都深入看看";
+    let turn3_single = "可以清理的清理 除了有pr 的都深入看看";
+
+    let first_messages = [
+        Message::user(turn1),
+        assistant_text("收到。"),
+        Message::user(turn2),
+        assistant_text("收到。"),
+    ];
+    let first_task_hint = serde_json::json!({"facts":[
+        {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":turn1},
+        {"sequence":3,"source":"main_user","kind":"objective","intent":"task","text":turn2}
+    ]})
+    .to_string();
+    let cut1 = reduced_and_invariant_checked(&first_messages, None, &first_task_hint);
+    assert_eq!(
+        cut1.to_wire().current_objective,
+        turn1,
+        "首次切点不得因泛指追问丢失 worktree 对象"
+    );
+
+    let cold1 = ContinuationCheckpoint::parse(&cut1.render()).unwrap();
+    let second_task_hint = serde_json::json!({"facts":[
+        {"sequence":1,"source":"main_user","kind":"objective","intent":"task","text":turn3_single}
+    ]})
+    .to_string();
+    let cut2 =
+        reduced_and_invariant_checked(&[Message::user(turn3)], Some(cold1), &second_task_hint);
+    assert_eq!(
+        cut2.to_wire().current_objective,
+        turn1,
+        "二次切点不得因无对象筛选动作丢失 worktree 对象"
+    );
+    assert!(
+        context_lines(&cut2).contains(&format!("User action for current task: {turn3_single}")),
+        "应保留排除已有 PR 的具体筛选动作：{}",
+        cut2.render()
+    );
+    assert!(
+        cut2.to_wire()
+            .resume_cursor
+            .next_action
+            .contains(turn3_single)
+            && cut2
+                .to_wire()
+                .resume_cursor
+                .next_action
+                .contains("worktree"),
+        "Next action 应同时包含 worktree 对象与排除方向：{}",
+        cut2.to_wire().resume_cursor.next_action
+    );
+}

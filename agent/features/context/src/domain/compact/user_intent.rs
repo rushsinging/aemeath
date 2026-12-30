@@ -1,9 +1,12 @@
 //! 主任务只取自真实用户输入。模型可以说明本轮和现有任务的关系，不能提供替代正文。
 use super::constants::{
-    CONFIRMATION_PREFIX, DIAGNOSTIC_FAILURE_CUES, DIAGNOSTIC_INQUIRY_CUES,
-    DIAGNOSTIC_NEGATED_SYMPTOMS, DIAGNOSTIC_SUBJECT_FILLERS, LATEST_INPUT_PREFIX,
-    REQUEST_ACTION_VERBS, STATUS_INQUIRY_OBJECTS, STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX,
-    SUSPENDED_TASK_PREFIX, TASK_ACTION_PREFIX,
+    CONCEPT_QUESTION_PREFIXES, CONCEPT_QUESTION_SUFFIXES, CONFIRMATION_PREFIX,
+    DEPENDENT_WORKFLOW_ASCII_ACTIONS, DEPENDENT_WORKFLOW_ASCII_ARTIFACTS,
+    DEPENDENT_WORKFLOW_ASCII_MODIFIERS, DEPENDENT_WORKFLOW_CJK_ACTIONS,
+    DEPENDENT_WORKFLOW_CJK_ARTIFACTS, DEPENDENT_WORKFLOW_CJK_MODIFIERS, DIAGNOSTIC_FAILURE_CUES,
+    DIAGNOSTIC_INQUIRY_CUES, DIAGNOSTIC_NEGATED_SYMPTOMS, DIAGNOSTIC_SUBJECT_FILLERS,
+    GENERIC_CONTINUATION_VERBS, LATEST_INPUT_PREFIX, REQUEST_ACTION_VERBS, STATUS_INQUIRY_OBJECTS,
+    STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX, SUSPENDED_TASK_PREFIX, TASK_ACTION_PREFIX,
 };
 use super::user_confirmation::{affirmative, Confirmation};
 use super::{
@@ -210,8 +213,11 @@ impl TaskIntent {
             let sequence = index as u64 + 1;
             let request = Request::parse(&task);
             let diagnostic = DiagnosticRequest::parse(&task);
+            let explicit_lifecycle = explicit_lifecycle_intent(&text);
             let direction = if self.active.is_some() && super::user_rules::rule_change_only(&text) {
                 TurnIntent::FollowUp
+            } else if let Some(lifecycle) = explicit_lifecycle {
+                lifecycle
             } else if let (Some(active), Some(action)) = (
                 &mut self.active,
                 request.as_ref().filter(|request| !request.has_object),
@@ -220,7 +226,11 @@ impl TaskIntent {
                 self.confirmed_action_at = (action.confirmation
                     && previous_request == Some(action.verb))
                 .then_some(sequence);
-                active.action = Some(task.clone());
+                let generic_continuation =
+                    action.continuation && GENERIC_CONTINUATION_VERBS.contains(&action.verb);
+                if !(generic_continuation && active.action.is_some()) {
+                    active.action = Some(task.clone());
+                }
                 TurnIntent::FollowUp
             } else if let (Some(active), Some(_)) = (
                 &mut self.active,
@@ -230,11 +240,23 @@ impl TaskIntent {
                 self.confirmed_action_at = None;
                 active.action = Some(task.clone());
                 TurnIntent::FollowUp
+            } else if let Some(active) = self
+                .active
+                .as_mut()
+                .filter(|_| is_dependent_workflow_action(&text, &task))
+            {
+                // 无独立业务对象的通用交付/执行/筛选指令依托当前任务对象，不得覆写原目标。
+                self.confirmed_action_at = None;
+                active.action = Some(task.clone());
+                TurnIntent::FollowUp
             } else {
+                let advances_concept_question = self.objective().is_some_and(is_concept_question)
+                    && !is_concept_question(&task);
                 let independent_request = request
                     .as_ref()
                     .is_some_and(|request| !request.continuation)
-                    || diagnostic.as_ref().is_some_and(|parsed| parsed.has_subject);
+                    || diagnostic.as_ref().is_some_and(|parsed| parsed.has_subject)
+                    || advances_concept_question;
                 classify(&text, hint, independent_request)
             };
             self.grants
@@ -277,8 +299,7 @@ impl TaskIntent {
     }
 }
 
-/// 无模型或缺少标注时只识别有明确语法标记的承接关系。明确改派优先于模型提示。
-fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> TurnIntent {
+fn explicit_lifecycle_intent(text: &str) -> Option<TurnIntent> {
     let lower = text.to_lowercase();
     let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| words.starts_with(prefix));
@@ -292,7 +313,7 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
         "pause ",
         "temporarily switch ",
     ]) {
-        return TurnIntent::Suspend;
+        return Some(TurnIntent::Suspend);
     }
     if starts(&[
         "回到刚才",
@@ -302,7 +323,7 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
         "go back to the previous",
         "resume the previous",
     ]) {
-        return TurnIntent::Resume;
+        return Some(TurnIntent::Resume);
     }
     if starts(&[
         "取消",
@@ -313,8 +334,104 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
         "cancel ",
         "switch to ",
     ]) {
-        return TurnIntent::Replace;
+        return Some(TurnIntent::Replace);
     }
+    None
+}
+
+/// 识别不含独立业务对象的流程交付、执行或范围筛选动作（如“落盘，开下个阶段”“按根因改吧，快速修复”）。
+/// 只要出现任何未登记的领域词或标识符，立即返回 `false`，避免误拦带独立对象的新任务。
+fn is_dependent_workflow_action(raw_text: &str, task: &str) -> bool {
+    let lower = task.trim().to_lowercase();
+    let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
+    if words.is_empty()
+        || words.ends_with(['?', '？'])
+        || affirmative(raw_text)
+        || continues_existing_task(words)
+        || is_status_inquiry(words)
+        || matches!(words, "继续" | "开始" | "continue")
+    {
+        return false;
+    }
+
+    let mut rest = words;
+    let mut saw_action = false;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '，' | ','
+                        | '。'
+                        | '.'
+                        | '！'
+                        | '!'
+                        | '；'
+                        | ';'
+                        | '、'
+                        | '：'
+                        | ':'
+                        | '/'
+                        | '+'
+                        | '&'
+                        | '（'
+                        | '）'
+                        | '('
+                        | ')'
+                )
+        });
+        let Some(first) = rest.chars().next() else {
+            break;
+        };
+        if first.is_ascii_alphanumeric() {
+            let token = rest
+                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '\'' && ch != '_')
+                .next()
+                .unwrap_or_default();
+            let after = rest.strip_prefix(token).unwrap_or_default();
+            if DEPENDENT_WORKFLOW_ASCII_ACTIONS.contains(&token) {
+                saw_action = true;
+            } else if !DEPENDENT_WORKFLOW_ASCII_ARTIFACTS.contains(&token)
+                && !DEPENDENT_WORKFLOW_ASCII_MODIFIERS.contains(&token)
+            {
+                return false;
+            }
+            rest = after;
+            continue;
+        }
+        if let Some(after) = strip_longest_prefix(rest, DEPENDENT_WORKFLOW_CJK_ACTIONS) {
+            saw_action = true;
+            rest = after;
+            continue;
+        }
+        if let Some(after) = strip_longest_prefix(rest, DEPENDENT_WORKFLOW_CJK_ARTIFACTS)
+            .or_else(|| strip_longest_prefix(rest, DEPENDENT_WORKFLOW_CJK_MODIFIERS))
+        {
+            rest = after;
+            continue;
+        }
+        return false;
+    }
+    saw_action
+}
+
+fn strip_longest_prefix<'a>(text: &'a str, candidates: &[&str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .filter_map(|prefix| text.strip_prefix(prefix).map(|after| (prefix.len(), after)))
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, after)| after)
+}
+
+/// 无模型或缺少标注时只识别有明确语法标记的承接关系。明确改派优先于模型提示。
+fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> TurnIntent {
+    if let Some(lifecycle) = explicit_lifecycle_intent(text) {
+        return lifecycle;
+    }
+    let lower = text.to_lowercase();
+    let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| words.starts_with(prefix));
     if affirmative(text)
         || continues_existing_task(words)
         || is_status_inquiry(words)
@@ -340,6 +457,17 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
         return TurnIntent::Task;
     }
     hint.unwrap_or(TurnIntent::Task)
+}
+
+fn is_concept_question(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let trimmed = lower.trim_end_matches(['?', '？', '。', '.', ' ']);
+    CONCEPT_QUESTION_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        || CONCEPT_QUESTION_SUFFIXES
+            .iter()
+            .any(|suffix| trimmed.ends_with(suffix))
 }
 
 fn is_status_inquiry(words: &str) -> bool {
