@@ -1936,7 +1936,11 @@ async fn compact_provider_retry_recovers_on_sixth_call() {
                 "temporary failure",
             ))
         } else {
-            Ok(text_output(VALID_MAP_FACTS.to_string()))
+            Ok(testkit::provider::text_stream_with_usage(
+                VALID_MAP_FACTS,
+                120,
+                13,
+            ))
         }
     });
     let messages = (0..10)
@@ -1958,6 +1962,11 @@ async fn compact_provider_retry_recovers_on_sixth_call() {
     assert_eq!(calls.len(), 6);
     let metrics = serde_json::to_value(&result.metrics).unwrap();
     assert_eq!(metrics["provider_calls"], 6);
+    assert_eq!(metrics["usage_calls"], 1);
+    assert_eq!(metrics["usage_input_tokens"], 120);
+    assert_eq!(metrics["usage_output_tokens"], 13);
+    assert!(metrics["usage_reasoning_tokens"].is_null());
+    assert!(metrics["usage_cache_read_tokens"].is_null());
     assert_eq!(metrics["provider_retries"], 5);
     assert_eq!(metrics["rate_limits"], 5);
     assert_eq!(

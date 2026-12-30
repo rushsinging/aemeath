@@ -19,17 +19,21 @@ use crate::ports::{
 };
 use crate::LOG_TARGET;
 
+#[derive(Clone)]
 pub(crate) struct ContextApplicationService {
     session: Arc<dyn SessionRepository>,
+    compaction: Option<Arc<dyn crate::ports::SessionCompaction>>,
     prompt: Arc<dyn ContextPromptSource>,
     memory: Arc<dyn ContextMemorySource>,
-    /// 本 Session 冻结的注入内容（#1777）。记忆块属于可缓存 system
+    /// 本 Session 冻结的注入内容。记忆块属于可缓存 system
     /// prefix：每轮重新检索会让内容漂移，直接损害 provider 的 prompt cache
     /// 命中率。刷新点只有「Session 首次」与「compact 成功后」。
     frozen_injection: std::sync::Arc<std::sync::Mutex<Option<FrozenInjection>>>,
-    /// compact 成功后置位：下一轮 build window 重新检索并替换冻结内容。
-    injection_refresh_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Reminder 会话状态（#2146 方案 A）：session 级事实 store（数据）+ Run 级
+    /// compact 成功后递增的注入世代：下一代窗口重新检索并替换冻结内容。
+    /// 只有成功写回的此次检索才会推进冻结项的世代；刷新失败或取消不会
+    /// 提前消费失效状态，旧缓存也不会阻止下一轮重新检索。
+    injection_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Reminder 会话状态：session 级事实 store（数据）+ Run 级
     /// 调度管线（关联同一把锁，避免双锁顺序问题）。
     reminder_state: std::sync::Arc<std::sync::Mutex<ReminderSessionState>>,
 }
@@ -46,10 +50,20 @@ struct ReminderSessionState {
 #[derive(Debug, Clone)]
 struct FrozenInjection {
     session_id: SessionId,
+    /// 冻结项所属的注入世代；只有与当前世代一致时才允许复用缓存。
+    generation: u64,
     materialization: crate::ports::MemoryMaterialization,
 }
 
 impl ContextApplicationService {
+    pub(crate) fn with_compaction(
+        mut self,
+        compaction: Arc<dyn crate::ports::SessionCompaction>,
+    ) -> Self {
+        self.compaction = Some(compaction);
+        self
+    }
+
     pub fn new(
         session: Arc<dyn SessionRepository>,
         prompt: Arc<dyn ContextPromptSource>,
@@ -57,49 +71,54 @@ impl ContextApplicationService {
     ) -> Self {
         Self {
             session,
+            compaction: None,
             prompt,
             memory,
             frozen_injection: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            injection_refresh_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
+            injection_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             reminder_state: std::sync::Arc::new(std::sync::Mutex::new(
                 ReminderSessionState::default(),
             )),
         }
     }
 
-    /// 取本轮的注入内容：命中冻结则复用，否则检索并冻结。
+    /// 取本轮的注入内容：命中当前世代的冻结则复用，否则检索并冻结。
     async fn injection_for(
         &self,
         request: &ContextRequestData,
     ) -> Result<crate::ports::MemoryMaterialization, ContextPortError> {
-        let refresh = self
-            .injection_refresh_pending
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        if !refresh {
-            if let Some(frozen) = self
-                .frozen_injection
-                .lock()
-                .expect("injection lock poisoned")
-                .as_ref()
-                .filter(|frozen| frozen.session_id == request.session_id)
-            {
-                return Ok(frozen.materialization.clone());
-            }
+        use std::sync::atomic::Ordering;
+        let generation = self.injection_generation.load(Ordering::SeqCst);
+        if let Some(frozen) = self
+            .frozen_injection
+            .lock()
+            .expect("injection lock poisoned")
+            .as_ref()
+            .filter(|frozen| {
+                frozen.session_id == request.session_id && frozen.generation == generation
+            })
+        {
+            return Ok(frozen.materialization.clone());
         }
         let materialization = self
             .memory
             .materialize(request)
             .await
             .map_err(ContextPortError::MemoryMaterialization)?;
-        *self
+        let mut frozen = self
             .frozen_injection
             .lock()
-            .expect("injection lock poisoned") = Some(FrozenInjection {
-            session_id: request.session_id.clone(),
-            materialization: materialization.clone(),
-        });
+            .expect("injection lock poisoned");
+        // 检索期间若已有更新的压缩提交（或清除），旧世代的迟到结果不能覆盖
+        // 更新世代，也不能消费掉仍在等待的刷新状态。
+        if self.injection_generation.load(Ordering::SeqCst) == generation {
+            *frozen = Some(FrozenInjection {
+                session_id: request.session_id.clone(),
+                generation,
+                materialization: materialization.clone(),
+            });
+        }
+        drop(frozen);
         Ok(materialization)
     }
 
@@ -116,8 +135,8 @@ impl ContextApplicationService {
     }
 
     fn mark_injection_stale(&self) {
-        self.injection_refresh_pending
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.injection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// compact `Committed` 后的 reminder 处置（run_id 来自 CompactRequestData）。
@@ -411,21 +430,49 @@ impl ContextCompactPort for ContextApplicationService {
         &self,
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError> {
-        let outcome = self.session.commit_compaction(request).await?;
+        let Some(compaction) = &self.compaction else {
+            return Ok(CompactOutcome::Skipped(
+                crate::domain::CompactSkipReason::ResumeProtection,
+            ));
+        };
+        // 等待者退出时只取消本次尝试。接纳前由快照、生成或写锁等待响应取消，
+        // 接纳后同一任务负责观察实际提交结果、更新熔断器并重置注入状态。
+        let mut attempt = request.clone();
+        attempt.cancellation = request.cancellation.child_token();
+        let attempt_cancellation = attempt.cancellation.clone();
+        let _cancel_on_drop = attempt.cancellation.clone().drop_guard();
+        let compaction = Arc::clone(compaction);
+        let service = self.clone();
+        let outcome = tokio::spawn(async move {
+            let outcome = compaction.commit_compaction(&attempt).await?;
+            if matches!(outcome, CompactOutcome::Committed(_)) {
+                service.mark_injection_stale();
+                service.reminder_compact_committed(&attempt.run_id);
+            }
+            Ok::<_, ContextPortError>(outcome)
+        })
+        .await
+        .map_err(|error| ContextPortError::Compact(format!("压缩任务中断：{error}")))??;
         // 仅在真实提交后体检：Skipped 时会话状态未变，重建无意义。
+        // 提交已落盘后，体检只是可中断的观测：等待 prompt、memory 或锁期间
+        // 取消（含上层 deadline 触发的取消）只放弃体检，仍返回真实成功。
         if matches!(outcome, CompactOutcome::Committed(_)) {
-            // #1777：compact 重写了对话，冻结的注入内容随之过期。
-            self.mark_injection_stale();
-            // Reminder 统一管线：按 per-kind compact 处置重开（07-reminder-pipeline.md）。
-            self.reminder_compact_committed(&request.run_id);
-            if let Some(report) = self.post_compaction_usage_check(&request.source).await {
-                if report.exceeds_half_threshold() {
-                    log::warn!(
-                        target: crate::LOG_TARGET,
-                        "compact 提交后估算仍贴线（{} > threshold/2 = {}）：保留消息与固定底盘几轮后将再次触发 auto-compact；若频繁出现，考虑增大 context window 或调小保留窗口",
-                        report.decision_token_count(),
-                        report.threshold() / 2
-                    );
+            let checkup = self.post_compaction_usage_check(&request.source);
+            tokio::pin!(checkup);
+            tokio::select! {
+                biased;
+                _ = attempt_cancellation.cancelled() => {}
+                report = &mut checkup => {
+                    if let Some(report) = report {
+                        if report.exceeds_half_threshold() {
+                            log::warn!(
+                                target: crate::LOG_TARGET,
+                                "compact 提交后估算仍贴线（{} > threshold/2 = {}）：保留消息与固定底盘几轮后将再次触发 auto-compact；若频繁出现，考虑增大 context window 或调小保留窗口",
+                                report.decision_token_count(),
+                                report.threshold() / 2
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -436,19 +483,23 @@ impl ContextCompactPort for ContextApplicationService {
 #[async_trait]
 impl ContextAppendPort for ContextApplicationService {
     async fn clear_session(&self, session_id: &SessionId) -> Result<(), ContextPortError> {
-        let cleared = self.session.clear(session_id).await?;
-        // 清除的是该 Session 的冻结注入，下一次窗口重新注入。
+        self.session.clear(session_id).await?;
+        // 首次检索尚未写回时也要失效。共用服务上的其他会话可以继续复用有效缓存。
         let mut frozen = self
             .frozen_injection
             .lock()
             .expect("injection lock poisoned");
-        if frozen
-            .as_ref()
-            .is_some_and(|held| &held.session_id == session_id)
-        {
-            *frozen = None;
+        let prior = self
+            .injection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(held) = frozen.as_mut() {
+            if &held.session_id == session_id {
+                *frozen = None;
+            } else if held.generation == prior {
+                held.generation = prior.wrapping_add(1);
+            }
         }
-        Ok(cleared)
+        Ok(())
     }
 
     async fn current_revision(

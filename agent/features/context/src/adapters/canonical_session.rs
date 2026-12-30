@@ -3,14 +3,22 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 
+#[cfg(test)]
+use crate::application::compact_session::{
+    compact_generation_skip_reason, compact_terminal, sanitized_compact_reason,
+    AutoCompactAttemptPermit,
+};
+use crate::application::compact_session::{
+    CompactSessionBoundary, CompactSessionUseCase, CompactSource, GeneratedCompact,
+};
 use crate::domain::session::{
     AcceptedInputRecord, ActiveCompactMarker, CanonicalSession, CommittedStep,
     FinalizedOutcomeRecord, SessionCommitPlan, SessionSnapshotState,
 };
 use crate::domain::{
-    AcceptedInputAppendData, AcceptedInputError, CompactOutcome, CompactRequestData,
-    CompactSkipReason, CompactTrigger, ContextAppendData, ContextAppendError, ContextPortError,
-    SessionAppendReceiptData, SessionRevision, ToolReceiptMutationData, ToolReceiptMutationError,
+    AcceptedInputAppendData, AcceptedInputError, CompactOutcome, CompactSkipReason,
+    ContextAppendData, ContextAppendError, ContextPortError, SessionAppendReceiptData,
+    SessionRevision, ToolReceiptMutationData, ToolReceiptMutationError,
     ToolReceiptMutationReceiptData,
 };
 use crate::ports::{ContextPorts, SessionItem, SessionRepository};
@@ -254,151 +262,24 @@ impl MainContextFactory {
                 }
                 _ => Arc::new(crate::adapters::BaselinePromptSource::new(assembly)),
             };
-        let repository = CanonicalSessionRepository::new(
+        let repository = Arc::new(CanonicalSessionRepository::new(
             session,
             task_persist,
             workspace_persist,
             Arc::clone(&self.writer),
             mutation_gate,
+        ));
+        let compaction = CompactSessionUseCase::<super::compact_summary::ProviderCompactModel>::new(
+            repository.clone(),
         );
         ContextPorts::from_service(Arc::new(
             crate::application::ContextApplicationService::new(
-                Arc::new(repository),
+                repository,
                 prompt,
                 Arc::new(crate::adapters::CommittedMemoryRetrieveAdapter::new(memory)),
-            ),
+            )
+            .with_compaction(Arc::new(compaction)),
         ))
-    }
-}
-
-#[derive(Clone)]
-struct CompactSource {
-    revision: SessionRevision,
-    messages: Vec<share::message::Message>,
-    visible_steps: Vec<(
-        crate::domain::session::RunStepCursor,
-        Vec<share::message::Message>,
-    )>,
-    /// 摘要、反思取材和最终 marker 共用一个稳定的切分点。
-    cut: Option<crate::adapters::compact_summary::CompactWindow>,
-    previous_summary: Option<String>,
-}
-
-struct GeneratedCompact {
-    summary: String,
-    recent_messages: Vec<share::message::Message>,
-    quality: crate::domain::CompactSummaryQuality,
-    metrics: crate::domain::compact::CompactMetricsData,
-}
-
-fn compact_terminal(
-    result: &Result<CompactOutcome, ContextPortError>,
-) -> (&'static str, &'static str, &'static str) {
-    match result {
-        Ok(CompactOutcome::Committed(result)) => ("committed", "none", result.quality.label()),
-        Ok(CompactOutcome::Skipped(reason)) => (
-            if reason.is_failure() {
-                "failed"
-            } else {
-                "skipped"
-            },
-            reason.label(),
-            "unknown",
-        ),
-        Err(error) => ("failed", error.compact_reason(), "unknown"),
-    }
-}
-
-struct AutoCompactAttemptPermit {
-    state: Arc<std::sync::Mutex<crate::domain::compact::AutoCompactState>>,
-    failure_limit: u8,
-    /// 本次尝试是否消费了熔断后的有界半开探测预算。
-    half_open_probe: bool,
-    finished: bool,
-}
-
-impl AutoCompactAttemptPermit {
-    fn finish(mut self, outcome: &Result<CompactOutcome, ContextPortError>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match outcome {
-            Ok(CompactOutcome::Committed(_)) => {
-                state.record_success();
-                log::info!(
-                    target: crate::LOG_TARGET,
-                    "[compact] stage=commit outcome=committed action=reset_breaker"
-                );
-            }
-            Ok(CompactOutcome::Skipped(reason)) if reason.is_failure() => {
-                log::warn!(
-                    target: crate::LOG_TARGET,
-                    "[compact] stage=generation outcome=failed reason={} action=record_failure",
-                    reason.label()
-                );
-                state.record_failure(self.failure_limit, std::time::Instant::now());
-            }
-            Ok(CompactOutcome::Skipped(reason)) => {
-                if self.half_open_probe {
-                    // 取消/结构冲突等中性结果不构成探测失败，归还探测预算，
-                    // 避免一次用户取消把熔断探测永久消耗掉。
-                    state.release_recovery_probe();
-                }
-                log::debug!(
-                    target: crate::LOG_TARGET,
-                    "[compact] stage=generation outcome=neutral reason={} half_open_probe={} action=keep_breaker_state",
-                    reason.label(),
-                    self.half_open_probe
-                );
-            }
-            Err(_) => {
-                let (_, reason, _) = compact_terminal(outcome);
-                log::warn!(
-                    target: crate::LOG_TARGET,
-                    "[compact] stage=commit outcome=failed reason={reason} action=record_failure"
-                );
-                state.record_failure(self.failure_limit, std::time::Instant::now());
-            }
-        }
-        self.finished = true;
-    }
-}
-
-impl Drop for AutoCompactAttemptPermit {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record_failure(self.failure_limit, std::time::Instant::now());
-    }
-}
-
-/// 把 checkpoint 解码/预算收敛错误映射为真实分类，禁止伪报断路器打开。
-fn compact_generation_skip_reason(
-    error: &crate::domain::compact::CheckpointError,
-) -> CompactSkipReason {
-    match error {
-        crate::domain::compact::CheckpointError::ProtectedSectionsExceedBudget { .. } => {
-            CompactSkipReason::BudgetConvergenceFailed
-        }
-        crate::domain::compact::CheckpointError::ProtectedRefreshChanged => {
-            CompactSkipReason::SemanticValidationFailed
-        }
-        _ => CompactSkipReason::SummaryDecodeFailed,
-    }
-}
-
-/// 仅输出错误类型、静态分区名与数值。动态分区名和状态值可能包含原文。
-fn sanitized_compact_reason(error: &crate::domain::compact::CheckpointError) -> String {
-    use crate::domain::compact::CheckpointError;
-    match error {
-        CheckpointError::UnknownSection { .. } => "unknown_section".to_owned(),
-        CheckpointError::InvalidStatus { .. } => "invalid_status".to_owned(),
-        _ => error.to_string(),
     }
 }
 
@@ -446,9 +327,6 @@ pub(crate) struct CanonicalSessionRepository {
     workspace_persist: Arc<dyn project::WorkspaceWriter>,
     writer: Arc<dyn CanonicalSessionWriter>,
     mutation_gate: Arc<SessionMutationGate>,
-    /// 可选注入的 LLM 摘要生成器（#1486）。Some 时 compact 走 LLM 语义压缩，
-    /// 失败自动 fallback 本地；None 时直接走本地文本压缩。
-    auto_compact_state: Arc<std::sync::Mutex<crate::domain::compact::AutoCompactState>>,
 }
 
 impl CanonicalSessionRepository {
@@ -466,256 +344,26 @@ impl CanonicalSessionRepository {
             writer,
             mutation_gate,
             receipt_batch: Arc::default(),
-            auto_compact_state: Arc::new(std::sync::Mutex::new(
-                crate::domain::compact::AutoCompactState::default(),
-            )),
         }
     }
 
-    /// 将 typed TaskData snapshot 确定性渲染为非权威 companion，并将完整 summary
-    /// 收敛到同一 Context-owned summary budget。
-    fn append_task_snapshot_companion(
-        summary: &str,
-        task_snapshot: Option<&task::CompactTaskSnapshotData>,
-        budget: usize,
-    ) -> Result<String, crate::domain::compact::CheckpointError> {
-        let checkpoint =
-            crate::domain::compact::CanonicalCompactSummary::decode(summary)?.into_checkpoint();
-        let Some(snapshot) = task_snapshot.filter(|snapshot| !snapshot.items().is_empty()) else {
-            return checkpoint
-                .degrade_to_budget(budget)
-                .map(|checkpoint| checkpoint.render());
-        };
-
-        let mut item_limit = snapshot.items().len();
-        loop {
-            let companion = snapshot.render_companion_with_limit(item_limit);
-            if let Some(rendered) = checkpoint
-                .clone()
-                .render_with_companion_within_budget(&companion, budget)
-            {
-                return Ok(rendered);
-            }
-            if item_limit == 0 {
-                break;
-            }
-            item_limit -= 1;
-        }
-
-        checkpoint
-            .degrade_to_budget(budget)
-            .map(|checkpoint| checkpoint.render())
-    }
-
-    async fn generate_and_commit(
-        &self,
-        request: &CompactRequestData,
-    ) -> Result<CompactOutcome, ContextPortError> {
-        let automatic = matches!(request.trigger, CompactTrigger::Automatic);
-        let source = self
-            .freeze_compact_source(
-                &request.source.session_id,
-                automatic.then_some(request.source_revision),
-                request.source.context_size,
-            )
-            .await?;
-        let manual_cancel = tokio_util::sync::CancellationToken::new();
-        let generated = match self
-            .generate_compact(
-                &source,
-                request.source.context_size,
-                request.progress.clone(),
-                request.task_snapshot.as_ref(),
-                request.llm.as_ref(),
-                if automatic {
-                    &request.cancellation
-                } else {
-                    &manual_cancel
-                },
-            )
-            .await
-        {
-            Ok(Some(generated)) => generated,
-            Ok(None) => {
-                return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
-            }
-            Err(reason) => return Ok(CompactOutcome::Skipped(reason)),
-        };
-        self.commit_generated_compact(&request.source.session_id, &source, generated)
-            .await
-    }
-
-    fn begin_auto_compact_attempt(&self, failure_limit: u8) -> Option<AutoCompactAttemptPermit> {
-        let mut state = self
-            .auto_compact_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let half_open_probe = state.circuit_broken;
-        if !state.try_begin_attempt() {
-            return None;
-        }
-        drop(state);
-        Some(AutoCompactAttemptPermit {
-            state: Arc::clone(&self.auto_compact_state),
-            failure_limit: failure_limit.max(1),
-            half_open_probe,
-            finished: false,
-        })
-    }
-
-    /// 测试与诊断用的断路器快照。
-    #[cfg(test)]
-    pub(crate) fn auto_compact_state_snapshot(
-        &self,
-    ) -> crate::domain::compact::AutoCompactStateSnapshot {
-        self.auto_compact_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .snapshot()
-    }
-
-    async fn freeze_compact_source(
-        &self,
-        session_id: &SessionId,
-        expected_revision: Option<SessionRevision>,
-        context_size: usize,
-    ) -> Result<CompactSource, ContextPortError> {
-        let _mutation = self.mutation_gate.write().await;
-        let current = self
-            .session
-            .read()
-            .map_err(|error| ContextPortError::SessionRepository(error.to_string()))?
-            .clone();
-        if current.id != session_id.as_str() {
-            return Err(ContextPortError::SessionNotFound(session_id.clone()));
-        }
-        let revision = SessionRevision::new(current.revision);
-        if let Some(expected_revision) = expected_revision {
-            if expected_revision != revision {
-                // 决策到执行之间有并发提交（后台任务完成通知、tool 回执等）。
-                // 压缩决策（上下文超限）对追加后的状态只会更成立，按当前快照
-                // 继续；结构性冲突（clear / 二次 compact）由 commit 侧前缀
-                // 验证兜底拒绝。
-                log::debug!(target: crate::LOG_TARGET,
-                    "[compact] 决策修订号落后（expected={expected_revision:?}, current={revision:?}），按当前快照继续");
-            }
-        }
-        let visible_steps = current.flattened_steps_from_marker();
-        let messages: Vec<_> = visible_steps
-            .iter()
-            .flat_map(|(_, messages)| messages.iter().cloned())
-            .collect();
-        let step_boundaries: Vec<usize> = visible_steps
-            .iter()
-            .scan(0usize, |offset, (_, step_messages)| {
-                let boundary = *offset;
-                *offset += step_messages.len();
-                Some(boundary)
-            })
-            .collect();
-        let tail = crate::adapters::compact_summary::CompactTail::from_context(
-            &step_boundaries,
-            context_size,
-        );
-        let cut = crate::adapters::compact_summary::frozen_compact_cut(&messages, tail);
-        Ok(CompactSource {
-            revision,
-            messages,
-            visible_steps,
-            cut,
-            previous_summary: current
-                .compact
-                .as_ref()
-                .map(|marker| marker.summary.clone()),
-        })
-    }
-
-    async fn generate_compact(
-        &self,
-        source: &CompactSource,
-        context_size: usize,
-        progress: Option<std::sync::Arc<dyn crate::domain::CompactProgressFn>>,
-        task_snapshot: Option<&task::CompactTaskSnapshotData>,
-        llm: Option<&crate::domain::CompactLlmBinding>,
-        cancellation: &tokio_util::sync::CancellationToken,
-    ) -> Result<Option<GeneratedCompact>, crate::domain::CompactSkipReason> {
-        let Some(window) = source.cut.as_ref() else {
-            return Ok(None);
-        };
-        let compacted = crate::adapters::compact_summary::compact_frozen_window(
-            &source.messages,
-            source.previous_summary.as_deref(),
-            context_size,
-            llm,
-            progress.as_deref(),
-            task_snapshot,
-            cancellation,
-            window,
-        )
-        .await?;
-        let reconciled_summary =
-            crate::domain::compact::CanonicalCompactSummary::decode(&compacted.summary)
-                .map(crate::domain::compact::CanonicalCompactSummary::into_checkpoint)
-                .map_err(|error| {
-                    log::warn!(
-                        target: crate::LOG_TARGET,
-                        "[compact] stage=source_verification outcome=failed reason=summary_decode_failed action=skip_generation detail={}",
-                        sanitized_compact_reason(&error)
-                    );
-                    compact_generation_skip_reason(&error)
-                })
-                .and_then(|checkpoint| {
-                    crate::domain::compact::reconcile_checkpoint_with_task_snapshot(
-                        checkpoint,
-                        task_snapshot,
-                    )
-                    .map_err(|error| {
-                        log::warn!(
-                            target: crate::LOG_TARGET,
-                            "[compact] stage=constraint_conflict outcome=failed reason=constraint_or_goal_validation action=skip_generation detail={}",
-                            sanitized_compact_reason(&error)
-                        );
-                        compact_generation_skip_reason(&error)
-                    })
-                })
-                .map(|checkpoint| checkpoint.render())?;
-        // 提交前也预留请求侧历史标识的开销，避免新快照刚提交就无法加载。
-        let stored_tokens = crate::domain::token_budget::estimate_tokens(&reconciled_summary);
-        let history_tokens = crate::domain::token_budget::estimate_tokens(
-            &crate::domain::compact::historical_context(&reconciled_summary),
-        );
-        let budget = crate::domain::token_budget::summary_budget(context_size)
-            .saturating_sub(history_tokens.saturating_sub(stored_tokens));
-        let summary = Self::append_task_snapshot_companion(
-            &reconciled_summary,
-            task_snapshot,
-            budget,
-        )
-        .map_err(|error| {
-            let reason = compact_generation_skip_reason(&error);
-            log::warn!(
-                target: crate::LOG_TARGET,
-                "[compact] stage=budget_convergence outcome=failed reason={} action=skip_generation detail={}",
-                reason.label(),
-                sanitized_compact_reason(&error)
-            );
-            reason
-        })?;
-        Ok(Some(GeneratedCompact {
-            summary,
-            recent_messages: compacted.recent_messages,
-            quality: compacted.quality,
-            metrics: compacted.metrics,
-        }))
-    }
-
-    async fn commit_generated_compact(
+    async fn commit_compact_candidate(
         &self,
         session_id: &SessionId,
         source: &CompactSource,
         generated: GeneratedCompact,
+        cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<CompactOutcome, ContextPortError> {
-        let _mutation = self.mutation_gate.write().await;
+        let _mutation = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Ok(CompactOutcome::Skipped(CompactSkipReason::Cancelled)),
+            guard = self.mutation_gate.write() => guard,
+        };
+        if cancellation.is_cancelled() {
+            log::debug!(target: crate::LOG_TARGET,
+                "[compact] stage=commit outcome=skipped reason=cancelled action=abort_under_write_lock");
+            return Ok(CompactOutcome::Skipped(CompactSkipReason::Cancelled));
+        }
         let current = self
             .session
             .read()
@@ -724,13 +372,11 @@ impl CanonicalSessionRepository {
         if current.id != session_id.as_str() {
             return Err(ContextPortError::SessionNotFound(session_id.clone()));
         }
+        let Some(cut) = &source.cut else {
+            return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
+        };
         let actual_revision = SessionRevision::new(current.revision);
         if actual_revision != source.revision {
-            // 压缩生成期间有并发提交。仅当新增内容是尾部追加（源快照仍是
-            // 当前可见 steps 的逐项相等前缀）时 rebase 到最新状态提交：新
-            // step 天然位于 marker 保留窗口之后、不会丢失；结构性变更
-            // （clear / 二次 compact / marker 移动）破坏前缀关系，维持冲突
-            // 拒绝，交由下一轮决策重试。
             let current_steps = current.flattened_steps_from_marker();
             if !Self::is_append_only_prefix(&source.visible_steps, &current_steps) {
                 log::info!(target: crate::LOG_TARGET,
@@ -745,15 +391,10 @@ impl CanonicalSessionRepository {
                 actual_revision.get(),
             );
         }
-        let Some(cut) = &source.cut else {
-            return Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection));
-        };
-        // 使用清理孤立工具消息前冻结的尾部长度，避免移动保留步骤的边界。
-        let start_at = Self::marker_start_for_kept_messages(&source.visible_steps, cut.keep_recent);
         let mut candidate = (*current).clone();
         candidate.compact = Some(ActiveCompactMarker {
             summary: generated.summary.clone(),
-            start_at,
+            start_at: Some(cut.start_at.clone()),
             source_revision: source.revision.get(),
         });
         // compact 以 summary 替代窗口后，skill 注入内容不再可见，去重前提
@@ -775,7 +416,7 @@ impl CanonicalSessionRepository {
         Ok(CompactOutcome::Committed(crate::domain::CompactResult {
             summary: generated.summary,
             recent_messages: generated.recent_messages,
-            discarded_messages: source.messages[..cut.split_point].to_vec(), // allow unsafe_text_op: Vec slice
+            discarded_messages: source.messages[..cut.window.split_point].to_vec(), // allow unsafe_text_op: Vec slice
             source_positions: source
                 .visible_steps
                 .iter()
@@ -789,27 +430,6 @@ impl CanonicalSessionRepository {
             quality: generated.quality,
             metrics: Box::new(generated.metrics),
         }))
-    }
-
-    /// 从 source 的 Step 结构反推「保留最近 `keep_messages` 条」的首个完整
-    /// Step cursor；对应冻结切分计划中的 marker 位置。
-    fn marker_start_for_kept_messages(
-        visible_steps: &[(
-            crate::domain::session::RunStepCursor,
-            Vec<share::message::Message>,
-        )],
-        keep_messages: usize,
-    ) -> Option<crate::domain::session::RunStepCursor> {
-        let mut retained = 0usize;
-        let mut start_at = None;
-        for (cursor, step_messages) in visible_steps.iter().rev() {
-            retained += step_messages.len();
-            start_at = Some(cursor.clone());
-            if retained >= keep_messages {
-                break;
-            }
-        }
-        start_at
     }
 
     /// 压缩源快照是否仍是当前可见 steps 的逐项相等前缀（即期间只发生
@@ -949,6 +569,36 @@ impl CanonicalSessionRepository {
         let _ = current;
         *committed = Arc::new(candidate);
         Ok(())
+    }
+}
+
+/// 仓储边界：同一修订的冻结快照与带前置条件的原子提交。
+#[async_trait]
+impl CompactSessionBoundary for CanonicalSessionRepository {
+    async fn compact_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<CanonicalSession>, ContextPortError> {
+        let _mutation = self.mutation_gate.write().await;
+        let current = self
+            .session
+            .read()
+            .map_err(|error| ContextPortError::SessionRepository(error.to_string()))?;
+        if current.id != session_id.as_str() {
+            return Err(ContextPortError::SessionNotFound(session_id.clone()));
+        }
+        Ok(Arc::clone(&current))
+    }
+
+    async fn commit_generated_compact(
+        &self,
+        session_id: &SessionId,
+        source: &CompactSource,
+        generated: GeneratedCompact,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<CompactOutcome, ContextPortError> {
+        self.commit_compact_candidate(session_id, source, generated, cancellation)
+            .await
     }
 }
 
@@ -1205,47 +855,6 @@ impl SessionRepository for CanonicalSessionRepository {
         Ok(Self::receipt(append, revision))
     }
 
-    async fn commit_compaction(
-        &self,
-        request: &CompactRequestData,
-    ) -> Result<CompactOutcome, ContextPortError> {
-        let started = std::time::Instant::now();
-        // 手动压缩不消费自动熔断预算，所有路径只在这里发一次终态。
-        let result = if matches!(request.trigger, CompactTrigger::Manual) {
-            let outcome = self.generate_and_commit(request).await;
-            if matches!(outcome, Ok(CompactOutcome::Committed(_))) {
-                self.auto_compact_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .record_success();
-            }
-            outcome
-        } else if let Some(attempt) = self
-            .begin_auto_compact_attempt(request.source.config_snapshot.auto_compact_failure_limit())
-        {
-            let outcome = self.generate_and_commit(request).await;
-            attempt.finish(&outcome);
-            outcome
-        } else {
-            Ok(CompactOutcome::Skipped(
-                CompactSkipReason::CircuitBreakerOpen,
-            ))
-        };
-        let trigger = match request.trigger {
-            CompactTrigger::Manual => "manual",
-            CompactTrigger::Automatic => "automatic",
-        };
-        let (outcome, reason, quality) = compact_terminal(&result);
-        let metrics = match &result {
-            Ok(CompactOutcome::Committed(compact)) => serde_json::to_string(&compact.metrics).ok(),
-            _ => None,
-        };
-        log::info!(target: crate::LOG_TARGET,
-            "[compact] terminal trigger={trigger} outcome={outcome} reason={reason} quality={quality} elapsed_ms={} metrics={}",
-            started.elapsed().as_millis(), metrics.as_deref().unwrap_or("null"));
-        result
-    }
-
     async fn clear(&self, session_id: &SessionId) -> Result<(), ContextPortError> {
         let _mutation = self.mutation_gate.write().await;
         let current = self
@@ -1396,16 +1005,29 @@ mod autocompact_attempt_tests {
         ))
     }
 
+    fn permit_at(
+        state: &Arc<Mutex<crate::domain::compact::AutoCompactState>>,
+        failure_limit: u8,
+        at: std::time::Instant,
+    ) -> AutoCompactAttemptPermit {
+        let attempt = state
+            .lock()
+            .unwrap()
+            .try_begin_attempt_at(at)
+            .expect("attempt admitted by breaker");
+        AutoCompactAttemptPermit {
+            state: Arc::clone(state),
+            failure_limit,
+            attempt,
+            finished: false,
+        }
+    }
+
     fn permit(
         state: &Arc<Mutex<crate::domain::compact::AutoCompactState>>,
         failure_limit: u8,
     ) -> AutoCompactAttemptPermit {
-        AutoCompactAttemptPermit {
-            state: Arc::clone(state),
-            failure_limit,
-            half_open_probe: false,
-            finished: false,
-        }
+        permit_at(state, failure_limit, std::time::Instant::now())
     }
 
     fn snapshot(
@@ -1487,17 +1109,26 @@ mod autocompact_attempt_tests {
         let state = state_handle();
         let now = std::time::Instant::now();
         let later = now + std::time::Duration::from_secs(60);
-        {
+        let probe = {
             let mut locked = state.lock().unwrap();
-            locked.record_failure(1, now);
-            assert!(locked.try_begin_attempt_at(later));
-        }
-        let mut attempt = permit(&state, 1);
-        attempt.half_open_probe = true;
+            let first = locked
+                .try_begin_attempt_at(now)
+                .expect("plain attempt admitted");
+            locked.record_failure(1, now, first);
+            locked
+                .try_begin_attempt_at(later)
+                .expect("half-open probe admitted")
+        };
+        let attempt = AutoCompactAttemptPermit {
+            state: Arc::clone(&state),
+            failure_limit: 1,
+            attempt: probe,
+            finished: false,
+        };
         attempt.finish(&Ok(CompactOutcome::Skipped(
             CompactSkipReason::RevisionConflict,
         )));
-        assert!(state.lock().unwrap().try_begin_attempt_at(later));
+        assert!(state.lock().unwrap().try_begin_attempt_at(later).is_some());
         assert_eq!(snapshot(&state).consecutive_failures, 1);
     }
 
@@ -1543,16 +1174,99 @@ mod autocompact_attempt_tests {
     #[test]
     fn committed_outcome_resets_failure_state() {
         let state = state_handle();
+        let now = std::time::Instant::now();
         {
             let mut locked = state.lock().unwrap();
-            locked.record_failure(2, std::time::Instant::now());
-            locked.record_failure(2, std::time::Instant::now());
+            let first = locked
+                .try_begin_attempt_at(now)
+                .expect("first attempt admitted");
+            locked.record_failure(2, now, first);
+            let second = locked
+                .try_begin_attempt_at(now)
+                .expect("second attempt admitted");
+            locked.record_failure(2, now, second);
         }
         assert!(snapshot(&state).circuit_broken);
-        permit(&state, 2).finish(&committed_outcome());
+        let attempt = permit_at(&state, 2, now + std::time::Duration::from_secs(60));
+        attempt.finish(&committed_outcome());
         let snapshot = snapshot(&state);
         assert_eq!(snapshot.consecutive_failures, 0);
         assert!(!snapshot.circuit_broken);
+    }
+
+    #[test]
+    fn late_half_open_probe_drop_does_not_consume_the_new_probe() {
+        let state = state_handle();
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(60);
+        let old_attempt = {
+            let mut locked = state.lock().unwrap();
+            let first = locked
+                .try_begin_attempt_at(now)
+                .expect("plain attempt admitted");
+            locked.record_failure(1, now, first);
+            let old_probe = locked
+                .try_begin_attempt_at(later)
+                .expect("old half-open probe admitted");
+            AutoCompactAttemptPermit {
+                state: Arc::clone(&state),
+                failure_limit: 1,
+                attempt: old_probe,
+                finished: false,
+            }
+        };
+        // 旧探测进行期间另一次提交成功复位，随后再次熔断。
+        {
+            let mut locked = state.lock().unwrap();
+            locked.record_success();
+            let second = locked
+                .try_begin_attempt_at(now)
+                .expect("plain attempt admitted before new trip");
+            locked.record_failure(1, now, second);
+        }
+        assert_eq!(snapshot(&state).recovery_probes_remaining, 1);
+        drop(old_attempt);
+        let snapshot = snapshot(&state);
+        assert!(snapshot.circuit_broken);
+        assert_eq!(snapshot.recovery_probes_remaining, 1);
+        // 新周期仍拥有可用的半开探测。
+        assert!(state.lock().unwrap().try_begin_attempt_at(later).is_some());
+    }
+
+    #[test]
+    fn late_half_open_probe_success_does_not_reset_the_new_breaker() {
+        let state = state_handle();
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(60);
+        let old_attempt = {
+            let mut locked = state.lock().unwrap();
+            let first = locked
+                .try_begin_attempt_at(now)
+                .expect("plain attempt admitted");
+            locked.record_failure(1, now, first);
+            let old_probe = locked
+                .try_begin_attempt_at(later)
+                .expect("old half-open probe admitted");
+            AutoCompactAttemptPermit {
+                state: Arc::clone(&state),
+                failure_limit: 1,
+                attempt: old_probe,
+                finished: false,
+            }
+        };
+        {
+            let mut locked = state.lock().unwrap();
+            locked.record_success();
+            let second = locked
+                .try_begin_attempt_at(now)
+                .expect("plain attempt admitted before new trip");
+            locked.record_failure(1, now, second);
+        }
+        old_attempt.finish(&committed_outcome());
+        let snapshot = snapshot(&state);
+        assert!(snapshot.circuit_broken);
+        assert_eq!(snapshot.consecutive_failures, 1);
+        assert_eq!(snapshot.recovery_probes_remaining, 1);
     }
 
     #[test]

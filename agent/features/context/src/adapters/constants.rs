@@ -25,19 +25,6 @@ All five fields are required string arrays. Use [] when a field has no retained 
 /// 留余量，保证真实输出落在 summary_budget 内。
 pub(crate) const REFRESH_BUDGET_RATIO: usize = 8; // × 0.8
 
-/// 汇总后的最终摘要超过预算时，最多再压的迭代次数（#1486 收敛迭代）。
-pub(crate) const MAX_REDUCE_REFRESH_ROUNDS: usize = 3;
-
-/// 单个 typed compact 阶段格式无效时，最多额外请求一次 LLM 修复结构。
-pub(crate) const MAX_TYPED_OUTPUT_REPAIR_ATTEMPTS: usize = 1;
-
-/// 每个压缩模型请求最多重试五次，累计等待不含模型生成时间。
-pub(crate) const COMPACT_PROVIDER_RETRY_LIMIT: u32 = 5;
-pub(crate) const COMPACT_PROVIDER_WAIT_BUDGET: std::time::Duration =
-    std::time::Duration::from_secs(90);
-pub(crate) const COMPACT_RATE_LIMIT_BASE_MS: u64 = 2_000;
-pub(crate) const COMPACT_TRANSIENT_BASE_MS: u64 = 500;
-
 /// previous_summary 允许嵌入的最大字符数（domain 单一真相，见 token_budget）。
 pub const FALLBACK_PREVIOUS_SUMMARY_CAP: usize =
     crate::domain::token_budget::FALLBACK_PREVIOUS_SUMMARY_CAP;
@@ -75,14 +62,3 @@ Rules:
 
 Here is the PAST conversation history to extract:
 "#;
-
-/// 本地降级摘要（无 LLM 可用时）单条消息文本的保留上限（**字节**，
-/// 由 `slice_head` 按 UTF-8 边界截断）。
-///
-/// 本地降级是最后一道兜底：上限过小会在决策句中途截断（历史缺陷：200
-/// 字节 ≈ 66 个汉字），过大由注入侧 summary 预算与 `degrade_to_budget`
-/// 按行收敛，不会撑爆上下文。
-pub(crate) const FALLBACK_TEXT_BLOCK_MAX_BYTES: usize = 2_000;
-
-/// 本地降级摘要单条工具结果的保留上限（字节，历史缺陷：500 字节）。
-pub(crate) const FALLBACK_TOOL_RESULT_MAX_BYTES: usize = 4_000;

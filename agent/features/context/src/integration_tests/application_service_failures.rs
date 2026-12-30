@@ -33,13 +33,6 @@ impl SessionRepository for Session {
         unreachable!()
     }
 
-    async fn commit_compaction(
-        &self,
-        _request: &crate::CompactRequestData,
-    ) -> Result<crate::CompactOutcome, crate::ContextPortError> {
-        unreachable!()
-    }
-
     async fn clear(&self, _session_id: &SessionId) -> Result<(), crate::ContextPortError> {
         Ok(())
     }

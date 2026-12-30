@@ -92,11 +92,15 @@ pub(crate) trait SessionRepository: Send + Sync {
         &self,
         append: &ContextAppendData,
     ) -> Result<SessionAppendReceiptData, ContextAppendError>;
+    async fn clear(&self, session_id: &SessionId) -> Result<(), ContextPortError>;
+}
+
+#[async_trait]
+pub(crate) trait SessionCompaction: Send + Sync {
     async fn commit_compaction(
         &self,
         request: &CompactRequestData,
     ) -> Result<CompactOutcome, ContextPortError>;
-    async fn clear(&self, session_id: &SessionId) -> Result<(), ContextPortError>;
 }
 
 #[derive(Debug, Clone)]

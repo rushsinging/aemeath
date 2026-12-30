@@ -1,4 +1,5 @@
 use share::ids::{InteractionRequestId, RunStepId, SessionId};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -56,6 +57,13 @@ impl SessionRepository for BaselineSession {
         })
     }
 
+    async fn clear(&self, _session_id: &SessionId) -> Result<(), crate::domain::ContextPortError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl crate::ports::SessionCompaction for BaselineSession {
     async fn commit_compaction(
         &self,
         _request: &crate::domain::CompactRequestData,
@@ -77,10 +85,6 @@ impl SessionRepository for BaselineSession {
                 crate::domain::CompactSkipReason::ResumeProtection,
             ))
         }
-    }
-
-    async fn clear(&self, _session_id: &SessionId) -> Result<(), crate::domain::ContextPortError> {
-        Ok(())
     }
 }
 
@@ -163,23 +167,25 @@ fn service_with_session(
     revision: u64,
     committed_compaction: bool,
 ) -> ContextApplicationService {
+    let session = Arc::new(BaselineSession {
+        revision: SessionRevision::new(revision),
+        messages: ContextMessages::from_committed_steps(
+            messages
+                .into_iter()
+                .map(|message| Arc::<[Message]>::from(vec![message]))
+                .collect(),
+            Vec::new(),
+        ),
+        active_summary: Some("summary".into()),
+        committed_compaction,
+        finalized_appends: std::sync::Mutex::new(Vec::new()),
+    });
     ContextApplicationService::new(
-        Arc::new(BaselineSession {
-            revision: SessionRevision::new(revision),
-            messages: ContextMessages::from_committed_steps(
-                messages
-                    .into_iter()
-                    .map(|message| Arc::<[Message]>::from(vec![message]))
-                    .collect(),
-                Vec::new(),
-            ),
-            active_summary: Some("summary".into()),
-            committed_compaction,
-            finalized_appends: std::sync::Mutex::new(Vec::new()),
-        }),
+        session.clone(),
         Arc::new(BaselinePrompt),
         Arc::new(BaselineMemory),
     )
+    .with_compaction(session)
 }
 
 fn service_with_summary(
@@ -429,6 +435,569 @@ async fn post_compaction_usage_check_below_half_threshold_for_small_history() {
         .expect("compact 后占用体检不应失败");
 
     assert!(!report.exceeds_half_threshold());
+}
+
+/// 可编排的记忆源：按调用序号返回不同代际结果，并支持失败或阻塞刷新。
+enum MemoryBehavior {
+    Fresh,
+    FailOnCall(usize),
+    BlockOnCall {
+        call: usize,
+        entered: Arc<tokio::sync::Notify>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    },
+}
+
+struct ControlledMemory {
+    calls: Arc<AtomicUsize>,
+    behavior: MemoryBehavior,
+}
+
+#[async_trait]
+impl ContextMemorySource for ControlledMemory {
+    async fn materialize(
+        &self,
+        _request: &ContextRequestData,
+    ) -> Result<MemoryMaterialization, String> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        match &self.behavior {
+            MemoryBehavior::Fresh => {}
+            MemoryBehavior::FailOnCall(fail_call) if *fail_call == call => {
+                return Err("injected memory refresh failure".into());
+            }
+            MemoryBehavior::BlockOnCall {
+                call: blocked_call,
+                entered,
+                release,
+            } if *blocked_call == call => {
+                entered.notify_one();
+                match release {
+                    Some(release) => release.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            }
+            _ => {}
+        }
+        Ok(MemoryMaterialization {
+            blocks: vec![SystemBlock {
+                kind: "memory_context".into(),
+                content: format!("memory generation {call}"),
+                cacheable: true,
+                cache_break: false,
+            }],
+            revision: call as u64,
+        })
+    }
+}
+
+/// 第二次 materialize 阻塞的提示源：验证提交后体检等待 prompt 时可被取消。
+struct BlockingSecondPrompt {
+    calls: Arc<AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ContextPromptSource for BlockingSecondPrompt {
+    async fn materialize(
+        &self,
+        _request: &ContextRequestData,
+    ) -> Result<PromptMaterialization, crate::domain::PromptMaterializationError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 2 {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(PromptMaterialization {
+            cacheable: vec![block("system_prompt"), block("user_guidance")],
+            uncached: vec![block("runtime_context")],
+        })
+    }
+}
+
+/// 记录“已落盘”的压缩实现：确认取消体检不会抹去已提交的真实成功。
+struct TrackingCompaction {
+    commits: Arc<AtomicUsize>,
+    persisted: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl crate::ports::SessionCompaction for TrackingCompaction {
+    async fn commit_compaction(
+        &self,
+        _request: &crate::domain::CompactRequestData,
+    ) -> Result<crate::domain::CompactOutcome, crate::domain::ContextPortError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        self.persisted.store(true, Ordering::SeqCst);
+        Ok(crate::domain::CompactOutcome::Committed(
+            crate::domain::CompactResult {
+                summary: "persisted summary".into(),
+                recent_messages: vec![],
+                discarded_messages: vec![],
+                source_positions: vec![],
+                source_revision: SessionRevision::new(42),
+                quality: crate::domain::CompactSummaryQuality::LocalOnly,
+                metrics: Box::default(),
+            },
+        ))
+    }
+}
+
+/// 第二次 snapshot 等待外部锁：模拟体检等待锁期间被取消/deadline。
+struct BlockingSnapshotSession {
+    inner: BaselineSession,
+    snapshot_calls: AtomicUsize,
+    entered: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    persisted: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl SessionRepository for BlockingSnapshotSession {
+    async fn snapshot(&self, session_id: &SessionId) -> Result<SessionItem, String> {
+        let call = self.snapshot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 2 {
+            self.entered.notify_one();
+            let _guard = self.gate.lock().await;
+        }
+        self.inner.snapshot(session_id).await
+    }
+
+    async fn append_finalized(
+        &self,
+        append: &ContextAppendData,
+    ) -> Result<crate::domain::SessionAppendReceiptData, crate::domain::ContextAppendError> {
+        self.inner.append_finalized(append).await
+    }
+
+    async fn clear(&self, session_id: &SessionId) -> Result<(), crate::domain::ContextPortError> {
+        self.inner.clear(session_id).await
+    }
+}
+
+#[async_trait]
+impl crate::ports::SessionCompaction for BlockingSnapshotSession {
+    async fn commit_compaction(
+        &self,
+        _request: &crate::domain::CompactRequestData,
+    ) -> Result<crate::domain::CompactOutcome, crate::domain::ContextPortError> {
+        self.persisted.store(true, Ordering::SeqCst);
+        Ok(crate::domain::CompactOutcome::Committed(
+            crate::domain::CompactResult {
+                summary: "persisted summary".into(),
+                recent_messages: vec![],
+                discarded_messages: vec![],
+                source_positions: vec![],
+                source_revision: SessionRevision::new(42),
+                quality: crate::domain::CompactSummaryQuality::LocalOnly,
+                metrics: Box::default(),
+            },
+        ))
+    }
+}
+
+fn baseline_session(messages: Vec<Message>, revision: u64) -> BaselineSession {
+    BaselineSession {
+        revision: SessionRevision::new(revision),
+        messages: ContextMessages::from_committed_steps(
+            messages
+                .into_iter()
+                .map(|message| Arc::<[Message]>::from(vec![message]))
+                .collect(),
+            Vec::new(),
+        ),
+        active_summary: Some("summary".into()),
+        committed_compaction: false,
+        finalized_appends: std::sync::Mutex::new(Vec::new()),
+    }
+}
+
+fn memory_content(window: &crate::domain::ContextWindowData) -> String {
+    window
+        .system_blocks
+        .iter()
+        .find(|block| block.kind == "memory_context")
+        .map(|block| block.content.clone())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn clear_invalidates_first_inflight_memory_before_any_cache_is_frozen() {
+    use crate::ports::ContextAppendPort;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = ContextApplicationService::new(
+        Arc::new(baseline_session(vec![Message::user("history")], 42)),
+        Arc::new(BaselinePrompt),
+        Arc::new(ControlledMemory {
+            calls: calls.clone(),
+            behavior: MemoryBehavior::BlockOnCall {
+                call: 1,
+                entered: entered.clone(),
+                release: Some(release.clone()),
+            },
+        }),
+    );
+    let source = request(None);
+    let first = tokio::spawn({
+        let service = service.clone();
+        let source = source.clone();
+        async move { service.build_window(&source).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    service.clear_session(&source.session_id).await.unwrap();
+    release.notify_one();
+    first.await.unwrap().unwrap();
+    for _ in 0..2 {
+        let next = service.build_window(&source).await.unwrap();
+        assert_eq!(memory_content(&next), "memory generation 2");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// 提交后等待记忆刷新时取消只中断体检，仍返回落盘成功。
+#[tokio::test]
+async fn compact_committed_cancelled_while_checkup_waits_for_memory_returns_persisted_success() {
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let commits = Arc::new(AtomicUsize::new(0));
+    let persisted = Arc::new(AtomicBool::new(false));
+    let service = ContextApplicationService::new(
+        Arc::new(baseline_session(vec![Message::user("history")], 42)),
+        Arc::new(BaselinePrompt),
+        Arc::new(ControlledMemory {
+            calls: Arc::clone(&memory_calls),
+            behavior: MemoryBehavior::BlockOnCall {
+                call: 2,
+                entered: Arc::clone(&entered),
+                release: None,
+            },
+        }),
+    )
+    .with_compaction(Arc::new(TrackingCompaction {
+        commits: Arc::clone(&commits),
+        persisted: Arc::clone(&persisted),
+    }));
+    let source = request(None);
+
+    let first = service.build_window(&source).await.expect("first window");
+    assert_eq!(memory_content(&first), "memory generation 1");
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut compact_req = compact_request(source.clone());
+    compact_req.cancellation = cancel.clone();
+    let compact_task = tokio::spawn({
+        let service = service.clone();
+        async move { service.compact(&compact_req).await }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+        .await
+        .expect("体检应进入 memory 刷新等待");
+    cancel.cancel();
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), compact_task)
+        .await
+        .expect("取消应中断体检而不是挂住 compact")
+        .expect("compact task 不应中断")
+        .expect("已落盘的提交必须返回成功");
+    assert!(matches!(
+        outcome,
+        crate::domain::CompactOutcome::Committed(_)
+    ));
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert!(persisted.load(Ordering::SeqCst));
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 2);
+
+    let next = service.build_window(&source).await.expect("next window");
+    assert_eq!(memory_content(&next), "memory generation 3");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+    let reused = service.build_window(&source).await.expect("reused window");
+    assert_eq!(memory_content(&reused), "memory generation 3");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+}
+
+/// 已提交后体检等待 prompt 时取消：只中断体检，返回真实落盘成功；
+/// 未完成的刷新不消耗待刷新状态，下一轮仍会重新检索。
+#[tokio::test]
+async fn compact_committed_cancelled_while_checkup_waits_for_prompt_returns_persisted_success() {
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let commits = Arc::new(AtomicUsize::new(0));
+    let persisted = Arc::new(AtomicBool::new(false));
+    let service = ContextApplicationService::new(
+        Arc::new(baseline_session(vec![Message::user("history")], 42)),
+        Arc::new(BlockingSecondPrompt {
+            calls: Arc::clone(&prompt_calls),
+            entered: Arc::clone(&entered),
+        }),
+        Arc::new(ControlledMemory {
+            calls: Arc::clone(&memory_calls),
+            behavior: MemoryBehavior::Fresh,
+        }),
+    )
+    .with_compaction(Arc::new(TrackingCompaction {
+        commits: Arc::clone(&commits),
+        persisted: Arc::clone(&persisted),
+    }));
+    let source = request(None);
+
+    let first = service.build_window(&source).await.expect("first window");
+    assert_eq!(memory_content(&first), "memory generation 1");
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut compact_req = compact_request(source.clone());
+    compact_req.cancellation = cancel.clone();
+    let compact_task = tokio::spawn({
+        let service = service.clone();
+        async move { service.compact(&compact_req).await }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+        .await
+        .expect("体检应进入 prompt 刷新等待");
+    cancel.cancel();
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), compact_task)
+        .await
+        .expect("取消应中断体检而不是挂住 compact")
+        .expect("compact task 不应中断")
+        .expect("已落盘的提交必须返回成功");
+    assert!(matches!(
+        outcome,
+        crate::domain::CompactOutcome::Committed(_)
+    ));
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert!(persisted.load(Ordering::SeqCst));
+    assert_eq!(prompt_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 1);
+
+    let next = service.build_window(&source).await.expect("next window");
+    assert_eq!(memory_content(&next), "memory generation 2");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 2);
+}
+
+/// 已提交后体检等待锁（snapshot 门闩）时取消：只中断体检，返回真实落盘成功。
+#[tokio::test]
+async fn compact_committed_cancelled_while_checkup_waits_for_lock_returns_persisted_success() {
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let persisted = Arc::new(AtomicBool::new(false));
+    let session = Arc::new(BlockingSnapshotSession {
+        inner: baseline_session(vec![Message::user("history")], 42),
+        snapshot_calls: AtomicUsize::new(0),
+        entered: Arc::clone(&entered),
+        gate: Arc::clone(&gate),
+        persisted: Arc::clone(&persisted),
+    });
+    let service = ContextApplicationService::new(
+        session.clone(),
+        Arc::new(BaselinePrompt),
+        Arc::new(ControlledMemory {
+            calls: Arc::clone(&memory_calls),
+            behavior: MemoryBehavior::Fresh,
+        }),
+    )
+    .with_compaction(session);
+    let source = request(None);
+
+    let first = service.build_window(&source).await.expect("first window");
+    assert_eq!(memory_content(&first), "memory generation 1");
+
+    let gate_guard = gate.lock().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut compact_req = compact_request(source.clone());
+    compact_req.cancellation = cancel.clone();
+    let compact_task = tokio::spawn({
+        let service = service.clone();
+        async move { service.compact(&compact_req).await }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+        .await
+        .expect("体检应进入锁等待");
+    cancel.cancel();
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), compact_task)
+        .await
+        .expect("取消应中断体检而不是挂住 compact")
+        .expect("compact task 不应中断")
+        .expect("已落盘的提交必须返回成功");
+    assert!(matches!(
+        outcome,
+        crate::domain::CompactOutcome::Committed(_)
+    ));
+    assert!(persisted.load(Ordering::SeqCst));
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 1);
+    drop(gate_guard);
+
+    let next = service.build_window(&source).await.expect("next window");
+    assert_eq!(memory_content(&next), "memory generation 2");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 2);
+}
+
+/// 成功压缩后体检刷新记忆失败：旧冻结缓存不得阻止下一轮重新检索。
+#[tokio::test]
+async fn compact_checkup_memory_refresh_failure_does_not_block_next_retrieval() {
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let persisted = Arc::new(AtomicBool::new(false));
+    let service = ContextApplicationService::new(
+        Arc::new(baseline_session(vec![Message::user("history")], 42)),
+        Arc::new(BaselinePrompt),
+        Arc::new(ControlledMemory {
+            calls: Arc::clone(&memory_calls),
+            behavior: MemoryBehavior::FailOnCall(2),
+        }),
+    )
+    .with_compaction(Arc::new(TrackingCompaction {
+        commits: Arc::clone(&commits),
+        persisted: Arc::clone(&persisted),
+    }));
+    let source = request(None);
+
+    let first = service.build_window(&source).await.expect("first window");
+    assert_eq!(memory_content(&first), "memory generation 1");
+
+    let outcome = service
+        .compact(&compact_request(source.clone()))
+        .await
+        .expect("体检失败不应让 compact 失败");
+    assert!(matches!(
+        outcome,
+        crate::domain::CompactOutcome::Committed(_)
+    ));
+    assert_eq!(commits.load(Ordering::SeqCst), 1);
+    assert!(persisted.load(Ordering::SeqCst));
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 2);
+
+    let next = service.build_window(&source).await.expect("next window");
+    assert_eq!(memory_content(&next), "memory generation 3");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+    let reused = service.build_window(&source).await.expect("reused window");
+    assert_eq!(memory_content(&reused), "memory generation 3");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+}
+
+/// 成功压缩后调用者取消/丢弃体检：旧冻结缓存不得阻止下一轮重新检索。
+#[tokio::test]
+async fn compact_checkup_cancelled_by_dropped_caller_does_not_block_next_memory_retrieval() {
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let commits = Arc::new(AtomicUsize::new(0));
+    let persisted = Arc::new(AtomicBool::new(false));
+    let service = ContextApplicationService::new(
+        Arc::new(baseline_session(vec![Message::user("history")], 42)),
+        Arc::new(BaselinePrompt),
+        Arc::new(ControlledMemory {
+            calls: Arc::clone(&memory_calls),
+            behavior: MemoryBehavior::BlockOnCall {
+                call: 2,
+                entered: Arc::clone(&entered),
+                release: None,
+            },
+        }),
+    )
+    .with_compaction(Arc::new(TrackingCompaction {
+        commits: Arc::clone(&commits),
+        persisted: Arc::clone(&persisted),
+    }));
+    let source = request(None);
+
+    let first = service.build_window(&source).await.expect("first window");
+    assert_eq!(memory_content(&first), "memory generation 1");
+
+    let compact_task = tokio::spawn({
+        let service = service.clone();
+        let compact_req = compact_request(source.clone());
+        async move { service.compact(&compact_req).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+        .await
+        .expect("体检应进入 memory 刷新等待");
+    compact_task.abort();
+    assert!(compact_task.await.is_err(), "取消的 compact 任务应被中断");
+    assert!(persisted.load(Ordering::SeqCst));
+
+    let next = service.build_window(&source).await.expect("next window");
+    assert_eq!(memory_content(&next), "memory generation 3");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+}
+
+/// 并发压缩：先发起的旧体检迟到完成，不得覆盖后发起压缩的新记忆，
+/// 也不得把更新世代的待刷新状态提前消费掉。
+#[tokio::test]
+async fn stale_older_checkup_completion_cannot_overwrite_newer_compaction_refresh() {
+    let memory_calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let commits = Arc::new(AtomicUsize::new(0));
+    let persisted = Arc::new(AtomicBool::new(false));
+    let service = ContextApplicationService::new(
+        Arc::new(baseline_session(vec![Message::user("history")], 42)),
+        Arc::new(BaselinePrompt),
+        Arc::new(ControlledMemory {
+            calls: Arc::clone(&memory_calls),
+            behavior: MemoryBehavior::BlockOnCall {
+                call: 2,
+                entered: Arc::clone(&entered),
+                release: Some(Arc::clone(&release)),
+            },
+        }),
+    )
+    .with_compaction(Arc::new(TrackingCompaction {
+        commits: Arc::clone(&commits),
+        persisted: Arc::clone(&persisted),
+    }));
+    let source = request(None);
+
+    let first = service.build_window(&source).await.expect("first window");
+    assert_eq!(memory_content(&first), "memory generation 1");
+
+    let first_compaction = tokio::spawn({
+        let service = service.clone();
+        let compact_req = compact_request(source.clone());
+        async move { service.compact(&compact_req).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+        .await
+        .expect("第一次压缩体检应进入 memory 刷新等待");
+
+    let second_compaction = tokio::spawn({
+        let service = service.clone();
+        let compact_req = compact_request(source.clone());
+        async move { service.compact(&compact_req).await }
+    });
+    let second_outcome = tokio::time::timeout(std::time::Duration::from_secs(1), second_compaction)
+        .await
+        .expect("第二次压缩不应被第一次旧体检阻塞")
+        .expect("second compact task")
+        .expect("second compact");
+    assert!(matches!(
+        second_outcome,
+        crate::domain::CompactOutcome::Committed(_)
+    ));
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+
+    release.notify_one();
+    let first_outcome = tokio::time::timeout(std::time::Duration::from_secs(1), first_compaction)
+        .await
+        .expect("第一次压缩的迟到体检应完成")
+        .expect("first compact task")
+        .expect("first compact");
+    assert!(matches!(
+        first_outcome,
+        crate::domain::CompactOutcome::Committed(_)
+    ));
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
+
+    let next = service.build_window(&source).await.expect("next window");
+    assert_eq!(memory_content(&next), "memory generation 3");
+    assert_eq!(memory_calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

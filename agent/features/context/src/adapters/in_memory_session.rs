@@ -6,10 +6,10 @@ use async_trait::async_trait;
 
 use crate::domain::session::{AcceptedInputRecord, FinalizedOutcomeRecord, SessionHistory};
 use crate::domain::{
-    AcceptedInputAppendData, AcceptedInputError, CompactOutcome, CompactRequestData,
-    CompactSkipReason, ContextAppendData, ContextAppendError, ContextMessage, ContextPortError,
-    SessionAppendReceiptData, SessionRevision, ToolCallReceiptData, ToolReceiptMutationData,
-    ToolReceiptMutationError, ToolReceiptMutationReceiptData,
+    AcceptedInputAppendData, AcceptedInputError, ContextAppendData, ContextAppendError,
+    ContextMessage, ContextPortError, SessionAppendReceiptData, SessionRevision,
+    ToolCallReceiptData, ToolReceiptMutationData, ToolReceiptMutationError,
+    ToolReceiptMutationReceiptData,
 };
 use crate::ports::{SessionItem, SessionRepository};
 
@@ -302,13 +302,6 @@ impl SessionRepository for InMemorySessionRepository {
         );
         state.committed_steps.insert(key, outcome);
         Self::receipt(append, committed_revision)
-    }
-
-    async fn commit_compaction(
-        &self,
-        _request: &CompactRequestData,
-    ) -> Result<CompactOutcome, ContextPortError> {
-        Ok(CompactOutcome::Skipped(CompactSkipReason::ResumeProtection))
     }
 
     async fn clear(&self, session_id: &SessionId) -> Result<(), ContextPortError> {
