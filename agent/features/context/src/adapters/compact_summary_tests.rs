@@ -3942,3 +3942,20 @@ async fn compact_metrics_sum_chunk_verification_without_double_counting() {
     );
     assert_eq!(result.metrics.objective_restored, Some(true));
 }
+
+#[test]
+fn compact_prompt_stays_concise_and_preserves_technical_identifiers() {
+    assert!(
+        COMPACT_PROMPT.len() <= 3_200,
+        "COMPACT_PROMPT 应保持精简以控制输入与推理开销，当前字节数={}",
+        COMPACT_PROMPT.len()
+    );
+    assert!(
+        COMPACT_PROMPT.contains("file paths") && COMPACT_PROMPT.contains("error messages"),
+        "COMPACT_PROMPT 应显式要求保留文件路径与报错信息等技术标识符"
+    );
+    assert!(
+        COMPACT_PROMPT.contains("rejected/superseded"),
+        "COMPACT_PROMPT 应要求单行记录已放弃或被取代的方案"
+    );
+}

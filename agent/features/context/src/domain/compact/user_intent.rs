@@ -362,9 +362,13 @@ impl Request {
         if body.ends_with(['?', '？']) {
             return None;
         }
-        // 维持前项的分句不提供新任务对象。仅解析紧随其后的继续请求，
+        // 维持前项的分句或句首短肯定词不提供新任务对象；仅解析紧随其后的动作请求，
         // 原始整句仍作为用户证据，不能把复合句当作单项确认。
-        if let Some((first, next)) = body.split_once(['，', ',', '；', ';']) {
+        if let Some(after_affirmative) =
+            super::user_confirmation::strip_leading_affirmative_clause(body)
+        {
+            body = after_affirmative;
+        } else if let Some((first, next)) = body.split_once(['，', ',', '；', ';']) {
             let keep = ["都保留", "均保留", "不变", "照旧"]
                 .iter()
                 .any(|suffix| first.trim_end().ends_with(suffix));

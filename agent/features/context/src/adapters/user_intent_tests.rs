@@ -825,3 +825,83 @@ fn quoted_or_phase_scoped_rules_never_become_session_rules() {
         assert!(active(&checkpoint(&[text], None, &model.to_string())).is_empty());
     }
 }
+
+#[test]
+fn compound_short_confirmations_keep_active_objective_and_confirm_proposal() {
+    let proposal = "我建议把输出另存到新目录。";
+    for reply in [
+        "同意，继续",
+        "好的，继续",
+        "可以，开始吧",
+        "收到，继续推进",
+        "ok, continue",
+        "yes, proceed",
+        "sure, go ahead",
+    ] {
+        let state = checkpoint(&["修复归档索引", reply], None, empty());
+        assert_eq!(
+            state.to_wire().current_objective,
+            "修复归档索引",
+            "复合短确认不应覆盖主目标：{reply}"
+        );
+        assert!(context_lines(&state).contains(reply), "{reply}");
+
+        let turns = [
+            Message::user("转换库存。\n本会话禁止修改原文件。"),
+            assistant_text(proposal),
+            Message::user(reply),
+        ];
+        let confirmed = from_messages(&turns, None, empty());
+        assert_eq!(
+            confirmed.to_wire().current_objective,
+            "转换库存。",
+            "{reply}"
+        );
+        assert!(
+            context_lines(&confirmed).contains(proposal)
+                && context_lines(&confirmed).contains(reply),
+            "复合短确认应保留相邻提议确认证据：{reply}"
+        );
+        assert_eq!(active(&confirmed), ["本会话禁止修改原文件。"]);
+    }
+
+    for conditional in ["可以，但别改锁文件", "ok, but do not edit lockfile"] {
+        let turns = [
+            Message::user("转换库存。"),
+            assistant_text(proposal),
+            Message::user(conditional),
+        ];
+        let state = from_messages(&turns, None, empty());
+        assert!(
+            !context_lines(&state).contains(proposal),
+            "带条件的回复不得误判为无条件确认：{conditional}"
+        );
+    }
+}
+
+#[test]
+fn compound_affirmative_with_objectless_action_keeps_objective_and_records_action() {
+    let original = "为什么归档构建失败？";
+    for reply in ["好，修复它", "同意，修复", "可以，重新运行它", "ok, fix it"] {
+        let state = checkpoint(&[original, reply], None, empty());
+        assert_eq!(
+            state.to_wire().current_objective,
+            original,
+            "肯定词加无宾语动作不应覆盖主目标：{reply}"
+        );
+        assert!(
+            context_lines(&state).contains(&format!("User action for current task: {reply}")),
+            "应保留当前任务动作：{reply} => {}",
+            context_lines(&state)
+        );
+    }
+
+    for new_task in ["好，修复图表导出。", "ok, fix the calendar importer"] {
+        let state = checkpoint(&[original, new_task], None, empty());
+        assert_eq!(
+            state.to_wire().current_objective,
+            new_task,
+            "带独立新宾语的请求应切换主目标：{new_task}"
+        );
+    }
+}

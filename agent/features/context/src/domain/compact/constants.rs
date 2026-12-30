@@ -36,6 +36,22 @@ pub(super) const TOOL_RECEIPT_LIMIT: usize = 4;
 pub(super) const TOOL_RECEIPT_NAME_BYTES: usize = 128;
 pub(super) const ONE_USE_PREFIX: &str = "one-use-v1 ";
 pub(super) const CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
+pub(super) const SHORT_AFFIRMATIVE_LEADS: &[&str] = &[
+    "嗯",
+    "好",
+    "好的",
+    "可以",
+    "同意",
+    "行",
+    "收到",
+    "明白",
+    "了解",
+    "ok",
+    "yes",
+    "sure",
+    "sounds good",
+    "lgtm",
+];
 pub(super) const LATEST_INPUT_PREFIX: &str = "Latest user input: ";
 pub(super) const SUSPENDED_TASK_PREFIX: &str = "Suspended task: ";
 pub(super) const TASK_ACTION_PREFIX: &str = "User action for current task: ";

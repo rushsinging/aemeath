@@ -972,3 +972,56 @@ fn reduce_stats_count_unresolved_constraint_target_conflicts() {
     assert_eq!(stats.constraint_conflicts, 1);
     assert!(checkpoint.render().contains("missing target"));
 }
+
+#[test]
+fn expired_subagent_tool_call_constraint_does_not_pollute_open_risks() {
+    for source in [
+        CompactFactSource::SubagentInstruction,
+        CompactFactSource::AssistantReport,
+        CompactFactSource::Unknown,
+    ] {
+        let facts = CompactFactBatch::new(vec![
+            CompactFact::constraint(
+                1,
+                source,
+                "Read only; do not edit files.",
+                ConstraintMetadata::new(
+                    ConstraintScope::ToolCall,
+                    ConstraintLifecycle::UntilToolCallEnd,
+                    ConstraintAction::Restrict,
+                ),
+            )
+            .unwrap(),
+            CompactFact::new(
+                2,
+                CompactFactSource::MainUser,
+                CompactFactKind::Objective,
+                "Implement classifier and add local tests.",
+                None,
+            )
+            .unwrap(),
+        ]);
+
+        let rendered = reduce_compact_facts(facts).unwrap().render();
+        let immutable = rendered
+            .split("## Immutable Constraints\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n## Current Objective")
+            .next()
+            .unwrap();
+        let risks = rendered
+            .split("## Open Decisions / Risks\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\n## Resume Cursor")
+            .next()
+            .unwrap();
+
+        assert!(!immutable.contains("Read only"), "{source:?}");
+        assert!(
+            !risks.contains("Read only") && !risks.contains("scope unverified"),
+            "已结束的非主用户工具调用只读限制不应作为未决风险污染主助手({source:?})：{risks}"
+        );
+    }
+}
