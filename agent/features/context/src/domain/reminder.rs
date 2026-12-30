@@ -280,6 +280,9 @@ pub struct ReminderQueueEntry {
     pub seq: u64,
     /// 事实策略随条目流转（入队位置/优先级/去重/compact 处置都在此处）。
     pub policy: ReminderPolicy,
+    /// 事实生命周期：`OneShot` 未送达条目不受 compact 清理（不入 store，
+    /// 无法重建/补发，必须在本轮送达一次）。
+    pub lifetime: ReminderFactLifetime,
     /// OneShot 事实的回滚标识（未注入时凭此回滚，其余为空）。
     pub rollback_keys: Vec<String>,
 }
@@ -314,7 +317,7 @@ pub struct InjectionCandidate {
 ///
 /// 生命周期由 application 层句柄管理（Run 启动创建、结束销毁）；
 /// 本类型非线程安全，跨线程访问经句柄串行化。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ReminderQueue {
     entries: Vec<ReminderQueueEntry>,
     staging: Vec<ReminderQueueEntry>,
@@ -338,7 +341,13 @@ impl ReminderQueue {
         snapshot: ReminderSnapshot,
         policy: ReminderPolicy,
     ) {
-        self.push_snapshot_with_rollback(kind, snapshot, policy, Vec::new());
+        self.push_snapshot_with_rollback(
+            kind,
+            snapshot,
+            policy,
+            Vec::new(),
+            ReminderFactLifetime::Snapshot,
+        );
     }
 
     /// 带回滚标识的快照入队（`OneShot` 滞留回滚用）。
@@ -348,12 +357,13 @@ impl ReminderQueue {
         snapshot: ReminderSnapshot,
         policy: ReminderPolicy,
         rollback_keys: Vec<String>,
+        lifetime: ReminderFactLifetime,
     ) {
         if self.dropped_kinds.contains(&kind) {
             return;
         }
         self.entries.retain(|entry| entry.kind != kind);
-        self.append_entry(kind, snapshot, policy, rollback_keys);
+        self.append_entry(kind, snapshot, policy, rollback_keys, lifetime);
     }
 
     /// 事件类入队：同 kind entry 各自累积（各自独立注入块）。
@@ -364,7 +374,13 @@ impl ReminderQueue {
         snapshot: ReminderSnapshot,
         policy: ReminderPolicy,
     ) {
-        self.push_event_with_rollback(kind, snapshot, policy, Vec::new());
+        self.push_event_with_rollback(
+            kind,
+            snapshot,
+            policy,
+            Vec::new(),
+            ReminderFactLifetime::Snapshot,
+        );
     }
 
     /// 带回滚标识的事件入队（`OneShot` 滞留回滚用）。
@@ -374,23 +390,32 @@ impl ReminderQueue {
         snapshot: ReminderSnapshot,
         policy: ReminderPolicy,
         rollback_keys: Vec<String>,
+        lifetime: ReminderFactLifetime,
     ) {
         if self.dropped_kinds.contains(&kind) {
             return;
         }
-        self.append_entry(kind, snapshot, policy, rollback_keys);
+        self.append_entry(kind, snapshot, policy, rollback_keys, lifetime);
     }
 
     /// auto-compact `Committed` 后按 per-kind 处置；`Skipped` 不调用本方法。
     ///
     /// compact 将历史替换为 summary 后，模型「已注入过该内容」的前提失效，
     /// 因此 Rebuild / Reinstate 都作废该 kind 的最近注入指纹（dedup 拦截不再成立）。
+    ///
+    /// 尚未送出的 `OneShot` 条目是例外：它们不入 store、无法重建/补发，且本轮
+    /// 从未进入模型上下文；Rebuild / Drop 必须保留它们以保证本轮送达一次
+    /// （Drop 仍封锁同 kind 的后续入队）。
     pub fn apply_compact_outcome(&mut self, outcomes: &[(ReminderKind, CompactBehavior)]) {
         for (kind, behavior) in outcomes {
             match behavior {
                 CompactBehavior::Rebuild => {
-                    self.entries.retain(|entry| &entry.kind != kind);
-                    self.staging.retain(|entry| &entry.kind != kind);
+                    self.entries.retain(|entry| {
+                        &entry.kind != kind || entry.lifetime == ReminderFactLifetime::OneShot
+                    });
+                    self.staging.retain(|entry| {
+                        &entry.kind != kind || entry.lifetime == ReminderFactLifetime::OneShot
+                    });
                     self.last_injected.remove(kind);
                     self.rebuild_flags.insert(kind.clone());
                 }
@@ -404,8 +429,12 @@ impl ReminderQueue {
                     }
                 }
                 CompactBehavior::Drop => {
-                    self.entries.retain(|entry| &entry.kind != kind);
-                    self.staging.retain(|entry| &entry.kind != kind);
+                    self.entries.retain(|entry| {
+                        &entry.kind != kind || entry.lifetime == ReminderFactLifetime::OneShot
+                    });
+                    self.staging.retain(|entry| {
+                        &entry.kind != kind || entry.lifetime == ReminderFactLifetime::OneShot
+                    });
                     self.last_snapshot.remove(kind);
                     self.dropped_kinds.insert(kind.clone());
                 }
@@ -496,6 +525,7 @@ impl ReminderQueue {
         snapshot: ReminderSnapshot,
         policy: ReminderPolicy,
         rollback_keys: Vec<String>,
+        lifetime: ReminderFactLifetime,
     ) {
         self.next_seq += 1;
         let fingerprint = ReminderFingerprint::of(&kind, &snapshot);
@@ -505,6 +535,7 @@ impl ReminderQueue {
             fingerprint,
             seq: self.next_seq,
             policy,
+            lifetime,
             rollback_keys,
         };
         self.last_snapshot.insert(kind, entry.clone());

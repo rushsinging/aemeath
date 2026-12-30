@@ -30,6 +30,7 @@ pub struct ReminderWindowInjection {
 /// 生命周期由 ContextApplicationService 管理（Run 启动创建、结束销毁）；
 /// 时机入口（run_started / handle_event / task_mutated / step_advanced /
 /// compact_committed）由 Runtime 推送，注入入口由 build_window 调用。
+#[derive(Clone)]
 pub struct ReminderPipeline {
     queue: ReminderQueue,
     /// 本 Run 允许的 kind 白名单（create 时注册）。
@@ -260,12 +261,14 @@ impl ReminderPipeline {
                 snapshot,
                 fact.policy.clone(),
                 fact.rollback_keys.clone(),
+                fact.lifetime,
             ),
             ReminderEnqueue::Snapshot => self.queue.push_snapshot_with_rollback(
                 fact.kind.clone(),
                 snapshot,
                 fact.policy.clone(),
                 fact.rollback_keys.clone(),
+                fact.lifetime,
             ),
         }
     }
