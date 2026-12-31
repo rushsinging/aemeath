@@ -3,8 +3,9 @@ use super::constants::{
     CONFIRMATION_PREFIX, LATEST_INPUT_PREFIX, MAX_PRIOR_USER_TRAIL_CHARS, MAX_PRIOR_USER_TURNS,
     MAX_SINGLE_PRIOR_TURN_CHARS, PRIOR_USER_TURNS_OMITTED_PREFIX, PRIOR_USER_TURN_PREFIX,
     PURE_CONTINUATION_PHRASES, REQUEST_ACTION_VERBS, REVALIDATE_OBJECTIVE, STATUS_INQUIRY_OBJECTS,
-    STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX, SUSPENDED_PRIOR_OMITTED_PREFIX,
-    SUSPENDED_PRIOR_TURN_PREFIX, SUSPENDED_TASK_PREFIX, TASK_ACTION_PREFIX,
+    STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX, SUSPENDED_FOLLOW_UP_PREFIX,
+    SUSPENDED_PRIOR_OMITTED_PREFIX, SUSPENDED_PRIOR_TURN_PREFIX, SUSPENDED_TASK_PREFIX,
+    TASK_ACTION_PREFIX, TASK_FOLLOW_UP_PREFIX,
 };
 use super::user_confirmation::{affirmative, Confirmation};
 use super::{
@@ -51,11 +52,25 @@ fn bound_prior_turn(text: &str) -> String {
     clipped
 }
 
+fn sanitize_trail_turn(raw: &str) -> Option<String> {
+    let normalized = single_line(raw);
+    if normalized.is_empty()
+        || normalized == REVALIDATE_OBJECTIVE
+        || super::constraint_history::is_display_line(&normalized, true)
+    {
+        return None;
+    }
+    Some(bound_prior_turn(&normalized))
+}
+
 struct UserTask {
-    // 按时间顺序（旧到新）保留当前任务内的早期实质性用户原话，避免新轮次推进擦除任务对象。
+    // 按时间顺序（旧到新）保留当前目标之前的实质性用户原话，避免新轮次推进擦除任务对象。
     prior_turns: Vec<String>,
     omitted_prior_turns: usize,
     objective: String,
+    // 当前目标之后、按旧到新保留的实质性追问原话（不改变主目标与授权边界），
+    // 下一次推进主目标时按真实时间序并入 prior_turns。
+    follow_ups: Vec<String>,
     // 依赖本任务对象的最近一条无宾语用户动作。追问或进度回复不能覆盖它。
     action: Option<String>,
 }
@@ -66,43 +81,60 @@ impl UserTask {
             prior_turns: Vec::new(),
             omitted_prior_turns: 0,
             objective,
+            follow_ups: Vec::new(),
             action: None,
         }
     }
 
     fn push_prior_turn(&mut self, raw: &str) {
-        let normalized = single_line(raw);
-        if normalized.is_empty()
-            || normalized == REVALIDATE_OBJECTIVE
-            || super::constraint_history::is_display_line(&normalized, true)
-        {
+        let Some(bounded) = sanitize_trail_turn(raw) else {
             return;
-        }
-        let bounded = bound_prior_turn(&normalized);
+        };
         if self.prior_turns.last().map(String::as_str) == Some(bounded.as_str()) {
             return;
         }
         self.prior_turns.push(bounded);
-        self.enforce_prior_bounds();
+        self.enforce_trail_bounds();
     }
 
-    fn enforce_prior_bounds(&mut self) {
-        while self.prior_turns.len() > MAX_PRIOR_USER_TURNS
-            || self.total_prior_chars() > MAX_PRIOR_USER_TRAIL_CHARS
+    fn push_follow_up(&mut self, raw: &str) {
+        let Some(bounded) = sanitize_trail_turn(raw) else {
+            return;
+        };
+        if bounded == self.objective
+            || self.follow_ups.last().map(String::as_str) == Some(bounded.as_str())
+        {
+            return;
+        }
+        self.follow_ups.push(bounded);
+        self.enforce_trail_bounds();
+    }
+
+    fn enforce_trail_bounds(&mut self) {
+        while self.prior_turns.len() + self.follow_ups.len() > MAX_PRIOR_USER_TURNS
+            || self.total_trail_chars() > MAX_PRIOR_USER_TRAIL_CHARS
         {
             if self.prior_turns.len() > 1 {
                 // 优先保留索引 0（首轮锚点）与最近轮次，从最早的中间轮次开始裁剪。
                 self.prior_turns.remove(1);
-            } else {
+            } else if self.follow_ups.len() > 1 {
+                // 保留首轮锚点与最近追问，从最早的追问开始裁剪。
+                self.follow_ups.remove(0);
+            } else if !self.prior_turns.is_empty() {
                 self.prior_turns.remove(0);
+            } else if !self.follow_ups.is_empty() {
+                self.follow_ups.remove(0);
+            } else {
+                break;
             }
             self.omitted_prior_turns = self.omitted_prior_turns.saturating_add(1);
         }
     }
 
-    fn total_prior_chars(&self) -> usize {
+    fn total_trail_chars(&self) -> usize {
         self.prior_turns
             .iter()
+            .chain(self.follow_ups.iter())
             .map(|turn| turn.chars().count())
             .sum()
     }
@@ -111,6 +143,12 @@ impl UserTask {
         if self.objective != next_objective {
             let previous = std::mem::replace(&mut self.objective, next_objective);
             self.push_prior_turn(&previous);
+            let pending_follow_ups = std::mem::take(&mut self.follow_ups);
+            for follow_up in pending_follow_ups {
+                if follow_up != self.objective {
+                    self.push_prior_turn(&follow_up);
+                }
+            }
         }
         self.action = None;
     }
@@ -149,6 +187,10 @@ impl TaskIntent {
                 {
                     task.omitted_prior_turns = task.omitted_prior_turns.saturating_add(count);
                 }
+            } else if let Some(follow_up) = line.strip_prefix(SUSPENDED_FOLLOW_UP_PREFIX) {
+                if let Some(task) = state.suspended.last_mut() {
+                    task.push_follow_up(follow_up);
+                }
             } else if let Some(action) = line.strip_prefix(SUSPENDED_ACTION_PREFIX) {
                 if let Some(task) = state.suspended.last_mut() {
                     task.action = Some(action.to_owned());
@@ -163,12 +205,18 @@ impl TaskIntent {
                 {
                     task.omitted_prior_turns = task.omitted_prior_turns.saturating_add(count);
                 }
+            } else if let Some(follow_up) = line.strip_prefix(TASK_FOLLOW_UP_PREFIX) {
+                if let Some(task) = state.active.as_mut() {
+                    task.push_follow_up(follow_up);
+                }
             } else if let Some(action) = line.strip_prefix(TASK_ACTION_PREFIX) {
                 if let Some(task) = state.active.as_mut() {
                     task.action = Some(action.to_owned());
                 }
             } else if let Some(input) = line.strip_prefix(LATEST_INPUT_PREFIX) {
-                state.latest = Some(input.to_owned());
+                if !super::constraint_history::is_display_line(input, true) {
+                    state.latest = Some(input.to_owned());
+                }
             } else if let Some(confirmation) = Confirmation::restore(&line) {
                 state.confirmation = confirmation;
             } else {
@@ -207,15 +255,21 @@ impl TaskIntent {
         self.active.as_ref()?.action.as_deref()
     }
 
+    fn active_last_follow_up(&self) -> Option<&str> {
+        self.active.as_ref()?.follow_ups.last().map(String::as_str)
+    }
+
     pub(super) fn is_state_line(line: &str) -> bool {
         let line = line.trim_start().trim_start_matches("- ").trim_start();
         line.starts_with(LATEST_INPUT_PREFIX)
             || line.starts_with(PRIOR_USER_TURN_PREFIX)
             || line.starts_with(PRIOR_USER_TURNS_OMITTED_PREFIX)
+            || line.starts_with(TASK_FOLLOW_UP_PREFIX)
             || line.starts_with(TASK_ACTION_PREFIX)
             || line.starts_with(SUSPENDED_ACTION_PREFIX)
             || line.starts_with(SUSPENDED_PRIOR_TURN_PREFIX)
             || line.starts_with(SUSPENDED_PRIOR_OMITTED_PREFIX)
+            || line.starts_with(SUSPENDED_FOLLOW_UP_PREFIX)
             || line.starts_with(SUSPENDED_TASK_PREFIX)
             || line.starts_with(CONFIRMATION_PREFIX)
             || line.starts_with(super::constants::ONE_USE_PREFIX)
@@ -239,6 +293,7 @@ impl TaskIntent {
                 task,
                 SUSPENDED_PRIOR_TURN_PREFIX,
                 SUSPENDED_PRIOR_OMITTED_PREFIX,
+                SUSPENDED_FOLLOW_UP_PREFIX,
             );
             if let Some(action) = &task.action {
                 context.push(format!("{SUSPENDED_ACTION_PREFIX}{action}"));
@@ -250,13 +305,17 @@ impl TaskIntent {
                 active,
                 PRIOR_USER_TURN_PREFIX,
                 PRIOR_USER_TURNS_OMITTED_PREFIX,
+                TASK_FOLLOW_UP_PREFIX,
             );
             if let Some(action) = active.action.as_deref() {
                 context.push(format!("{TASK_ACTION_PREFIX}{action}"));
             }
         }
         if let Some(input) = self.latest.as_deref().filter(|input| {
-            Some(*input) != self.objective() && Some(*input) != self.active_action()
+            Some(*input) != self.objective()
+                && Some(*input) != self.active_action()
+                && self.active_last_follow_up() != Some(*input)
+                && !super::constraint_history::is_display_line(input, true)
         }) {
             context.push(format!("{LATEST_INPUT_PREFIX}{input}"));
         }
@@ -312,9 +371,14 @@ impl TaskIntent {
             let sequence = index as u64 + 1;
             let request = Request::parse(&task);
             let explicit_lifecycle = explicit_lifecycle_intent(&text);
-            let direction = if self.active.is_some()
-                && (super::user_rules::rule_change_only(&text) || is_pure_continuation(&task))
-            {
+            let control_follow_up = self.active.is_some()
+                && (super::user_rules::rule_change_only(&text)
+                    || is_control_follow_up(&text, &task));
+            let objectless_action = self.active.is_some()
+                && !control_follow_up
+                && explicit_lifecycle.is_none()
+                && request.as_ref().is_some_and(|parsed| !parsed.has_object);
+            let direction = if control_follow_up {
                 TurnIntent::FollowUp
             } else if let Some(lifecycle) = explicit_lifecycle {
                 lifecycle
@@ -346,7 +410,13 @@ impl TaskIntent {
                         self.active = Some(prior);
                     }
                 }
-                TurnIntent::FollowUp => {}
+                TurnIntent::FollowUp => {
+                    if !control_follow_up && !objectless_action {
+                        if let Some(active) = &mut self.active {
+                            active.push_follow_up(&task);
+                        }
+                    }
+                }
                 TurnIntent::Suspend => {
                     if self.objective() != Some(&task) {
                         if let Some(prior) = self.active.replace(UserTask::new(task)) {
@@ -388,6 +458,7 @@ fn encode_prior_turns(
     task: &UserTask,
     turn_prefix: &str,
     omitted_prefix: &str,
+    follow_up_prefix: &str,
 ) {
     for (index, prior) in task.prior_turns.iter().enumerate() {
         context.push(format!("{turn_prefix}{prior}"));
@@ -397,6 +468,9 @@ fn encode_prior_turns(
     }
     if task.prior_turns.is_empty() && task.omitted_prior_turns > 0 {
         context.push(format!("{omitted_prefix}{}", task.omitted_prior_turns));
+    }
+    for follow_up in &task.follow_ups {
+        context.push(format!("{follow_up_prefix}{follow_up}"));
     }
 }
 
@@ -446,16 +520,13 @@ fn is_pure_continuation(text: &str) -> bool {
     PURE_CONTINUATION_PHRASES.contains(&words)
 }
 
-/// 无模型或缺少标注时只识别有明确语法标记的承接关系。明确改派优先于模型提示。
-fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> TurnIntent {
-    if let Some(lifecycle) = explicit_lifecycle_intent(text) {
-        return lifecycle;
-    }
-    let lower = text.to_lowercase();
+/// 纯控制/确认/续接/状态询问不引入新的业务对象，不应写入追问轨迹。
+fn is_control_follow_up(raw_text: &str, task: &str) -> bool {
+    let lower = raw_text.to_lowercase();
     let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| words.starts_with(prefix));
-    if affirmative(text)
-        || is_pure_continuation(words)
+    is_pure_continuation(task)
+        || affirmative(raw_text)
         || continues_existing_task(words)
         || is_status_inquiry(words)
         || starts(&[
@@ -467,7 +538,17 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
             "按这个",
             "按上面",
         ])
-    {
+}
+
+/// 无模型或缺少标注时只识别有明确语法标记的承接关系。明确改派优先于模型提示。
+fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> TurnIntent {
+    if let Some(lifecycle) = explicit_lifecycle_intent(text) {
+        return lifecycle;
+    }
+    let lower = text.to_lowercase();
+    let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| words.starts_with(prefix));
+    if is_control_follow_up(text, text) {
         return TurnIntent::FollowUp;
     }
     if hint == Some(TurnIntent::FollowUp) && independent_request {

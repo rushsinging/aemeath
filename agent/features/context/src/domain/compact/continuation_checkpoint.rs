@@ -717,9 +717,11 @@ impl ContinuationCheckpoint {
         }
         self.sections[5].iter().position(|line| {
             let body = without_bullet(line);
-            body.starts_with(super::constants::PRIOR_USER_TURNS_OMITTED_PREFIX)
+            body.starts_with(super::constants::TASK_FOLLOW_UP_PREFIX)
+                || body.starts_with(super::constants::PRIOR_USER_TURNS_OMITTED_PREFIX)
                 || body.starts_with(super::constants::SUSPENDED_PRIOR_TURN_PREFIX)
                 || body.starts_with(super::constants::SUSPENDED_PRIOR_OMITTED_PREFIX)
+                || body.starts_with(super::constants::SUSPENDED_FOLLOW_UP_PREFIX)
         })
     }
 
