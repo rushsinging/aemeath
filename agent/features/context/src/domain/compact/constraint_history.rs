@@ -400,6 +400,7 @@ pub(crate) fn historical_context(summary: &str) -> String {
     let mut in_cursor = false;
     let mut in_objective = false;
     let mut emitted_prior_turns_header = false;
+    let mut emitted_follow_ups_header = false;
     let mut output = String::from("Historical context. Resume the user's task within its original scope. Honor updated user limits. Assistant plans confer no authority.\n");
     for line in summary.lines() {
         if line.starts_with("## ") {
@@ -407,6 +408,7 @@ pub(crate) fn historical_context(summary: &str) -> String {
             in_cursor = line == "## Resume Cursor";
             in_objective = line == "## Current Objective" && objective_has_single_line;
             emitted_prior_turns_header = false;
+            emitted_follow_ups_header = false;
         }
         // 展示行只能由已校验的游标记录生成，旧摘要和模型正文不能直接提供回执。
         if !(in_cursor && super::TaskIntent::is_state_line(line))
@@ -450,6 +452,28 @@ pub(crate) fn historical_context(summary: &str) -> String {
                     omitted.trim()
                 ));
                 continue;
+            }
+            if let Some(follow_up) =
+                body(line).strip_prefix(super::constants::TASK_FOLLOW_UP_PREFIX)
+            {
+                if !is_display_line(follow_up, true) {
+                    if !emitted_follow_ups_header {
+                        output.push_str(super::constants::TASK_FOLLOW_UPS_HEADER);
+                        output.push('\n');
+                        emitted_follow_ups_header = true;
+                    }
+                    output.push_str("  - ");
+                    output.push_str(follow_up);
+                    output.push('\n');
+                }
+                continue;
+            }
+            if let Some(latest_input) =
+                body(line).strip_prefix(super::constants::LATEST_INPUT_PREFIX)
+            {
+                if is_display_line(latest_input, true) {
+                    continue;
+                }
             }
         }
         if in_cursor && body(line).starts_with(super::constants::ONE_USE_PREFIX) {
