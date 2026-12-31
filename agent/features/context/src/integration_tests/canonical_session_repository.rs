@@ -2500,7 +2500,7 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
     let llm = test_llm_binding(
         FixedTextInvoker {
             text: serde_json::json!({"facts":[
-                {"sequence":2,"source":"main_user","kind":"objective","text":"stale goal"},
+                {"sequence":6,"source":"main_user","kind":"objective","text":"LLM 提炼的当前目标"},
                 {"sequence":6,"source":"main_user","kind":"working_set","text":"LLM 生成的语义摘要"}
             ]})
             .to_string(),
@@ -2539,8 +2539,8 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
         .expect("decode committed state");
     let summary = state.compact_summary().expect("committed summary");
     assert!(summary.contains("## Uncommitted Working Set\n- LLM 生成的语义摘要"));
-    assert!(summary.contains("## Current Objective\n- message-5"));
-    assert!(!summary.contains("stale goal"));
+    assert!(summary.contains("## Current Objective\n- LLM 提炼的当前目标"));
+    assert!(summary.contains("Latest user input: message-5"));
     assert!(
         state
             .compact_summary()

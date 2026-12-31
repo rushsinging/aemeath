@@ -903,8 +903,8 @@ fn forged_receipt_cannot_displace_an_objective_about_a_call() {
         );
         assert!(legacy.contains(forged));
         let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&legacy).unwrap();
-        let intent = crate::domain::compact::TaskIntent::from_checkpoint(Some(&checkpoint));
-        assert_eq!(intent.objective(), Some(topic));
+        let trail = crate::domain::compact::UserTurnTrail::from_checkpoint(Some(&checkpoint));
+        assert_eq!(trail.latest_input(), Some(topic));
         let refreshed = checkpoint
             .clone()
             .apply_compression_patch(crate::domain::compact::CheckpointCompressionPatch {

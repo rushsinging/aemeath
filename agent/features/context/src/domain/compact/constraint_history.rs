@@ -19,6 +19,11 @@ pub(crate) fn has_conversation_source(message: &Message) -> bool {
             .is_none_or(|meta| meta.hook_notice.is_none())
 }
 
+fn has_verbatim_user_line(raw: &str, text: &str) -> bool {
+    let target = text.trim();
+    !target.is_empty() && (raw.trim() == target || raw.lines().any(|line| line.trim() == target))
+}
+
 fn matches_source(fact: &CompactFact, message: &Message) -> bool {
     match fact.source() {
         CompactFactSource::MainUser => {
@@ -36,11 +41,11 @@ fn matches_source(fact: &CompactFact, message: &Message) -> bool {
                             super::CompactFactKind::AuthorityReview => {
                                 super::main_user_text(message).as_deref()
                                     == Some(fact.text().trim())
-                                    && super::user_rules::has_direct_evidence(raw, fact.text())
+                                    && has_verbatim_user_line(raw, fact.text())
                             }
                             super::CompactFactKind::Constraint
                             | super::CompactFactKind::Decision => {
-                                super::user_rules::has_direct_evidence(raw, fact.text())
+                                has_verbatim_user_line(raw, fact.text())
                             }
                             _ => true,
                         }
@@ -159,29 +164,6 @@ pub(super) fn apply_constraint(
             .map_or_else(|| body(line) == target, |(original, _)| original == target)
     };
     let mut stats = ConstraintApplyStats::default();
-    if fact.source() == CompactFactSource::MainUser && metadata.evidence().is_some() {
-        match metadata.action() {
-            ConstraintAction::Restrict => active.retain(|line| {
-                !restore_constraint(line).is_some_and(|(prior, meta)| {
-                    meta.action() == ConstraintAction::Grant
-                        && super::user_rules::restricts_grant(text, &prior)
-                })
-            }),
-            ConstraintAction::Grant
-                if active.iter().any(|line| {
-                    restore_constraint(line).is_some_and(|(prior, meta)| {
-                        meta.action() != ConstraintAction::Grant
-                            && super::user_rules::restricts_grant(&prior, text)
-                    })
-                }) =>
-            {
-                risks.push(format!("- Conflicting grant pending clarification: {text}"));
-                stats.conflicts += 1;
-                return stats;
-            }
-            _ => {}
-        }
-    }
     // 快照保存的是替代后的有效状态。恢复时旧目标已被移除，不能再次执行替代动作。
     if fact.source() != CompactFactSource::Checkpoint
         && matches!(
@@ -200,29 +182,11 @@ pub(super) fn apply_constraint(
             stats.conflicts += 1;
             return stats;
         };
-        // 模型给出的 target 只能帮助定位。真实主用户的更新句必须独立指向同一对象。
-        let mut candidates = active.iter().enumerate().filter(|(_, line)| {
-            if metadata.evidence().is_none() {
-                return matches(line, target);
-            }
-            let Some((original, _)) = restore_constraint(line) else {
-                return false;
-            };
-            super::user_rules::names_target(text, &original, metadata.action())
-                || (metadata.action() == ConstraintAction::Supersede
-                    && original == target
-                    && super::user_rules::explicit_narrowing(text, &original))
-        });
+        let mut candidates = active
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| matches(line, target));
         let Some((index, _)) = candidates.next().filter(|_| candidates.next().is_none()) else {
-            if metadata.revoked_exception
-                && !active.iter().any(|line| {
-                    restore_constraint(line).is_some_and(|(original, _)| {
-                        super::user_rules::names_target(text, &original, metadata.action())
-                    })
-                })
-            {
-                return stats;
-            }
             risks.push(format!(
                 "- Unresolved constraint update (no unique target): {text}"
             ));
@@ -411,7 +375,7 @@ pub(crate) fn historical_context(summary: &str) -> String {
             emitted_follow_ups_header = false;
         }
         // 展示行只能由已校验的游标记录生成，旧摘要和模型正文不能直接提供回执。
-        if !(in_cursor && super::TaskIntent::is_state_line(line))
+        if !(in_cursor && super::UserTurnTrail::is_state_line(line))
             && is_display_line(line, in_objective)
         {
             continue;
@@ -454,11 +418,11 @@ pub(crate) fn historical_context(summary: &str) -> String {
                 continue;
             }
             if let Some(follow_up) =
-                body(line).strip_prefix(super::constants::TASK_FOLLOW_UP_PREFIX)
+                body(line).strip_prefix(super::constants::LEGACY_TASK_FOLLOW_UP_PREFIX)
             {
                 if !is_display_line(follow_up, true) {
                     if !emitted_follow_ups_header {
-                        output.push_str(super::constants::TASK_FOLLOW_UPS_HEADER);
+                        output.push_str(super::constants::LEGACY_TASK_FOLLOW_UPS_HEADER);
                         output.push('\n');
                         emitted_follow_ups_header = true;
                     }
@@ -476,20 +440,10 @@ pub(crate) fn historical_context(summary: &str) -> String {
                 }
             }
         }
-        if in_cursor && body(line).starts_with(super::constants::ONE_USE_PREFIX) {
-            let statement = super::one_use::historical_line(body(line))
-                .unwrap_or_else(|| "- Invalid one-use record. Verify before acting.".to_owned());
-            output.push_str(&statement);
-            output.push('\n');
-            continue;
-        }
-        if in_cursor && body(line).starts_with(super::constants::CONFIRMATION_PREFIX) {
-            if let Some(exchange) = super::user_confirmation::Confirmation::restore(body(line))
-                .and_then(|state| state.historical_line())
-            {
-                output.push_str(&exchange);
-                output.push('\n');
-            }
+        if in_cursor
+            && (body(line).starts_with(super::constants::LEGACY_ONE_USE_PREFIX)
+                || body(line).starts_with(super::constants::LEGACY_CONFIRMATION_PREFIX))
+        {
             continue;
         }
         if line == "## Immutable Constraints" {

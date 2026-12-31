@@ -17,9 +17,8 @@ pub use crate::application::compact_generation::{
 };
 #[cfg(test)]
 use crate::application::compact_generation::{
-    checkpoint_to_fact_batch, local_chunk_fallback_fact_batch, percentile_ms,
-    reduce_facts_with_objective_fallback, reduce_facts_with_objective_fallback_with_metrics,
-    reduce_with_task_intent,
+    checkpoint_to_fact_batch, percentile_ms, reduce_facts_with_objective_fallback,
+    reduce_facts_with_objective_fallback_with_metrics,
 };
 #[allow(unused_imports)]
 pub(crate) use crate::application::compact_generation::{
@@ -440,6 +439,7 @@ impl CompactModel for ProviderCompactModel {
     async fn extract(
         binding: &crate::domain::CompactLlmBinding,
         messages: &[Message],
+        previous_summary: Option<&str>,
         budgets: crate::domain::compact::CompactBudgetSources,
         retry: &CompactRetry<'_>,
     ) -> Result<
@@ -449,7 +449,7 @@ impl CompactModel for ProviderCompactModel {
         ),
         CompactLlmError,
     > {
-        llm_extract_facts(binding, messages, None, budgets, retry).await
+        llm_extract_facts(binding, messages, previous_summary, budgets, retry).await
     }
 
     async fn refresh(

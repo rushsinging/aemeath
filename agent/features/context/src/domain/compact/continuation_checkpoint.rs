@@ -616,7 +616,7 @@ impl ContinuationCheckpoint {
     }
 
     pub(crate) fn with_user_context(mut self, context: Vec<String>) -> Self {
-        self.sections[5].retain(|line| !super::TaskIntent::is_state_line(line));
+        self.sections[5].retain(|line| !super::UserTurnTrail::is_state_line(line));
         self.sections[5].extend(context.into_iter().map(|line| as_bullet(&line)));
         self
     }
@@ -717,11 +717,11 @@ impl ContinuationCheckpoint {
         }
         self.sections[5].iter().position(|line| {
             let body = without_bullet(line);
-            body.starts_with(super::constants::TASK_FOLLOW_UP_PREFIX)
+            body.starts_with(super::constants::LEGACY_TASK_FOLLOW_UP_PREFIX)
                 || body.starts_with(super::constants::PRIOR_USER_TURNS_OMITTED_PREFIX)
-                || body.starts_with(super::constants::SUSPENDED_PRIOR_TURN_PREFIX)
-                || body.starts_with(super::constants::SUSPENDED_PRIOR_OMITTED_PREFIX)
-                || body.starts_with(super::constants::SUSPENDED_FOLLOW_UP_PREFIX)
+                || body.starts_with(super::constants::LEGACY_SUSPENDED_PRIOR_TURN_PREFIX)
+                || body.starts_with(super::constants::LEGACY_SUSPENDED_PRIOR_OMITTED_PREFIX)
+                || body.starts_with(super::constants::LEGACY_SUSPENDED_FOLLOW_UP_PREFIX)
         })
     }
 
@@ -857,7 +857,7 @@ fn without_bullet(line: &str) -> &str {
 }
 
 fn protected_context(line: &str) -> bool {
-    super::TaskIntent::is_state_line(line) || super::tool_history::is_record(line)
+    super::UserTurnTrail::is_state_line(line) || super::tool_history::is_record(line)
 }
 
 fn prohibited_lines(lines: &[String]) -> Vec<&str> {

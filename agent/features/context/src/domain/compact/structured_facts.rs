@@ -86,26 +86,9 @@ pub struct ConstraintMetadata {
     target: Option<String>,
     #[serde(skip)]
     evidence: Option<u64>,
-    #[serde(skip)]
-    pub(super) revoked_exception: bool,
 }
 
 impl ConstraintMetadata {
-    pub(super) fn session_directive(
-        action: ConstraintAction,
-        target: Option<String>,
-        sequence: u64,
-    ) -> Self {
-        Self {
-            scope: ConstraintScope::Session,
-            lifecycle: ConstraintLifecycle::Persistent,
-            action,
-            target,
-            revoked_exception: false,
-            evidence: Some(sequence),
-        }
-    }
-
     #[cfg(test)]
     pub const fn new(
         scope: ConstraintScope,
@@ -117,7 +100,6 @@ impl ConstraintMetadata {
             lifecycle,
             action,
             target: None,
-            revoked_exception: false,
             evidence: None,
         }
     }
@@ -259,8 +241,6 @@ pub struct CompactFact {
     constraint: Option<ConstraintMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     identity: Option<CompactFactIdentity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) intent: Option<super::user_intent::TurnIntent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,7 +252,6 @@ struct CompactFactWire {
     text: String,
     constraint: Option<ConstraintMetadata>,
     identity: Option<CompactFactIdentity>,
-    intent: Option<super::user_intent::TurnIntent>,
 }
 
 impl<'de> Deserialize<'de> for CompactFact {
@@ -293,13 +272,6 @@ impl<'de> Deserialize<'de> for CompactFact {
             wire.constraint,
             wire.identity,
         )
-        .map(|mut fact| {
-            if fact.kind == CompactFactKind::Objective && fact.source == CompactFactSource::MainUser
-            {
-                fact.intent = wire.intent;
-            }
-            fact
-        })
         .map_err(DeserializerType::Error::custom)
     }
 }
@@ -350,7 +322,6 @@ impl CompactFact {
             text,
             constraint,
             identity,
-            intent: None,
         })
     }
 
@@ -415,13 +386,6 @@ impl CompactFact {
 
     pub const fn identity(&self) -> Option<&CompactFactIdentity> {
         self.identity.as_ref()
-    }
-
-    pub(super) fn with_revoked_exception(mut self, revoked: bool) -> Self {
-        if let Some(metadata) = &mut self.constraint {
-            metadata.revoked_exception = revoked;
-        }
-        self
     }
 
     pub(super) fn with_evidence(mut self, verified: bool) -> Self {
@@ -554,10 +518,11 @@ pub fn reduce_compact_facts_with_task_snapshot(
     reduce_compact_facts_with_objective_fallback(batch, task_snapshot, None)
 }
 
-/// 只记录冲突计数及已成功更新的来源序号，不携带事实正文。
+/// 只记录冲突计数、已成功更新的来源序号及是否触发目标兜底，不携带事实正文。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CompactReduceStats {
     pub constraint_conflicts: usize,
+    pub objective_used_fallback: bool,
     pub(super) applied_updates: Vec<u64>,
 }
 
@@ -632,11 +597,13 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
 
     let mut immutable_constraints = Vec::new();
     let mut current_objective = None;
+    let mut latest_objective_sequence: Option<u64> = None;
     let mut committed_facts = Vec::new();
     let mut committed_decisions = Vec::new();
     let mut working_set = Vec::new();
     let mut risks = Vec::new();
     let mut next_action = None;
+    let mut latest_resume_sequence: Option<u64> = None;
     let mut revalidation = Vec::new();
     let mut milestones = Vec::new();
     let mut reduce_stats = CompactReduceStats::default();
@@ -692,7 +659,7 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
             }
             CompactFactKind::Objective
                 if fact.source() == CompactFactSource::Checkpoint
-                    && objective_fallback.is_some() => {}
+                    && fact.text().trim() == super::constants::REVALIDATE_OBJECTIVE => {}
             CompactFactKind::Objective
                 if matches!(
                     fact.source(),
@@ -700,6 +667,7 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
                 ) =>
             {
                 current_objective = Some(as_fact_bullet(fact.text()));
+                latest_objective_sequence = Some(fact.sequence());
             }
             CompactFactKind::Objective => {}
             CompactFactKind::CommittedFact
@@ -744,6 +712,7 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
                 ) =>
             {
                 next_action = Some(fact.text().to_string());
+                latest_resume_sequence = Some(fact.sequence());
             }
             CompactFactKind::ResumeCandidate => {}
             CompactFactKind::Revalidation => revalidation.push(as_fact_bullet(fact.text())),
@@ -751,11 +720,19 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
         }
     }
 
-    // 分块提取时看不到此前的快照。只有核验过的同一条指令完成更新才能消解复核。
+    // 新一轮用户目标已覆盖旧快照目标时，禁止旧快照的 ResumeCandidate 复活为下一步。
+    if let (Some(resume_seq), Some(objective_seq)) =
+        (latest_resume_sequence, latest_objective_sequence)
+    {
+        if resume_seq < objective_seq {
+            next_action = None;
+        }
+    }
+
+    // 分块提取时看不到全部更新结果；只有同序号已核验指令完成更新时才消解复核。
     for review in authority_reviews {
         if review.source() == CompactFactSource::MainUser
             && reduce_stats.applied_updates.contains(&review.sequence())
-            && super::user_rules::update(review.text()).is_some()
         {
             continue;
         }
@@ -821,26 +798,28 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
         None
     };
     let objective_recovered_from_messages = recovered_objective_text.is_some();
+    reduce_stats.objective_used_fallback = objective_recovered_from_messages;
     if let Some(recovered) = recovered_objective_text {
         current_objective = Some(as_fact_bullet(recovered));
     }
     let objective_missing = current_objective.is_none();
     let current_objective = current_objective
         .unwrap_or_else(|| "- Revalidate the latest user objective before continuing.".to_string());
-    // 优先采用状态机裁决出的下一步，避免把带列表符的旧目标机械抄入 Next action。
+    let plain_objective = current_objective
+        .strip_prefix("- ")
+        .unwrap_or(&current_objective)
+        .trim();
     let fallback_next_action = next_action_fallback
         .map(str::trim)
         .map(|line| line.strip_prefix("- ").unwrap_or(line).trim())
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .or_else(|| {
-            objective_recovered_from_messages
-                .then(|| recovered_objective_text.map(str::to_owned))
-                .flatten()
+            (!objective_missing && !plain_objective.is_empty()).then(|| plain_objective.to_owned())
         });
     let next_action = next_action.or(fallback_next_action);
-    let next_action = next_action
-        .unwrap_or_else(|| "Revalidate the latest user objective before continuing.".to_string());
+    let next_action =
+        next_action.unwrap_or_else(|| super::constants::REVALIDATE_OBJECTIVE.to_string());
     let status = if objective_missing {
         ContinuationStatus::WaitingForUser
     } else {
