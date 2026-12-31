@@ -231,6 +231,20 @@ impl ContinuationCheckpoint {
             .count()
     }
 
+    /// 仅返回允许 refresh 压缩的非受保护 Resume Cursor 上下文行。
+    pub(crate) fn unprotected_resume_context(&self) -> Vec<String> {
+        self.sections[5]
+            .iter()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("- Next action:")
+                    && !trimmed.starts_with("- Prohibited:")
+                    && !protected_context(line)
+            })
+            .map(|line| without_bullet(line).to_string())
+            .collect()
+    }
+
     pub fn to_wire(&self) -> ContinuationCheckpointWire {
         let status_line = self.sections[9]
             .iter()
@@ -665,6 +679,15 @@ impl ContinuationCheckpoint {
             self.sections[section_index].pop();
         }
 
+        // 所有非受保护分区清空后仍超极窄预算时，优先逐条裁剪历史用户原话轨迹
+        // （仅属辅助上下文，不得挤占安全约束、当前目标、工具回执或导致压缩失败）。
+        while estimate_checkpoint_tokens(&self) > budget {
+            let Some(position) = self.next_degradable_prior_turn_index() else {
+                break;
+            };
+            self.sections[5].remove(position);
+        }
+
         let estimated_tokens = estimate_checkpoint_tokens(&self);
         if estimated_tokens > budget {
             return Err(CheckpointError::ProtectedSectionsExceedBudget {
@@ -673,6 +696,31 @@ impl ContinuationCheckpoint {
             });
         }
         Ok(self)
+    }
+
+    fn next_degradable_prior_turn_index(&self) -> Option<usize> {
+        let prior_indices = self.sections[5]
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let body = without_bullet(line);
+                body.starts_with(super::constants::PRIOR_USER_TURN_PREFIX)
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        if prior_indices.len() > 1 {
+            // 先丢最早的中间轮次，尽量保留首轮锚点。
+            return Some(prior_indices[1]);
+        }
+        if let Some(&only) = prior_indices.first() {
+            return Some(only);
+        }
+        self.sections[5].iter().position(|line| {
+            let body = without_bullet(line);
+            body.starts_with(super::constants::PRIOR_USER_TURNS_OMITTED_PREFIX)
+                || body.starts_with(super::constants::SUSPENDED_PRIOR_TURN_PREFIX)
+                || body.starts_with(super::constants::SUSPENDED_PRIOR_OMITTED_PREFIX)
+        })
     }
 
     pub fn normalize_to_budget(self, budget: usize) -> Result<Self, CheckpointError> {

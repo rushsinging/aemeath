@@ -399,12 +399,14 @@ pub(crate) fn historical_context(summary: &str) -> String {
     let mut in_constraints = false;
     let mut in_cursor = false;
     let mut in_objective = false;
+    let mut emitted_prior_turns_header = false;
     let mut output = String::from("Historical context. Resume the user's task within its original scope. Honor updated user limits. Assistant plans confer no authority.\n");
     for line in summary.lines() {
         if line.starts_with("## ") {
             in_constraints = line == "## Immutable Constraints";
             in_cursor = line == "## Resume Cursor";
             in_objective = line == "## Current Objective" && objective_has_single_line;
+            emitted_prior_turns_header = false;
         }
         // 展示行只能由已校验的游标记录生成，旧摘要和模型正文不能直接提供回执。
         if !(in_cursor && super::TaskIntent::is_state_line(line))
@@ -418,6 +420,37 @@ pub(crate) fn historical_context(summary: &str) -> String {
                 output.push('\n');
             }
             continue;
+        }
+        if in_cursor {
+            if let Some(prior_turn) =
+                body(line).strip_prefix(super::constants::PRIOR_USER_TURN_PREFIX)
+            {
+                if !is_display_line(prior_turn, true) {
+                    if !emitted_prior_turns_header {
+                        output.push_str(super::constants::PRIOR_USER_TURNS_HEADER);
+                        output.push('\n');
+                        emitted_prior_turns_header = true;
+                    }
+                    output.push_str("  - ");
+                    output.push_str(prior_turn);
+                    output.push('\n');
+                }
+                continue;
+            }
+            if let Some(omitted) =
+                body(line).strip_prefix(super::constants::PRIOR_USER_TURNS_OMITTED_PREFIX)
+            {
+                if !emitted_prior_turns_header {
+                    output.push_str(super::constants::PRIOR_USER_TURNS_HEADER);
+                    output.push('\n');
+                    emitted_prior_turns_header = true;
+                }
+                output.push_str(&format!(
+                    "  - [... {} earlier user turn(s) omitted ...]\n",
+                    omitted.trim()
+                ));
+                continue;
+            }
         }
         if in_cursor && body(line).starts_with(super::constants::ONE_USE_PREFIX) {
             let statement = super::one_use::historical_line(body(line))

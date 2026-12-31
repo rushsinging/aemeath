@@ -52,7 +52,7 @@ pub(crate) fn build_refresh_prompt(
     let patch_json = serde_json::to_string(&crate::domain::compact::CheckpointCompressionPatch {
         committed_facts: wire.committed_facts,
         uncommitted_working_set: wire.uncommitted_working_set,
-        resume_context: wire.resume_cursor.context,
+        resume_context: checkpoint.unprotected_resume_context(),
         required_revalidation: wire.required_revalidation,
         archived_milestones: wire.archived_milestones,
     })
