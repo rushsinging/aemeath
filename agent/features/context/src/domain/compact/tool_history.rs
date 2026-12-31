@@ -65,6 +65,7 @@ pub(super) fn is_display_line(visible: &str, in_objective: bool) -> bool {
     [
         "call=",
         "is_error=",
+        "[error]",
         "报错",
         "状态未知",
         "(ok)",
@@ -100,7 +101,7 @@ pub(super) fn historical_line(line: &str) -> String {
     };
     let Position(revision, message, block) = record.call;
     let (flag, status) = match record.is_error {
-        Some(true) => ("true", "报错 (error)"),
+        Some(true) => ("true", "[ERROR] 报错 (error)"),
         Some(false) => ("false", "未报错 (ok)"),
         None => ("unknown", "状态未知 (unknown)"),
     };

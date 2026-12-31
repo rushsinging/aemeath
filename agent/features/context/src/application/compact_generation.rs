@@ -4,7 +4,8 @@
 //! 不直接构造 provider 请求。
 
 use super::constants::{
-    FALLBACK_TEXT_BLOCK_MAX_BYTES, FALLBACK_TOOL_RESULT_MAX_BYTES, MAX_REDUCE_REFRESH_ROUNDS,
+    CHUNK_FALLBACK_RESERVE_TOKENS, FALLBACK_TEXT_BLOCK_MAX_BYTES, FALLBACK_TOOL_RESULT_MAX_BYTES,
+    MAX_REDUCE_REFRESH_ROUNDS,
 };
 use crate::application::compact_retry::CompactRetry;
 use crate::domain::compact::llm_error::CompactLlmError;
@@ -453,9 +454,15 @@ pub(crate) fn local_summary(
         checkpoint
     };
     // 受保护内容仍超额时交给最终提交预算检查拒绝写回，禁止用占位符覆盖。
+    // 局部 map 分块降级（resolve_rules=false）预留预算给其余分块与用户原话轨迹，避免单块噪声挤出已提取事实。
+    let fallback_budget = if resolve_rules {
+        FALLBACK_PREVIOUS_SUMMARY_CAP / 4
+    } else {
+        (FALLBACK_PREVIOUS_SUMMARY_CAP / 4).saturating_sub(CHUNK_FALLBACK_RESERVE_TOKENS)
+    };
     checkpoint
         .clone()
-        .degrade_to_budget(FALLBACK_PREVIOUS_SUMMARY_CAP / 4)
+        .degrade_to_budget(fallback_budget)
         .unwrap_or(checkpoint)
         .render()
 }

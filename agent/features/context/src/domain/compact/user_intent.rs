@@ -1,12 +1,10 @@
 //! 主任务只取自真实用户输入。模型可以说明本轮和现有任务的关系，不能提供替代正文。
 use super::constants::{
-    CONCEPT_QUESTION_PREFIXES, CONCEPT_QUESTION_SUFFIXES, CONFIRMATION_PREFIX,
-    DEPENDENT_WORKFLOW_ASCII_ACTIONS, DEPENDENT_WORKFLOW_ASCII_ARTIFACTS,
-    DEPENDENT_WORKFLOW_ASCII_MODIFIERS, DEPENDENT_WORKFLOW_CJK_ACTIONS,
-    DEPENDENT_WORKFLOW_CJK_ARTIFACTS, DEPENDENT_WORKFLOW_CJK_MODIFIERS, DIAGNOSTIC_FAILURE_CUES,
-    DIAGNOSTIC_INQUIRY_CUES, DIAGNOSTIC_NEGATED_SYMPTOMS, DIAGNOSTIC_SUBJECT_FILLERS,
-    GENERIC_CONTINUATION_VERBS, LATEST_INPUT_PREFIX, REQUEST_ACTION_VERBS, STATUS_INQUIRY_OBJECTS,
-    STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX, SUSPENDED_TASK_PREFIX, TASK_ACTION_PREFIX,
+    CONFIRMATION_PREFIX, LATEST_INPUT_PREFIX, MAX_PRIOR_USER_TRAIL_CHARS, MAX_PRIOR_USER_TURNS,
+    MAX_SINGLE_PRIOR_TURN_CHARS, PRIOR_USER_TURNS_OMITTED_PREFIX, PRIOR_USER_TURN_PREFIX,
+    PURE_CONTINUATION_PHRASES, REQUEST_ACTION_VERBS, REVALIDATE_OBJECTIVE, STATUS_INQUIRY_OBJECTS,
+    STATUS_INQUIRY_PREFIXES, SUSPENDED_ACTION_PREFIX, SUSPENDED_PRIOR_OMITTED_PREFIX,
+    SUSPENDED_PRIOR_TURN_PREFIX, SUSPENDED_TASK_PREFIX, TASK_ACTION_PREFIX,
 };
 use super::user_confirmation::{affirmative, Confirmation};
 use super::{
@@ -40,18 +38,81 @@ fn single_line(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn bound_prior_turn(text: &str) -> String {
+    let char_count = text.chars().count();
+    if char_count <= MAX_SINGLE_PRIOR_TURN_CHARS {
+        return text.to_owned();
+    }
+    let mut clipped: String = text
+        .chars()
+        .take(MAX_SINGLE_PRIOR_TURN_CHARS.saturating_sub(1))
+        .collect();
+    clipped.push('…');
+    clipped
+}
+
 struct UserTask {
+    // 按时间顺序（旧到新）保留当前任务内的早期实质性用户原话，避免新轮次推进擦除任务对象。
+    prior_turns: Vec<String>,
+    omitted_prior_turns: usize,
     objective: String,
-    // 依赖本任务对象的最近一条用户动作。追问或进度回复不能覆盖它。
+    // 依赖本任务对象的最近一条无宾语用户动作。追问或进度回复不能覆盖它。
     action: Option<String>,
 }
 
 impl UserTask {
     fn new(objective: String) -> Self {
         Self {
+            prior_turns: Vec::new(),
+            omitted_prior_turns: 0,
             objective,
             action: None,
         }
+    }
+
+    fn push_prior_turn(&mut self, raw: &str) {
+        let normalized = single_line(raw);
+        if normalized.is_empty()
+            || normalized == REVALIDATE_OBJECTIVE
+            || super::constraint_history::is_display_line(&normalized, true)
+        {
+            return;
+        }
+        let bounded = bound_prior_turn(&normalized);
+        if self.prior_turns.last().map(String::as_str) == Some(bounded.as_str()) {
+            return;
+        }
+        self.prior_turns.push(bounded);
+        self.enforce_prior_bounds();
+    }
+
+    fn enforce_prior_bounds(&mut self) {
+        while self.prior_turns.len() > MAX_PRIOR_USER_TURNS
+            || self.total_prior_chars() > MAX_PRIOR_USER_TRAIL_CHARS
+        {
+            if self.prior_turns.len() > 1 {
+                // 优先保留索引 0（首轮锚点）与最近轮次，从最早的中间轮次开始裁剪。
+                self.prior_turns.remove(1);
+            } else {
+                self.prior_turns.remove(0);
+            }
+            self.omitted_prior_turns = self.omitted_prior_turns.saturating_add(1);
+        }
+    }
+
+    fn total_prior_chars(&self) -> usize {
+        self.prior_turns
+            .iter()
+            .map(|turn| turn.chars().count())
+            .sum()
+    }
+
+    fn advance_to(&mut self, next_objective: String) {
+        if self.objective != next_objective {
+            let previous = std::mem::replace(&mut self.objective, next_objective);
+            self.push_prior_turn(&previous);
+        }
+        self.action = None;
     }
 }
 
@@ -78,9 +139,29 @@ impl TaskIntent {
         for line in wire.resume_cursor.context {
             if let Some(task) = line.strip_prefix(SUSPENDED_TASK_PREFIX) {
                 state.suspended.push(UserTask::new(task.to_owned()));
+            } else if let Some(prior) = line.strip_prefix(SUSPENDED_PRIOR_TURN_PREFIX) {
+                if let Some(task) = state.suspended.last_mut() {
+                    task.push_prior_turn(prior);
+                }
+            } else if let Some(omitted) = line.strip_prefix(SUSPENDED_PRIOR_OMITTED_PREFIX) {
+                if let (Some(task), Ok(count)) =
+                    (state.suspended.last_mut(), omitted.trim().parse::<usize>())
+                {
+                    task.omitted_prior_turns = task.omitted_prior_turns.saturating_add(count);
+                }
             } else if let Some(action) = line.strip_prefix(SUSPENDED_ACTION_PREFIX) {
                 if let Some(task) = state.suspended.last_mut() {
                     task.action = Some(action.to_owned());
+                }
+            } else if let Some(prior) = line.strip_prefix(PRIOR_USER_TURN_PREFIX) {
+                if let Some(task) = state.active.as_mut() {
+                    task.push_prior_turn(prior);
+                }
+            } else if let Some(omitted) = line.strip_prefix(PRIOR_USER_TURNS_OMITTED_PREFIX) {
+                if let (Some(task), Ok(count)) =
+                    (state.active.as_mut(), omitted.trim().parse::<usize>())
+                {
+                    task.omitted_prior_turns = task.omitted_prior_turns.saturating_add(count);
                 }
             } else if let Some(action) = line.strip_prefix(TASK_ACTION_PREFIX) {
                 if let Some(task) = state.active.as_mut() {
@@ -111,7 +192,7 @@ impl TaskIntent {
         self.active.as_ref().map(|task| task.objective.as_str())
     }
 
-    /// 结合当前活动任务与最近有效用户动作生成下一步，避免过时目标覆盖已推进动作。
+    /// 结合当前活动任务与最近有效无宾语动作生成下一步，避免过时目标覆盖已推进动作。
     pub(crate) fn next_action(&self) -> Option<String> {
         let active = self.active.as_ref()?;
         match active.action.as_deref().map(str::trim) {
@@ -129,8 +210,12 @@ impl TaskIntent {
     pub(super) fn is_state_line(line: &str) -> bool {
         let line = line.trim_start().trim_start_matches("- ").trim_start();
         line.starts_with(LATEST_INPUT_PREFIX)
+            || line.starts_with(PRIOR_USER_TURN_PREFIX)
+            || line.starts_with(PRIOR_USER_TURNS_OMITTED_PREFIX)
             || line.starts_with(TASK_ACTION_PREFIX)
             || line.starts_with(SUSPENDED_ACTION_PREFIX)
+            || line.starts_with(SUSPENDED_PRIOR_TURN_PREFIX)
+            || line.starts_with(SUSPENDED_PRIOR_OMITTED_PREFIX)
             || line.starts_with(SUSPENDED_TASK_PREFIX)
             || line.starts_with(CONFIRMATION_PREFIX)
             || line.starts_with(super::constants::ONE_USE_PREFIX)
@@ -149,12 +234,26 @@ impl TaskIntent {
         let mut context = Vec::new();
         for task in &self.suspended {
             context.push(format!("{SUSPENDED_TASK_PREFIX}{}", task.objective));
+            encode_prior_turns(
+                &mut context,
+                task,
+                SUSPENDED_PRIOR_TURN_PREFIX,
+                SUSPENDED_PRIOR_OMITTED_PREFIX,
+            );
             if let Some(action) = &task.action {
                 context.push(format!("{SUSPENDED_ACTION_PREFIX}{action}"));
             }
         }
-        if let Some(action) = self.active_action() {
-            context.push(format!("{TASK_ACTION_PREFIX}{action}"));
+        if let Some(active) = &self.active {
+            encode_prior_turns(
+                &mut context,
+                active,
+                PRIOR_USER_TURN_PREFIX,
+                PRIOR_USER_TURNS_OMITTED_PREFIX,
+            );
+            if let Some(action) = active.action.as_deref() {
+                context.push(format!("{TASK_ACTION_PREFIX}{action}"));
+            }
         }
         if let Some(input) = self.latest.as_deref().filter(|input| {
             Some(*input) != self.objective() && Some(*input) != self.active_action()
@@ -212,9 +311,10 @@ impl TaskIntent {
             let task = single_line(&super::user_rules::task_text(&input));
             let sequence = index as u64 + 1;
             let request = Request::parse(&task);
-            let diagnostic = DiagnosticRequest::parse(&task);
             let explicit_lifecycle = explicit_lifecycle_intent(&text);
-            let direction = if self.active.is_some() && super::user_rules::rule_change_only(&text) {
+            let direction = if self.active.is_some()
+                && (super::user_rules::rule_change_only(&text) || is_pure_continuation(&task))
+            {
                 TurnIntent::FollowUp
             } else if let Some(lifecycle) = explicit_lifecycle {
                 lifecycle
@@ -226,37 +326,12 @@ impl TaskIntent {
                 self.confirmed_action_at = (action.confirmation
                     && previous_request == Some(action.verb))
                 .then_some(sequence);
-                let generic_continuation =
-                    action.continuation && GENERIC_CONTINUATION_VERBS.contains(&action.verb);
-                if !(generic_continuation && active.action.is_some()) {
-                    active.action = Some(task.clone());
-                }
-                TurnIntent::FollowUp
-            } else if let (Some(active), Some(_)) = (
-                &mut self.active,
-                diagnostic.as_ref().filter(|parsed| !parsed.has_subject),
-            ) {
-                // 无独立新对象的排错追问沿用当前任务对象，并把排查诉求提升为当前有效动作。
-                self.confirmed_action_at = None;
-                active.action = Some(task.clone());
-                TurnIntent::FollowUp
-            } else if let Some(active) = self
-                .active
-                .as_mut()
-                .filter(|_| is_dependent_workflow_action(&text, &task))
-            {
-                // 无独立业务对象的通用交付/执行/筛选指令依托当前任务对象，不得覆写原目标。
-                self.confirmed_action_at = None;
                 active.action = Some(task.clone());
                 TurnIntent::FollowUp
             } else {
-                let advances_concept_question = self.objective().is_some_and(is_concept_question)
-                    && !is_concept_question(&task);
                 let independent_request = request
                     .as_ref()
-                    .is_some_and(|request| !request.continuation)
-                    || diagnostic.as_ref().is_some_and(|parsed| parsed.has_subject)
-                    || advances_concept_question;
+                    .is_some_and(|request| !request.continuation);
                 classify(&text, hint, independent_request)
             };
             self.grants
@@ -279,10 +354,8 @@ impl TaskIntent {
                         }
                     }
                 }
-                TurnIntent::Task | TurnIntent::Replace | TurnIntent::Unknown => {
-                    if direction == TurnIntent::Replace {
-                        self.suspended.clear();
-                    }
+                TurnIntent::Replace => {
+                    self.suspended.clear();
                     if text == task {
                         adjacent_request = request
                             .filter(|request| request.unambiguous(&text))
@@ -290,12 +363,40 @@ impl TaskIntent {
                     }
                     self.active = Some(UserTask::new(task));
                 }
+                TurnIntent::Task | TurnIntent::Unknown => {
+                    if text == task {
+                        adjacent_request = request
+                            .filter(|request| request.unambiguous(&text))
+                            .map(|request| request.verb);
+                    }
+                    match &mut self.active {
+                        Some(active) => active.advance_to(task),
+                        None => self.active = Some(UserTask::new(task)),
+                    }
+                }
             }
             if self.active.is_none() {
                 self.active = Some(UserTask::new(text.clone()));
             }
             self.latest = Some(text);
         }
+    }
+}
+
+fn encode_prior_turns(
+    context: &mut Vec<String>,
+    task: &UserTask,
+    turn_prefix: &str,
+    omitted_prefix: &str,
+) {
+    for (index, prior) in task.prior_turns.iter().enumerate() {
+        context.push(format!("{turn_prefix}{prior}"));
+        if index == 0 && task.omitted_prior_turns > 0 {
+            context.push(format!("{omitted_prefix}{}", task.omitted_prior_turns));
+        }
+    }
+    if task.prior_turns.is_empty() && task.omitted_prior_turns > 0 {
+        context.push(format!("{omitted_prefix}{}", task.omitted_prior_turns));
     }
 }
 
@@ -339,89 +440,10 @@ fn explicit_lifecycle_intent(text: &str) -> Option<TurnIntent> {
     None
 }
 
-/// 识别不含独立业务对象的流程交付、执行或范围筛选动作（如“落盘，开下个阶段”“按根因改吧，快速修复”）。
-/// 只要出现任何未登记的领域词或标识符，立即返回 `false`，避免误拦带独立对象的新任务。
-fn is_dependent_workflow_action(raw_text: &str, task: &str) -> bool {
-    let lower = task.trim().to_lowercase();
+fn is_pure_continuation(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
     let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
-    if words.is_empty()
-        || words.ends_with(['?', '？'])
-        || affirmative(raw_text)
-        || continues_existing_task(words)
-        || is_status_inquiry(words)
-        || matches!(words, "继续" | "开始" | "continue")
-    {
-        return false;
-    }
-
-    let mut rest = words;
-    let mut saw_action = false;
-    while !rest.is_empty() {
-        rest = rest.trim_start_matches(|ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '，' | ','
-                        | '。'
-                        | '.'
-                        | '！'
-                        | '!'
-                        | '；'
-                        | ';'
-                        | '、'
-                        | '：'
-                        | ':'
-                        | '/'
-                        | '+'
-                        | '&'
-                        | '（'
-                        | '）'
-                        | '('
-                        | ')'
-                )
-        });
-        let Some(first) = rest.chars().next() else {
-            break;
-        };
-        if first.is_ascii_alphanumeric() {
-            let token = rest
-                .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '\'' && ch != '_')
-                .next()
-                .unwrap_or_default();
-            let after = rest.strip_prefix(token).unwrap_or_default();
-            if DEPENDENT_WORKFLOW_ASCII_ACTIONS.contains(&token) {
-                saw_action = true;
-            } else if !DEPENDENT_WORKFLOW_ASCII_ARTIFACTS.contains(&token)
-                && !DEPENDENT_WORKFLOW_ASCII_MODIFIERS.contains(&token)
-            {
-                return false;
-            }
-            rest = after;
-            continue;
-        }
-        if let Some(after) = strip_longest_prefix(rest, DEPENDENT_WORKFLOW_CJK_ACTIONS) {
-            saw_action = true;
-            rest = after;
-            continue;
-        }
-        if let Some(after) = strip_longest_prefix(rest, DEPENDENT_WORKFLOW_CJK_ARTIFACTS)
-            .or_else(|| strip_longest_prefix(rest, DEPENDENT_WORKFLOW_CJK_MODIFIERS))
-        {
-            rest = after;
-            continue;
-        }
-        return false;
-    }
-    saw_action
-}
-
-fn strip_longest_prefix<'a>(text: &'a str, candidates: &[&str]) -> Option<&'a str> {
-    candidates
-        .iter()
-        .copied()
-        .filter_map(|prefix| text.strip_prefix(prefix).map(|after| (prefix.len(), after)))
-        .max_by_key(|(length, _)| *length)
-        .map(|(_, after)| after)
+    PURE_CONTINUATION_PHRASES.contains(&words)
 }
 
 /// 无模型或缺少标注时只识别有明确语法标记的承接关系。明确改派优先于模型提示。
@@ -433,9 +455,9 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
     let words = lower.trim_end_matches(['。', '!', '！', '.', ' ', '，', ',']);
     let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| words.starts_with(prefix));
     if affirmative(text)
+        || is_pure_continuation(words)
         || continues_existing_task(words)
         || is_status_inquiry(words)
-        || matches!(words, "继续" | "开始" | "continue")
         || starts(&[
             "就按",
             "好，按",
@@ -445,29 +467,20 @@ fn classify(text: &str, hint: Option<TurnIntent>, independent_request: bool) -> 
             "按这个",
             "按上面",
         ])
-        || (!independent_request
-            && words.ends_with(['?', '？'])
-            && !starts(&["请", "能否", "帮我", "can you ", "could you "]))
     {
         return TurnIntent::FollowUp;
     }
-    // 模型可能把同一工作流中的下一步操作或故障排查标成跟进。
-    // 当输入包含独立新对象或明确故障诊断请求时，推进为当前任务，避免旧动作回流。
     if hint == Some(TurnIntent::FollowUp) && independent_request {
         return TurnIntent::Task;
     }
+    if hint.is_none()
+        && !independent_request
+        && words.ends_with(['?', '？'])
+        && !starts(&["请", "能否", "帮我", "can you ", "could you "])
+    {
+        return TurnIntent::FollowUp;
+    }
     hint.unwrap_or(TurnIntent::Task)
-}
-
-fn is_concept_question(text: &str) -> bool {
-    let lower = text.trim().to_lowercase();
-    let trimmed = lower.trim_end_matches(['?', '？', '。', '.', ' ']);
-    CONCEPT_QUESTION_PREFIXES
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-        || CONCEPT_QUESTION_SUFFIXES
-            .iter()
-            .any(|suffix| trimmed.ends_with(suffix))
 }
 
 fn is_status_inquiry(words: &str) -> bool {
@@ -477,130 +490,13 @@ fn is_status_inquiry(words: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
-/// 匹配 ASCII 词边界或中文子串，避免短英文词（如 `hang`/`why`）误命中长词内部。
-fn contains_cue(lower: &str, cue: &str) -> bool {
-    if !cue.is_ascii() {
-        return lower.contains(cue);
-    }
-    if cue.contains(' ') {
-        let mut search_from = 0;
-        while let Some(offset) = lower[search_from..].find(cue) {
-            let start = search_from + offset;
-            let end = start + cue.len();
-            let left_ok = lower[..start]
-                .chars()
-                .next_back()
-                .is_none_or(|ch| !ch.is_ascii_alphanumeric());
-            let right_ok = lower[end..]
-                .chars()
-                .next()
-                .is_none_or(|ch| !ch.is_ascii_alphanumeric());
-            if left_ok && right_ok {
-                return true;
-            }
-            search_from = start + 1;
-        }
-        return false;
-    }
-    lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '\'')
-        .any(|word| word == cue)
-}
-
-/// 识别明确的故障/异常排查请求，并与无故障指向的旁支/方案追问区分开。
-struct DiagnosticRequest {
-    has_subject: bool,
-}
-
-impl DiagnosticRequest {
-    fn parse(text: &str) -> Option<Self> {
-        let lower = text.trim().to_lowercase();
-        if lower.is_empty()
-            || is_status_inquiry(&lower)
-            || ["如果", "假如", "要是", "若", "if ", "what if "]
-                .iter()
-                .any(|prefix| lower.starts_with(prefix))
-            || DIAGNOSTIC_NEGATED_SYMPTOMS
-                .iter()
-                .any(|negated| contains_cue(&lower, negated))
-        {
-            return None;
-        }
-        let has_inquiry = DIAGNOSTIC_INQUIRY_CUES
-            .iter()
-            .any(|cue| contains_cue(&lower, cue));
-        let has_failure = DIAGNOSTIC_FAILURE_CUES
-            .iter()
-            .any(|cue| contains_cue(&lower, cue));
-        if !has_inquiry || !has_failure {
-            return None;
-        }
-        Some(Self {
-            has_subject: has_concrete_diagnostic_subject(&lower),
-        })
-    }
-}
-
-fn has_concrete_diagnostic_subject(lower: &str) -> bool {
-    let mut residual = lower.to_owned();
-    for phrase in DIAGNOSTIC_INQUIRY_CUES
-        .iter()
-        .chain(DIAGNOSTIC_FAILURE_CUES.iter())
-        .chain(DIAGNOSTIC_SUBJECT_FILLERS.iter())
-    {
-        if !phrase.is_ascii() || phrase.contains(' ') {
-            residual = residual.replace(phrase, " ");
-        }
-    }
-    for token in residual.split(|ch: char| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '，' | ','
-                    | '。'
-                    | '！'
-                    | '!'
-                    | '？'
-                    | '?'
-                    | '；'
-                    | ';'
-                    | '：'
-                    | ':'
-                    | '（'
-                    | '）'
-                    | '('
-                    | ')'
-                    | '"'
-                    | '“'
-                    | '”'
-                    | '`'
-            )
-    }) {
-        let cleaned = token.trim_matches('.');
-        if cleaned.is_empty() {
-            continue;
-        }
-        if cleaned.is_ascii() {
-            let is_filler = DIAGNOSTIC_INQUIRY_CUES.contains(&cleaned)
-                || DIAGNOSTIC_FAILURE_CUES.contains(&cleaned)
-                || DIAGNOSTIC_SUBJECT_FILLERS.contains(&cleaned);
-            if !is_filler && (cleaned.len() >= 2 || cleaned.chars().any(|ch| ch.is_ascii_digit())) {
-                return true;
-            }
-        } else if cleaned.chars().count() >= 2 {
-            return true;
-        }
-    }
-    false
-}
-
 // 整句只指向已有任务时保留原动作。额外的宾语或改派分句仍交给正常分类。
 fn continues_existing_task(words: &str) -> bool {
     let words = words.strip_prefix('请').unwrap_or(words).trim_start();
-    let task_reference = |s: &str| {
+    let task_reference = |text: &str| {
         ["主", "当前", "原", "原来", "之前", "原先"]
             .iter()
-            .filter_map(|prefix| s.strip_prefix(prefix))
+            .filter_map(|prefix| text.strip_prefix(prefix))
             .any(|rest| matches!(rest.trim_start_matches('的'), "任务" | "工作" | "计划"))
     };
     if let Some(object) = words.strip_prefix("继续") {

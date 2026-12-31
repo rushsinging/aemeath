@@ -3961,7 +3961,30 @@ fn compact_prompt_stays_concise_and_preserves_technical_identifiers() {
     assert!(
         COMPACT_PROMPT.contains("\"task\" (")
             && COMPACT_PROMPT.contains("\"follow_up\" (")
-            && COMPACT_PROMPT.contains("without a new target"),
-        "COMPACT_PROMPT 必须显式区分带新对象的 task 与无新对象的 follow_up 交付/执行动作"
+            && COMPACT_PROMPT.contains("\"replace\" (")
+            && COMPACT_PROMPT.contains("refinement"),
+        "COMPACT_PROMPT 必须显式区分实质性推进 task、纯跟进 follow_up 与改派 replace"
+    );
+}
+
+#[test]
+fn refresh_prompt_excludes_protected_resume_context_lines() {
+    let summary = build_summary_text(
+        &[
+            Message::user("扩展自动方向回退机制"),
+            Message::user("只授权下一次同步目录，用完失效。"),
+            Message::user("开pr 盯绿合入，build cli, clean worktree"),
+        ],
+        None,
+    );
+    let checkpoint = crate::domain::compact::ContinuationCheckpoint::parse(&summary).unwrap();
+    let prompt = build_refresh_prompt(&checkpoint, 5_000);
+    assert!(
+        !prompt.contains("Prior user turn:"),
+        "refresh 不得把受保护的早期用户原话暴露为可编辑细节：\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("one-use-v1"),
+        "refresh 不得把受保护的一次性授权状态暴露为可编辑细节：\n{prompt}"
     );
 }

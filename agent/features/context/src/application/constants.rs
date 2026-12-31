@@ -14,3 +14,5 @@ pub(super) const COMPACT_TRANSIENT_BASE_MS: u64 = 500;
 /// 本地降级按 UTF-8 边界截取单条文本，最终摘要仍受整体预算约束。
 pub(super) const FALLBACK_TEXT_BLOCK_MAX_BYTES: usize = 2_000;
 pub(super) const FALLBACK_TOOL_RESULT_MAX_BYTES: usize = 4_000;
+/// 局部 map 分块降级为其余分块事实与用户原话轨迹预留的 token 空间。
+pub(super) const CHUNK_FALLBACK_RESERVE_TOKENS: usize = 800;
