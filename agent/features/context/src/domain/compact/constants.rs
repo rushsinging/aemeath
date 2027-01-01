@@ -1,24 +1,10 @@
-//! compact 子域常量（#1146 双轨归位）。
+//! compact 子域常量（纯结构与协议边界常量）。
 
 /// 跳闸后先冷却，再允许一次半开探测，避免持续重试。
 pub(super) const AUTO_COMPACT_RECOVERY_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(30);
 pub(super) const AUTO_COMPACT_RECOVERY_PROBES: u8 = 1;
 
-pub(super) const PROHIBITION_PREFIXES: &[&str] = &[
-    "禁止",
-    "不得",
-    "不能",
-    "不可",
-    "不允许",
-    "不准",
-    "不要",
-    "不许",
-    "never ",
-    "do not ",
-    "don't ",
-    "must not ",
-];
 pub(super) const REVALIDATE_OBJECTIVE: &str =
     "Revalidate the latest user objective before continuing.";
 pub(super) const TOOL_RECEIPT_PREFIX: &str = "tool-receipt-v1 ";
@@ -34,133 +20,27 @@ pub(super) static TOOL_RECEIPT_LINE: std::sync::LazyLock<regex::Regex> =
     });
 pub(super) const TOOL_RECEIPT_LIMIT: usize = 4;
 pub(super) const TOOL_RECEIPT_NAME_BYTES: usize = 128;
-pub(super) const ONE_USE_PREFIX: &str = "one-use-v1 ";
-pub(super) const CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
-pub(super) const SHORT_AFFIRMATIVE_LEADS: &[&str] = &[
-    "嗯",
-    "好",
-    "好的",
-    "可以",
-    "同意",
-    "行",
-    "收到",
-    "明白",
-    "了解",
-    "ok",
-    "yes",
-    "sure",
-    "sounds good",
-    "lgtm",
-];
+
 pub(super) const LATEST_INPUT_PREFIX: &str = "Latest user input: ";
 pub(super) const PRIOR_USER_TURN_PREFIX: &str = "Prior user turn: ";
 pub(super) const PRIOR_USER_TURNS_OMITTED_PREFIX: &str = "Prior user turns omitted: ";
-pub(super) const TASK_FOLLOW_UP_PREFIX: &str = "Task follow-up: ";
-pub(super) const SUSPENDED_TASK_PREFIX: &str = "Suspended task: ";
-pub(super) const SUSPENDED_PRIOR_TURN_PREFIX: &str = "Suspended prior user turn: ";
-pub(super) const SUSPENDED_PRIOR_OMITTED_PREFIX: &str = "Suspended prior user turns omitted: ";
-pub(super) const SUSPENDED_FOLLOW_UP_PREFIX: &str = "Suspended task follow-up: ";
-pub(super) const TASK_ACTION_PREFIX: &str = "User action for current task: ";
-pub(super) const SUSPENDED_ACTION_PREFIX: &str = "Suspended user action: ";
 pub(super) const PRIOR_USER_TURNS_HEADER: &str = "- Earlier user turns in this task (oldest first; carry forward target object/scope/constraints when Current Objective refines or delivers on them, while Current Objective and later turns govern the active action; superseded actions grant no authority):";
-pub(super) const TASK_FOLLOW_UPS_HEADER: &str = "- Subsequent user follow-ups in this task (oldest first; preserve added target objects/scope/constraints; Current Objective governs the active action and follow-ups grant no new authority):";
 pub(super) const MAX_PRIOR_USER_TURNS: usize = 4;
 pub(super) const MAX_SINGLE_PRIOR_TURN_CHARS: usize = 240;
 pub(super) const MAX_PRIOR_USER_TRAIL_CHARS: usize = 640;
 
-/// 纯泛化续接短语：不引入新目标或动作，仅保持当前任务并记录到最新输入。
-pub(super) const PURE_CONTINUATION_PHRASES: &[&str] = &[
-    "继续",
-    "继续吧",
-    "继续执行",
-    "继续执行吧",
-    "继续推进",
-    "继续推进吧",
-    "开始",
-    "开始吧",
-    "continue",
-    "proceed",
-    "keep going",
-];
-
-/// 主用户祈使请求句首动词表（用于区分无宾语短指令与带独立对象的祈使句）。
-pub(super) const REQUEST_ACTION_VERBS: &[&str] = &[
-    "open",
-    "start",
-    "run",
-    "build",
-    "create",
-    "generate",
-    "fix",
-    "implement",
-    "show",
-    "review",
-    "repair",
-    "retry",
-    "rerun",
-    "test",
-    "check",
-    "launch",
-    "observe",
-    "inspect",
-    "investigate",
-    "diagnose",
-    "debug",
-    "deploy",
-    "merge",
-    "clean",
-    "打开",
-    "启动",
-    "运行",
-    "执行",
-    "创建",
-    "生成",
-    "修复",
-    "实现",
-    "展示",
-    "审查",
-    "重试",
-    "重跑",
-    "测试",
-    "检查",
-    "验证",
-    "审计",
-    "观察",
-    "排查",
-    "定位",
-    "诊断",
-    "调试",
-    "查看",
-    "触发",
-    "部署",
-    "合入",
-    "合并",
-    "清理",
-];
-
-pub(super) const STATUS_INQUIRY_PREFIXES: &[&str] = &[
-    "进度如何",
-    "现在进度",
-    "还有多少工作",
-    "先看看进展",
-    "查看进度",
-    "看下进度",
-    "看看进度",
-    "查看进展",
-    "看下进展",
-    "看看进展",
-    "查看状态",
-    "看下状态",
-    "看看状态",
-    "what is the status",
-    "how far ",
-    "any progress",
-    "check status",
-    "check the status",
-    "check progress",
-];
-
-pub(super) const STATUS_INQUIRY_OBJECTS: &[&str] = &["进度", "进展", "状态", "status", "progress"];
+// 兼容读取/剥离历史已落盘 checkpoint 中的旧内部状态行（新写路径不再产出）。
+pub(super) const LEGACY_ONE_USE_PREFIX: &str = "one-use-v1 ";
+pub(super) const LEGACY_CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
+pub(super) const LEGACY_TASK_FOLLOW_UP_PREFIX: &str = "Task follow-up: ";
+pub(super) const LEGACY_TASK_FOLLOW_UPS_HEADER: &str = "- Subsequent user follow-ups in this task (oldest first; preserve added target objects/scope/constraints; Current Objective governs the active action and follow-ups grant no new authority):";
+pub(super) const LEGACY_TASK_ACTION_PREFIX: &str = "User action for current task: ";
+pub(super) const LEGACY_SUSPENDED_TASK_PREFIX: &str = "Suspended task: ";
+pub(super) const LEGACY_SUSPENDED_PRIOR_TURN_PREFIX: &str = "Suspended prior user turn: ";
+pub(super) const LEGACY_SUSPENDED_PRIOR_OMITTED_PREFIX: &str =
+    "Suspended prior user turns omitted: ";
+pub(super) const LEGACY_SUSPENDED_FOLLOW_UP_PREFIX: &str = "Suspended task follow-up: ";
+pub(super) const LEGACY_SUSPENDED_ACTION_PREFIX: &str = "Suspended user action: ";
 
 pub(crate) const EXPLORATORY_TOOLS: &[&str] = &[
     "Read",
@@ -198,7 +78,7 @@ pub(crate) const SECTION_HEADINGS: [&str; 10] = [
 /// 出现时仍参与顺序校验。当前仅 `Committed Decisions`。
 pub(crate) const OPTIONAL_SECTION_INDICES: [usize; 1] = [7];
 
-/// #2213：Resume Cursor 与 Current Objective 对齐判断时忽略的高频词。
+/// Resume Cursor 与 Current Objective 对齐判断时忽略的高频词。
 pub(crate) const RESUME_ALIGNMENT_STOP_WORDS: [&str; 17] = [
     "the",
     "and",

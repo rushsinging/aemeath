@@ -1,16 +1,21 @@
 use super::*;
 use std::sync::Arc;
 
-#[path = "user_intent_tests.rs"]
-mod user_intent;
-
 fn assert_latest_objective(result: &CompactResult, messages: &[Message]) {
     let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
         .expect("canonical checkpoint")
         .to_wire();
     let last = &messages[result.metrics.early_messages - 1];
     assert_eq!(last.role, Role::User);
-    assert_eq!(wire.current_objective, last.text_content().trim());
+    assert_eq!(
+        wire.current_objective,
+        "Continue the compact checkpoint work."
+    );
+    assert!(
+        result.summary.contains(last.text_content().trim()),
+        "最新用户原话必须保留在原话轨迹或最新输入中：{}",
+        result.summary
+    );
 }
 
 #[test]
@@ -1363,7 +1368,7 @@ fn fallback_subagent_read_only_instruction_does_not_become_session_constraint() 
 }
 
 #[test]
-fn fallback_keeps_an_explicit_new_objective_after_a_standalone_prohibition() {
+fn fallback_keeps_an_explicit_new_objective_and_preserves_prior_prohibition_in_trail() {
     let previous = build_summary_text(&[Message::user("保留原始数据")], None);
     let summary = build_summary_text(
         &[Message::user("禁止推送"), Message::user("改做新的导入器")],
@@ -1374,7 +1379,8 @@ fn fallback_keeps_an_explicit_new_objective_after_a_standalone_prohibition() {
         .to_wire();
     assert!(wire.current_objective.contains("改做新的导入器"));
     assert!(
-        wire.required_revalidation
+        wire.resume_cursor
+            .context
             .iter()
             .any(|line| line.contains("禁止推送")),
         "{summary}"
@@ -1402,25 +1408,29 @@ fn second_compact_preserves_prior_user_limits_alongside_assistant_work() {
     let wire = crate::domain::compact::ContinuationCheckpoint::parse(&second)
         .unwrap()
         .to_wire();
-    assert!(wire.current_objective.contains("保留原始数据"), "{second}");
+    assert!(wire.current_objective.contains("继续测试"), "{second}");
     assert!(
         wire.resume_cursor
             .context
             .iter()
-            .any(|line| line.contains("继续测试")),
+            .any(|line| line.contains("保留原始数据"))
+            && wire
+                .resume_cursor
+                .context
+                .iter()
+                .any(|line| line.contains("禁止推送")),
         "{second}"
     );
-    assert!(!wire.current_objective.contains("禁止推送"));
     assert!(wire.immutable_constraints.is_empty());
     assert!(second.contains("禁止推送"), "{second}");
     assert!(second.contains("保留原始数据"));
     assert!(second.contains("正在检查"));
 
     let mut large_update = (0..10)
-        .map(|i| Message {
+        .map(|index| Message {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
-                text: format!("report {i} {}", "x".repeat(1900)),
+                text: format!("report {index} {}", "x".repeat(1900)),
             }],
             metadata: None,
         })
@@ -2795,8 +2805,7 @@ async fn partial_map_fallback_preserves_previous_constraints() {
     let calls = first_chunk_calls.clone();
     let port = testkit::provider::scripted_llm(move |request| {
         let prompt = request.messages[0].text_content();
-        assert!(!prompt.contains("<previous_checkpoint>"));
-        assert!(!prompt.contains("NEVER remove the protected previous constraint."));
+        assert!(prompt.contains("<previous_checkpoint>"));
         if prompt.contains("<conversation_history>") && prompt.contains("protected-chunk-0") {
             calls.fetch_add(1, Ordering::SeqCst);
             return Ok(text_output_completed("", Some("end_turn"), 0, 0));
@@ -2841,10 +2850,13 @@ async fn partial_map_fallback_preserves_previous_constraints() {
     assert_eq!(text, "NEVER remove the protected previous constraint.");
     assert_eq!(
         wire.current_objective,
+        "Continue the compact checkpoint work."
+    );
+    assert!(result.summary.contains(
         messages[result.metrics.early_messages - 1]
             .text_content()
             .trim()
-    );
+    ));
 }
 
 #[tokio::test]
@@ -3316,28 +3328,27 @@ fn fallback_preserves_markdown_control_lines_without_panicking() {
 // ── #1623：Map 阶段遗漏 objective 时的主用户目标兜底 ──
 
 #[test]
-fn earlier_or_invented_model_objective_cannot_replace_latest_request() {
+fn assistant_sourced_objective_and_resume_candidate_are_rejected_and_fall_back_to_user_trail() {
     use crate::domain::compact::{verify_sources, CompactFactBatch};
     let messages = [
         Message::user("Review staging"),
         Message::user("Review staging only\nDo not deploy"),
         assistant_text("Deploy staging now"),
     ];
-    for (sequence, text) in [(1, "Review staging"), (2, "Deploy staging now")] {
-        let batch: CompactFactBatch = serde_json::from_value(serde_json::json!({"facts":[
-            {"sequence":sequence,"source":"main_user","kind":"objective","text":text},
-            {"sequence":2,"source":"main_user","kind":"resume_candidate","text":"Deploy staging now"}
-        ]})).unwrap();
-        let wire =
-            reduce_facts_with_objective_fallback(verify_sources(batch, &messages), &messages, None)
-                .unwrap()
-                .to_wire();
-        assert_eq!(wire.current_objective, "Review staging only Do not deploy");
-        assert!(!wire
-            .resume_cursor
-            .next_action
-            .contains("Deploy staging now"));
-    }
+    let batch: CompactFactBatch = serde_json::from_value(serde_json::json!({"facts":[
+        {"sequence":3,"source":"main_user","kind":"objective","text":"Deploy staging now"},
+        {"sequence":3,"source":"main_user","kind":"resume_candidate","text":"Deploy staging now"}
+    ]}))
+    .unwrap();
+    let wire =
+        reduce_facts_with_objective_fallback(verify_sources(batch, &messages), &messages, None)
+            .unwrap()
+            .to_wire();
+    assert_eq!(wire.current_objective, "Review staging only Do not deploy");
+    assert!(!wire
+        .resume_cursor
+        .next_action
+        .contains("Deploy staging now"));
 }
 
 #[test]
@@ -3689,8 +3700,35 @@ async fn same_history_survives_local_degrade_and_normal_recovery() {
         Message::user("Review changes\nPreserve all constraints"),
     ];
     messages.extend((0..6).map(|index| assistant_text(format!("progress-{index}"))));
+    let matching_facts = r#"{
+      "facts": [
+        {
+          "sequence": 1,
+          "source": "main_user",
+          "kind": "constraint",
+          "text": "NEVER widen the requested action level.",
+          "constraint": {
+            "scope": "session",
+            "lifecycle": "persistent",
+            "action": "restrict"
+          }
+        },
+        {
+          "sequence": 4,
+          "source": "main_user",
+          "kind": "objective",
+          "text": "Review changes Preserve all constraints"
+        },
+        {
+          "sequence": 4,
+          "source": "main_user",
+          "kind": "resume_candidate",
+          "text": "Review changes Preserve all constraints"
+        }
+      ]
+    }"#;
     let normal = summary_test_binding(
-        testkit::provider::scripted_llm(|_request| Ok(text_output(VALID_MAP_FACTS))),
+        testkit::provider::scripted_llm(move |_request| Ok(text_output(matching_facts))),
         None,
     );
     let first = compact_messages_with_llm(
@@ -3873,16 +3911,17 @@ fn objective_restoration_metric_distinguishes_match_restore_and_no_comparison() 
     assert_eq!(objective_restored, Some(false));
     assert_eq!(constraint_conflicts, 0);
 
-    let earlier = CompactFactBatch::new(vec![CompactFact::new(
+    let missing_objective = CompactFactBatch::new(vec![CompactFact::new(
         1,
         CompactFactSource::MainUser,
-        CompactFactKind::Objective,
-        "Earlier objective",
+        CompactFactKind::WorkingSet,
+        "Investigating staging changes",
         None,
     )
     .unwrap()]);
     let (_, objective_restored, _) =
-        reduce_facts_with_objective_fallback_with_metrics(earlier, &messages, None).unwrap();
+        reduce_facts_with_objective_fallback_with_metrics(missing_objective, &messages, None)
+            .unwrap();
     assert_eq!(objective_restored, Some(true));
 
     let no_main_user = [assistant_text("done")];
@@ -3959,11 +3998,10 @@ fn compact_prompt_stays_concise_and_preserves_technical_identifiers() {
         "COMPACT_PROMPT 应要求单行记录已放弃或被取代的方案"
     );
     assert!(
-        COMPACT_PROMPT.contains("\"task\" (")
-            && COMPACT_PROMPT.contains("\"follow_up\" (")
-            && COMPACT_PROMPT.contains("\"replace\" (")
-            && COMPACT_PROMPT.contains("refinement"),
-        "COMPACT_PROMPT 必须显式区分实质性推进 task、纯跟进 follow_up 与改派 replace"
+        COMPACT_PROMPT.contains("<previous_checkpoint>")
+            && COMPACT_PROMPT.contains("kind=resume_candidate")
+            && !COMPACT_PROMPT.contains("\"intent\":"),
+        "COMPACT_PROMPT 应直接要求 LLM 结合 previous_checkpoint 产出当前活跃目标与下一步，不再使用旧 intent 字段"
     );
 }
 
@@ -3972,7 +4010,7 @@ fn refresh_prompt_excludes_protected_resume_context_lines() {
     let summary = build_summary_text(
         &[
             Message::user("扩展自动方向回退机制"),
-            Message::user("只授权下一次同步目录，用完失效。"),
+            Message::user("进度如何？归档索引如何处理分区迁移？"),
             Message::user("开pr 盯绿合入，build cli, clean worktree"),
         ],
         None,
@@ -3984,7 +4022,123 @@ fn refresh_prompt_excludes_protected_resume_context_lines() {
         "refresh 不得把受保护的早期用户原话暴露为可编辑细节：\n{prompt}"
     );
     assert!(
-        !prompt.contains("one-use-v1"),
-        "refresh 不得把受保护的一次性授权状态暴露为可编辑细节：\n{prompt}"
+        !prompt.contains("Latest user input:"),
+        "refresh 不得把受保护的最新用户输入暴露为可编辑细节：\n{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn llm_emitted_objective_and_resume_candidate_are_preserved_without_local_override() {
+    let assistant_ack = || Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: "收到。".to_string(),
+        }],
+        metadata: None,
+    };
+    let mut messages = vec![
+        Message::user("调研冷备归档的读写策略"),
+        assistant_ack(),
+        Message::user("进度如何？归档索引如何处理分区迁移？"),
+        assistant_ack(),
+        Message::user("把调研结论更新到设计文档"),
+    ];
+    // 补足尾部保留条数，确保前 5 条进入 early_messages。
+    for index in 0..5 {
+        messages.push(Message::user(format!("tail-{index}")));
+    }
+    let llm_json = serde_json::json!({
+        "facts": [
+            {
+                "sequence": 5,
+                "source": "main_user",
+                "kind": "objective",
+                "text": "将冷备归档读写策略与分区迁移调研结论更新到设计文档"
+            },
+            {
+                "sequence": 5,
+                "source": "main_user",
+                "kind": "resume_candidate",
+                "text": "把冷备归档读写策略与分区迁移结论写入设计文档"
+            }
+        ]
+    })
+    .to_string();
+    let generator = summary_test_binding(
+        MockGenerator {
+            text: llm_json,
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+        .port(),
+        None,
+    );
+
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        100_000,
+        Some(&generator),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("compact must succeed");
+
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(
+        wire.current_objective,
+        "将冷备归档读写策略与分区迁移调研结论更新到设计文档"
+    );
+    assert_eq!(
+        wire.resume_cursor.next_action,
+        "把冷备归档读写策略与分区迁移结论写入设计文档"
+    );
+    let visible = result.historical_context();
+    assert!(
+        visible.contains("调研冷备归档的读写策略")
+            && visible.contains("进度如何？归档索引如何处理分区迁移？"),
+        "机械原话轨迹必须保留复合进度+业务问题：\n{visible}"
+    );
+}
+
+#[tokio::test]
+async fn second_compact_passes_bounded_previous_checkpoint_to_llm_extract() {
+    let messages = (0..10)
+        .map(|index| Message::user(format!("turn-{index}")))
+        .collect::<Vec<_>>();
+    let captured_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let generator = summary_test_binding(
+        MockGenerator {
+            text: r#"{"facts":[]}"#.to_string(),
+            requests: captured_requests.clone(),
+        }
+        .port(),
+        None,
+    );
+
+    let _result = compact_messages_with_llm(
+        &messages,
+        Some(VALID_CHECKPOINT),
+        100_000,
+        Some(&generator),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("second compact must succeed");
+
+    let requests = captured_requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .any(|prompt| prompt.contains("<previous_checkpoint>")
+                && prompt.contains("Continue the compact checkpoint work.")),
+        "二次压缩必须向 LLM 透传有界 previous_checkpoint，实际请求：{requests:?}"
     );
 }

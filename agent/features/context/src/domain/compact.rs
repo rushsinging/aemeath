@@ -18,17 +18,13 @@ mod continuation_checkpoint;
 mod fact_consolidation;
 mod metrics;
 mod microcompact;
-mod one_use;
 mod restore;
 mod snip;
 mod structured_facts;
 mod tool_history;
-mod user_confirmation;
-mod user_intent;
-mod user_rules;
+mod user_trail;
 pub(crate) use tool_history::ToolHistory;
-pub(crate) use user_intent::{main_user_text, TaskIntent};
-pub(crate) use user_rules::{apply_local_user_rules, reconcile_user_rules, standalone_prohibition};
+pub(crate) use user_trail::{main_user_text, UserTurnTrail};
 
 // 显式 re-export token_budget 的预算/估算函数（#1486：排除
 // FALLBACK_PREVIOUS_SUMMARY_CAP，避免与 compact_summary 的 glob

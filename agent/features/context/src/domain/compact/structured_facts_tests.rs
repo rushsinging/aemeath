@@ -1069,3 +1069,55 @@ fn explicit_next_action_fallback_is_preferred_over_objective_copy() {
     );
     assert!(!checkpoint.render().contains("- Next action: - "));
 }
+
+#[test]
+fn newer_main_user_objective_supersedes_stale_checkpoint_resume_candidate() {
+    let facts = CompactFactBatch::new(vec![
+        CompactFact::new(
+            0,
+            CompactFactSource::Checkpoint,
+            CompactFactKind::Objective,
+            "admin 合入吧",
+            None,
+        )
+        .unwrap(),
+        CompactFact::new(
+            0,
+            CompactFactSource::Checkpoint,
+            CompactFactKind::ResumeCandidate,
+            "admin 合入吧",
+            None,
+        )
+        .unwrap(),
+        CompactFact::new(
+            1,
+            CompactFactSource::MainUser,
+            CompactFactKind::Objective,
+            "诊断 2.6.1 构建失败原因",
+            None,
+        )
+        .unwrap(),
+    ]);
+
+    let checkpoint = reduce_compact_facts_with_objective_fallback(facts, None, Some("fallback"))
+        .expect("reduce must succeed");
+    let wire = checkpoint.to_wire();
+    assert_eq!(wire.current_objective, "诊断 2.6.1 构建失败原因");
+    assert_eq!(wire.resume_cursor.next_action, "诊断 2.6.1 构建失败原因");
+}
+
+#[test]
+fn non_placeholder_checkpoint_objective_carries_forward_over_fallback() {
+    let facts = CompactFactBatch::new(vec![CompactFact::new(
+        0,
+        CompactFactSource::Checkpoint,
+        CompactFactKind::Objective,
+        "修复归档索引",
+        None,
+    )
+    .unwrap()]);
+
+    let checkpoint = reduce_compact_facts_with_objective_fallback(facts, None, Some("继续"))
+        .expect("reduce must succeed");
+    assert_eq!(checkpoint.to_wire().current_objective, "修复归档索引");
+}

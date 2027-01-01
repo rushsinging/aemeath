@@ -26,6 +26,7 @@ pub(crate) trait CompactModel {
     fn extract(
         binding: &CompactLlmBinding,
         messages: &[Message],
+        previous_summary: Option<&str>,
         budgets: CompactBudgetSources,
         retry: &CompactRetry<'_>,
     ) -> impl Future<Output = Result<(CompactFactBatch, SourceVerificationStats), CompactLlmError>> + Send;
@@ -291,10 +292,10 @@ pub fn build_summary_text(messages: &[Message], previous_summary: Option<&str>) 
 pub(crate) fn local_summary(
     messages: &[Message],
     previous_summary: Option<&str>,
-    resolve_rules: bool,
+    attach_trail: bool,
 ) -> String {
     let mut user_requests = Vec::new();
-    let mut required_revalidation = vec![
+    let required_revalidation = vec![
         "- Revalidate Git, GitHub, CI, worktree, test, and task current state before mutation."
             .to_string(),
     ];
@@ -322,11 +323,6 @@ pub(crate) fn local_summary(
             };
             last_text = Some((msg.role.clone(), truncated.clone()));
             match msg.role {
-                Role::User if crate::domain::compact::standalone_prohibition(text) => {
-                    required_revalidation.push(format!(
-                        "- Check applicability of prior user restriction (grants no authority): {truncated}"
-                    ));
-                }
                 Role::User => user_requests.push(truncated),
                 Role::Assistant => {
                     let label = if indicates_completion(&truncated) {
@@ -373,7 +369,7 @@ pub(crate) fn local_summary(
         }
     }
 
-    // TaskIntent 单独记录最新输入和当前目标。较早的请求仅保留为历史，不能授予权限。
+    // UserTurnTrail 单独记录先序原话与最新输入。较早的请求仅保留为历史，不能授予权限。
     user_requests.pop();
     // 同一批可能含数百条输入。按原顺序放在助手报告前，超限时先移除报告，
     // 避免整批占满受保护区导致降级摘要连首条用户请求也无法保留。
@@ -401,11 +397,11 @@ pub(crate) fn local_summary(
                 })
         });
     let (next_action, continuation_status) = fallback_continuation(last_text.as_ref());
-    let mut intent =
-        crate::domain::compact::TaskIntent::from_checkpoint(previous_checkpoint.as_ref());
-    intent.observe(messages, &[]);
-    let current_objective = intent
-        .objective()
+    let mut trail =
+        crate::domain::compact::UserTurnTrail::from_checkpoint(previous_checkpoint.as_ref());
+    trail.observe(messages);
+    let current_objective = trail
+        .latest_input()
         .map(|text| format!("- {text}"))
         .unwrap_or_else(|| "- Unknown current objective.".to_owned());
     let current_checkpoint = crate::domain::compact::ContinuationCheckpoint::from_sections(
@@ -445,17 +441,14 @@ pub(crate) fn local_summary(
         Some(previous) => previous.merge_fallback_update(current_checkpoint),
         None => current_checkpoint,
     };
-    // 局部块缺少旧快照和相邻块，授权只在全局消息顺序上判定一次。
-    let checkpoint = if resolve_rules {
-        let (checkpoint, stats) =
-            crate::domain::compact::apply_local_user_rules(checkpoint, messages, &intent);
-        intent.attach(checkpoint, &stats)
+    let checkpoint = if attach_trail {
+        trail.attach(checkpoint)
     } else {
         checkpoint
     };
     // 受保护内容仍超额时交给最终提交预算检查拒绝写回，禁止用占位符覆盖。
-    // 局部 map 分块降级（resolve_rules=false）预留预算给其余分块与用户原话轨迹，避免单块噪声挤出已提取事实。
-    let fallback_budget = if resolve_rules {
+    // 局部 map 分块降级（attach_trail=false）预留预算给其余分块与用户原话轨迹，避免单块噪声挤出已提取事实。
+    let fallback_budget = if attach_trail {
         FALLBACK_PREVIOUS_SUMMARY_CAP / 4
     } else {
         (FALLBACK_PREVIOUS_SUMMARY_CAP / 4).saturating_sub(CHUNK_FALLBACK_RESERVE_TOKENS)
@@ -860,7 +853,7 @@ pub(crate) fn checkpoint_to_fact_batch(
     crate::domain::compact::CompactFactBatch::new(facts)
 }
 
-/// 最近输入用于核对模型原文。当前目标由任务状态另行归并。
+/// 最近输入用于兜底无 LLM 目标时的归并。
 pub(crate) fn latest_main_user_request(messages: &[Message]) -> Option<String> {
     messages
         .iter()
@@ -868,13 +861,6 @@ pub(crate) fn latest_main_user_request(messages: &[Message]) -> Option<String> {
         .find_map(crate::domain::compact::main_user_text)
 }
 
-/// 两条路径都折叠空白，避免跨轮读取只留下首行。
-fn latest_objective_line(messages: &[Message]) -> Option<String> {
-    latest_main_user_request(messages)
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-/// 比较全局最新用户原文，避免某一块的旧目标覆盖后续更正或局部降级中的请求。
 #[cfg(test)]
 pub(crate) fn reduce_facts_with_objective_fallback(
     facts: crate::domain::compact::CompactFactBatch,
@@ -886,7 +872,7 @@ pub(crate) fn reduce_facts_with_objective_fallback(
         .map(|(checkpoint, _, _)| checkpoint)
 }
 
-type IntentResult = Result<
+type ReduceOutcome = Result<
     (
         crate::domain::compact::ContinuationCheckpoint,
         Option<bool>,
@@ -900,51 +886,34 @@ pub(crate) fn reduce_facts_with_objective_fallback_with_metrics(
     facts: crate::domain::compact::CompactFactBatch,
     messages: &[Message],
     task_snapshot: Option<&task::CompactTaskSnapshotData>,
-) -> IntentResult {
-    reduce_with_task_intent(facts, messages, task_snapshot, Default::default())
+) -> ReduceOutcome {
+    reduce_with_user_trail(facts, messages, task_snapshot, Default::default())
 }
 
-pub(crate) fn reduce_with_task_intent(
+pub(crate) fn reduce_with_user_trail(
     facts: crate::domain::compact::CompactFactBatch,
     messages: &[Message],
     task_snapshot: Option<&task::CompactTaskSnapshotData>,
-    mut intent: crate::domain::compact::TaskIntent,
-) -> IntentResult {
-    use crate::domain::compact::{CompactFactBatch, CompactFactKind, CompactFactSource};
-    let mut facts = facts.into_facts();
-    intent.observe(messages, &facts);
-    crate::domain::compact::reconcile_user_rules(&mut facts, messages, &intent);
-    // 沿用遥测的逐字比对定义，独立于当前活动任务的选择。
-    let objective_restored = latest_objective_line(messages).map(|original| {
-        let matched = facts.iter().any(|fact| {
-            fact.kind() == CompactFactKind::Objective
-                && fact.source() == CompactFactSource::MainUser
-                && fact
-                    .text()
-                    .split_whitespace()
-                    .eq(original.split_whitespace())
-        });
-        log::info!(target: crate::LOG_TARGET,
-            "[compact] stage=objective matched={matched} restored_from_user={} chars={}",
-            !matched, original.chars().count());
-        !matched
-    });
-    facts.retain(|fact| {
-        !matches!(
-            fact.kind(),
-            CompactFactKind::Objective | CompactFactKind::ResumeCandidate
-        ) || (objective_restored.is_none() && fact.source() == CompactFactSource::Checkpoint)
-    });
-    let intent_next_action = intent.next_action();
+    mut trail: crate::domain::compact::UserTurnTrail,
+) -> ReduceOutcome {
+    trail.observe(messages);
+    let has_main_user = latest_main_user_request(messages).is_some();
     let (checkpoint, stats) =
         crate::domain::compact::reduce_compact_facts_with_intent_fallback_with_stats(
-            CompactFactBatch::new(facts),
+            facts,
             task_snapshot,
-            intent.objective(),
-            intent_next_action.as_deref(),
+            trail.latest_input(),
+            None,
         )?;
+    let objective_restored = has_main_user.then_some(stats.objective_used_fallback);
+    if let Some(restored) = objective_restored {
+        log::info!(
+            target: crate::LOG_TARGET,
+            "[compact] stage=objective restored_from_user={restored}"
+        );
+    }
     Ok((
-        intent.attach(checkpoint, &stats),
+        trail.attach(checkpoint),
         objective_restored,
         stats.constraint_conflicts,
     ))
@@ -1023,23 +992,20 @@ async fn compact_messages_map_reduce<Model: CompactModel>(
     let futures = chunks
         .iter()
         .enumerate()
-        .map(|(chunk_index, chunk)| {
-            // 上轮快照只由本地归并器读取一次。
-            async move {
-                let chunk_started = std::time::Instant::now();
-                match Model::extract(binding, chunk, budgets, retry).await {
-                    Ok((facts, verification)) => Ok((
-                        chunk_index,
-                        facts,
-                        verification,
-                        chunk_started.elapsed().as_millis() as u64,
-                    )),
-                    Err(error) => Err((
-                        chunk_index,
-                        error,
-                        chunk_started.elapsed().as_millis() as u64,
-                    )),
-                }
+        .map(|(chunk_index, chunk)| async move {
+            let chunk_started = std::time::Instant::now();
+            match Model::extract(binding, chunk, previous_summary, budgets, retry).await {
+                Ok((facts, verification)) => Ok((
+                    chunk_index,
+                    facts,
+                    verification,
+                    chunk_started.elapsed().as_millis() as u64,
+                )),
+                Err(error) => Err((
+                    chunk_index,
+                    error,
+                    chunk_started.elapsed().as_millis() as u64,
+                )),
             }
         })
         .collect::<Vec<_>>();
@@ -1120,7 +1086,7 @@ async fn compact_messages_map_reduce<Model: CompactModel>(
             ))
         })?
         .map(crate::domain::compact::CanonicalCompactSummary::into_checkpoint);
-    let intent = crate::domain::compact::TaskIntent::from_checkpoint(previous.as_ref());
+    let trail = crate::domain::compact::UserTurnTrail::from_checkpoint(previous.as_ref());
     let degraded_chunks = indexed_fact_batches
         .iter()
         .filter(|(_, _, degradation)| degradation.is_some())
@@ -1185,11 +1151,11 @@ async fn compact_messages_map_reduce<Model: CompactModel>(
     let (combined_facts, consolidation) = crate::domain::compact::consolidate_facts(combined_facts);
     log_fact_consolidation(&consolidation);
     let combined_fact_count = combined_facts.len();
-    let (mut final_checkpoint, objective_restored, constraint_conflicts) = reduce_with_task_intent(
+    let (mut final_checkpoint, objective_restored, constraint_conflicts) = reduce_with_user_trail(
         crate::domain::compact::CompactFactBatch::new(combined_facts),
         early_messages,
         task_snapshot,
-        intent,
+        trail,
     )
     .map_err(|error| {
         CompactLlmError::InvalidSummary(format!("reduce compact facts 无法归并：{error}"))
