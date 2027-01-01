@@ -168,7 +168,7 @@ fn degrade_to_budget_sacrifices_open_decisions_last() {
         status_reason: None,
     })
     .expect("floor checkpoint must build");
-    let budget = crate::domain::token_budget::estimate_tokens(&floor.render()) + 50;
+    let budget = crate::domain::token_budget::estimate_tokens(&floor.render()) + 5;
 
     let degraded = checkpoint
         .degrade_to_budget(budget)
@@ -809,4 +809,66 @@ fn render_within_budget_drops_companion_when_it_cannot_fit() {
     assert!(crate::domain::token_budget::estimate_tokens(&rendered) <= budget);
     assert!(!rendered.contains("Current Task State"));
     assert!(rendered.contains("## Current Objective"));
+}
+
+#[test]
+fn degrade_to_budget_trims_oversized_required_revalidation_instead_of_failing() {
+    let revalidation_lines = (0..60)
+        .map(|index| {
+            format!(
+                "- Revalidate item {index}: {}",
+                "stale dynamic check ".repeat(10)
+            )
+        })
+        .collect::<Vec<_>>();
+    let checkpoint = ContinuationCheckpoint::from_sections(CheckpointSections {
+        immutable_constraints: vec!["- NEVER deploy without approval.".to_string()],
+        current_objective: vec!["- 完成存储重构".to_string()],
+        committed_facts: Vec::new(),
+        uncommitted_working_set: Vec::new(),
+        open_decisions_and_risks: Vec::new(),
+        resume_cursor_lines: Vec::new(),
+        next_action: "运行存储测试".to_string(),
+        required_revalidation: revalidation_lines,
+        committed_decisions: Vec::new(),
+        archived_milestones: Vec::new(),
+        status: ContinuationStatus::Continue,
+        status_reason: Some("active".to_string()),
+    })
+    .unwrap();
+
+    let degraded = checkpoint
+        .degrade_to_budget(250)
+        .expect("Required Revalidation 超预算时应能降级裁剪，不得卡死压缩");
+    assert!(estimate_checkpoint_tokens(&degraded) <= 250);
+    assert!(degraded
+        .to_wire()
+        .immutable_constraints
+        .iter()
+        .any(|line| line.contains("NEVER deploy without approval.")));
+}
+
+#[test]
+fn concise_archived_milestone_without_pr_or_backtick_is_preserved() {
+    let checkpoint = ContinuationCheckpoint::from_sections(CheckpointSections {
+        immutable_constraints: Vec::new(),
+        current_objective: vec!["- 继续收尾".to_string()],
+        committed_facts: Vec::new(),
+        uncommitted_working_set: Vec::new(),
+        open_decisions_and_risks: Vec::new(),
+        resume_cursor_lines: Vec::new(),
+        next_action: "继续收尾".to_string(),
+        required_revalidation: Vec::new(),
+        committed_decisions: Vec::new(),
+        archived_milestones: vec!["- 完成存储层异步队列重构与基准验证".to_string()],
+        status: ContinuationStatus::Continue,
+        status_reason: Some("active".to_string()),
+    })
+    .unwrap()
+    .normalize_semantics();
+
+    assert_eq!(
+        checkpoint.to_wire().archived_milestones,
+        vec!["完成存储层异步队列重构与基准验证"]
+    );
 }

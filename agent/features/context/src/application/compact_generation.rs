@@ -994,7 +994,10 @@ async fn compact_messages_map_reduce<Model: CompactModel>(
         .enumerate()
         .map(|(chunk_index, chunk)| async move {
             let chunk_started = std::time::Instant::now();
-            match Model::extract(binding, chunk, previous_summary, budgets, retry).await {
+            // 多 chunk 并行时只向首块注入 previous_checkpoint，避免每块重复计费；
+            // 单块场景 chunk_index == 0 同样收到完整 previous_checkpoint。
+            let chunk_previous = (chunk_index == 0).then_some(previous_summary).flatten();
+            match Model::extract(binding, chunk, chunk_previous, budgets, retry).await {
                 Ok((facts, verification)) => Ok((
                     chunk_index,
                     facts,
@@ -1129,6 +1132,7 @@ async fn compact_messages_map_reduce<Model: CompactModel>(
     }
     // 旧快照占第 0 位。保留同一消息各条事实的共同来源，跨块按消息数偏移。
     let mut combined_facts = Vec::new();
+    let mut combined_resolved_risks = Vec::new();
     if let Some(previous) = previous {
         combined_facts.extend(
             checkpoint_to_fact_batch(previous)
@@ -1138,21 +1142,65 @@ async fn compact_messages_map_reduce<Model: CompactModel>(
         );
     }
     let mut offset = 0u64;
+    let mut chunk_objective_indices: Vec<(usize, usize)> = Vec::new();
     for (index, batch, _) in indexed_fact_batches {
         let count = chunks[index].len() as u64;
-        let mut facts = batch.into_facts();
+        let (mut facts, resolved_risks) = batch.into_parts();
+        combined_resolved_risks.extend(resolved_risks);
         facts.sort_by_key(crate::domain::compact::CompactFact::sequence);
         for fact in facts {
             let sequence = offset + fact.sequence().clamp(1, count);
+            let is_main_objective = fact.kind()
+                == crate::domain::compact::CompactFactKind::Objective
+                && fact.source() == crate::domain::compact::CompactFactSource::MainUser;
+            let pushed_index = combined_facts.len();
             combined_facts.push(fact.with_sequence(sequence));
+            if is_main_objective {
+                chunk_objective_indices.push((index, pushed_index));
+            }
         }
         offset += count;
+    }
+    // 多 chunk 并行时后块看不到前块消息：保留最晚块 Objective 作为当前目标，
+    // 将较早块不同的 Objective 转为 WorkingSet 上下文，防止早期主目标被静默覆盖丢失。
+    if total_chunks > 1 && chunk_objective_indices.len() > 1 {
+        let latest_chunk = chunk_objective_indices
+            .iter()
+            .map(|(chunk_index, _)| *chunk_index)
+            .max()
+            .unwrap_or(0);
+        let latest_texts: std::collections::HashSet<String> = chunk_objective_indices
+            .iter()
+            .filter(|(chunk_index, _)| *chunk_index == latest_chunk)
+            .map(|(_, fact_index)| combined_facts[*fact_index].text().trim().to_owned())
+            .collect();
+        for &(chunk_index, fact_index) in &chunk_objective_indices {
+            if chunk_index == latest_chunk {
+                continue;
+            }
+            let prior_fact = &combined_facts[fact_index];
+            let prior_text = prior_fact.text().trim();
+            if !latest_texts.contains(prior_text) {
+                if let Ok(preserved) = crate::domain::compact::CompactFact::new(
+                    prior_fact.sequence(),
+                    prior_fact.source(),
+                    crate::domain::compact::CompactFactKind::WorkingSet,
+                    format!("Earlier chunk objective: {prior_text}"),
+                    None,
+                ) {
+                    combined_facts[fact_index] = preserved;
+                }
+            }
+        }
     }
     let (combined_facts, consolidation) = crate::domain::compact::consolidate_facts(combined_facts);
     log_fact_consolidation(&consolidation);
     let combined_fact_count = combined_facts.len();
     let (mut final_checkpoint, objective_restored, constraint_conflicts) = reduce_with_user_trail(
-        crate::domain::compact::CompactFactBatch::new(combined_facts),
+        crate::domain::compact::CompactFactBatch::new_with_resolved_risks(
+            combined_facts,
+            combined_resolved_risks,
+        ),
         early_messages,
         task_snapshot,
         trail,

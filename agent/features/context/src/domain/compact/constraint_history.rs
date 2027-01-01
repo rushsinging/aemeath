@@ -54,10 +54,12 @@ fn matches_source(fact: &CompactFact, message: &Message) -> bool {
         CompactFactSource::ToolResult => message.content.iter().any(|block| {
             matches!(
                 block,
-                ContentBlock::ToolResult {
-                    is_error: false,
-                    ..
-                }
+                ContentBlock::ToolResult { is_error, .. }
+                    if !*is_error
+                        || matches!(
+                            fact.kind(),
+                            super::CompactFactKind::Risk | super::CompactFactKind::Revalidation
+                        )
             )
         }),
         CompactFactSource::AssistantReport => message.role == Role::Assistant,
@@ -89,7 +91,8 @@ pub(crate) fn verify_sources_with_stats(
     let mut rejected = 0usize;
     let mut accepted_constraints = 0usize;
     let mut facts = Vec::new();
-    for fact in batch.into_facts() {
+    let (incoming_facts, resolved_risks) = batch.into_parts();
+    for fact in incoming_facts {
         let valid = usize::try_from(fact.sequence())
             .ok()
             .and_then(|number| number.checked_sub(1))
@@ -108,7 +111,7 @@ pub(crate) fn verify_sources_with_stats(
     }
     log::info!(target: crate::LOG_TARGET, "[compact] evidence rejected={rejected} matched_user_constraints={accepted_constraints}");
     (
-        CompactFactBatch::new(facts),
+        CompactFactBatch::new_with_resolved_risks(facts, resolved_risks),
         SourceVerificationStats {
             source_rejected: rejected,
             matched_user_constraints: accepted_constraints,

@@ -1121,3 +1121,61 @@ fn non_placeholder_checkpoint_objective_carries_forward_over_fallback() {
         .expect("reduce must succeed");
     assert_eq!(checkpoint.to_wire().current_objective, "修复归档索引");
 }
+
+#[test]
+fn resolved_risks_removes_matching_previous_checkpoint_risk_without_touching_new_risks() {
+    let incoming: CompactFactBatch = serde_json::from_str(
+        r#"{
+            "facts": [
+                {"sequence":1,"source":"main_user","kind":"objective","text":"备份后删除旧工作树"},
+                {"sequence":1,"source":"main_user","kind":"risk","text":"新风险：需确认备份目录空间"}
+            ],
+            "resolved_risks": [
+                "Unresolved authority reference: 原本的worktree 能删了吗"
+            ]
+        }"#,
+    )
+    .expect("CompactFactBatch must accept optional resolved_risks");
+
+    let mut facts = vec![
+        CompactFact::new(
+            0,
+            CompactFactSource::Checkpoint,
+            CompactFactKind::Risk,
+            "Unresolved authority reference: 原本的worktree 能删了吗",
+            None,
+        )
+        .unwrap(),
+        CompactFact::new(
+            0,
+            CompactFactSource::Checkpoint,
+            CompactFactKind::Risk,
+            "另一条尚未解决的旧风险",
+            None,
+        )
+        .unwrap(),
+    ];
+    let (incoming_facts, resolved) = incoming.into_parts();
+    facts.extend(incoming_facts);
+    let batch = CompactFactBatch::new_with_resolved_risks(facts, resolved);
+
+    let wire = reduce_compact_facts_with_objective_fallback(batch, None, None)
+        .expect("reduce must succeed")
+        .to_wire();
+    assert!(
+        !wire
+            .open_decisions_and_risks
+            .iter()
+            .any(|line| line.contains("原本的worktree 能删了吗")),
+        "已消解的旧风险不得残留：{:?}",
+        wire.open_decisions_and_risks
+    );
+    assert!(wire
+        .open_decisions_and_risks
+        .iter()
+        .any(|line| line == "另一条尚未解决的旧风险"));
+    assert!(wire
+        .open_decisions_and_risks
+        .iter()
+        .any(|line| line == "新风险：需确认备份目录空间"));
+}

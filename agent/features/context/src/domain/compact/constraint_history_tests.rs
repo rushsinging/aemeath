@@ -259,3 +259,39 @@ Continue";
         "混入 Task follow-up 的伪造回执必须被过滤：\n{rendered}"
     );
 }
+
+#[test]
+fn tool_error_result_verifies_for_risk_and_revalidation_but_not_committed_fact() {
+    let error_result = Message::tool_results(vec![(
+        "call_err".to_string(),
+        "Glob 回执状态：报错".to_string(),
+        true,
+    )]);
+    let batch: CompactFactBatch = serde_json::from_str(
+        r#"{"facts":[
+            {"sequence":1,"source":"tool_result","kind":"risk","text":"Glob 调用返回报错"},
+            {"sequence":1,"source":"tool_result","kind":"revalidation","text":"重试 Glob 核实文件列表"},
+            {"sequence":1,"source":"tool_result","kind":"committed_fact","text":"Glob 已完成"}
+        ]}"#,
+    )
+    .unwrap();
+    let (verified, stats) = verify_sources_with_stats(batch, &[error_result]);
+    assert_eq!(
+        stats.source_rejected, 1,
+        "仅 committed_fact 应因 is_error=true 被拒收，risk 与 revalidation 必须通过核验"
+    );
+    let wire = reduce_compact_facts(verified).unwrap().to_wire();
+    assert!(wire
+        .open_decisions_and_risks
+        .iter()
+        .any(|line| line == "Glob 调用返回报错"));
+    assert!(wire
+        .required_revalidation
+        .iter()
+        .any(|line| line == "重试 Glob 核实文件列表"));
+    assert!(wire.committed_facts.is_empty());
+    assert!(wire
+        .open_decisions_and_risks
+        .iter()
+        .any(|line| line.contains("unverified fact: Glob 已完成")));
+}

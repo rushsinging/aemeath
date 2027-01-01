@@ -78,23 +78,5 @@ pub(crate) const SECTION_HEADINGS: [&str; 10] = [
 /// 出现时仍参与顺序校验。当前仅 `Committed Decisions`。
 pub(crate) const OPTIONAL_SECTION_INDICES: [usize; 1] = [7];
 
-/// Resume Cursor 与 Current Objective 对齐判断时忽略的高频词。
-pub(crate) const RESUME_ALIGNMENT_STOP_WORDS: [&str; 17] = [
-    "the",
-    "and",
-    "with",
-    "from",
-    "that",
-    "this",
-    "then",
-    "into",
-    "only",
-    "have",
-    "were",
-    "will",
-    "must",
-    "next",
-    "action",
-    "current",
-    "objective",
-];
+/// 归档里程碑单行长度上限，防止模型把大段散文塞入里程碑区。
+pub(super) const MAX_ARCHIVED_MILESTONE_CHARS: usize = 240;
