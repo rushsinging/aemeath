@@ -275,34 +275,13 @@ impl ProviderFailingInvoker {
 }
 
 fn valid_fact_batch(objective: &str) -> String {
-    serde_json::json!({
-        "facts": [
-            {
-                "sequence": 1,
-                "source": "main_user",
-                "kind": "constraint",
-                "text": "preserve constraints",
-                "constraint": {
-                    "scope": "session",
-                    "lifecycle": "persistent",
-                    "action": "restrict"
-                }
-            },
-            {
-                "sequence": 2,
-                "source": "main_user",
-                "kind": "objective",
-                "text": objective
-            },
-            {
-                "sequence": 3,
-                "source": "main_user",
-                "kind": "resume_candidate",
-                "text": "continue"
-            }
-        ]
-    })
-    .to_string()
+    format!(
+        "## User Constraints & Decisions\n- preserve constraints\n\n\
+         ## Current Objective\n- {objective}\n\n\
+         ## Completed Work & Evidence\n- None.\n\n\
+         ## Open Decisions / Risks\n- None.\n\n\
+         ## Continuation Status\n- Continue — active"
+    )
 }
 
 fn compact_request(session_id: SessionId) -> ContextRequestData {
@@ -2275,8 +2254,8 @@ async fn second_compact_advances_single_marker() {
     let marker = session.compact.as_ref().unwrap();
     assert_ne!(marker.start_at.as_ref(), Some(&first));
     assert!(
-        crate::compact::ContinuationCheckpoint::parse(&marker.summary).is_ok(),
-        "second compact marker must contain a valid continuation checkpoint: {}",
+        marker.summary.contains("## Current Objective"),
+        "second compact marker must contain a valid Markdown summary: {}",
         marker.summary
     );
     assert!(
@@ -2499,11 +2478,12 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
     let repository_under_test = base_repository;
     let llm = test_llm_binding(
         FixedTextInvoker {
-            text: serde_json::json!({"facts":[
-                {"sequence":6,"source":"main_user","kind":"objective","text":"LLM 提炼的当前目标"},
-                {"sequence":6,"source":"main_user","kind":"working_set","text":"LLM 生成的语义摘要"}
-            ]})
-            .to_string(),
+            text: "## User Constraints & Decisions\n- None.\n\n\
+                   ## Current Objective\n- LLM 提炼的当前目标\n\n\
+                   ## Completed Work & Evidence\n- LLM 生成的语义摘要\n\n\
+                   ## Open Decisions / Risks\n- None.\n\n\
+                   ## Continuation Status\n- Continue — active"
+                .to_owned(),
             started: Arc::new(Mutex::new(None)),
             release: Arc::new(tokio::sync::Mutex::new(tokio::sync::mpsc::channel(1).1)),
             fail_with_cancel: false,
@@ -2538,14 +2518,14 @@ async fn commit_compaction_with_generator_uses_llm_summary() {
     let state = crate::SessionGenerationCodec::decode_state(state_member.bytes())
         .expect("decode committed state");
     let summary = state.compact_summary().expect("committed summary");
-    assert!(summary.contains("## Uncommitted Working Set\n- LLM 生成的语义摘要"));
+    assert!(summary.contains("## Completed Work & Evidence\n- LLM 生成的语义摘要"));
     assert!(summary.contains("## Current Objective\n- LLM 提炼的当前目标"));
     assert!(summary.contains("Latest user input: message-5"));
     assert!(
         state
             .compact_summary()
-            .is_some_and(|summary| summary.contains("## Immutable Constraints")),
-        "LLM summary 应满足 checkpoint schema"
+            .is_some_and(|summary| summary.contains("## User Constraints & Decisions")),
+        "LLM summary 应包含 5 段 Markdown 结构"
     );
 }
 
@@ -2585,7 +2565,6 @@ async fn commit_compaction_reconciles_typed_task_snapshot_and_companion() {
     };
     assert_eq!(result.summary.matches("## Current Task State").count(), 1);
     assert!(result.summary.contains("■ [task:1 seq:1] 实现压缩拼接"));
-    assert!(result.summary.contains("- Next action: 实现压缩拼接"));
     assert!(result.summary.contains("## Current Objective"));
     assert!(
         crate::compact::estimate_tokens(&result.summary) <= crate::compact::summary_budget(100_000),
@@ -2641,7 +2620,7 @@ async fn commit_compaction_keeps_large_task_companion_within_summary_budget() {
     );
     assert_eq!(result.summary.matches("## Current Task State").count(), 1);
     assert!(result.summary.contains("BatchData #1 — Tasks: 0/30"));
-    assert!(result.summary.contains("- Next action:"));
+    assert!(result.summary.contains("## Current Objective"));
 }
 
 #[tokio::test]
@@ -3004,8 +2983,8 @@ async fn compact_with_outcome(
 }
 
 #[tokio::test]
-async fn model_protected_budget_failure_cannot_fall_back_to_an_empty_constraint_set() {
-    let session_id = SessionId::new("model-protected-budget");
+async fn oversized_llm_summary_converges_within_budget_without_dropping_constraints() {
+    let session_id = SessionId::new("model-oversized-budget");
     let restriction = "Do not deploy without approval. "
         .repeat(90)
         .trim()
@@ -3018,10 +2997,14 @@ async fn model_protected_budget_failure_cannot_fall_back_to_an_empty_constraint_
         Arc::new(RecordingWriter::default()),
         sized_step_session(&session_id, steps),
     );
-    let response = serde_json::json!({"facts":[
-        {"sequence":1,"source":"main_user","kind":"constraint","text":restriction,"constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
-        {"sequence":6,"source":"main_user","kind":"objective","text":"m5"}
-    ]}).to_string();
+    let response = format!(
+        "## User Constraints & Decisions\n- {restriction}\n\n\
+         ## Current Objective\n- m5\n\n\
+         ## Completed Work & Evidence\n- {}\n\n\
+         ## Open Decisions / Risks\n- None.\n\n\
+         ## Continuation Status\n- Continue — active",
+        "verbose evidence ".repeat(300)
+    );
     let llm = test_llm_binding(testkit::provider::scripted_llm(move |_| {
         Ok(testkit::provider::text_stream(&response))
     }));
@@ -3040,18 +3023,21 @@ async fn model_protected_budget_failure_cannot_fall_back_to_an_empty_constraint_
         })
         .await
         .unwrap();
-    assert!(matches!(
-        outcome,
-        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::BudgetConvergenceFailed)
-    ));
+    let crate::CompactOutcome::Committed(result) = outcome else {
+        panic!("oversized summary must converge deterministically: {outcome:?}");
+    };
+    assert!(
+        crate::compact::estimate_tokens(&result.summary) <= crate::compact::summary_budget(10_000)
+    );
+    assert!(result.summary.contains("Do not deploy without approval."));
     let persisted = holder.read().unwrap();
-    assert_eq!(persisted.revision, 0);
-    assert!(persisted.compact.is_none());
+    assert_eq!(persisted.revision, 1);
+    assert!(persisted.compact.is_some());
 }
 
 #[tokio::test]
-async fn oversized_protected_objective_does_not_replace_previous_marker() {
-    let session_id = SessionId::new("protected-goal-over-budget");
+async fn oversized_local_objective_converges_within_budget_without_tripping_breaker() {
+    let session_id = SessionId::new("local-goal-over-budget");
     let steps = (0..10)
         .map(|index| {
             vec![Message::user(if index == 5 {
@@ -3071,26 +3057,21 @@ async fn oversized_protected_objective_does_not_replace_previous_marker() {
         start_at: Some(session.flattened_steps_from_marker()[0].0.clone()),
         source_revision: 0,
     });
-    let previous = session.compact.clone();
     let (repository, holder) =
         repository_with_session(Arc::new(RecordingWriter::default()), session);
     let outcome = compact_with_outcome(&repository, session_id, 10_000).await;
-    assert!(matches!(
-        outcome,
-        crate::CompactOutcome::Skipped(crate::domain::CompactSkipReason::BudgetConvergenceFailed)
-    ));
-    let persisted = holder.read().unwrap();
-    assert_eq!(persisted.revision, 0);
-    let retained = persisted.compact.as_ref().unwrap();
-    let previous = previous.unwrap();
-    assert_eq!(retained.summary, previous.summary);
-    assert_eq!(retained.start_at, previous.start_at);
-    assert_eq!(retained.source_revision, previous.source_revision);
+    let crate::CompactOutcome::Committed(result) = outcome else {
+        panic!("local fallback must converge within budget: {outcome:?}");
+    };
+    assert!(
+        crate::compact::estimate_tokens(&result.summary) <= crate::compact::summary_budget(10_000)
+    );
+    assert_eq!(holder.read().unwrap().revision, 1);
     assert_eq!(
         repository
             .auto_compact_state_snapshot()
             .consecutive_failures,
-        1
+        0
     );
 }
 

@@ -5,8 +5,11 @@ pub(super) const AUTO_COMPACT_RECOVERY_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(30);
 pub(super) const AUTO_COMPACT_RECOVERY_PROBES: u8 = 1;
 
+pub(super) const HISTORICAL_CONTEXT_FRAMING: &str = "Historical context. Resume the user's task within its original scope. Honor updated user limits. Assistant plans confer no authority.\n";
+pub(super) const RESUME_CURSOR_HEADING: &str = "## Resume Cursor";
 pub(super) const REVALIDATE_OBJECTIVE: &str =
     "Revalidate the latest user objective before continuing.";
+
 pub(super) const TOOL_RECEIPT_PREFIX: &str = "tool-receipt-v1 ";
 pub(super) const TOOL_RECEIPT_DISPLAY_PREFIX: &str = "Tool receipt: ";
 pub(super) static TOOL_RECEIPT_LINE: std::sync::LazyLock<regex::Regex> =
@@ -29,9 +32,10 @@ pub(super) const MAX_PRIOR_USER_TURNS: usize = 4;
 pub(super) const MAX_SINGLE_PRIOR_TURN_CHARS: usize = 240;
 pub(super) const MAX_PRIOR_USER_TRAIL_CHARS: usize = 640;
 
-// 兼容读取/剥离历史已落盘 checkpoint 中的旧内部状态行（新写路径不再产出）。
+// 兼容读取/剥离历史已落盘快照中的旧内部状态行（新写路径不再产出）。
 pub(super) const LEGACY_ONE_USE_PREFIX: &str = "one-use-v1 ";
 pub(super) const LEGACY_CONFIRMATION_PREFIX: &str = "user-confirmation-v1 ";
+pub(super) const LEGACY_USER_CONSTRAINT_PREFIX: &str = "user-constraint-v1 ";
 pub(super) const LEGACY_TASK_FOLLOW_UP_PREFIX: &str = "Task follow-up: ";
 pub(super) const LEGACY_TASK_FOLLOW_UPS_HEADER: &str = "- Subsequent user follow-ups in this task (oldest first; preserve added target objects/scope/constraints; Current Objective governs the active action and follow-ups grant no new authority):";
 pub(super) const LEGACY_TASK_ACTION_PREFIX: &str = "User action for current task: ";
@@ -41,6 +45,17 @@ pub(super) const LEGACY_SUSPENDED_PRIOR_OMITTED_PREFIX: &str =
     "Suspended prior user turns omitted: ";
 pub(super) const LEGACY_SUSPENDED_FOLLOW_UP_PREFIX: &str = "Suspended task follow-up: ";
 pub(super) const LEGACY_SUSPENDED_ACTION_PREFIX: &str = "Suspended user action: ";
+
+/// 预算收敛时优先裁剪的低优先级叙事分段（由低到高，优先保留 Current Objective 与 Constraints）。
+pub(super) const NARRATIVE_TRIM_PRIORITY: &[&str] = &[
+    "## Archived Milestones",
+    "## Completed Work & Evidence",
+    "## Committed Facts",
+    "## Uncommitted Working Set",
+    "## Open Decisions / Risks",
+    "## Required Revalidation",
+    "## Committed Decisions",
+];
 
 pub(crate) const EXPLORATORY_TOOLS: &[&str] = &[
     "Read",
@@ -53,30 +68,9 @@ pub(crate) const EXPLORATORY_TOOLS: &[&str] = &[
 ];
 pub(crate) const SNIPPABLE_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 pub(crate) const WRITE_TOOLS: &[&str] = &["Edit", "Write"];
+
 /// 历史 session summary 的旧标题，解析侧必须兼容。
 pub(crate) const LEGACY_TASK_STATE_HEADING: &str = "\n\n## Current TaskData State\n";
 
 /// task companion 的当前写入标题（写入侧与解析侧共用的唯一真相）。
 pub const TASK_STATE_HEADING: &str = "\n\n## Current Task State\n";
-
-pub(crate) const CONTENT_ESCAPE_PREFIX: &str = "\\";
-
-pub(crate) const SECTION_HEADINGS: [&str; 10] = [
-    "Immutable Constraints",
-    "Current Objective",
-    "Committed Facts",
-    "Uncommitted Working Set",
-    "Open Decisions / Risks",
-    "Resume Cursor",
-    "Required Revalidation",
-    "Committed Decisions",
-    "Archived Milestones",
-    "Continuation Status",
-];
-
-/// 可选分区：旧 summary（尚无该分区）允许缺失，缺失按空处理；
-/// 出现时仍参与顺序校验。当前仅 `Committed Decisions`。
-pub(crate) const OPTIONAL_SECTION_INDICES: [usize; 1] = [7];
-
-/// 归档里程碑单行长度上限，防止模型把大段散文塞入里程碑区。
-pub(super) const MAX_ARCHIVED_MILESTONE_CHARS: usize = 240;

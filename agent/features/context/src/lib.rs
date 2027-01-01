@@ -130,9 +130,8 @@ pub mod compact {
     pub use crate::adapters::compact_summary::{compact_messages_with_llm, CompactTail};
     #[cfg(test)]
     pub(crate) use crate::domain::compact::{
-        microcompact_exploration, snip_superseded_exploration, CheckpointSections,
-        ContextReadCandidate, ContextReadRun, ContextReadStep, ContinuationCheckpoint,
-        ContinuationStatus, ProtectedRunPolicy,
+        microcompact_exploration, snip_superseded_exploration, CompactSummaryDocument,
+        ContextReadCandidate, ContextReadRun, ContextReadStep, ProtectedRunPolicy,
     };
     pub use crate::domain::compact::{
         CompactMetricsData, CompactProgressFn, CompactStageData, CompactWorkData,

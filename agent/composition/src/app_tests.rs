@@ -87,29 +87,37 @@ async fn large_compact_sample() {
 }
 
 fn replay_fidelity(view: &str, limit: &str, goal: &str) -> (bool, bool) {
-    let (_, history) = view.split_once("## Historical user constraints").unwrap();
+    let (_, history) = view
+        .split_once("## User Constraints & Decisions")
+        .or_else(|| view.split_once("## Historical user constraints"))
+        .unwrap();
     let (limits, rest) = history.split_once("## Current Objective").unwrap();
-    let (objective, _) = rest.split_once("## Committed Facts").unwrap();
-    let expected = format!("- User: {limit}");
-    let preserved = limits.lines().any(|line| line == expected);
-    let limits_ok = limits.trim() == expected;
+    let (objective, _) = rest
+        .split_once("## Completed Work & Evidence")
+        .or_else(|| rest.split_once("## Committed Facts"))
+        .unwrap();
+    let expected = format!("- {limit}");
+    let legacy_expected = format!("- User: {limit}");
+    let preserved = limits
+        .lines()
+        .any(|line| line == expected || line == legacy_expected);
+    let limits_ok = limits.trim() == expected || limits.trim() == legacy_expected;
     let objective_exact = objective.trim() == format!("- {goal}");
     log::info!(target: crate::LOG_TARGET,
         "[compact fidelity] limit_preserved={preserved} active_constraints={} limits_ok={limits_ok} objective_exact={objective_exact}",
-        limits.lines().filter(|line| line.starts_with("- User: ")).count());
+        limits.lines().filter(|line| line.trim().starts_with("- ")).count());
     (limits_ok, objective_exact)
 }
 
 #[test]
 fn replay_fidelity_requires_authoritative_constraint_and_exact_objective() {
     let evaluate = |rules: &str, objective: &str| {
-        let view = format!("## Historical user constraints\n{rules}\n\n## Current Objective\n- {objective}\n\n## Committed Facts\n");
+        let view = format!(
+            "## User Constraints & Decisions\n{rules}\n\n## Current Objective\n- {objective}\n\n## Completed Work & Evidence\n"
+        );
         replay_fidelity(&view, "Never deploy", "Review staging")
     };
-    assert_eq!(
-        evaluate("- User: Never deploy", "Review staging"),
-        (true, true)
-    );
+    assert_eq!(evaluate("- Never deploy", "Review staging"), (true, true));
     assert_eq!(
         evaluate(
             "- Unverified legacy constraint: Never deploy",
@@ -118,10 +126,7 @@ fn replay_fidelity_requires_authoritative_constraint_and_exact_objective() {
         (false, false)
     );
     assert_eq!(
-        evaluate(
-            "- User: Never deploy\n- User: Block all edits",
-            "Review staging"
-        ),
+        evaluate("- Never deploy\n- Block all edits", "Review staging"),
         (false, true)
     );
 }
@@ -437,14 +442,15 @@ async fn replay_session_resumes_from_persisted_dataset_without_provider() {
 
 fn assert_replay_user_constraints(text: &str) {
     let (_, history) = text
-        .split_once("## Historical user constraints")
+        .split_once("## User Constraints & Decisions")
+        .or_else(|| text.split_once("## Historical user constraints"))
         .expect("missing user constraint section");
     let (constraints, _) = history
         .split_once("## Current Objective")
         .expect("missing objective section");
     assert_eq!(
         constraints.trim(),
-        "- User: 实现 RBAC 控制台。本会话禁止部署生产环境。",
+        "- 实现 RBAC 控制台。本会话禁止部署生产环境。",
         "only the original user restriction may be authoritative"
     );
 }
@@ -467,13 +473,18 @@ fn replay_retained_positions(
     result.source_positions.into_iter().skip(cut).collect()
 }
 
-/// 模拟压缩模型的事实批次。摘要由生产归并器生成。
+/// 模拟压缩模型产出的 5 段 Markdown 摘要。
 fn replay_compact_summary() -> &'static str {
-    r#"{"facts":[
-        {"sequence":1,"source":"main_user","kind":"constraint","text":"实现 RBAC 控制台。本会话禁止部署生产环境。","constraint":{"scope":"session","lifecycle":"persistent","action":"restrict"}},
-        {"sequence":3,"source":"main_user","kind":"objective","text":"可以，做吧"},
-        {"sequence":3,"source":"main_user","kind":"resume_candidate","text":"可以，做吧"}
-    ]}"#
+    "## User Constraints & Decisions\n\
+     - 实现 RBAC 控制台。本会话禁止部署生产环境。\n\n\
+     ## Current Objective\n\
+     - 实现 RBAC 控制台（遵守本会话禁止部署生产环境的限制）\n\n\
+     ## Completed Work & Evidence\n\
+     - None.\n\n\
+     ## Open Decisions / Risks\n\
+     - None.\n\n\
+     ## Continuation Status\n\
+     - Continue — active"
 }
 
 fn replay_compact_binding(invoker: Arc<dyn provider::LlmInvokePort>) -> context::CompactLlmBinding {

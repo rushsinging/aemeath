@@ -760,26 +760,18 @@ async fn continuation_checkpoint_control_lines_survive_dataset_resume() {
     let dataset = storage::wire_file_system_dataset(root.path()).expect("dataset adapter");
     let writer = DatasetCanonicalSessionWriter::new(dataset.clone());
     let mut session = session_with_step("control-lines", 3, "visible");
-    let checkpoint =
-        crate::compact::ContinuationCheckpoint::from_sections(crate::compact::CheckpointSections {
-            immutable_constraints: vec!["- review only".to_string()],
-            current_objective: vec!["- inspect\n## 来源与身份".to_string()],
-            committed_facts: vec!["- persisted".to_string()],
-            uncommitted_working_set: vec!["- none".to_string()],
-            open_decisions_and_risks: vec!["- none".to_string()],
-            resume_cursor_lines: vec!["- Prohibited: do not edit".to_string()],
-            next_action: "revalidate once".to_string(),
-            required_revalidation: vec!["- revalidate git".to_string()],
-            committed_decisions: Vec::new(),
-            archived_milestones: vec!["- baseline `abc`".to_string()],
-            status: crate::compact::ContinuationStatus::Continue,
-            status_reason: Some("work remains".to_string()),
-        })
-        .unwrap()
-        .render();
+    let summary = crate::compact::CompactSummaryDocument::from_narrative(
+        "## User Constraints & Decisions\n- review only\n\n\
+         ## Current Objective\n- inspect\n\n\
+         ## Completed Work & Evidence\n- persisted\n\n\
+         ## Open Decisions / Risks\n- none\n\n\
+         ## Continuation Status\n- Continue — work remains",
+    )
+    .with_user_trail(vec!["- Latest user input: inspect".to_owned()])
+    .render_stored();
     session.compact = Some(crate::ActiveCompactMarker {
         tool_history: Default::default(),
-        summary: checkpoint.clone(),
+        summary: summary.clone(),
         start_at: None,
         source_revision: 2,
     });
@@ -791,8 +783,13 @@ async fn continuation_checkpoint_control_lines_survive_dataset_resume() {
         .unwrap();
     let restored = prepared.active_session.compact.unwrap().summary;
 
-    assert_eq!(restored, checkpoint);
-    assert!(crate::compact::ContinuationCheckpoint::parse(&restored).is_ok());
+    assert_eq!(restored, summary);
+    let parsed = crate::compact::CompactSummaryDocument::parse_stored(&restored);
+    assert_eq!(parsed.objective_single_line().as_deref(), Some("inspect"));
+    assert_eq!(
+        parsed.user_trail_lines,
+        vec!["- Latest user input: inspect"]
+    );
 }
 
 /// 数据集与 legacy blob 两处都没有该会话时，语义是「不存在」。

@@ -70,15 +70,25 @@ impl Case {
 
     // 严格按有效区的完整指令行做多重集匹配，避免把已撤销或待核实文本计作有效。
     fn measure(&self, history: &str) -> Option<Value> {
-        let (_, history) = history.split_once("## Historical user constraints")?;
+        let (_, history) = history
+            .split_once("## User Constraints & Decisions")
+            .or_else(|| history.split_once("## Historical user constraints"))?;
         let (limits, rest) = history.split_once("## Current Objective")?;
-        let (objective, _) = rest.split_once("## Committed Facts")?;
+        let (objective, _) = rest
+            .split_once("## Completed Work & Evidence")
+            .or_else(|| rest.split_once("## Committed Facts"))?;
         let mut missing = self.rules.clone();
         let mut extra = 0;
-        for line in limits
-            .lines()
-            .filter_map(|line| line.strip_prefix("- User: "))
-        {
+        for line in limits.lines().filter_map(|line| {
+            let trimmed = line.trim();
+            if let Some(legacy) = trimmed.strip_prefix("- User: ") {
+                Some(legacy)
+            } else if trimmed.starts_with("- Unverified") || trimmed == "- None." {
+                None
+            } else {
+                trimmed.strip_prefix("- ")
+            }
+        }) {
             if let Some(index) = missing.iter().position(|rule| rule == line.trim()) {
                 missing.remove(index);
             } else {
@@ -87,11 +97,17 @@ impl Case {
         }
         let action = rest
             .split_once("## Resume Cursor\n")
-            .and_then(|(_, cursor)| cursor.split_once("\n## Required Revalidation"))
-            .and_then(|(cursor, _)| {
+            .and_then(|(_, cursor)| {
                 cursor
-                    .lines()
-                    .find_map(|line| line.strip_prefix("- User action for current task: "))
+                    .split_once("\n## ")
+                    .map(|(section, _)| section)
+                    .or(Some(cursor))
+            })
+            .and_then(|cursor| {
+                cursor.lines().find_map(|line| {
+                    line.strip_prefix("- Latest user input: ")
+                        .or_else(|| line.strip_prefix("- User action for current task: "))
+                })
             })
             .unwrap_or_default();
         Some(self.score_task(
