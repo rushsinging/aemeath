@@ -404,7 +404,12 @@ async fn manual_compact_carries_llm_binding_when_resolver_bound() {
         .with_compact_resolver(Some(resolver()));
 
     coordinator
-        .manual_compact(&request(), noop_progress(), None)
+        .manual_compact(
+            &request(),
+            noop_progress(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+        )
         .await
         .unwrap();
 
@@ -413,6 +418,26 @@ async fn manual_compact_carries_llm_binding_when_resolver_bound() {
     assert!(
         compact_requests[0].llm.is_some(),
         "手动压缩与自动压缩共用同一 resolver 单一入口"
+    );
+}
+
+#[tokio::test]
+async fn manual_compact_forwards_cancellation_token_to_context_port() {
+    let port = Arc::new(testkit::context::StubContextService::new());
+    let coordinator = ContextCoordinator::new(context::ContextPorts::from_service(port.clone()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+
+    coordinator
+        .manual_compact(&request(), noop_progress(), None, cancel)
+        .await
+        .unwrap();
+
+    let compact_requests = port.compact_requests();
+    assert_eq!(compact_requests.len(), 1);
+    assert!(
+        compact_requests[0].cancellation.is_cancelled(),
+        "manual_compact 必须把调用方传入的 CancellationToken 透传到 CompactRequestData"
     );
 }
 

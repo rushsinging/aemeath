@@ -306,9 +306,12 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
     async fn manual_compact(
         &mut self,
         run_id: &sdk::RunId,
-        _cancel: &CancellationToken,
+        cancel: &CancellationToken,
         progress: Arc<dyn crate::application::loop_engine::CompactProgressView>,
     ) -> Result<crate::application::loop_engine::ManualCompactionOutcome, LoopEngineError> {
+        if cancel.is_cancelled() {
+            return Err(LoopEngineError::Cancelled);
+        }
         let coordinator = crate::application::context::coordination::ContextCoordinator::new(
             self.runtime_context.context().clone(),
         )
@@ -317,9 +320,6 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
             crate::application::loop_engine::chat::task_snapshot::build_compact_task_snapshot(
                 self.runtime_context.task().as_ref(),
             );
-        // 进度视图直接透传给 coordination 包装（其内部转换 context 回调形态）。
-        // 手动压缩 = compact(trigger: Manual)（#1863：单一压缩入口）。
-        // ContextRequestData 经统一 coordinator 组装（与自动路径同源）。
         let request_source =
             crate::application::loop_engine::context_request::ContextRequestSource {
                 runtime_context: &self.runtime_context,
@@ -331,9 +331,8 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
                 agent_roles: Default::default(),
                 config: self.runtime_context.config(),
                 context_size: self.context_size,
-                max_output_tokens: 0,
+                max_output_tokens: self.runtime_context.provider_ref().max_tokens as usize,
                 raw_tool_schemas: Vec::new(),
-                // #2208：main run 无 sub 输入。
                 sub_agent: None,
             };
         let request =
@@ -345,11 +344,43 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
                 &share::ids::RunStepId::new("manual-compact"),
                 Vec::new(),
             );
+        if crate::application::loop_engine::compaction::is_blocked_by_pre_compact_hook(
+            self.runtime_context.hooks_ref(),
+            self.runtime_context.activities().as_ref(),
+            &request.step_id,
+            &self.workspace_root,
+            self.runtime_context.main_session_id(),
+            0,
+            0,
+            cancel,
+        )
+        .await
+        {
+            let notice = crate::application::loop_engine::compaction::compact_skipped_notice(
+                context::compact::CompactSkipReason::HookBlocked,
+            );
+            self.runtime_context
+                .event_sink()
+                .send_event(RuntimeStreamEvent::SystemMessage(notice))
+                .await;
+            return Ok(crate::application::loop_engine::ManualCompactionOutcome::Skipped);
+        }
+        if cancel.is_cancelled() {
+            return Err(LoopEngineError::Cancelled);
+        }
         match coordinator
-            .manual_compact(&request, progress, task_snapshot)
+            .manual_compact(&request, progress, task_snapshot, cancel.clone())
             .await
         {
             Ok(crate::ports::CompactOutcome::Committed(result)) => {
+                crate::application::loop_engine::compaction::record_compact_usage(
+                    self.runtime_context.usage_sink().as_ref(),
+                    self.runtime_context.main_session_id(),
+                    run_id,
+                    &request.step_id,
+                    &self.runtime_context.provider_ref().model,
+                    &result.metrics,
+                );
                 let notice = crate::application::loop_engine::compaction::compact_committed_notice(
                     &result.quality,
                 );
@@ -362,6 +393,9 @@ impl crate::application::loop_engine::ManualCompactionPort for ChatManualCompact
                     .await;
                 Ok(crate::application::loop_engine::ManualCompactionOutcome::Committed)
             }
+            Ok(crate::ports::CompactOutcome::Skipped(
+                context::compact::CompactSkipReason::Cancelled,
+            )) => Err(LoopEngineError::Cancelled),
             Ok(crate::ports::CompactOutcome::Skipped(reason)) => {
                 let notice =
                     crate::application::loop_engine::compaction::compact_skipped_notice(reason);

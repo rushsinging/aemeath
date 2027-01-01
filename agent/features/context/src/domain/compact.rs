@@ -18,7 +18,8 @@ mod user_trail;
 
 pub(crate) use receipt_guard::{has_conversation_source, is_main_user};
 pub(crate) use summary_document::{
-    render_historical_context as historical_context, CompactSummaryDocument,
+    merge_chunk_narratives_by_section, render_historical_context as historical_context,
+    CompactSummaryDocument,
 };
 pub(crate) use tool_history::ToolHistory;
 pub(crate) use user_trail::UserTurnTrail;

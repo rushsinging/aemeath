@@ -2624,6 +2624,109 @@ async fn commit_compaction_keeps_large_task_companion_within_summary_budget() {
 }
 
 #[tokio::test]
+async fn commit_compaction_upgrades_llm_quality_when_secondary_framing_forces_trim() {
+    struct StaticMarkdownInvoker(String);
+
+    #[async_trait]
+    impl provider::LlmInvokePort for StaticMarkdownInvoker {
+        async fn invoke_stream(
+            &self,
+            _model: &provider::ModelInfo,
+            _request: &provider::ProviderRequestData,
+        ) -> Result<provider::ProviderResponseStream, provider::ProviderError> {
+            Err(provider::ProviderError::fatal(
+                provider::ProviderErrorKind::UpstreamUnavailable,
+                "unused",
+            ))
+        }
+
+        async fn invoke_text(
+            &self,
+            _model: &provider::ModelInfo,
+            _request: &provider::ProviderRequestData,
+        ) -> Result<provider::LlmTextOutputData, provider::ProviderError> {
+            Ok(provider::LlmTextOutputData {
+                text: self.0.clone(),
+                completion_reason: Some("stop".to_owned()),
+                token_usage: None,
+                text_delta_count: 1,
+                non_text_delta_count: 0,
+                stream_completed: true,
+            })
+        }
+    }
+
+    // context_size = 6_000 -> summary_budget = 300 tokens.
+    // 构造一个本身约 270 token（在 300 以内，但加上 historical_context framing 约 40 token 后
+    // 超过 effective budget ~260 token）的 LLM 叙事，验证 compact_session 二次裁剪后会把
+    // Llm 升级为 LlmWithLocalBudgetDegradation。
+    let filler = (1..=14)
+        .map(|index| format!("- 证据条目 {index}: verify compact framing headroom behavior"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let narrative = format!(
+        "## User Constraints & Decisions\n- 保留核心约束\n\n\
+         ## Current Objective\n- 验证二次预算裁剪同步降级质量标签\n\n\
+         ## Completed Work & Evidence\n{filler}\n\n\
+         ## Open Decisions / Risks\n- None.\n\n\
+         ## Continuation Status\n- Continue — active"
+    );
+    let writer = Arc::new(RecordingWriter::default());
+    let session_id = SessionId::new("session-secondary-trim");
+    let (base_repository, _holder) =
+        repository_with_session(writer, ten_step_session(&session_id, vec![], 0));
+    let mut request = compact_request(session_id);
+    request.context_size = 6_000;
+    let binding = crate::CompactLlmBinding {
+        invoker: Arc::new(StaticMarkdownInvoker(narrative)),
+        model: provider::ModelInfo {
+            provider: "test".to_owned(),
+            model: "static".to_owned(),
+            supports_tools: false,
+            supports_parallel_tool_calls: false,
+            supports_streaming: true,
+            supported_reasoning: Vec::new(),
+            server_effort_map: Vec::new(),
+            context_limit: Some(32_000),
+            output_limit: Some(4_096),
+        },
+        max_output_tokens: 4_096,
+        compact_context_window: Some(32_000),
+        max_concurrency: 1,
+        reasoning: ReasoningLevel::Low,
+    };
+
+    let outcome = base_repository
+        .commit_compaction(&crate::CompactRequestData {
+            llm: Some(binding),
+            run_id: request.run_id.clone(),
+            source_revision: SessionRevision::new(0),
+            source: request,
+            trigger: crate::CompactTrigger::Automatic,
+            progress: None,
+            task_snapshot: None,
+            cancellation: tokio_util::sync::CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    let crate::CompactOutcome::Committed(result) = outcome else {
+        panic!("expected committed compact: {outcome:?}");
+    };
+
+    assert_eq!(
+        result.quality,
+        crate::compact::CompactSummaryQuality::LlmWithLocalBudgetDegradation,
+        "secondary framing trim in compact_session must upgrade Llm quality"
+    );
+    assert!(
+        crate::compact::estimate_tokens(&crate::domain::compact::historical_context(
+            &result.summary
+        )) <= crate::compact::summary_budget(6_000),
+        "historical_context rendered summary must fit within summary_budget(6_000)"
+    );
+}
+
+#[tokio::test]
 async fn append_recovers_from_wiped_dataset_by_full_rebuild() {
     let writer = Arc::new(RecordingWriter {
         wiped: true,

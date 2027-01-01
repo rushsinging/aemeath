@@ -11,7 +11,7 @@ use super::constants::{
     LEGACY_ONE_USE_PREFIX, LEGACY_TASK_FOLLOW_UPS_HEADER, LEGACY_TASK_FOLLOW_UP_PREFIX,
     LEGACY_TASK_STATE_HEADING, NARRATIVE_TRIM_PRIORITY, PRIOR_USER_TURNS_HEADER,
     PRIOR_USER_TURNS_OMITTED_PREFIX, PRIOR_USER_TURN_PREFIX, RESUME_CURSOR_HEADING,
-    TASK_STATE_HEADING,
+    REVALIDATE_OBJECTIVE, TASK_STATE_HEADING,
 };
 use super::llm_error::CompactLlmError;
 use super::receipt_guard::{
@@ -275,6 +275,126 @@ impl CompactSummaryDocument {
             self.tool_receipt_lines.remove(0);
         }
         false
+    }
+}
+
+/// 多块 Reduce 调用失败时的本地按段合并：把按时间排序的分块 5 段叙事归并为
+/// 单份 5 段 Markdown，避免重复标题与 `---` 拼接伪影。
+pub(crate) fn merge_chunk_narratives_by_section(chunk_narratives: &[String]) -> String {
+    let mut constraints = Vec::new();
+    let mut seen_constraints = std::collections::HashSet::new();
+    let mut chunk_objectives: Vec<Vec<String>> = Vec::new();
+    let mut evidence = Vec::new();
+    let mut seen_evidence = std::collections::HashSet::new();
+    let mut risks = Vec::new();
+    let mut seen_risks = std::collections::HashSet::new();
+    let mut latest_status: Vec<String> = Vec::new();
+
+    for raw_chunk in chunk_narratives {
+        let cleaned = CompactSummaryDocument::from_narrative(raw_chunk).narrative;
+        for (heading, lines) in split_markdown_sections(&cleaned) {
+            match heading.as_deref() {
+                Some("## User Constraints & Decisions") => {
+                    for line in lines {
+                        push_unique_bullet(&mut constraints, &mut seen_constraints, &line);
+                    }
+                }
+                Some("## Current Objective") => {
+                    let objective_lines = lines
+                        .into_iter()
+                        .filter(|line| !is_placeholder_bullet(line))
+                        .map(|line| normalize_bullet(&line))
+                        .collect::<Vec<_>>();
+                    if !objective_lines.is_empty() {
+                        chunk_objectives.push(objective_lines);
+                    }
+                }
+                Some("## Completed Work & Evidence") => {
+                    for line in lines {
+                        push_unique_bullet(&mut evidence, &mut seen_evidence, &line);
+                    }
+                }
+                Some("## Open Decisions / Risks") => {
+                    for line in lines {
+                        push_unique_bullet(&mut risks, &mut seen_risks, &line);
+                    }
+                }
+                Some("## Continuation Status") => {
+                    let status_lines = lines
+                        .into_iter()
+                        .filter(|line| !is_placeholder_bullet(line))
+                        .map(|line| normalize_bullet(&line))
+                        .collect::<Vec<_>>();
+                    if !status_lines.is_empty() {
+                        latest_status = status_lines;
+                    }
+                }
+                _ => {
+                    for line in lines {
+                        push_unique_bullet(&mut evidence, &mut seen_evidence, &line);
+                    }
+                }
+            }
+        }
+    }
+
+    let active_objective = chunk_objectives
+        .pop()
+        .unwrap_or_else(|| vec![format!("- {REVALIDATE_OBJECTIVE}")]);
+    let active_objective_joined = active_objective.join("\n");
+    for earlier_objective in chunk_objectives {
+        for line in earlier_objective {
+            let body = bullet_body(&line).trim();
+            if !body.is_empty() && !active_objective_joined.contains(body) {
+                let note = format!("- Earlier chunk objective: {body}");
+                push_unique_bullet(&mut evidence, &mut seen_evidence, &note);
+            }
+        }
+    }
+
+    if constraints.is_empty() {
+        constraints.push("- None.".to_owned());
+    }
+    if evidence.is_empty() {
+        evidence.push("- None.".to_owned());
+    }
+    if risks.is_empty() {
+        risks.push("- None.".to_owned());
+    }
+    if latest_status.is_empty() {
+        latest_status
+            .push("- Continue — multi-chunk reduce fell back to local section merge.".to_owned());
+    }
+
+    let sections = vec![
+        (
+            Some("## User Constraints & Decisions".to_owned()),
+            constraints,
+        ),
+        (Some("## Current Objective".to_owned()), active_objective),
+        (Some("## Completed Work & Evidence".to_owned()), evidence),
+        (Some("## Open Decisions / Risks".to_owned()), risks),
+        (Some("## Continuation Status".to_owned()), latest_status),
+    ];
+    join_markdown_sections(&sections)
+}
+
+fn is_placeholder_bullet(line: &str) -> bool {
+    let body = bullet_body(line).trim();
+    body.is_empty() || body.eq_ignore_ascii_case("none") || body.eq_ignore_ascii_case("none.")
+}
+
+fn push_unique_bullet(
+    target: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    line: &str,
+) {
+    if is_placeholder_bullet(line) {
+        return;
+    }
+    let normalized = normalize_bullet(line);
+    if seen.insert(normalized.clone()) {
+        target.push(normalized);
     }
 }
 

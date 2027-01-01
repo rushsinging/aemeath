@@ -84,11 +84,98 @@ pub(crate) struct NoopCompactionObserver;
 #[async_trait]
 impl CompactionObserver for NoopCompactionObserver {}
 
+/// 分发 `PreCompact` Hook；收到 `Block` directive 时返回 `true`，
+/// 由调用方短路本次压缩并产出 `CompactOutcome::Skipped(CompactSkipReason::HookBlocked)`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn is_blocked_by_pre_compact_hook(
+    hook_port: &std::sync::Arc<dyn hook::HookDispatcher>,
+    activities: &crate::application::activity::ActivityCoordinator,
+    run_step_id: &sdk::RunStepId,
+    workspace_root: &std::path::Path,
+    main_session_id: &str,
+    run_steps: usize,
+    messages_count: usize,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let dispatch = crate::application::loop_engine::chat::hook_ui::dispatch_hook(
+        hook_port,
+        activities,
+        run_step_id,
+        hook::HookInvocationData::PreCompact {
+            run_steps,
+            messages_count,
+        },
+        workspace_root,
+        main_session_id,
+        cancellation,
+    )
+    .await;
+    if crate::application::loop_engine::chat::hook_ui::dispatch_is_blocking(&dispatch) {
+        log::info!(
+            target: crate::LOG_TARGET,
+            "[compact] PreCompact hook blocked compaction run_steps={run_steps} messages_count={messages_count}"
+        );
+        return true;
+    }
+    false
+}
+
+/// 将压缩 LLM 调用的汇总 token 用量写入共享 `UsageSink`（`/usage` 事实源）。
+///
+/// 本地压缩或上游未上报用量时静默跳过；`metrics.model` 形如 `"provider/model"`，
+/// 未携带 provider 前缀时回退到会话模型元信息。
+pub(crate) fn record_compact_usage(
+    sink: &dyn crate::ports::UsageSink,
+    session_id: &str,
+    run_id: &sdk::RunId,
+    run_step_id: &sdk::RunStepId,
+    fallback_model: &crate::ports::ModelInfo,
+    metrics: &context::compact::CompactMetricsData,
+) {
+    if metrics.provider.usage_calls == 0 {
+        return;
+    }
+    let to_u32 = |value: Option<u64>| value.map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+    let usage = crate::ports::TokenUsageData {
+        input_tokens: to_u32(metrics.provider.usage_input_tokens),
+        output_tokens: to_u32(metrics.provider.usage_output_tokens),
+        cache_write_tokens: to_u32(metrics.provider.usage_cache_write_tokens),
+        cache_read_tokens: to_u32(metrics.provider.usage_cache_read_tokens),
+        reasoning_tokens: to_u32(metrics.provider.usage_reasoning_tokens),
+    };
+    let mut model = fallback_model.clone();
+    if let Some((provider, model_name)) = metrics
+        .model
+        .as_deref()
+        .and_then(|label| label.split_once('/'))
+    {
+        model.provider = provider.to_owned();
+        model.model = model_name.to_owned();
+    }
+    let context = crate::application::model::usage::UsageRecordContext {
+        session_id: sdk::SessionId::new(session_id),
+        run_id: run_id.clone(),
+        run_step_id: run_step_id.clone(),
+        model_invocation_id: sdk::ModelInvocationId::new_v7(),
+        model,
+    };
+    crate::application::model::invocation::record_successful_usage(
+        sink,
+        context,
+        usage,
+        crate::application::model::invocation::unix_timestamp_millis,
+    );
+}
+
 pub(crate) struct CompactionCoordinator {
     context: ContextCoordinator,
     usage: RunUsageTracker,
     published_state: crate::application::published_state::PublishedStateRegistry,
     event_sink: crate::application::loop_engine::chat::ChatEventSinkHandle,
+    hooks: std::sync::Arc<dyn hook::HookDispatcher>,
+    activities: std::sync::Arc<crate::application::activity::ActivityCoordinator>,
+    usage_sink: std::sync::Arc<dyn crate::ports::UsageSink>,
+    fallback_model: crate::ports::ModelInfo,
     session_id: String,
 }
 
@@ -100,7 +187,11 @@ impl CompactionCoordinator {
             usage: runtime_context.usage(),
             published_state: runtime_context.published_state(),
             event_sink: runtime_context.event_sink(),
-            session_id: runtime_context.skill_load_session_id().to_string(),
+            hooks: runtime_context.hooks(),
+            activities: runtime_context.activities().clone(),
+            usage_sink: runtime_context.usage_sink(),
+            fallback_model: runtime_context.provider_ref().model.clone(),
+            session_id: runtime_context.main_session_id().to_string(),
         }
     }
 
@@ -116,11 +207,7 @@ impl CompactionCoordinator {
             .build_window(request)
             .await
             .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
-        let decision = self
-            .context
-            .compaction_decision(request)
-            .await
-            .map_err(|error| LoopEngineError::Adapter(error.to_string()))?;
+        let decision = window.compaction_decision.clone();
         if decision.needed {
             log::warn!(
                 target: crate::LOG_TARGET,
@@ -156,27 +243,44 @@ impl CompactionCoordinator {
     where
         O: CompactionObserver,
     {
-        let source_revision = execution
+        let (source_revision, messages_count) = execution
             .context_window()
-            .map(|window| window.backing_revision)
+            .map(|window| (window.backing_revision, window.messages.len()))
             .ok_or_else(|| LoopEngineError::Adapter("ContextWindowData 尚未构建".to_string()))?;
         let request = execution
             .context_request()
             .cloned()
             .ok_or_else(|| LoopEngineError::Adapter("ContextRequestData 尚未冻结".to_string()))?;
-        let outcome = self
-            .context
-            .compact(
-                &request,
-                source_revision,
-                progress,
-                task_snapshot,
-                cancellation,
-            )
-            .await
-            .map_err(|error| {
-                LoopEngineError::Adapter(format!("上下文压缩失败（{}）", error.compact_reason()))
-            })?;
+        let outcome = if is_blocked_by_pre_compact_hook(
+            &self.hooks,
+            self.activities.as_ref(),
+            &request.step_id,
+            &request.workspace_root,
+            &self.session_id,
+            execution.step_ordinal(),
+            messages_count,
+            &cancellation,
+        )
+        .await
+        {
+            CompactOutcome::Skipped(context::compact::CompactSkipReason::HookBlocked)
+        } else {
+            self.context
+                .compact(
+                    &request,
+                    source_revision,
+                    progress,
+                    task_snapshot,
+                    cancellation,
+                )
+                .await
+                .map_err(|error| {
+                    LoopEngineError::Adapter(format!(
+                        "上下文压缩失败（{}）",
+                        error.compact_reason()
+                    ))
+                })?
+        };
         match &outcome {
             CompactOutcome::Skipped(reason) => {
                 let (tokens, threshold) = execution
@@ -194,6 +298,14 @@ impl CompactionCoordinator {
                 );
             }
             CompactOutcome::Committed(result) => {
+                record_compact_usage(
+                    self.usage_sink.as_ref(),
+                    &self.session_id,
+                    &request.run_id,
+                    &request.step_id,
+                    &self.fallback_model,
+                    &result.metrics,
+                );
                 log::info!(
                     target: crate::LOG_TARGET,
                     "[compact] committed summary_chars={} recent_messages={} quality={:?}",

@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use share::ids::SessionId;
 use share::message::Message;
 
-use super::compact_generation::{compact_frozen_window, CompactModel, CompactWindow};
+use super::compact_generation::{
+    apply_task_snapshot_companion, compact_frozen_window, effective_summary_budget, CompactModel,
+    CompactWindow,
+};
 use crate::domain::compact::{
     AutoCompactAttemptIdentity, AutoCompactState, CompactMetricsData, ToolHistory,
 };
@@ -246,7 +249,6 @@ impl<Model: CompactModel> CompactSessionUseCase<Model> {
             context_size,
             llm,
             progress.as_deref(),
-            task_snapshot,
             cancellation,
             window,
         )
@@ -254,49 +256,25 @@ impl<Model: CompactModel> CompactSessionUseCase<Model> {
         let document =
             crate::domain::compact::CompactSummaryDocument::parse_stored(&compacted.summary)
                 .with_tool_history(tool_history);
-        let stored_without_companion = document.render_stored();
-        // 提交前也预留请求侧历史标识的开销，避免新快照刚提交就无法加载。
-        let stored_tokens = crate::domain::token_budget::estimate_tokens(&stored_without_companion);
-        let history_tokens = crate::domain::token_budget::estimate_tokens(
-            &crate::domain::compact::historical_context(&stored_without_companion),
-        );
-        let budget = crate::domain::token_budget::summary_budget(context_size)
-            .saturating_sub(history_tokens.saturating_sub(stored_tokens));
-        let summary = Self::append_task_snapshot_companion(document, task_snapshot, budget);
+        let budget = effective_summary_budget(context_size, &document);
+        let (summary, trimmed) = apply_task_snapshot_companion(document, task_snapshot, budget);
+        let mut quality = compacted.quality;
+        let mut metrics = compacted.metrics;
+        if trimmed {
+            if quality == CompactSummaryQuality::Llm {
+                quality = CompactSummaryQuality::LlmWithLocalBudgetDegradation;
+            }
+            *metrics
+                .degradation_reasons
+                .entry("budget_convergence".to_owned())
+                .or_default() += 1;
+        }
         Ok(Some(GeneratedCompact {
             summary,
             recent_messages: compacted.recent_messages,
-            quality: compacted.quality,
-            metrics: compacted.metrics,
+            quality,
+            metrics,
         }))
-    }
-
-    /// 将 typed TaskData snapshot 确定性渲染为非权威 companion，并将完整 summary
-    /// 收敛到同一 Context-owned summary budget。
-    fn append_task_snapshot_companion(
-        mut document: crate::domain::compact::CompactSummaryDocument,
-        task_snapshot: Option<&task::CompactTaskSnapshotData>,
-        budget: usize,
-    ) -> String {
-        let Some(snapshot) = task_snapshot.filter(|snapshot| !snapshot.items().is_empty()) else {
-            document.fit_within_budget(budget);
-            return document.render_stored();
-        };
-
-        let mut item_limit = snapshot.items().len();
-        loop {
-            let companion = snapshot.render_companion_with_limit(item_limit);
-            let mut candidate = document.clone().with_task_companion(Some(companion));
-            if crate::domain::token_budget::estimate_tokens(&candidate.render_stored()) <= budget {
-                return candidate.render_stored();
-            }
-            if item_limit == 0 {
-                // 即使 0 项头部也超预算时，先收缩叙事再重检；仍放不下则放弃 companion。
-                candidate.fit_within_budget(budget);
-                return candidate.render_stored();
-            }
-            item_limit -= 1;
-        }
     }
 
     fn begin_auto_compact_attempt(&self, failure_limit: u8) -> Option<AutoCompactAttemptPermit> {

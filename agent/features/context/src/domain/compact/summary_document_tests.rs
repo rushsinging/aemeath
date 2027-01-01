@@ -224,3 +224,61 @@ fn fit_within_budget_trims_low_priority_sections_first_and_never_fails() {
         estimate_tokens(&tiny_rendered)
     );
 }
+
+#[test]
+fn merge_chunk_narratives_by_section_deduplicates_headings_and_keeps_latest_objective() {
+    let chunk0 = "\
+## User Constraints & Decisions
+- 禁止直接 push 到 main
+
+## Current Objective
+- 拆分索引模块并清理死代码
+
+## Completed Work & Evidence
+- 已读取 index.rs
+
+## Open Decisions / Risks
+- None.
+
+## Continuation Status
+- Continue — 还有测试待补";
+
+    let chunk1 = "\
+## User Constraints & Decisions
+- 禁止直接 push 到 main
+- 必须保留旧接口兼容
+
+## Current Objective
+- 补齐分区迁移集成测试并提交 PR
+
+## Completed Work & Evidence
+- 已读取 index.rs
+- 新增 migration_tests.rs
+
+## Open Decisions / Risks
+- 迁移脚本尚未在 staging 验证
+
+## Continuation Status
+- Continue — 准备运行全量门禁";
+
+    let merged = merge_chunk_narratives_by_section(&[chunk0.to_owned(), chunk1.to_owned()]);
+    assert_eq!(merged.matches("## User Constraints & Decisions").count(), 1);
+    assert_eq!(merged.matches("## Current Objective").count(), 1);
+    assert_eq!(merged.matches("## Completed Work & Evidence").count(), 1);
+    assert_eq!(merged.matches("## Open Decisions / Risks").count(), 1);
+    assert_eq!(merged.matches("## Continuation Status").count(), 1);
+    assert!(!merged.contains("\n---\n"));
+
+    let doc = CompactSummaryDocument::from_narrative(&merged);
+    assert_eq!(
+        doc.objective_single_line().as_deref(),
+        Some("补齐分区迁移集成测试并提交 PR")
+    );
+    assert!(merged.contains("禁止直接 push 到 main"));
+    assert_eq!(merged.matches("禁止直接 push 到 main").count(), 1);
+    assert!(merged.contains("必须保留旧接口兼容"));
+    assert!(merged.contains("Earlier chunk objective: 拆分索引模块并清理死代码"));
+    assert!(merged.contains("迁移脚本尚未在 staging 验证"));
+    assert!(!merged.contains("- None."));
+    assert!(merged.contains("准备运行全量门禁"));
+}

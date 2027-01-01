@@ -616,3 +616,113 @@ fn percentile_ms_handles_empty_and_sorted_samples() {
     assert_eq!(percentile_ms(&[10, 20, 30, 40, 50], 0.50), 30);
     assert_eq!(percentile_ms(&[10, 20, 30, 40, 50], 0.95), 50);
 }
+
+#[tokio::test]
+async fn reduce_failure_with_zero_degraded_chunks_reports_local_fallback_and_single_headings() {
+    let chunk0_md = valid_markdown(
+        "早期块目标：梳理索引读取",
+        "- 禁止修改公开接口",
+        "- 已读取 index.rs",
+        "- None.",
+    );
+    let chunk1_md = valid_markdown(
+        "最新块目标：修复迁移边界并补测试",
+        "- 禁止修改公开接口\n- 保持向后兼容",
+        "- 已新增 migration.rs",
+        "- staging 尚未验证",
+    );
+    let ok_output = |text: &str| {
+        Ok(LlmTextOutputData {
+            text: text.to_owned(),
+            completion_reason: Some("stop".to_owned()),
+            token_usage: Some(TokenUsageData {
+                input_tokens: Some(100),
+                output_tokens: Some(40),
+                reasoning_tokens: None,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+            }),
+            text_delta_count: 1,
+            non_text_delta_count: 0,
+            stream_completed: true,
+        })
+    };
+    let invoker = Arc::new(ScriptedInvoker::from_results(vec![
+        ok_output(&chunk0_md),
+        ok_output(&chunk1_md),
+        Err(ProviderError::fatal(
+            ProviderErrorKind::UpstreamUnavailable,
+            "reduce stage failed",
+        )),
+    ]));
+    let binding = test_binding(invoker, Some(4_000), 1);
+    let cancel = CancellationToken::new();
+    let messages = (0..8)
+        .map(|index| {
+            Message::user(format!(
+                "reduce-fallback-{index}: {}",
+                "chunk-padding-segment ".repeat(450)
+            ))
+        })
+        .collect::<Vec<_>>();
+
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        64_000,
+        Some(&binding),
+        None,
+        None,
+        &cancel,
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("reduce failure must degrade cleanly without aborting");
+
+    assert_eq!(result.metrics.degraded_chunks, 0);
+    assert!(
+        matches!(result.quality, CompactSummaryQuality::LocalFallback(_)),
+        "reduce failure with 0 degraded map chunks must report LocalFallback, got {:?}",
+        result.quality
+    );
+    assert_eq!(result.summary.matches("## Current Objective").count(), 1);
+    assert!(!result.summary.contains("\n---\n"));
+    assert!(result.summary.contains("最新块目标：修复迁移边界并补测试"));
+    assert!(result.summary.contains("禁止修改公开接口"));
+}
+
+#[tokio::test]
+async fn compact_messages_with_llm_appends_task_snapshot_companion() {
+    let summary_md = valid_markdown("推进压缩清理", "- None.", "- 完成首轮梳理", "- None.");
+    let invoker = Arc::new(ScriptedInvoker::from_texts(vec![&summary_md]));
+    let binding = test_binding(invoker, Some(32_000), 1);
+    let cancel = CancellationToken::new();
+    let messages = (0..8)
+        .map(|index| Message::user(format!("task-turn-{index}")))
+        .collect::<Vec<_>>();
+    let snapshot = task::CompactTaskSnapshotData::active(
+        1,
+        1,
+        "实现压缩任务拼接",
+        vec![task::CompactTaskItemData::in_progress(
+            1,
+            "实现压缩任务拼接",
+        )],
+    );
+
+    let result = compact_messages_with_llm(
+        &messages,
+        None,
+        32_000,
+        Some(&binding),
+        None,
+        Some(&snapshot),
+        &cancel,
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("direct compact_messages_with_llm with task snapshot must succeed");
+
+    assert_eq!(result.summary.matches("## Current Task State").count(), 1);
+    assert!(result.summary.contains("■ [task:1 seq:1] 实现压缩任务拼接"));
+}

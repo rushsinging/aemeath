@@ -23,6 +23,57 @@ async fn eval_compact_errors_exclude_raw_input() {
     assert_eq!(error, "invalid_message");
 }
 
+#[test]
+fn eval_compact_context_size_falls_back_to_compact_context_window() {
+    struct UnusedInvoker;
+
+    #[async_trait::async_trait]
+    impl provider::LlmInvokePort for UnusedInvoker {
+        async fn invoke_stream(
+            &self,
+            _model: &provider::ModelInfo,
+            _request: &provider::ProviderRequestData,
+        ) -> Result<provider::ProviderResponseStream, provider::ProviderError> {
+            Err(provider::ProviderError::fatal(
+                provider::ProviderErrorKind::UpstreamUnavailable,
+                "unused",
+            ))
+        }
+    }
+
+    let model = |context_limit| provider::ModelInfo {
+        provider: "test".to_owned(),
+        model: "m".to_owned(),
+        supports_tools: false,
+        supports_parallel_tool_calls: false,
+        supports_streaming: true,
+        supported_reasoning: Vec::new(),
+        server_effort_map: Vec::new(),
+        context_limit,
+        output_limit: Some(4096),
+    };
+    let invoker: Arc<dyn provider::LlmInvokePort> = Arc::new(UnusedInvoker);
+    let with_limit = context::CompactLlmBinding {
+        invoker: Arc::clone(&invoker),
+        model: model(Some(200_000)),
+        max_output_tokens: 4096,
+        compact_context_window: Some(64_000),
+        max_concurrency: 2,
+        reasoning: share::reasoning::ReasoningLevel::Low,
+    };
+    assert_eq!(eval_compact_context_size(&with_limit), 200_000);
+
+    let fallback = context::CompactLlmBinding {
+        invoker,
+        model: model(None),
+        max_output_tokens: 4096,
+        compact_context_window: Some(64_000),
+        max_concurrency: 2,
+        reasoning: share::reasoning::ReasoningLevel::Low,
+    };
+    assert_eq!(eval_compact_context_size(&fallback), 64_000);
+}
+
 /// 对照大样本分块。输入只读脱敏 JSONL，不装配工具执行器。
 #[tokio::test]
 #[ignore = "requires isolated config, redacted large fixture and live compact provider"]

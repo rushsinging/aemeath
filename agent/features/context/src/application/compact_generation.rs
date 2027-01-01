@@ -4,12 +4,13 @@
 //! 机械原话轨迹拼接与降级指标，不直接构造 provider 请求。
 
 use super::compact_fallback::{build_summary_text, local_chunk_fallback_markdown};
-use super::constants::MAX_REDUCE_REFRESH_ROUNDS;
+use super::constants::{MAX_REDUCE_REFRESH_ROUNDS, MECHANICAL_FRAMING_RESERVE_TOKENS};
 use crate::application::compact_retry::CompactRetry;
 use crate::domain::compact::llm_error::CompactLlmError;
 use crate::domain::compact::{
-    sanitize_tool_pairs, CompactBudgetSources, CompactMetricsData, CompactProgressFn,
-    CompactStageData, CompactSummaryDocument, CompactWorkData, UserTurnTrail,
+    merge_chunk_narratives_by_section, sanitize_tool_pairs, CompactBudgetSources,
+    CompactMetricsData, CompactProgressFn, CompactStageData, CompactSummaryDocument,
+    CompactWorkData, UserTurnTrail,
 };
 use crate::domain::{CompactLlmBinding, CompactSummaryQuality};
 use futures_util::StreamExt;
@@ -86,6 +87,7 @@ fn emit_progress_completed(
 struct PipelineCompactOutput {
     summary: String,
     degraded_chunks: usize,
+    reduce_failed: bool,
     degradation_failure: Option<String>,
     locally_degraded_to_budget: bool,
     metrics: CompactMetricsData,
@@ -94,7 +96,10 @@ struct PipelineCompactOutput {
 impl PipelineCompactOutput {
     fn quality(&self) -> CompactSummaryQuality {
         match &self.degradation_failure {
-            Some(failure) if self.degraded_chunks == self.metrics.chunk_count => {
+            Some(failure)
+                if self.degraded_chunks == self.metrics.chunk_count
+                    || (self.reduce_failed && self.degraded_chunks == 0) =>
+            {
                 CompactSummaryQuality::LocalFallback(failure.clone())
             }
             Some(failure) => CompactSummaryQuality::PartialMapFallback {
@@ -279,6 +284,51 @@ fn split_messages_into_chunks(messages: &[Message], target_tokens: usize) -> Vec
     chunks
 }
 
+/// 计算扣除历史视图 framing 头额外 token 后的有效持久化预算，确保新快照落盘后
+/// 经 `historical_context` 渲染仍不超过 `summary_budget(context_size)`。
+pub(crate) fn effective_summary_budget(
+    context_size: usize,
+    document: &CompactSummaryDocument,
+) -> usize {
+    let stored = document.render_stored();
+    let stored_tokens = crate::domain::token_budget::estimate_tokens(&stored);
+    let history_tokens = crate::domain::token_budget::estimate_tokens(
+        &crate::domain::compact::historical_context(&stored),
+    );
+    crate::domain::token_budget::summary_budget(context_size)
+        .saturating_sub(history_tokens.saturating_sub(stored_tokens))
+}
+
+/// 将 typed TaskData snapshot 确定性渲染为非权威 companion，并将完整 summary
+/// 收敛到同一 Context-owned summary budget。
+///
+/// 返回 `(rendered_summary, summary_trimmed)`：`summary_trimmed == true` 表示为了
+/// 满足预算而触发了 `fit_within_budget` 本地裁剪（仅缩减任务项条数不算摘要降级）。
+pub(crate) fn apply_task_snapshot_companion(
+    mut document: CompactSummaryDocument,
+    task_snapshot: Option<&task::CompactTaskSnapshotData>,
+    budget: usize,
+) -> (String, bool) {
+    let Some(snapshot) = task_snapshot.filter(|snapshot| !snapshot.items().is_empty()) else {
+        let already_fit = document.fit_within_budget(budget);
+        return (document.render_stored(), !already_fit);
+    };
+
+    let mut item_limit = snapshot.items().len();
+    loop {
+        let companion = snapshot.render_companion_with_limit(item_limit);
+        let mut candidate = document.clone().with_task_companion(Some(companion));
+        if crate::domain::token_budget::estimate_tokens(&candidate.render_stored()) <= budget {
+            return (candidate.render_stored(), false);
+        }
+        if item_limit == 0 {
+            let already_fit = candidate.fit_within_budget(budget);
+            return (candidate.render_stored(), !already_fit);
+        }
+        item_limit -= 1;
+    }
+}
+
 pub(crate) async fn compact_messages_with_llm<Model: CompactModel>(
     messages: &[Message],
     previous_summary: Option<&str>,
@@ -291,17 +341,33 @@ pub(crate) async fn compact_messages_with_llm<Model: CompactModel>(
 ) -> Result<CompactResult, crate::domain::CompactSkipReason> {
     let window = frozen_compact_cut(messages, tail)
         .ok_or(crate::domain::CompactSkipReason::ResumeProtection)?;
-    compact_frozen_window::<Model>(
+    let mut result = compact_frozen_window::<Model>(
         messages,
         previous_summary,
         context_size,
         binding,
         progress,
-        task_snapshot,
         cancel,
         &window,
     )
-    .await
+    .await?;
+    if task_snapshot.is_some() {
+        let document = CompactSummaryDocument::parse_stored(&result.summary);
+        let budget = effective_summary_budget(context_size, &document);
+        let (summary, trimmed) = apply_task_snapshot_companion(document, task_snapshot, budget);
+        result.summary = summary;
+        if trimmed {
+            if result.quality == CompactSummaryQuality::Llm {
+                result.quality = CompactSummaryQuality::LlmWithLocalBudgetDegradation;
+            }
+            *result
+                .metrics
+                .degradation_reasons
+                .entry("budget_convergence".to_owned())
+                .or_default() += 1;
+        }
+    }
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,7 +377,6 @@ pub(crate) async fn compact_frozen_window<Model: CompactModel>(
     context_size: usize,
     binding: Option<&CompactLlmBinding>,
     progress: Option<&dyn CompactProgressFn>,
-    _task_snapshot: Option<&task::CompactTaskSnapshotData>,
     cancel: &CancellationToken,
     window: &CompactWindow,
 ) -> Result<CompactResult, crate::domain::CompactSkipReason> {
@@ -562,6 +627,7 @@ async fn run_llm_pipeline<Model: CompactModel>(
     };
 
     let reduce_started = std::time::Instant::now();
+    let mut reduce_failed = false;
     let narrative = if total_chunks == 1 {
         chunk_outputs
             .into_iter()
@@ -584,6 +650,7 @@ async fn run_llm_pipeline<Model: CompactModel>(
                 return Err(error);
             }
             Err(error) => {
+                reduce_failed = true;
                 *metrics
                     .degradation_reasons
                     .entry(Model::failure_class(&error))
@@ -593,10 +660,10 @@ async fn run_llm_pipeline<Model: CompactModel>(
                 }
                 log::warn!(
                     target: crate::LOG_TARGET,
-                    "[compact] reduce 调用失败，保留最后块叙事并补前序上下文：{}",
+                    "[compact] reduce 调用失败，按五段标题本地归并各分块叙事：{}",
                     Model::failure_detail(&error),
                 );
-                ordered.join("\n\n---\n\n")
+                merge_chunk_narratives_by_section(&ordered)
             }
         }
     };
@@ -605,13 +672,22 @@ async fn run_llm_pipeline<Model: CompactModel>(
     trail.observe(early_messages);
     let mut document = trail.attach(CompactSummaryDocument::from_narrative(&narrative));
 
-    // 超预算时最多精简 MAX_REDUCE_REFRESH_ROUNDS 轮纯 Markdown，未收敛则确定性本地裁剪。
+    // 超预算时最多精简 MAX_REDUCE_REFRESH_ROUNDS 轮纯 Markdown；为提交前附带的
+    // 工具回执、历史视图 framing 头和 Task Companion 预留余量，未收敛则本地裁剪。
     let budget = budgets.summary_budget();
+    let framing_reserve = MECHANICAL_FRAMING_RESERVE_TOKENS.min(budget / 4);
+    let condense_budget = budget.saturating_sub(framing_reserve).max(64);
     let mut refresh_ms_total = 0u64;
     let mut refresh_rounds_done = 0usize;
     for round in 1..=MAX_REDUCE_REFRESH_ROUNDS {
         let tokens_before = estimate_tokens(&document.render_stored());
-        if tokens_before <= budget {
+        let narrative_tokens = estimate_tokens(&document.narrative);
+        let mechanical_tokens = tokens_before.saturating_sub(narrative_tokens);
+        let target_narrative_budget = condense_budget.saturating_sub(mechanical_tokens);
+        if tokens_before <= condense_budget
+            || target_narrative_budget < 64
+            || narrative_tokens <= target_narrative_budget
+        {
             break;
         }
         emit_progress_completed(
@@ -621,16 +697,7 @@ async fn run_llm_pipeline<Model: CompactModel>(
             MAX_REDUCE_REFRESH_ROUNDS,
         );
         let round_started = std::time::Instant::now();
-        let narrative_budget = budget
-            .saturating_sub(tokens_before.saturating_sub(estimate_tokens(&document.narrative)));
-        match Model::condense(
-            binding,
-            &document.narrative,
-            narrative_budget.max(64),
-            retry,
-        )
-        .await
-        {
+        match Model::condense(binding, &document.narrative, target_narrative_budget, retry).await {
             Ok(condensed) => {
                 refresh_ms_total += round_started.elapsed().as_millis() as u64;
                 refresh_rounds_done += 1;
@@ -679,6 +746,7 @@ async fn run_llm_pipeline<Model: CompactModel>(
     Ok(PipelineCompactOutput {
         summary: document.render_stored(),
         degraded_chunks,
+        reduce_failed,
         degradation_failure,
         locally_degraded_to_budget,
         metrics: CompactMetricsData {
