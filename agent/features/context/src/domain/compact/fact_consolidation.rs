@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::constants::RESUME_ALIGNMENT_STOP_WORDS;
 use super::continuation_checkpoint::ContinuationCheckpoint;
 use super::structured_facts::{
     CompactFact, CompactFactDimension, CompactFactEntity, CompactFactLifecycle,
@@ -97,15 +96,10 @@ pub(crate) fn apply_summary_invariants(
 fn next_action_aligns(next_action: &str, objective: &str) -> bool {
     let next_refs = entity_refs(next_action);
     let objective_refs = entity_refs(objective);
-    if !next_refs.is_empty() || !objective_refs.is_empty() {
+    if !next_refs.is_empty() && !objective_refs.is_empty() {
         return !next_refs.is_disjoint(&objective_refs);
     }
-    let next_keywords = keywords(next_action);
-    let objective_keywords = keywords(objective);
-    if next_keywords.is_empty() || objective_keywords.is_empty() {
-        return true;
-    }
-    !next_keywords.is_disjoint(&objective_keywords)
+    true
 }
 
 fn entity_refs(text: &str) -> HashSet<String> {
@@ -134,35 +128,6 @@ fn entity_refs(text: &str) -> HashSet<String> {
         }
     }
     refs
-}
-
-fn keywords(text: &str) -> HashSet<String> {
-    let lowered = text.to_lowercase();
-    let mut out = HashSet::new();
-    for word in lowered.split(|ch: char| !ch.is_ascii_alphanumeric()) {
-        if word.len() >= 4 && !RESUME_ALIGNMENT_STOP_WORDS.contains(&word) {
-            out.insert(word.to_string());
-        }
-    }
-    let chars = lowered.chars().collect::<Vec<_>>();
-    let mut index = 0;
-    while index + 1 < chars.len() {
-        if is_cjk(chars[index]) && is_cjk(chars[index + 1]) {
-            let bigram = chars
-                .get(index..index + 2)
-                .map(|slice| slice.iter().collect::<String>())
-                .unwrap_or_default();
-            if !bigram.is_empty() {
-                out.insert(bigram);
-            }
-        }
-        index += 1;
-    }
-    out
-}
-
-fn is_cjk(ch: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&ch)
 }
 
 fn truncate_chars(text: &str, limit: usize) -> String {

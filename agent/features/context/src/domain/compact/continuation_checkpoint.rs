@@ -664,10 +664,10 @@ impl ContinuationCheckpoint {
             return Ok(self);
         }
 
-        // 降级优先级：先牺牲归档里程碑，再已提交事实、working set、未决决策，
-        // 最后才是已决策项（用户已拍板的权威记录，MUST 最后被牺牲）。按优先级
-        // 取第一个非空 section（而非按「最长行」选择，避免一条长决策先被删）。
-        const DEGRADATION_ORDER: [usize; 5] = [8, 2, 3, 4, 7];
+        // 降级优先级：先牺牲归档里程碑，再已提交事实、working set、未决决策、
+        // 已决策项（用户拍板权威记录），最后才裁剪动态待复核项，防止 Required
+        // Revalidation 在长会话反复压缩中无限累积导致 ProtectedSectionsExceedBudget。
+        const DEGRADATION_ORDER: [usize; 6] = [8, 2, 3, 4, 7, 6];
         while estimate_checkpoint_tokens(&self) > budget {
             let Some(section_index) = DEGRADATION_ORDER
                 .iter()
@@ -783,9 +783,7 @@ impl ContinuationCheckpoint {
         self.sections[8].retain(|line| {
             let trimmed = line.trim();
             trimmed.is_empty()
-                || trimmed.contains('`')
-                || trimmed.contains("PR #")
-                || trimmed.contains("Issue #")
+                || trimmed.chars().count() <= super::constants::MAX_ARCHIVED_MILESTONE_CHARS
         });
     }
 

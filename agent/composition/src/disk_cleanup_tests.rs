@@ -558,9 +558,16 @@ fn held_dataset_lock_skips_dry_run_and_execution() {
     assert!(dataset.join("members").is_dir());
     assert_companions_present(&roots, id);
 
+    // 显式 unlock 释放 OFD 级 flock：并发测试（git/bash 子进程）在 fork→exec 窗口会短暂复制
+    // fd，仅靠 drop(held) 关闭当前 fd 在子进程 exec 完成前不会释放 flock，导致随后的非阻塞加锁偶发 WouldBlock。
+    held.unlock().expect("release dataset lock");
     drop(held);
     let after = run(&roots, false);
-    assert!(!face(&after, "sessions").removed.is_empty());
+    assert!(
+        !face(&after, "sessions").removed.is_empty(),
+        "锁释放后应完成过期清理: {:?}",
+        face(&after, "sessions")
+    );
     assert!(!dataset.join("primary").exists());
     assert!(dataset.join("dataset.lock").is_file());
     assert_companions_absent(&roots, id);

@@ -202,9 +202,12 @@ pub fn build_compact_request(
                 .render();
             format!(
                 "<previous_checkpoint>\n{checkpoint}\n</previous_checkpoint>\n\n\
-                 The previous checkpoint is authoritative for durable constraints and history. \
-                 Merge it with newer history, but keep dynamic state under Required Revalidation \
-                 and replace its Resume Cursor when newer user input supersedes it.\n\n"
+                 <previous_checkpoint> is read-only context already preserved by the host. \
+                 Do NOT re-emit unchanged constraints, decisions, or facts from <previous_checkpoint>. \
+                 Emit ONLY facts grounded in the numbered blocks of the conversation history below, using \
+                 <previous_checkpoint> to keep the current active objective coherent, to copy exact \
+                 \"target\" text when revoking/superseding an earlier constraint, and optionally to \
+                 list resolved prior Open Decisions / Risks entries in \"resolved_risks\".\n\n"
             )
         })
         .unwrap_or_default();

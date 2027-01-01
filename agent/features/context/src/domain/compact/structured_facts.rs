@@ -417,11 +417,23 @@ impl CompactFact {
 #[serde(deny_unknown_fields)]
 pub struct CompactFactBatch {
     facts: Vec<CompactFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resolved_risks: Vec<String>,
 }
 
 impl CompactFactBatch {
     pub fn new(facts: Vec<CompactFact>) -> Self {
-        Self { facts }
+        Self {
+            facts,
+            resolved_risks: Vec::new(),
+        }
+    }
+
+    pub fn new_with_resolved_risks(facts: Vec<CompactFact>, resolved_risks: Vec<String>) -> Self {
+        Self {
+            facts,
+            resolved_risks,
+        }
     }
 
     pub fn facts(&self) -> &[CompactFact] {
@@ -430,6 +442,10 @@ impl CompactFactBatch {
 
     pub fn into_facts(self) -> Vec<CompactFact> {
         self.facts
+    }
+
+    pub fn into_parts(self) -> (Vec<CompactFact>, Vec<String>) {
+        (self.facts, self.resolved_risks)
     }
 }
 
@@ -574,11 +590,20 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
     objective_fallback: Option<&str>,
     next_action_fallback: Option<&str>,
 ) -> Result<(ContinuationCheckpoint, CompactReduceStats), CheckpointError> {
-    let mut indexed_facts = batch
-        .into_facts()
+    let (raw_facts, resolved_risks) = batch.into_parts();
+    let resolved_risk_set: std::collections::HashSet<String> = resolved_risks
         .into_iter()
-        .enumerate()
-        .collect::<Vec<_>>();
+        .map(|entry| {
+            entry
+                .trim()
+                .strip_prefix("- ")
+                .unwrap_or(entry.trim())
+                .trim()
+                .to_owned()
+        })
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let mut indexed_facts = raw_facts.into_iter().enumerate().collect::<Vec<_>>();
     indexed_facts.sort_by_key(|(original_index, fact)| (fact.sequence(), *original_index));
     let superseded_dynamic_facts = indexed_facts
         .iter()
@@ -703,7 +728,20 @@ pub(crate) fn reduce_compact_facts_with_intent_fallback_with_stats(
                 risks.push(format!("- unverified decision: {}", fact.text()));
             }
             CompactFactKind::WorkingSet => working_set.push(as_fact_bullet(fact.text())),
-            CompactFactKind::Risk => risks.push(as_fact_bullet(fact.text())),
+            CompactFactKind::Risk => {
+                let normalized_risk = fact
+                    .text()
+                    .trim()
+                    .strip_prefix("- ")
+                    .unwrap_or(fact.text().trim())
+                    .trim();
+                if fact.source() == CompactFactSource::Checkpoint
+                    && resolved_risk_set.contains(normalized_risk)
+                {
+                    continue;
+                }
+                risks.push(as_fact_bullet(fact.text()));
+            }
             CompactFactKind::AuthorityReview => authority_reviews.push(fact),
             CompactFactKind::ResumeCandidate
                 if matches!(

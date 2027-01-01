@@ -2805,11 +2805,12 @@ async fn partial_map_fallback_preserves_previous_constraints() {
     let calls = first_chunk_calls.clone();
     let port = testkit::provider::scripted_llm(move |request| {
         let prompt = request.messages[0].text_content();
-        assert!(prompt.contains("<previous_checkpoint>"));
         if prompt.contains("<conversation_history>") && prompt.contains("protected-chunk-0") {
+            assert!(prompt.contains("<previous_checkpoint>\n"));
             calls.fetch_add(1, Ordering::SeqCst);
             return Ok(text_output_completed("", Some("end_turn"), 0, 0));
         }
+        assert!(!prompt.contains("<previous_checkpoint>\n"));
         Ok(text_output(VALID_MAP_FACTS))
     });
     let previous = checkpoint_for_cascade_probe().render().replace(
@@ -4140,5 +4141,148 @@ async fn second_compact_passes_bounded_previous_checkpoint_to_llm_extract() {
             .any(|prompt| prompt.contains("<previous_checkpoint>")
                 && prompt.contains("Continue the compact checkpoint work.")),
         "二次压缩必须向 LLM 透传有界 previous_checkpoint，实际请求：{requests:?}"
+    );
+}
+
+#[test]
+fn previous_checkpoint_prompt_forbids_reemitting_unchanged_prior_facts() {
+    let request = build_compact_request(&[Message::user("继续")], Some(VALID_CHECKPOINT), 4_000);
+    let text = request[0].text_content();
+    assert!(text.contains("<previous_checkpoint>"));
+    assert!(
+        text.contains("Do NOT re-emit"),
+        "previous_checkpoint 必须明确禁止重吐旧事实：\n{text}"
+    );
+    assert!(
+        !text.contains("Merge it with newer history"),
+        "不得保留诱导重吐旧约束的 Merge 指令：\n{text}"
+    );
+}
+
+#[tokio::test]
+async fn multi_chunk_map_sends_previous_checkpoint_only_to_first_chunk_and_preserves_earlier_chunk_objective(
+) {
+    let messages = (0..600)
+        .map(|index| {
+            Message::user(format!(
+                "multi-chunk-msg-{index} {}",
+                "需要较长内容以触发分块压缩测试。".repeat(6)
+            ))
+        })
+        .collect::<Vec<_>>();
+    let seen_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let prompts_ref = seen_prompts.clone();
+    let port = testkit::provider::scripted_llm(move |request| {
+        let prompt = request.messages[0].text_content();
+        prompts_ref.lock().unwrap().push(prompt.clone());
+        let objective = if prompt.contains("multi-chunk-msg-0 ") {
+            "开发存储异步写入主任务"
+        } else if prompt.contains("multi-chunk-msg-539 ") {
+            "补充超时保护与可观测指标"
+        } else {
+            ""
+        };
+        let payload = if objective.is_empty() {
+            serde_json::json!({"facts": []})
+        } else {
+            serde_json::json!({
+                "facts": [{
+                    "sequence": 1,
+                    "source": "main_user",
+                    "kind": "objective",
+                    "text": objective
+                }]
+            })
+        };
+        Ok(text_output(payload.to_string()))
+    });
+
+    let result = compact_messages_with_llm(
+        &messages,
+        Some(VALID_CHECKPOINT),
+        64_000,
+        Some(&summary_test_binding(port, None)),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("multi-chunk compact must succeed");
+
+    assert!(result.metrics.chunk_count > 1, "必须实际拆分为多个 chunk");
+    let prompts = seen_prompts.lock().unwrap();
+    let with_previous = prompts
+        .iter()
+        .filter(|prompt| prompt.contains("<previous_checkpoint>\n"))
+        .count();
+    assert_eq!(
+        with_previous, 1,
+        "多 chunk 并行时仅 chunk 0 应注入 previous_checkpoint，实际次数={with_previous}"
+    );
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .unwrap()
+        .to_wire();
+    assert_eq!(wire.current_objective, "补充超时保护与可观测指标");
+    assert!(
+        wire.uncommitted_working_set
+            .iter()
+            .any(|line| line.contains("开发存储异步写入主任务")),
+        "较早 chunk 的独立 Objective 不得被静默覆盖丢失：{:?}",
+        wire.uncommitted_working_set
+    );
+}
+
+#[tokio::test]
+async fn second_compact_resolved_risks_clears_prior_open_risk_end_to_end() {
+    let messages = (0..10)
+        .map(|index| Message::user(format!("decision-turn-{index}")))
+        .collect::<Vec<_>>();
+    let response = serde_json::json!({
+        "facts": [
+            {
+                "sequence": 1,
+                "source": "main_user",
+                "kind": "objective",
+                "text": "完成结构化压缩验证"
+            }
+        ],
+        "resolved_risks": [
+            "Provider output may violate the schema."
+        ]
+    })
+    .to_string();
+    let generator = summary_test_binding(
+        MockGenerator {
+            text: response,
+            requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+        .port(),
+        None,
+    );
+
+    let result = compact_messages_with_llm(
+        &messages,
+        Some(VALID_CHECKPOINT),
+        100_000,
+        Some(&generator),
+        None,
+        None,
+        &CancellationToken::new(),
+        CompactTail::unbounded(),
+    )
+    .await
+    .expect("second compact with resolved_risks must succeed");
+
+    let wire = crate::domain::compact::ContinuationCheckpoint::parse(&result.summary)
+        .unwrap()
+        .to_wire();
+    assert!(
+        !wire
+            .open_decisions_and_risks
+            .iter()
+            .any(|line| line.contains("Provider output may violate the schema.")),
+        "端到端二次压缩必须经 verify_sources 透传 resolved_risks 并消解旧风险：{:?}",
+        wire.open_decisions_and_risks
     );
 }

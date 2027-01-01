@@ -149,16 +149,26 @@ fn task_constraint_cannot_repopulate_empty_session_constraints() {
 #[test]
 fn resume_cursor_drift_is_overridden() {
     let checkpoint = checkpoint(
-        "Implement realtime-edge deployment",
+        "Implement realtime-edge deployment (#15000)",
         "rewrite #12134 to only core-api scope then close it",
     );
     let updated = apply_summary_invariants(checkpoint);
     let wire = updated.to_wire();
     assert!(
         wire.resume_cursor.next_action.starts_with("Continue:"),
-        "漂移的 next action 应被 objective 覆盖：{}",
+        "存在显式编号冲突的 next action 应被 objective 覆盖：{}",
         wire.resume_cursor.next_action
     );
+}
+
+#[test]
+fn short_next_action_without_lexical_overlap_is_preserved() {
+    let checkpoint = checkpoint(
+        "issue 推进方法已更新；若当前只优化双 app，则开 sub issue",
+        "先开pr",
+    );
+    let updated = apply_summary_invariants(checkpoint);
+    assert_eq!(updated.to_wire().resume_cursor.next_action, "先开pr");
 }
 
 #[test]
