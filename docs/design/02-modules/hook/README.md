@@ -130,7 +130,8 @@ enum HookClass {
 | PostToolUse / PostToolUseFailure / PostToolBatch | ✅ | ✅ | 当前 fire-and-forget，不消费 context | 仅 Activity 生命周期 | 部分接线 |
 | TaskCreated / TaskCompleted / PermissionDenied / InstructionsLoaded | ✅ | ✅ | 当前 fire-and-forget | 仅 Activity 生命周期 | 部分接线 |
 | StopFailure | ✅ | ✅，由 Stop 重试耗尽在 Hook BC 内 best-effort 触发 | 观察事件，不改变既定 Stop Block | 仅 Activity 生命周期 | 已接线观察 |
-| UserPromptSubmit / PreCompact / PostCompact / SessionEnd / Notification | ✅ | ❌ | ❌ | ❌ | Future，当前配置不会触发 |
+| PreCompact | ✅ | ✅，自动与手动压缩执行前触发 | Block 短路本次压缩（HookBlocked）；AdditionalContext 暂未消费 | 仅 Activity 生命周期 | 已接线（Block） |
+| UserPromptSubmit / PostCompact / SessionEnd / Notification | ✅ | ❌ | ❌ | ❌ | Future，当前配置不会触发 |
 | SessionStart | ✅ | ✅，startup（新会话与 `--resume`）与运行期 `/resume` 成功后各 emit 一次 | 生命周期点，directive 不消费（Block 无效） | ❌ | 已接线 emit；SessionEnd 仍为 Future |
 | PermissionRequest | ✅ | ❌ | ❌ | ❌ | Future；授权决策流未产生该事件时不得伪造 |
 | Elicitation / ElicitationResult / UserPromptExpansion / ConfigChange / CwdChanged / FileChanged / TeammateIdle | ✅ | ❌ | ❌ | ❌ | Future，等待对应生产触发能力 |

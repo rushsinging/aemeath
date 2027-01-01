@@ -324,3 +324,207 @@ async fn automatic_compact_is_silent_for_llm_success_and_expected_neutral_skips(
         );
     }
 }
+
+#[derive(Default)]
+struct LocalUsageSink {
+    records: std::sync::Mutex<Vec<audit::UsageRecordData>>,
+}
+
+impl LocalUsageSink {
+    fn records(&self) -> Vec<audit::UsageRecordData> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl crate::ports::UsageSink for LocalUsageSink {
+    fn try_record(&self, record: audit::UsageRecordData) -> audit::UsageEmitOutcomeData {
+        self.records.lock().unwrap().push(record);
+        audit::UsageEmitOutcomeData::Accepted
+    }
+}
+
+struct RecordingHookPort {
+    invocations: std::sync::Mutex<Vec<hook::HookInvocationData>>,
+    block: bool,
+}
+
+impl RecordingHookPort {
+    fn blocking() -> Self {
+        Self {
+            invocations: std::sync::Mutex::new(Vec::new()),
+            block: true,
+        }
+    }
+
+    fn invocations(&self) -> Vec<hook::HookInvocationData> {
+        self.invocations.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl hook::HookDispatcher for RecordingHookPort {
+    async fn dispatch(
+        &self,
+        invocation: hook::HookInvocationData,
+        _cancellation: &dyn hook::HookCancellationSignal,
+    ) -> hook::HookOutcomeData {
+        self.invocations.lock().unwrap().push(invocation);
+        if self.block {
+            hook::HookOutcomeData {
+                executions: Vec::new(),
+                directive: hook::HookDirectiveData::Block {
+                    reason: hook::HookReasonData::JsonBlock {
+                        reason: "blocked by PreCompact test hook".to_owned(),
+                    },
+                },
+                messages: Vec::new(),
+                block_detail: None,
+            }
+        } else {
+            hook::HookOutcomeData::proceed()
+        }
+    }
+}
+
+#[tokio::test]
+async fn needs_compaction_reuses_window_decision_without_second_context_call() {
+    let stub = Arc::new(testkit::context::StubContextService::new());
+    let events = Arc::new(RecordingEventSink::default());
+    let runtime_context = SessionRunFixture::builder()
+        .with_context_port(crate::ports::ContextPorts::from_service(stub.clone()))
+        .with_provider_binding(crate::application::reflection::fakes::static_reflection_binding())
+        .with_config(ConfigSnapshot::new(Config::default()))
+        .with_session_id("session".to_string())
+        .with_event_sink((*events).clone())
+        .build()
+        .create(crate::domain::agent_run::RunSpec::main())
+        .expect("run creation must succeed")
+        .context()
+        .clone();
+
+    let coordinator = CompactionCoordinator::from_context(&runtime_context);
+    let mut execution = RunExecutionState::new();
+    execution.initialize_for_launch(vec![Message::user("seed")], 1);
+    execution.replace_context_state(frozen_request(), None);
+
+    let needed = coordinator
+        .needs_compaction(&mut execution)
+        .await
+        .expect("needs_compaction must succeed");
+
+    // StubContextService::build_window 返回 compaction_decision.needed = false，
+    // 而 needs_compaction 返回 true；复用 window 决策后不得再额外调用 needs_compaction。
+    assert!(!needed);
+    assert_eq!(stub.calls(), vec!["build_window"]);
+    assert!(execution.context_window().is_some());
+}
+
+#[tokio::test]
+async fn automatic_compact_short_circuits_when_pre_compact_hook_blocks() {
+    let stub = Arc::new(testkit::context::StubContextService::new());
+    let hooks = Arc::new(RecordingHookPort::blocking());
+    let events = Arc::new(RecordingEventSink::default());
+    let runtime_context = SessionRunFixture::builder()
+        .with_context_port(crate::ports::ContextPorts::from_service(stub.clone()))
+        .with_hooks(hooks.clone())
+        .with_provider_binding(crate::application::reflection::fakes::static_reflection_binding())
+        .with_config(ConfigSnapshot::new(Config::default()))
+        .with_session_id("session".to_string())
+        .with_event_sink((*events).clone())
+        .build()
+        .create(crate::domain::agent_run::RunSpec::main())
+        .expect("run creation must succeed")
+        .context()
+        .clone();
+
+    let coordinator = CompactionCoordinator::from_context(&runtime_context);
+    let mut execution = RunExecutionState::new();
+    execution.initialize_for_launch(vec![Message::user("a"), Message::user("b")], 1);
+    execution.replace_context_state(
+        frozen_request(),
+        Some(window_with(vec![Message::user("a"), Message::user("b")])),
+    );
+    let progress = Arc::new(|_: sdk::CompactStageView, _: sdk::CompactWorkView| {});
+
+    coordinator
+        .compact(
+            &mut execution,
+            &mut NoopCompactionObserver,
+            progress,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("PreCompact hook block must be non-fatal");
+
+    assert!(
+        stub.compact_requests().is_empty(),
+        "PreCompact Hook 阻断后不得调用 ContextCompactPort::compact"
+    );
+    assert!(
+        execution.context_window().is_some(),
+        "HookBlocked 时不得清空当前已构建的 ContextWindow"
+    );
+    assert!(system_messages(&events).is_empty());
+    let invocations = hooks.invocations();
+    assert_eq!(invocations.len(), 1);
+    assert!(matches!(
+        invocations[0],
+        hook::HookInvocationData::PreCompact {
+            run_steps,
+            messages_count: 2,
+        } if run_steps == execution.step_ordinal()
+    ));
+}
+
+#[tokio::test]
+async fn automatic_compact_records_llm_usage_and_skips_local_only_usage() {
+    let usage_sink = Arc::new(LocalUsageSink::default());
+    let stub = Arc::new(testkit::context::StubContextService::new());
+    let mut llm_metrics = context::compact::CompactMetricsData {
+        model: Some("compact-provider/compact-model".to_owned()),
+        ..Default::default()
+    };
+    llm_metrics.provider.usage_calls = 2;
+    llm_metrics.provider.usage_input_tokens = Some(1_500);
+    llm_metrics.provider.usage_output_tokens = Some(320);
+    llm_metrics.provider.usage_reasoning_tokens = Some(90);
+    llm_metrics.provider.usage_cache_read_tokens = Some(400);
+    stub.set_compact_outcome(Ok(CompactOutcome::Committed(CompactResult {
+        summary: "summary".to_owned(),
+        recent_messages: vec![],
+        source_revision: SessionRevision::new(7),
+        quality: CompactSummaryQuality::Llm,
+        metrics: Box::new(llm_metrics),
+        source_positions: vec![],
+        discarded_messages: vec![],
+    })));
+
+    let runtime_context = SessionRunFixture::builder()
+        .with_context_port(crate::ports::ContextPorts::from_service(stub.clone()))
+        .with_usage_sink(usage_sink.clone())
+        .with_provider_binding(crate::application::reflection::fakes::static_reflection_binding())
+        .with_config(ConfigSnapshot::new(Config::default()))
+        .with_session_id("session-usage".to_string())
+        .build()
+        .create(crate::domain::agent_run::RunSpec::main())
+        .expect("run creation must succeed")
+        .context()
+        .clone();
+
+    run_automatic_compact(&runtime_context).await;
+
+    let records = usage_sink.records();
+    assert_eq!(records.len(), 1, "LLM 压缩提交必须向 UsageSink 记 1 条用量");
+    assert_eq!(records[0].provider, "compact-provider");
+    assert_eq!(records[0].model, "compact-model");
+    assert_eq!(records[0].input_tokens, 1_500);
+    assert_eq!(records[0].output_tokens, 320);
+    assert_eq!(records[0].reasoning_tokens, Some(90));
+    assert_eq!(records[0].cache_read_tokens, Some(400));
+
+    // 本地压缩（usage_calls == 0）不得产生冗余用量记录。
+    stub.set_compact_outcome(Ok(committed(CompactSummaryQuality::LocalOnly)));
+    run_automatic_compact(&runtime_context).await;
+    assert_eq!(usage_sink.records().len(), 1);
+}

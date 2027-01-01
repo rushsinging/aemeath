@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use share::ids::SessionId;
 use share::message::Message;
 
-use super::compact_generation::{compact_frozen_window, CompactModel, CompactWindow};
+use super::compact_generation::{
+    apply_task_snapshot_companion, compact_frozen_window, effective_summary_budget, CompactModel,
+    CompactWindow,
+};
 use crate::domain::compact::{
     AutoCompactAttemptIdentity, AutoCompactState, CompactMetricsData, ToolHistory,
 };
@@ -246,97 +249,32 @@ impl<Model: CompactModel> CompactSessionUseCase<Model> {
             context_size,
             llm,
             progress.as_deref(),
-            task_snapshot,
             cancellation,
             window,
         )
         .await?;
-        let reconciled_summary =
-            crate::domain::compact::CanonicalCompactSummary::decode(&compacted.summary)
-                .map(crate::domain::compact::CanonicalCompactSummary::into_checkpoint)
-                .map_err(|error| {
-                    log::warn!(
-                        target: LOG_TARGET,
-                        "[compact] stage=source_verification outcome=failed reason=summary_decode_failed action=skip_generation detail={}",
-                        sanitized_compact_reason(&error)
-                    );
-                    compact_generation_skip_reason(&error)
-                })
-                .and_then(|checkpoint| {
-                    crate::domain::compact::reconcile_checkpoint_with_task_snapshot(
-                        checkpoint,
-                        task_snapshot,
-                    )
-                    .map_err(|error| {
-                        log::warn!(
-                            target: LOG_TARGET,
-                            "[compact] stage=constraint_conflict outcome=failed reason=constraint_or_goal_validation action=skip_generation detail={}",
-                            sanitized_compact_reason(&error)
-                        );
-                        compact_generation_skip_reason(&error)
-                    })
-                })
-                .map(|checkpoint| checkpoint.with_tool_history(tool_history).render())?;
-        // 提交前也预留请求侧历史标识的开销，避免新快照刚提交就无法加载。
-        let stored_tokens = crate::domain::token_budget::estimate_tokens(&reconciled_summary);
-        let history_tokens = crate::domain::token_budget::estimate_tokens(
-            &crate::domain::compact::historical_context(&reconciled_summary),
-        );
-        let budget = crate::domain::token_budget::summary_budget(context_size)
-            .saturating_sub(history_tokens.saturating_sub(stored_tokens));
-        let summary =
-            Self::append_task_snapshot_companion(&reconciled_summary, task_snapshot, budget)
-                .map_err(|error| {
-                    let reason = compact_generation_skip_reason(&error);
-                    log::warn!(
-                        target: LOG_TARGET,
-                        "[compact] stage=budget_convergence outcome=failed reason={} action=skip_generation detail={}",
-                        reason.label(),
-                        sanitized_compact_reason(&error)
-                    );
-                    reason
-                })?;
+        let document =
+            crate::domain::compact::CompactSummaryDocument::parse_stored(&compacted.summary)
+                .with_tool_history(tool_history);
+        let budget = effective_summary_budget(context_size, &document);
+        let (summary, trimmed) = apply_task_snapshot_companion(document, task_snapshot, budget);
+        let mut quality = compacted.quality;
+        let mut metrics = compacted.metrics;
+        if trimmed {
+            if quality == CompactSummaryQuality::Llm {
+                quality = CompactSummaryQuality::LlmWithLocalBudgetDegradation;
+            }
+            *metrics
+                .degradation_reasons
+                .entry("budget_convergence".to_owned())
+                .or_default() += 1;
+        }
         Ok(Some(GeneratedCompact {
             summary,
             recent_messages: compacted.recent_messages,
-            quality: compacted.quality,
-            metrics: compacted.metrics,
+            quality,
+            metrics,
         }))
-    }
-
-    /// 将 typed TaskData snapshot 确定性渲染为非权威 companion，并将完整 summary
-    /// 收敛到同一 Context-owned summary budget。
-    fn append_task_snapshot_companion(
-        summary: &str,
-        task_snapshot: Option<&task::CompactTaskSnapshotData>,
-        budget: usize,
-    ) -> Result<String, crate::domain::compact::CheckpointError> {
-        let checkpoint =
-            crate::domain::compact::CanonicalCompactSummary::decode(summary)?.into_checkpoint();
-        let Some(snapshot) = task_snapshot.filter(|snapshot| !snapshot.items().is_empty()) else {
-            return checkpoint
-                .degrade_to_budget(budget)
-                .map(|checkpoint| checkpoint.render());
-        };
-
-        let mut item_limit = snapshot.items().len();
-        loop {
-            let companion = snapshot.render_companion_with_limit(item_limit);
-            if let Some(rendered) = checkpoint
-                .clone()
-                .render_with_companion_within_budget(&companion, budget)
-            {
-                return Ok(rendered);
-            }
-            if item_limit == 0 {
-                break;
-            }
-            item_limit -= 1;
-        }
-
-        checkpoint
-            .degrade_to_budget(budget)
-            .map(|checkpoint| checkpoint.render())
     }
 
     fn begin_auto_compact_attempt(&self, failure_limit: u8) -> Option<AutoCompactAttemptPermit> {
@@ -446,30 +384,5 @@ impl Drop for AutoCompactAttemptPermit {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .record_failure(self.failure_limit, std::time::Instant::now(), self.attempt);
-    }
-}
-
-/// 把 checkpoint 解码/预算收敛错误映射为真实分类，禁止伪报断路器打开。
-pub(crate) fn compact_generation_skip_reason(
-    error: &crate::domain::compact::CheckpointError,
-) -> CompactSkipReason {
-    match error {
-        crate::domain::compact::CheckpointError::ProtectedSectionsExceedBudget { .. } => {
-            CompactSkipReason::BudgetConvergenceFailed
-        }
-        crate::domain::compact::CheckpointError::ProtectedRefreshChanged => {
-            CompactSkipReason::SemanticValidationFailed
-        }
-        _ => CompactSkipReason::SummaryDecodeFailed,
-    }
-}
-
-/// 仅输出错误类型、静态分区名与数值。动态分区名和状态值可能包含原文。
-pub(crate) fn sanitized_compact_reason(error: &crate::domain::compact::CheckpointError) -> String {
-    use crate::domain::compact::CheckpointError;
-    match error {
-        CheckpointError::UnknownSection { .. } => "unknown_section".to_owned(),
-        CheckpointError::InvalidStatus { .. } => "invalid_status".to_owned(),
-        _ => error.to_string(),
     }
 }

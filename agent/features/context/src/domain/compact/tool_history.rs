@@ -45,7 +45,7 @@ fn payload(line: &str) -> Option<&str> {
 }
 
 pub(super) fn is_display_line(visible: &str, in_objective: bool) -> bool {
-    let visible = super::constraint_history::strip_invisible_format_controls(visible);
+    let visible = super::receipt_guard::strip_invisible_format_controls(visible);
     let Some((label, fields)) = visible.split_once([':', '：']) else {
         return false;
     };

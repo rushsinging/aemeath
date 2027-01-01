@@ -261,26 +261,14 @@ impl ContextApplicationService {
                 .saturating_sub(estimated_tokens);
             let budget = budget.saturating_sub(overhead);
             let summary = if estimated_tokens > budget {
-                let decoded = crate::domain::compact::CanonicalCompactSummary::decode(&summary)
-                    .map_err(|error| {
-                        ContextPortError::Compact(format!(
-                            "active_summary 超出预算且无法解析为 canonical checkpoint：{error}"
-                        ))
-                    })?;
-                let bounded_summary = decoded.render_within_budget(budget).map_err(|error| {
-                    ContextPortError::Compact(format!(
-                        "active_summary 超出预算且无法安全降级：{error}"
-                    ))
-                })?;
+                let mut document =
+                    crate::domain::compact::CompactSummaryDocument::parse_stored(&summary);
+                document.fit_within_budget(budget);
+                let bounded_summary = document.render_stored();
                 let bounded_tokens = crate::domain::token_budget::estimate_tokens(&bounded_summary);
-                if bounded_tokens > budget {
-                    return Err(ContextPortError::Compact(format!(
-                        "active_summary 结构化降级后仍超出预算：{bounded_tokens} tokens > budget {budget}"
-                    )));
-                }
                 log::warn!(
                     target: crate::LOG_TARGET,
-                    "active_summary 超出预算，按 checkpoint 语义降级：{estimated_tokens} -> {bounded_tokens} tokens（预算 {budget}）",
+                    "active_summary 超出预算，执行确定性裁剪：{estimated_tokens} -> {bounded_tokens} tokens（预算 {budget}）",
                 );
                 bounded_summary
             } else {

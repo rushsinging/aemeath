@@ -120,6 +120,7 @@ impl ContextCoordinator {
         Ok(window)
     }
 
+    #[cfg(test)]
     pub(crate) async fn compaction_decision(
         &self,
         request: &ContextRequestData,
@@ -135,13 +136,14 @@ impl ContextCoordinator {
         Ok(self.compaction_decision(request).await?.needed)
     }
 
-    /// 手动压缩入口：compact(trigger: Manual)（#1863 单一压缩操作）。
+    /// 手动压缩入口：compact(trigger: Manual)（单一压缩操作）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn manual_compact(
         &self,
         request: &ContextRequestData,
         progress: std::sync::Arc<dyn crate::application::loop_engine::CompactProgressView>,
         task_snapshot: Option<task::CompactTaskSnapshotData>,
+        cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<CompactOutcome, ContextPortError> {
         let progress: Option<std::sync::Arc<dyn context::compact::CompactProgressFn>> =
             Some(crate::application::loop_engine::compaction::compact_progress_adapter(progress));
@@ -155,7 +157,7 @@ impl ContextCoordinator {
                 trigger: CompactTrigger::Manual,
                 progress,
                 task_snapshot,
-                cancellation: tokio_util::sync::CancellationToken::new(),
+                cancellation,
             })
             .await
     }

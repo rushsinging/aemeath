@@ -1056,6 +1056,14 @@ pub async fn eval_llm_complete(
     })
 }
 
+fn eval_compact_context_size(binding: &context::CompactLlmBinding) -> usize {
+    binding
+        .model
+        .context_limit
+        .or(binding.compact_context_window)
+        .unwrap_or_default()
+}
+
 /// 评测执行入口（#2133）：对一批消息跑一次真实压缩。
 ///
 /// - 模型解析与生产同路径（`CompactModelResolver` + `context.compact_model`）；
@@ -1092,7 +1100,7 @@ pub async fn run_compact_for_eval(
         binding.reasoning = reasoning;
     }
     let model = format!("{}/{}", binding.model.provider, binding.model.model);
-    let context_size = binding.model.context_limit.unwrap_or_default();
+    let context_size = eval_compact_context_size(&binding);
 
     let tail = context::compact::CompactTail::from_context(&[], context_size);
     let cancel = tokio_util::sync::CancellationToken::new();

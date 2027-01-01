@@ -4,10 +4,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 #[cfg(test)]
-use crate::application::compact_session::{
-    compact_generation_skip_reason, compact_terminal, sanitized_compact_reason,
-    AutoCompactAttemptPermit,
-};
+use crate::application::compact_session::{compact_terminal, AutoCompactAttemptPermit};
 use crate::application::compact_session::{
     CompactSessionBoundary, CompactSessionUseCase, CompactSource, GeneratedCompact,
 };
@@ -1138,23 +1135,6 @@ mod autocompact_attempt_tests {
     }
 
     #[test]
-    fn checkpoint_diagnostics_do_not_echo_untrusted_values() {
-        use crate::domain::compact::CheckpointError;
-        assert_eq!(
-            sanitized_compact_reason(&CheckpointError::InvalidStatus {
-                value: "private".into()
-            }),
-            "invalid_status"
-        );
-        assert_eq!(
-            sanitized_compact_reason(&CheckpointError::UnknownSection {
-                section: "private".into()
-            }),
-            "unknown_section"
-        );
-    }
-
-    #[test]
     fn decode_skip_is_a_real_failure_but_is_not_reported_as_breaker() {
         let state = state_handle();
         permit(&state, 2).finish(&Ok(CompactOutcome::Skipped(
@@ -1272,29 +1252,5 @@ mod autocompact_attempt_tests {
         assert!(snapshot.circuit_broken);
         assert_eq!(snapshot.consecutive_failures, 1);
         assert_eq!(snapshot.recovery_probes_remaining, 1);
-    }
-
-    #[test]
-    fn checkpoint_budget_error_maps_to_budget_convergence_not_breaker() {
-        let error = crate::domain::compact::CheckpointError::ProtectedSectionsExceedBudget {
-            estimated_tokens: 900,
-            budget: 100,
-        };
-        assert_eq!(
-            compact_generation_skip_reason(&error),
-            CompactSkipReason::BudgetConvergenceFailed
-        );
-        assert!(!compact_generation_skip_reason(&error).is_circuit_breaker());
-    }
-
-    #[test]
-    fn checkpoint_decode_error_maps_to_decode_failure_not_breaker() {
-        let error = crate::domain::compact::CheckpointError::MissingSection {
-            section: "Current Objective",
-        };
-        assert_eq!(
-            compact_generation_skip_reason(&error),
-            CompactSkipReason::SummaryDecodeFailed
-        );
     }
 }

@@ -1,3 +1,4 @@
+pub(crate) mod compact_fallback;
 pub(crate) mod compact_generation;
 pub(crate) mod compact_retry;
 pub(crate) mod compact_session;

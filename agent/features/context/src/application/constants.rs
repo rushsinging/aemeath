@@ -16,3 +16,5 @@ pub(super) const FALLBACK_TEXT_BLOCK_MAX_BYTES: usize = 2_000;
 pub(super) const FALLBACK_TOOL_RESULT_MAX_BYTES: usize = 4_000;
 /// 局部 map 分块降级为其余分块事实与用户原话轨迹预留的 token 空间。
 pub(super) const CHUNK_FALLBACK_RESERVE_TOKENS: usize = 800;
+/// 提交前附加工具回执、历史视图 framing 头与任务快照时，在 LLM 精简阶段预留的 token 余量。
+pub(super) const MECHANICAL_FRAMING_RESERVE_TOKENS: usize = 160;
