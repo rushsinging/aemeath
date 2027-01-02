@@ -179,7 +179,7 @@ fn build_compact_request_formats_roles_strips_timestamps_and_previous_mechanical
         valid_markdown("旧目标", "- 禁止直推 main", "- 读取 a.rs", "- None.")
     );
     let messages = vec![
-        Message::user("[2027-01-01 12:00 +0800]: 修复单次 read 延迟"),
+        Message::user("[2027-01-01 12:00 +0800]: 优化索引缓存查询延迟"),
         Message {
             role: Role::User,
             content: vec![ContentBlock::Text {
@@ -222,7 +222,7 @@ fn build_compact_request_formats_roles_strips_timestamps_and_previous_mechanical
     let text = request[0].text_content();
     assert_eq!(text.matches("<conversation_history>").count(), 1);
     assert_eq!(text.matches("<previous_summary>\n").count(), 1);
-    assert!(text.contains("[User]: 修复单次 read 延迟"));
+    assert!(text.contains("[User]: 优化索引缓存查询延迟"));
     assert!(!text.contains("[2027-01-01 12:00 +0800]:"));
     assert!(text.contains("[SystemGenerated]: system note"));
     assert!(text.contains("[Assistant calls Bash]"));
@@ -234,7 +234,52 @@ fn build_compact_request_formats_roles_strips_timestamps_and_previous_mechanical
     assert!(!text.contains("tool-receipt-v1"));
     assert!(!text.contains("■ [task:1] 旧任务"));
     assert!(!text.contains("Return JSON only"));
-    assert!(text.contains("NEVER narrate an earlier user request as already completed"));
+    assert!(text.contains("Never claim an earlier request is done"));
+    assert!(
+        !text.contains("Write the complete five-section Markdown summary now."),
+        "build_compact_request must not append redundant trailing wrapper prose"
+    );
+    assert!(
+        !text.contains("Integrate `<previous_summary>` with the newer conversation history below"),
+        "build_compact_request must not duplicate previous_summary merge instructions already in COMPACT_PROMPT"
+    );
+}
+
+#[test]
+fn compact_prompts_stay_concise_while_preserving_anti_bloat_and_safety_rules() {
+    assert!(
+        COMPACT_PROMPT.len() <= 1_450,
+        "COMPACT_PROMPT grew too large: {} bytes",
+        COMPACT_PROMPT.len()
+    );
+    assert!(
+        COMPACT_REDUCE_PROMPT.len() <= 520,
+        "COMPACT_REDUCE_PROMPT grew too large: {} bytes",
+        COMPACT_REDUCE_PROMPT.len()
+    );
+    assert!(
+        COMPACT_CONDENSE_PROMPT.len() <= 380,
+        "COMPACT_CONDENSE_PROMPT grew too large: {} bytes",
+        COMPACT_CONDENSE_PROMPT.len()
+    );
+
+    for heading in [
+        "## User Constraints & Decisions",
+        "## Current Objective",
+        "## Completed Work & Evidence",
+        "## Open Decisions / Risks",
+        "## Continuation Status",
+    ] {
+        assert!(COMPACT_PROMPT.contains(heading));
+        assert!(COMPACT_REDUCE_PROMPT.contains(heading));
+    }
+    assert!(COMPACT_PROMPT.contains("ONE dense bullet"));
+    assert!(COMPACT_PROMPT.contains("Never detach an action from its target object"));
+    assert!(COMPACT_PROMPT.contains("never invent missing-parameter checklists"));
+    assert!(COMPACT_PROMPT.contains("no cross-section repetition"));
+    assert!(COMPACT_PROMPT.contains("Strictly `- None.` if none."));
+    assert!(COMPACT_PROMPT.contains("## Resume Cursor"));
+    assert!(COMPACT_PROMPT.contains("## Current Task State"));
 }
 
 #[test]
@@ -267,13 +312,13 @@ fn compact_window_and_budget_respect_step_boundaries_and_tool_pairs() {
 #[tokio::test]
 async fn single_chunk_and_double_cut_full_rewrite_updates_objective_and_preserves_trail() {
     let cut1_md = valid_markdown(
-        "将单次 read 优化到毫秒级；开 issue 挂 0.2.0 并提交 PR（均未执行）",
+        "优化索引缓存查询延迟到亚毫秒级；创建需求单关联 v0.9 并提交变更评审（均未执行）",
         "- None.",
         "- None.",
         "- None.",
     );
     let cut2_md = valid_markdown(
-        "将单次 read 优化到毫秒级，开 issue 挂 0.2.0 并提交 PR；随后盯 CI 绿、合入、build cli、清理 worktree（前置开 issue 与提 PR 尚无执行证据，仍为待办）",
+        "优化索引缓存查询延迟到亚毫秒级，创建需求单关联 v0.9 并提交变更评审；随后等待流水线通过、合入、打包发布并清理临时目录（前置建单与提审尚无执行证据，仍为待办）",
         "- None.",
         "- None.",
         "- BackgroundProcessWatch 报错",
@@ -285,10 +330,13 @@ async fn single_chunk_and_double_cut_full_rewrite_updates_objective_and_preserve
     // 第一次压缩
     let mut messages = Vec::new();
     messages.extend(conversation_turn(
-        "单次read 还是太慢了，这个本来应该是毫秒级的",
+        "索引缓存查询延迟还是偏高，正常应该压到亚毫秒级",
         "了解，我来排查。",
     ));
-    messages.extend(conversation_turn("开issue 挂0.2.0, pr", "好的。"));
+    messages.extend(conversation_turn(
+        "建需求单挂 v0.9 并提交变更评审",
+        "好的。",
+    ));
     messages.extend(conversation_turn("tail-1", "ack-1"));
     messages.extend(conversation_turn("tail-2", "ack-2"));
 
@@ -309,13 +357,13 @@ async fn single_chunk_and_double_cut_full_rewrite_updates_objective_and_preserve
     assert_eq!(cut1.metrics.provider.provider_calls, 1);
     assert!(!cut1.summary.contains("- Next action:"));
     let cut1_view = cut1.historical_context();
-    assert!(cut1_view.contains("单次read 还是太慢了，这个本来应该是毫秒级的"));
-    assert!(cut1_view.contains("开issue 挂0.2.0, pr"));
+    assert!(cut1_view.contains("索引缓存查询延迟还是偏高，正常应该压到亚毫秒级"));
+    assert!(cut1_view.contains("建需求单挂 v0.9 并提交变更评审"));
 
     // 第二次压缩：传入 cut1.summary，验证 <previous_summary> 仅含纯叙事且目标完整更新。
     let mut cut2_messages = Vec::new();
     cut2_messages.extend(conversation_turn(
-        "盯绿，合入，build cli, 清理worktree",
+        "等流水线通过后合入，重新打包二进制并清掉临时目录",
         "收到。",
     ));
     cut2_messages.extend(conversation_turn("extra-1", "ack-e1"));
@@ -341,10 +389,10 @@ async fn single_chunk_and_double_cut_full_rewrite_updates_objective_and_preserve
     assert!(!prompts[1].contains("Prior user turn:"));
 
     let cut2_view = cut2.historical_context();
-    assert!(cut2_view.contains("前置开 issue 与提 PR 尚无执行证据"));
-    assert!(cut2_view.contains("单次read 还是太慢了，这个本来应该是毫秒级的"));
-    assert!(cut2_view.contains("开issue 挂0.2.0, pr"));
-    assert!(cut2_view.contains("盯绿，合入，build cli, 清理worktree"));
+    assert!(cut2_view.contains("前置建单与提审尚无执行证据"));
+    assert!(cut2_view.contains("索引缓存查询延迟还是偏高，正常应该压到亚毫秒级"));
+    assert!(cut2_view.contains("建需求单挂 v0.9 并提交变更评审"));
+    assert!(cut2_view.contains("等流水线通过后合入，重新打包二进制并清掉临时目录"));
     assert!(!cut2_view.contains("- Next action:"));
 }
 

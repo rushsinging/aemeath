@@ -54,9 +54,7 @@ pub(crate) fn build_reduce_request(chunk_summaries: &[String]) -> Vec<Message> {
             summary.trim()
         ));
     }
-    let prompt = format!(
-        "{COMPACT_REDUCE_PROMPT}\n{joined}Merge the chunk summaries into one complete five-section Markdown summary now."
-    );
+    let prompt = format!("{COMPACT_REDUCE_PROMPT}\n{}", joined.trim_end());
     vec![Message::user(prompt)]
 }
 
@@ -148,17 +146,13 @@ pub fn build_compact_request(
             if narrative.trim().is_empty() {
                 String::new()
             } else {
-                format!(
-                    "<previous_summary>\n{narrative}\n</previous_summary>\n\n\
-                     Integrate `<previous_summary>` with the newer conversation history below into \
-                     ONE complete, updated five-section Markdown summary.\n\n"
-                )
+                format!("<previous_summary>\n{narrative}\n</previous_summary>\n\n")
             }
         })
         .unwrap_or_default();
 
     let prompt = format!(
-        "{COMPACT_PROMPT}\n{previous_block}<conversation_history>\n{conversation_text}</conversation_history>\n\nWrite the complete five-section Markdown summary now."
+        "{COMPACT_PROMPT}\n{previous_block}<conversation_history>\n{conversation_text}</conversation_history>"
     );
     vec![Message::user(prompt)]
 }
