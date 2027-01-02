@@ -3,19 +3,19 @@ use crate::domain::token_budget::estimate_tokens;
 
 const SAMPLE_FIVE_SECTION_NARRATIVE: &str = "\
 ## User Constraints & Decisions
-- 本会话禁止直接 push 到 main
+- 本会话禁止直接推送主干分支
 
 ## Current Objective
-- 修复单次 read 性能到毫秒级；开 issue 挂 0.2.0 并提交 PR；随后盯 CI 绿、合入、build cli、清理 worktree
+- 优化索引缓存查询延迟到亚毫秒级；创建需求单关联 v0.9 并提交变更评审；随后等待流水线通过、合入、打包发布并清理临时目录
 
 ## Completed Work & Evidence
-- 已读取 agent/features/tools/src/adapters/read.rs
+- 已读取 agent/features/tools/src/adapters/cache_lookup.rs
 
 ## Open Decisions / Risks
 - BackgroundProcessWatch 回执状态：报错
 
 ## Continuation Status
-- Continue — 仍有未执行的开 issue、提 PR 与后续交付步骤";
+- Continue — 仍有未执行的建单、提审与后续交付步骤";
 
 #[test]
 fn validate_llm_narrative_strips_code_fence_and_hallucinated_mechanical_sections() {
@@ -58,16 +58,18 @@ fn stored_roundtrip_separates_narrative_trail_receipts_and_task_companion() {
         r#"- tool-receipt-v1 {"tool":"Bash","call":[3,0,0],"result":[3,1,0],"is_error":true}"#;
     let doc = CompactSummaryDocument::from_narrative(SAMPLE_FIVE_SECTION_NARRATIVE)
         .with_user_trail(vec![
-            "- Prior user turn: 单次read 还是太慢了，这个本来应该是毫秒级的".to_owned(),
-            "- Prior user turn: 开issue 挂0.2.0, pr".to_owned(),
-            "- Latest user input: 盯绿，合入，build cli, 清理worktree".to_owned(),
+            "- Prior user turn: 索引缓存查询延迟还是偏高，正常应该压到亚毫秒级".to_owned(),
+            "- Prior user turn: 建需求单挂 v0.9 并提交变更评审".to_owned(),
+            "- Latest user input: 等流水线通过后合入，重新打包二进制并清掉临时目录".to_owned(),
         ])
-        .with_task_companion(Some("■ [task:1] 优化单次 read".to_owned()));
+        .with_task_companion(Some("■ [task:1] 优化索引缓存查询".to_owned()));
     let mut stored = doc.render_stored();
     // 模拟已落盘的工具回执记录位于 Resume Cursor 中。
     stored = stored.replace(
-        "- Latest user input: 盯绿，合入，build cli, 清理worktree",
-        &format!("- Latest user input: 盯绿，合入，build cli, 清理worktree\n{receipt_line}"),
+        "- Latest user input: 等流水线通过后合入，重新打包二进制并清掉临时目录",
+        &format!(
+            "- Latest user input: 等流水线通过后合入，重新打包二进制并清掉临时目录\n{receipt_line}"
+        ),
     );
 
     let parsed = CompactSummaryDocument::parse_stored(&stored);
@@ -75,7 +77,7 @@ fn stored_roundtrip_separates_narrative_trail_receipts_and_task_companion() {
     assert_eq!(parsed.tool_receipt_lines, vec![receipt_line.to_owned()]);
     assert_eq!(
         parsed.task_companion.as_deref(),
-        Some("■ [task:1] 优化单次 read")
+        Some("■ [task:1] 优化索引缓存查询")
     );
     assert!(parsed.narrative.contains("## Current Objective"));
     assert!(!parsed.narrative.contains("## Resume Cursor"));
@@ -94,10 +96,10 @@ fn stored_roundtrip_separates_narrative_trail_receipts_and_task_companion() {
         view.starts_with("Historical context. Resume the user's task within its original scope.")
     );
     assert!(view.contains("- Earlier user turns in this task"));
-    assert!(view.contains("  - 单次read 还是太慢了，这个本来应该是毫秒级的"));
-    assert!(view.contains("- Latest user input: 盯绿，合入，build cli, 清理worktree"));
+    assert!(view.contains("  - 索引缓存查询延迟还是偏高，正常应该压到亚毫秒级"));
+    assert!(view.contains("- Latest user input: 等流水线通过后合入，重新打包二进制并清掉临时目录"));
     assert!(view.contains("- Tool receipt: Bash [ERROR] 报错 (error) call=3.0.0 is_error=true"));
-    assert!(view.contains("## Current Task State\n■ [task:1] 优化单次 read"));
+    assert!(view.contains("## Current Task State\n■ [task:1] 优化索引缓存查询"));
     assert!(!view.contains("tool-receipt-v1"));
     assert!(!view.contains("- Next action:"));
 }
@@ -113,7 +115,7 @@ fn legacy_nine_section_checkpoint_parses_preserves_trail_and_unwraps_constraints
         "## Open Decisions / Risks\n\n",
         "## Resume Cursor\n- Next action: 调查 session resume\n",
         "- Prior user turn: 查一下 resume 为什么切模型\n",
-        "- Latest user input: 开 issue 挂 0.2.0\n",
+        "- Latest user input: 建需求单挂 v0.9\n",
         r#"- tool-receipt-v1 {"tool":"Read","call":[2,0,0],"result":[2,1,0],"is_error":false}"#,
         "\n\n## Required Revalidation\n\n",
         "## Committed Decisions\n\n",
@@ -139,7 +141,7 @@ fn legacy_nine_section_checkpoint_parses_preserves_trail_and_unwraps_constraints
     assert!(view.contains("## Historical user constraints\n- User: 禁止直接 push 到 main"));
     assert!(view.contains("- Tool receipt: Read 未报错 (ok) call=2.0.0 is_error=false"));
     assert!(view.contains("查一下 resume 为什么切模型"));
-    assert!(view.contains("- Latest user input: 开 issue 挂 0.2.0"));
+    assert!(view.contains("- Latest user input: 建需求单挂 v0.9"));
 }
 
 #[test]
@@ -183,7 +185,7 @@ fn fit_within_budget_trims_low_priority_sections_first_and_never_fails() {
         .join("\n");
     let narrative = format!(
         "## User Constraints & Decisions\n- 禁止直接修改生产库\n\n\
-         ## Current Objective\n- 修复单次 read 性能并提交 PR\n\n\
+         ## Current Objective\n- 优化索引缓存查询并提交评审\n\n\
          ## Completed Work & Evidence\n{bloated_evidence}\n\n\
          ## Open Decisions / Risks\n- CI 尚待复核\n\n\
          ## Continuation Status\n- Continue — active"
@@ -191,7 +193,7 @@ fn fit_within_budget_trims_low_priority_sections_first_and_never_fails() {
     let mut doc = CompactSummaryDocument::from_narrative(&narrative)
         .with_user_trail(vec![
             "- Prior user turn: 第一条旧输入".to_owned(),
-            "- Latest user input: 修复单次 read 性能并提交 PR".to_owned(),
+            "- Latest user input: 优化索引缓存查询并提交评审".to_owned(),
         ])
         .with_task_companion(Some("■ [task:1] 保持 companion".to_owned()));
 
@@ -205,7 +207,7 @@ fn fit_within_budget_trims_low_priority_sections_first_and_never_fails() {
         estimate_tokens(&rendered)
     );
     assert!(
-        rendered.contains("修复单次 read 性能并提交 PR"),
+        rendered.contains("优化索引缓存查询并提交评审"),
         "Current Objective must be preserved over bloated evidence"
     );
     assert!(
